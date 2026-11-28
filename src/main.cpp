@@ -40,6 +40,7 @@
 #include "Lexilla.h"
 #include "findbar.hpp"
 #include "i18n.hpp"
+#include "menupopup.hpp"
 #include "search.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
@@ -1425,20 +1426,16 @@ void showMenuAt(int menuIndex, POINT screenPoint) {
     if (menuIndex < 0 || menuIndex >= static_cast<int>(std::size(kMenus))) return;
     const MenuDef &menu = kMenus[menuIndex];
 
-    HMENU popup = CreatePopupMenu();
+    std::vector<nc::MenuItem> items;
+    items.reserve(static_cast<size_t>(menu.count));
     for (int k = 0; k < menu.count; ++k) {
         const MenuEntry &entry = menu.entries[k];
-        std::wstring text = nc::T(entry.label);
-        if (entry.shortcut && entry.shortcut[0]) {
-            text += L"\t";
-            text += entry.shortcut;
-        }
-        AppendMenuW(popup, MF_STRING, static_cast<UINT_PTR>(entry.command), text.c_str());
+        items.push_back({entry.command, nc::T(entry.label), entry.shortcut});
     }
 
-    const int chosen = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, screenPoint.x,
-                                      screenPoint.y, 0, g_main, nullptr);
-    DestroyMenu(popup);
+    const int chosen =
+        nc::showMenuPopup(g_main, screenPoint.x, screenPoint.y, items.data(),
+                          static_cast<int>(items.size()), g_theme);
     if (chosen) executeCommand(chosen);
 }
 
