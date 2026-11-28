@@ -15,6 +15,31 @@ Notepad4 relies on; NightCode links upstream Scintilla, so anything marked
 (`License.txt`). Behaviour may be reimplemented freely; files in this spec are read-only
 references.
 
+## 0. Key findings (read this first)
+
+1. **Undo depth is unlimited** — there is no step limit, no ini key, no API call that bounds
+   it; only memory. `SCI_SETUNDOSAVE` does not exist; the real message is `SCI_SETSAVEPOINT`
+   (2014), plus `SCI_SETUNDOSAVEPOINT` (2791) which Notepad4 does not use. §1.1.
+2. **Save point drives dirty state**, with a second, independent dirty cause: the current
+   encoding differing from the load-time encoding. §1.5.
+3. **Find/Replace is built on `SCI_FINDTEXTFULL` with explicit ranges**, not
+   `SCI_SEARCHANCHOR`/`SCI_SEARCHNEXT`. Wrap is a modal confirmation, never silent. §2.2, §2.5.
+4. **Regex engine is selectable at runtime**: Boost `wregex` (ECMAScript, icase unless match
+   case) vs Scintilla's built-in POSIX-style engine. "Transform backslashes" is the extended
+   mode and is mutually exclusive with regex/wildcard. §2.3.
+5. **Find All has no results list** — hits become indicators (`INDIC_ROUNDBOX`), optionally
+   bookmarks, optionally a multi-selection, and a count in the status bar, computed
+   incrementally on an idle timer. §2.7.
+6. **There is no Find in Files in Notepad4 at all.** The project points users at a separate
+   ripgrep GUI (`.NET`) instead. §3 — this is the one area with nothing to mirror.
+7. **Goto-line refuses out-of-range input** (no clamping), and an empty line box turns the
+   column box into an absolute character offset. §4.1.
+8. **Encoding detection is a 12-step heuristic ladder** with per-extension priors, SIMD UTF-8 /
+   UTF-16 / line-ending scanners, and a two-signal binary test. §5.
+9. **Line endings are decided by majority vote**, with a warning dialog for mixed files. §5.5.
+10. **Settings are a UTF-16 INI** with per-resolution window-position sections and a
+    style mini-language (`font:`, `size:`, `fore:`, `back:`, `bold`). §6.
+
 ---
 
 ## 1. Undo / redo
@@ -862,7 +887,7 @@ Sections (`src/Notepad4.h:164-176`):
 | `[Suppressed Messages]` | one bool per dismissed InfoBox key (§2.9) (`src/Notepad4.h:169`, `src/Dialogs.cpp:2386-2389`) |
 | `[Styles]` | global/theme style keys (`src/Styles.cpp:792-849`, saved `:907-920`) |
 | `[File Extensions]` | lexer → extension list mapping (`src/Styles.cpp:825-836`, `:922-932`) |
-| `[Custom Colors]` | 16 numbered `#RRGGBB` values (`src/Styles.cpp:864-885`, `:964`) |
+| `[Custom Colors]` | 16 numbered `#RRGGBB` values (`MAX_CUSTOM_COLOR_COUNT` = 16, `src/Styles.cpp:350`, loaded `:864-885`, saved `:964`) |
 | `<Lexer name>` | per-scheme overrides, e.g. `[C++]`, `[Python]` (`src/Styles.cpp:688-714`) |
 | `[Recent Files]` / `[Recent Find]` / `[Recent Replace]` | MRU lists (`src/Notepad4.h:171-176`) |
 
@@ -931,8 +956,8 @@ keys `01`…`NN` in `[Recent Files]`, with relative-path and quoted-value option
   (`src/Notepad4.cpp:5467-5653`).
 - **Clever:** the whole `[Styles]` scheme is data, so a VS-Code-like theme story could be built
   on it (Notepad4 ships `doc/Notepad4 DarkTheme.ini`, 21 KB).
-- **Crude:** raw Win32 profile API with fixed 32 KiB-ish buffers and section size caps; long
-  values or many extensions can silently truncate (`src/Notepad4.h:178-180`).
+- **Crude:** raw Win32 profile API with fixed section buffers — 8 KiB / 4 KiB / 2 KiB
+  (`src/Notepad4.h:178-180`); long values or many extensions can silently truncate.
 - **Crude:** options packed into bitfields inside single integers
   (`SaveRecentFiles`, `HighlightCurrentLine`, `CaretStyle`, `AutoCompleteScope`,
   `FindReplaceOption`) — compact, but unreadable in the INI and hostile to hand-editing.
@@ -968,8 +993,9 @@ same design as the patched copy), so §1.1 holds for NightCode unchanged.
 
 | Patch | Why it exists | What to do in NightCode |
 |---|---|---|
-| `SCI_COUNTCHARACTERSANDCOLUMNS` (2522) | one-pass character+tab-column count for the status bar (`scintilla/src/Document.cxx:1777-1800`; absent from `third_party/scintilla/include/Scintilla.h`) | implement a small helper over `SCI_GETCHARACTERANDWIDTH`/`SCI_COUNTCHARACTERS`, or cache per line |
+| `SCI_COUNTCHARACTERSANDCOLUMNS` (2522) | one-pass character+tab-column count for the status bar (`scintilla/src/Document.cxx:1777-1800`; absent from `third_party/scintilla/include/Scintilla.h`) | use `SCI_COUNTCHARACTERS` (2633) + `SCI_GETCOLUMN` (2129), or your own tab-aware walk, and cache per line |
 | `SCI_FINDCOLUMNEX` (2759) | goto-line with selectable column type (`scintilla/src/Editor.cxx:7427`; upstream has only `SCI_FINDCOLUMN`) | convert line+column to a position yourself (`SCI_POSITIONFROMLINE` + tab expansion) |
+| `SCI_GETCHARACTERANDWIDTH` (2067) | decode one character + byte width (`src/SciCall.h:142-148`) | not needed for the areas in this spec; upstream offers `SCI_GETCHARACTERPOINTER` + manual UTF-8 decode |
 | `SCFIND_REGEX_DOT_ALL` (0x100) | "regex dot matches newline" (`scintilla/src/Document.cxx:3630-3632`) | upstream Boost path already supports it internally; expose via your own flag and translate to `match_not_dot_newline` control, or compile `(?s)` into the pattern |
 | `SCFIND_MATCH_TO_WORD_END` (0x8) | autocomplete word-prefix match (`src/EditAutoC.cpp:822`) | irrelevant to the areas in this spec |
 | **`SCI_BEGINUNDOACTION`/`SCI_ENDUNDOACTION` argument reinterpretation + `Editor::BeginBatchUpdate`** | lets one message open an undo group *and* freeze redraw/notifications (`scintilla/src/Editor.cxx:6810-6826`, `scintilla/win32/ScintillaWin.cxx:3034-3058`) | upstream ignores the arguments (`third_party/scintilla/src/Editor.cxx:6754-6756`); implement redraw/notification batching yourself (§1.4) |

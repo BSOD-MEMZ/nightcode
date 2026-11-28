@@ -1,67 +1,96 @@
 # NightCode
 
-A Windows-native code editor prototype: **pure Win32 + Scintilla + Direct2D**, no Electron,
-no Qt, no .NET. 4.2 MB single executable, ~50 MB idle.
+A Windows-native code editor: **pure Win32 + Scintilla + Direct2D**. No Electron, no
+Chromium, no Qt, no .NET. 4.4 MB single executable, ~50 MB idle with GDI text rendering.
 
-The goal is a VS Code-like experience at Notepad4-class memory (target machine: 4 GB RAM).
+The target is a VS Code-like editing experience at Notepad4-class memory, because the
+primary development machine has 4 GB of RAM.
 
-![NightCode prototype](docs/img/nightcode-prototype.png)
+![NightCode](docs/img/nightcode-prototype.png)
 
-## What works today
+## What works
 
-- Native Win32 window with a Direct2D-drawn chrome (activity bar, sidebar, tab strip, status bar)
-- Scintilla 5.6.9 + Lexilla 5.5.5 as the text engine (79 lexers compiled in)
-- Syntax highlighting driven by VS Code theme files (`colors` + `tokenColors`)
-- Autocomplete via `SCI_AUTOCSHOW` with a dark themed popup
-- Multi-cursor (Ctrl+D) through Scintilla's built-in multiple-selection API
-- Memory-mapped file loading; >20 MB files skip tokenising
+| Area | Status |
+|---|---|
+| Native Win32 window, Direct2D chrome (activity bar, sidebar, tab strip, status bar) | ✅ |
+| Scintilla 5.6.9 + Lexilla 5.5.5 text engine (125 lexers compiled in) | ✅ |
+| Syntax highlighting driven by real VS Code theme JSON (`colors` + `tokenColors`) | ✅ |
+| Autocomplete (`SCI_AUTOCSHOW`) with document words + keywords, themed popup | ✅ |
+| Multi-cursor: `Ctrl+D` add-next-occurrence, built on Scintilla selections | ✅ |
+| Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, match counts, wrap-around | ✅ |
+| Find in files (`Ctrl+Shift+F`): 8-thread engine, mmap, 3 hits in 1 ms on the sample | ✅ |
+| New / Open / Save / Save As, dirty tracking, save points | ✅ |
+| Undo / redo, cut/copy/paste, select-all (Scintilla native bindings) | ✅ |
+| Large-file degradation (no tokenising above 20 MB) | ✅ |
+| Command palette, LSP, terminal, split view, multi-tab | ❌ next |
+
+## Keyboard
+
+| Keys | Action |
+|---|---|
+| `Ctrl+F` / `Ctrl+H` | Find / Replace |
+| `Ctrl+G` | Go to line |
+| `F3` / `Shift+F3` | Find next / previous |
+| `Ctrl+Shift+F` | Find in files (word under caret or selection) |
+| `Ctrl+E` | Back to the explorer |
+| `Ctrl+D` | Select next occurrence |
+| `Ctrl+Space` | Force completion list |
+| `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+O` / `Ctrl+N` | Save / Save As / Open / New |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 
 ## Build
 
 ```powershell
 winget install MartinStorsjo.LLVM-MinGW.UCRT   # clang + UCRT, no MSVC needed
-.\build-editor.ps1                             # Scintilla + Lexilla static lib (~1 min)
-.\build.ps1                                    # NightCode.exe (~4 s)
+.\fetch-deps.ps1                               # Scintilla + Lexilla sources (~3.5 MB)
+.\build-editor.ps1                             # editor static lib, ~1 min (cached)
+.\build.ps1                                    # NightCode.exe, ~4 s
+.\tests\run.ps1                                # unit tests
 .\build\NightCode.exe samples\demo.cpp
 ```
 
-Set `NIGHTCODE_GDI=1` to use GDI text rendering: **−21 MB** working set, slightly softer glyphs.
+`NIGHTCODE_GDI=1` switches text rendering from DirectWrite to GDI: **−21 MB** working set,
+slightly softer glyphs. `--demo`, `--demo-find`, `--demo-search` set up deterministic states
+for screenshots; `--diag` dumps lexer and style state to `build\nightcode-diag.txt`.
+
+## Measured
+
+Win10 x64, same machine, same files (see `docs/prototype-report.md`):
+
+| | NightCode (GDI) | NightCode (DirectWrite) | Notepad4 |
+|---|---|---|---|
+| idle | 50.3 MB / 32 ms | 71.5 MB / 45 ms | 50.4 MB / 45 ms |
+| 5 MB file | 60.7 MB / 50 ms | 82.2 MB / 50 ms | 64.9 MB / 40 ms |
+| 50 MB file | 152.9 MB / 100 ms | 174.3 MB / 110 ms | 114.2 MB / 46 ms |
+| find in files, 3 hits | 1 ms | 1 ms | — |
 
 ## Layout
 
 ```
-src/
-  main.cpp     Win32 shell, D2D chrome, Scintilla setup, commands
-  theme.hpp    Theme model + VS Code theme loader interface
-  theme.cpp    JSON parsing, #RRGGBB[AA] colours, TextMate scope -> token role
-  syntax.hpp   Lexilla style id -> token role mapping
-  json.hpp     Minimal JSON parser (objects, arrays, strings, comments)
-themes/
-  dark_plus.json   VS Code "Default Dark+" colours, loadable as-is
-docs/
-  prototype-report.md            measured numbers and gotchas
-  highlight-autocomplete-and-vscode-look.md
-  npp-tech-stack-and-perf-plan.md
-  better-than-npp-options.md
-  architecture-options.md
+src/main.cpp    Win32 shell, Direct2D chrome, Scintilla setup, commands
+src/findbar.*   Find / Replace / Go-to-line overlay
+src/search.*    Multithreaded find-in-files engine
+src/theme.*     Theme model, VS Code theme loader, colour parsing
+src/syntax.hpp  Lexilla style id -> token role mapping
+src/json.hpp    Minimal JSON parser
+tests/          Standalone test programs + runner
+themes/         dark_plus.json (VS Code theme), tokens.json (design tokens)
+docs/           Design notes, measurements, feature specs
 ```
 
-## Design notes
+## Design decisions
 
-The theme pipeline is the interesting part: VS Code themes speak TextMate scopes, Lexilla
-speaks numeric style ids. `syntax.hpp` maps ids to a small set of `TokenRole` values, and
-`theme.cpp` maps TextMate scope prefixes to the same roles. Either side can change without
-touching the other, and any VS Code colour theme can be dropped into `themes/`.
-
-Measured on Win10 x64 (see `docs/prototype-report.md` for the full table):
-
-| | NightCode (GDI) | NightCode (DirectWrite) | Notepad4 |
-|---|---|---|---|
-| idle memory | 50.3 MB | 71.5 MB | 50.4 MB |
-| 5 MB file | 60.7 MB / 46 ms | 82.2 MB / 46 ms | 64.9 MB / 33 ms |
-| 50 MB file | 152.9 MB / 96 ms | 174.3 MB / 107 ms | 114.2 MB / 45 ms |
+1. **VS Code themes speak TextMate scopes, Lexilla speaks style ids.** `syntax.hpp` maps ids
+   to a small `TokenRole` enum; `theme.cpp` maps scope prefixes to the same enum. Any VS Code
+   colour theme JSON works unchanged.
+2. **No CSS engine.** Layout metrics and colours are plain data (`themes/tokens.json`),
+   measured from VS Code's own CSS and TypeScript with file:line citations in
+   `docs/vscode-design-tokens.md`. Direct2D draws the chrome; Scintilla draws the text.
+3. **The UI thread never blocks.** Search runs on 8 workers and results are marshalled back;
+   file loading uses `MapViewOfFile` + one `SCI_APPENDTEXT`.
 
 ## Licences
 
 Scintilla and Lexilla are HPND (permissive, commercial use allowed; keep the notices).
-NightCode's own code is independent. Do **not** copy code from Notepad++ — it is GPL-3.0.
+NightCode's own code is independent. Notepad++ is GPL-3.0 and was used **only** as a
+behavioural reference — see `docs/notepad4-feature-spec.md`.
