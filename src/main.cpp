@@ -18,6 +18,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <shlobj.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
@@ -27,6 +28,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -61,6 +64,8 @@ ID2D1SolidColorBrush *g_brush = nullptr;
 IDWriteTextFormat *g_fmtUi = nullptr;
 IDWriteTextFormat *g_fmtUiBold = nullptr;
 IDWriteTextFormat *g_fmtSection = nullptr;
+IDWriteTextFormat *g_fmtIcons = nullptr;
+IDWriteTextFormat *g_fmtTitle = nullptr;
 
 nc::Theme g_theme;
 int g_dpi = 96;
@@ -68,6 +73,7 @@ bool g_diag = false;
 bool g_dirty = false;
 bool g_demoFind = false;
 bool g_demoSearch = false;
+bool g_largeDocument = false;
 nc::FindBar g_findBar;
 
 void writeDiagnostics(const std::wstring &path);
@@ -108,9 +114,152 @@ std::wstring widen(const std::string &s) {
     return out;
 }
 
-// ---------------------------------------------------------------- layout
+// ---------------------------------------------------------------- tree model
+
+struct TreeItem {
+    std::wstring name;
+    std::wstring path;
+    int depth = 0;
+    bool isDirectory = false;
+    bool expanded = false;
+};
+
+std::vector<TreeItem> g_treeRows;
+std::wstring g_rootDir;
+std::set<std::wstring> g_expanded;
+bool g_showWelcome = true;
+POINT g_mousePoint{};
+bool g_wrapLines = false;
+
+void rebuildTree() {
+    g_treeRows.clear();
+    if (g_rootDir.empty()) return;
+
+    std::function<void(const std::wstring &, int)> walk = [&](const std::wstring &dir, int depth) {
+        if (g_treeRows.size() > 3000) return;
+        std::vector<std::wstring> dirs, files;
+        WIN32_FIND_DATAW fd{};
+        HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (find == INVALID_HANDLE_VALUE) return;
+        do {
+            if (fd.cFileName[0] == L'.') continue;  // . .. and dotfiles
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                dirs.push_back(fd.cFileName);
+            } else {
+                files.push_back(fd.cFileName);
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+
+        std::sort(dirs.begin(), dirs.end());
+        std::sort(files.begin(), files.end());
+
+        for (const auto &d : dirs) {
+            const std::wstring full = dir + L"\\" + d;
+            const bool open = g_expanded.count(full) != 0;
+            g_treeRows.push_back({d, full, depth, true, open});
+            if (open) walk(full, depth + 1);
+        }
+        for (const auto &f : files) {
+            g_treeRows.push_back({f, dir + L"\\" + f, depth, false, false});
+        }
+    };
+    walk(g_rootDir, 0);
+}
+
+// ---------------------------------------------------------------- menus
+
+enum Command {
+    CmdNone = 0,
+    CmdNew = 1,
+    CmdOpenFile,
+    CmdOpenFolder,
+    CmdSave,
+    CmdSaveAs,
+    CmdExit,
+    CmdUndo = 10,
+    CmdRedo,
+    CmdCut,
+    CmdCopy,
+    CmdPaste,
+    CmdSelectAll,
+    CmdFind,
+    CmdReplace,
+    CmdAddNext = 20,
+    CmdSelectAllOccurrences,
+    CmdToggleExplorer = 30,
+    CmdFindInFiles,
+    CmdToggleWrap,
+    CmdZoomIn,
+    CmdZoomOut,
+    CmdResetZoom,
+    CmdGotoLine = 40,
+    CmdAbout = 50,
+};
+
+struct MenuEntry {
+    int command;
+    const wchar_t *label;
+    const wchar_t *shortcut;
+};
+
+const MenuEntry kFileMenu[] = {
+    {CmdNew, L"New File", L"Ctrl+N"},
+    {CmdOpenFile, L"Open File...", L"Ctrl+O"},
+    {CmdOpenFolder, L"Open Folder...", L""},
+    {CmdSave, L"Save", L"Ctrl+S"},
+    {CmdSaveAs, L"Save As...", L"Ctrl+Shift+S"},
+    {CmdExit, L"Exit", L""},
+};
+const MenuEntry kEditMenu[] = {
+    {CmdUndo, L"Undo", L"Ctrl+Z"},
+    {CmdRedo, L"Redo", L"Ctrl+Y"},
+    {CmdCut, L"Cut", L"Ctrl+X"},
+    {CmdCopy, L"Copy", L"Ctrl+C"},
+    {CmdPaste, L"Paste", L"Ctrl+V"},
+    {CmdSelectAll, L"Select All", L"Ctrl+A"},
+    {CmdFind, L"Find", L"Ctrl+F"},
+    {CmdReplace, L"Replace", L"Ctrl+H"},
+};
+const MenuEntry kSelectionMenu[] = {
+    {CmdAddNext, L"Add Next Occurrence", L"Ctrl+D"},
+    {CmdSelectAllOccurrences, L"Select All Occurrences", L""},
+};
+const MenuEntry kViewMenu[] = {
+    {CmdToggleExplorer, L"Explorer", L"Ctrl+E"},
+    {CmdFindInFiles, L"Search Results", L"Ctrl+Shift+F"},
+    {CmdToggleWrap, L"Word Wrap", L"Alt+Z"},
+    {CmdZoomIn, L"Zoom In", L"Ctrl++"},
+    {CmdZoomOut, L"Zoom Out", L"Ctrl+-"},
+    {CmdResetZoom, L"Reset Zoom", L"Ctrl+0"},
+};
+const MenuEntry kGoMenu[] = {
+    {CmdGotoLine, L"Go to Line...", L"Ctrl+G"},
+    {CmdFindInFiles, L"Search in Files", L"Ctrl+Shift+F"},
+};
+const MenuEntry kHelpMenu[] = {
+    {CmdAbout, L"About NightCode", L""},
+};
+
+struct MenuDef {
+    const wchar_t *label;
+    const MenuEntry *entries;
+    int count;
+};
+
+const MenuDef kMenus[] = {
+    {L"File", kFileMenu, static_cast<int>(std::size(kFileMenu))},
+    {L"Edit", kEditMenu, static_cast<int>(std::size(kEditMenu))},
+    {L"Selection", kSelectionMenu, static_cast<int>(std::size(kSelectionMenu))},
+    {L"View", kViewMenu, static_cast<int>(std::size(kViewMenu))},
+    {L"Go", kGoMenu, static_cast<int>(std::size(kGoMenu))},
+    {L"Help", kHelpMenu, static_cast<int>(std::size(kHelpMenu))},
+};
+
+
 
 struct Layout {
+    RECT menuBar;
     RECT activityBar;
     RECT sidebar;
     RECT tabStrip;
@@ -118,14 +267,20 @@ struct Layout {
     RECT statusBar;
 };
 
+constexpr int kMenuBarHeight = 30;
+
 Layout computeLayout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     Layout l{};
-    l.activityBar = {0, 0, S(g_theme.activityBarWidth), rc.bottom - S(g_theme.statusBarHeight)};
-    l.sidebar = {l.activityBar.right, 0, l.activityBar.right + S(g_theme.sideBarWidth),
+    const int menuHeight = S(kMenuBarHeight);
+    l.menuBar = {0, 0, rc.right, menuHeight};
+    const int bodyTop = menuHeight;
+    l.activityBar = {0, bodyTop, S(g_theme.activityBarWidth),
+                     rc.bottom - S(g_theme.statusBarHeight)};
+    l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + S(g_theme.sideBarWidth),
                  rc.bottom - S(g_theme.statusBarHeight)};
-    l.tabStrip = {l.sidebar.right, 0, rc.right, S(g_theme.tabHeight)};
+    l.tabStrip = {l.sidebar.right, bodyTop, rc.right, bodyTop + S(g_theme.tabHeight)};
     l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right,
                 rc.bottom - S(g_theme.statusBarHeight)};
     l.statusBar = {0, rc.bottom - S(g_theme.statusBarHeight), rc.right, rc.bottom};
@@ -157,6 +312,9 @@ void rebuildTextFormats() {
                              DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_fmtSection = makeFormat(L"Segoe UI", static_cast<float>(g_theme.uiFontSizePx - 2),
                               DWRITE_FONT_WEIGHT_BOLD);
+    // Segoe MDL2 Assets ships with Windows 10; no font file to bundle.
+    g_fmtIcons = makeFormat(L"Segoe MDL2 Assets", 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    g_fmtTitle = makeFormat(L"Segoe UI", 34.0f, DWRITE_FONT_WEIGHT_LIGHT);
 }
 
 bool ensureRenderTarget(HWND hwnd) {
@@ -561,28 +719,111 @@ void addNextOccurrence() {
     SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
 }
 
+void selectAllOccurrences() {
+    // Select the word under the caret, then keep adding the next occurrence
+    // until the document has no more. Guarded so a caret on whitespace is a no-op.
+    Sci_Position pos = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(pos), 1));
+    Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_WORDENDPOSITION, static_cast<WPARAM>(pos), 1));
+    if (end <= start) return;
+    SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(start), static_cast<LPARAM>(end));
+    for (int i = 0; i < 500; ++i) {
+        const size_t before = static_cast<size_t>(SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
+        addNextOccurrence();
+        const size_t after = static_cast<size_t>(SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
+        if (after == before) break;
+    }
+}
 // ---------------------------------------------------------------- painting
 
 void paintActivityBar(const Layout &l) {
     fillRect(l.activityBar, g_theme.activityBarBackground);
 
-    const int iconCount = 5;
+    // Segoe MDL2 Assets glyphs: files, search, source control, run, settings.
+    static const wchar_t *kGlyphs[] = {L"\uE8B7", L"\uE721", L"\uE8A3", L"\uE768", L"\uE713"};
+    const int iconCount = static_cast<int>(std::size(kGlyphs));
     const int iconSize = S(48);
+
     for (int k = 0; k < iconCount; ++k) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
-        nc::Rgba tint = (k == 0) ? g_theme.statusBarForeground : nc::Rgba{133, 133, 133, 255};
-        drawIcon(k, box, tint);
-        if (k == 0) {
-            // 2px active indicator, exactly like VS Code.
+        const bool active = (k == 0);
+        drawText(kGlyphs[k], g_fmtIcons,
+                 active ? nc::Rgba{255, 255, 255, 255} : nc::Rgba{133, 133, 133, 255},
+                 static_cast<float>(box.left), static_cast<float>(box.top),
+                 static_cast<float>(box.right - box.left),
+                 static_cast<float>(box.bottom - box.top));
+        if (active) {
             RECT indicator = {l.activityBar.left, box.top + S(10), l.activityBar.left + S(2),
                               box.bottom - S(10)};
-            fillRect(indicator, g_theme.activityBarBackground);
             fillRect(indicator, nc::Rgba{255, 255, 255, 255});
         }
     }
 }
 
+void paintMenuBar(const Layout &l) {
+    fillRect(l.menuBar, g_theme.titleBarBackground);
+
+    float x = D(S(12));
+    for (const MenuDef &menu : kMenus) {
+        const std::wstring label = menu.label;
+        // Rough advance: the menu labels are short and ASCII, 7 px per char is
+        // close enough at 13 px and keeps this allocation-free per frame.
+        const float width = D(static_cast<int>(label.size()) * S(7) + S(16));
+        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x,
+                 static_cast<float>(D(S(0))), width,
+                 static_cast<float>(D(S(kMenuBarHeight))));
+        x += width;
+    }
+
+    RECT title{l.menuBar.right - S(120), l.menuBar.top, l.menuBar.right - S(12),
+               l.menuBar.bottom};
+    drawText(L"NightCode", g_fmtUi, nc::Rgba{120, 120, 120, 255},
+             static_cast<float>(title.left), static_cast<float>(title.top),
+             static_cast<float>(title.right - title.left),
+             static_cast<float>(title.bottom - title.top));
+}
+
+void paintWelcome(const Layout &l) {
+    fillRect(l.editor, g_theme.editorBackground);
+
+    const float cx = static_cast<float>(l.editor.left) +
+                     static_cast<float>(l.editor.right - l.editor.left) * 0.30f;
+    float y = static_cast<float>(l.editor.top) + D(S(90));
+
+    drawText(L"NightCode", g_fmtTitle, nc::Rgba{230, 230, 230, 255}, cx, y, D(S(560)),
+             D(S(52)));
+    y += D(S(56));
+
+    drawText(L"25\u6642\u3001Nightcode\u3067\u3002", g_fmtUi,
+             nc::Rgba{140, 160, 190, 255}, cx, y, D(S(560)), D(S(24)));
+    y += D(S(40));
+
+    struct Entry {
+        const wchar_t *label;
+        int command;
+    };
+    static const Entry kStart[] = {
+        {L"New File            Ctrl+N", CmdNew},
+        {L"Open File...        Ctrl+O", CmdOpenFile},
+        {L"Open Folder...", CmdOpenFolder},
+        {L"Find in Files       Ctrl+Shift+F", CmdFindInFiles},
+    };
+    for (const Entry &entry : kStart) {
+        RECT row{static_cast<int>(cx),
+                 static_cast<int>(y),
+                 static_cast<int>(cx + D(S(360))),
+                 static_cast<int>(y + D(S(24)))};
+        if (PtInRect(&row, g_mousePoint)) {
+            fillRound(row, g_theme.listHoverBackground, D(4));
+        }
+        drawText(entry.label, g_fmtUi, nc::Rgba{0, 122, 204, 255}, cx, y, D(S(360)), D(S(24)));
+        y += D(S(26));
+    }
+}
 void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
@@ -618,18 +859,42 @@ void paintSidebar(const Layout &l) {
                      static_cast<float>(row));
         }
     } else {
-        for (size_t k = 0; k < g_treeEntries.size(); ++k) {
+        for (size_t k = 0; k < g_treeRows.size(); ++k) {
+            if (y + row > l.sidebar.bottom) break;
             RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
             if (static_cast<int>(k) == g_selectedTreeRow) {
                 fillRect(item, g_theme.listActiveSelectionBackground);
             }
-            std::wstring label = g_treeEntries[k];
-            drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
-                     static_cast<float>(item.left + S(24)), static_cast<float>(item.top),
-                     static_cast<float>(item.right - item.left - S(32)),
+
+            const TreeItem &node = g_treeRows[k];
+            const int indent = S(8) + node.depth * S(12);
+
+            // Chevron (directories only) then the type icon, both MDL2 glyphs.
+            if (node.isDirectory) {
+                RECT chevron{item.left + indent, y, item.left + indent + S(16), y + row};
+                drawText(node.expanded ? L"\uE70D" : L"\uE76C", g_fmtIcons,
+                         nc::Rgba{160, 160, 160, 255}, static_cast<float>(chevron.left),
+                         static_cast<float>(chevron.top),
+                         static_cast<float>(chevron.right - chevron.left),
+                         static_cast<float>(row));
+            }
+            RECT icon{item.left + indent + S(16), y, item.left + indent + S(32), y + row};
+            drawText(node.isDirectory ? L"\uE8B7" : L"\uE7C3", g_fmtIcons,
+                     nc::Rgba{160, 160, 160, 255}, static_cast<float>(icon.left),
+                     static_cast<float>(icon.top),
+                     static_cast<float>(icon.right - icon.left), static_cast<float>(row));
+
+            drawText(node.name, g_fmtUi, nc::Rgba{204, 204, 204, 255},
+                     static_cast<float>(item.left + indent + S(36)), static_cast<float>(item.top),
+                     static_cast<float>(item.right - (item.left + indent + S(40))),
                      static_cast<float>(row));
             y += row;
-            if (y > l.sidebar.bottom - row) break;
+        }
+        if (g_treeRows.empty() && !g_rootDir.empty()) {
+            drawText(L"(empty folder)", g_fmtUi, nc::Rgba{133, 133, 133, 255},
+                     static_cast<float>(l.sidebar.left + S(16)), static_cast<float>(y),
+                     static_cast<float>(l.sidebar.right - l.sidebar.left - S(32)),
+                     static_cast<float>(row));
         }
     }
 
@@ -702,9 +967,14 @@ void paint() {
     fillRect(client, g_theme.editorBackground);
 
     Layout l = computeLayout(g_main);
+    paintMenuBar(l);
     paintActivityBar(l);
     paintSidebar(l);
-    paintTabStrip(l);
+    if (g_showWelcome) {
+        paintWelcome(l);
+    } else {
+        paintTabStrip(l);
+    }
     paintStatusBar(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
@@ -721,6 +991,8 @@ void layoutChildren() {
     SetWindowPos(g_editor, nullptr, l.editor.left, l.editor.top,
                  l.editor.right - l.editor.left, l.editor.bottom - l.editor.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
+
+    ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
 
     // Keep the find widget anchored to the editor's top-right corner.
     RECT editorScreen{};
@@ -772,11 +1044,32 @@ void openFile(const std::wstring &path) {
 
     size_t length = static_cast<size_t>(size.QuadPart);
 
-    // Large-file degradation, the same trade VS Code makes above ~50 MB: above
-    // 20 MB stop tokenising so opening stays O(bytes copied) instead of
-    // O(bytes parsed + styled).
+    // Large-file policy.
+    //
+    // Scintilla stores one style byte per character, so a 50 MB document costs
+    // 50 MB of text plus 50 MB of styles. For big files we install a document
+    // created with SC_DOCUMENTOPTION_STYLES_NONE: no style array at all, which
+    // halves the footprint. Tokenising is meaningless in that mode anyway.
     constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
-    if (length > kStylingLimit) {
+    const bool largeFile = length > kStylingLimit;
+    if (largeFile != g_largeDocument) {
+        const LRESULT previous = SendMessageW(g_editor, SCI_GETDOCPOINTER, 0, 0);
+        const LRESULT fresh = SendMessageW(
+            g_editor, SCI_CREATEDOCUMENT, 0,
+            largeFile ? (SC_DOCUMENTOPTION_STYLES_NONE | SC_DOCUMENTOPTION_TEXT_LARGE)
+                      : SC_DOCUMENTOPTION_DEFAULT);
+        if (fresh) {
+            // SCI_SETDOCPOINTER takes its own reference and drops the editor's
+            // reference on the previous document, so only our creation reference
+            // is released here. Releasing `previous` too would double-free it.
+            SendMessageW(g_editor, SCI_SETDOCPOINTER, 0, static_cast<LPARAM>(fresh));
+            SendMessageW(g_editor, SCI_RELEASEDOCUMENT, 0, static_cast<LPARAM>(fresh));
+            g_largeDocument = largeFile;
+        }
+        (void)previous;
+    }
+
+    if (largeFile) {
         Scintilla::ILexer5 *nullLexer = ::CreateLexer("null");
         if (nullLexer) {
             SendMessageW(g_editor, SCI_SETILEXER, 0, reinterpret_cast<LPARAM>(nullLexer));
@@ -801,6 +1094,11 @@ void openFile(const std::wstring &path) {
     SendMessageW(g_editor, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 0, 0);
     SendMessageW(g_editor, SCI_CLEARALL, 0, 0);
+    if (largeFile) {
+        // Pre-allocate the whole document: appending 50 MB without this makes the
+        // gap buffer reallocate repeatedly and costs 3x the time.
+        SendMessageW(g_editor, SCI_ALLOCATE, static_cast<WPARAM>(length - offset), 0);
+    }
     SendMessageW(g_editor, SCI_APPENDTEXT, static_cast<WPARAM>(length - offset),
                  reinterpret_cast<LPARAM>(view + offset));
     SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 1, 0);
@@ -1048,6 +1346,112 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+// ---------------------------------------------------------------- menu actions
+
+void openFolderDialog() {
+    wchar_t path[MAX_PATH]{};
+    BROWSEINFOW info{};
+    info.hwndOwner = g_main;
+    info.lpszTitle = L"Open Folder";
+    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST item = SHBrowseForFolderW(&info);
+    if (!item) return;
+    if (!SHGetPathFromIDListW(item, path)) {
+        CoTaskMemFree(item);
+        return;
+    }
+    CoTaskMemFree(item);
+
+    g_rootDir = path;
+    g_expanded.clear();
+    rebuildTree();
+    g_showingResults = false;
+    g_showWelcome = false;
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+void executeCommand(int command) {
+    switch (command) {
+        case CmdNew: newDocument(); break;
+        case CmdOpenFile: openDocumentDialog(); break;
+        case CmdOpenFolder: openFolderDialog(); break;
+        case CmdSave: saveDocument(false); break;
+        case CmdSaveAs: saveDocument(true); break;
+        case CmdExit: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
+
+        case CmdUndo: SendMessageW(g_editor, SCI_UNDO, 0, 0); break;
+        case CmdRedo: SendMessageW(g_editor, SCI_REDO, 0, 0); break;
+        case CmdCut: SendMessageW(g_editor, WM_CUT, 0, 0); break;
+        case CmdCopy: SendMessageW(g_editor, WM_COPY, 0, 0); break;
+        case CmdPaste: SendMessageW(g_editor, WM_PASTE, 0, 0); break;
+        case CmdSelectAll: SendMessageW(g_editor, SCI_SELECTALL, 0, 0); break;
+        case CmdFind: g_findBar.show(nc::FindBar::Mode::Find); break;
+        case CmdReplace: g_findBar.show(nc::FindBar::Mode::Replace); break;
+
+        case CmdAddNext: addNextOccurrence(); break;
+        case CmdSelectAllOccurrences: selectAllOccurrences(); break;
+
+        case CmdToggleExplorer: g_showingResults = false; SetFocus(g_editor); break;
+        case CmdFindInFiles: runFindInFiles(); break;
+        case CmdToggleWrap:
+            g_wrapLines = !g_wrapLines;
+            SendMessageW(g_editor, SCI_SETWRAPMODE, g_wrapLines ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+            break;
+        case CmdZoomIn: SendMessageW(g_editor, SCI_ZOOMIN, 0, 0); break;
+        case CmdZoomOut: SendMessageW(g_editor, SCI_ZOOMOUT, 0, 0); break;
+        case CmdResetZoom: SendMessageW(g_editor, SCI_SETZOOM, 0, 0); break;
+
+        case CmdGotoLine: g_findBar.show(nc::FindBar::Mode::Goto); break;
+
+        case CmdAbout:
+            MessageBoxW(g_main,
+                        L"NightCode\n\n25\u6642\u3001Nightcode\u3067\u3002\n\n"
+                        L"Pure Win32 + Scintilla + Direct2D. No Electron, no Qt.",
+                        L"About NightCode", MB_OK | MB_ICONINFORMATION);
+            break;
+        default:
+            break;
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void showMenuAt(int menuIndex, POINT screenPoint) {
+    if (menuIndex < 0 || menuIndex >= static_cast<int>(std::size(kMenus))) return;
+    const MenuDef &menu = kMenus[menuIndex];
+
+    HMENU popup = CreatePopupMenu();
+    for (int k = 0; k < menu.count; ++k) {
+        const MenuEntry &entry = menu.entries[k];
+        std::wstring text = entry.label;
+        if (entry.shortcut && entry.shortcut[0]) {
+            text += L"\t";
+            text += entry.shortcut;
+        }
+        AppendMenuW(popup, MF_STRING, static_cast<UINT_PTR>(entry.command), text.c_str());
+    }
+
+    const int chosen = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, screenPoint.x,
+                                      screenPoint.y, 0, g_main, nullptr);
+    DestroyMenu(popup);
+    if (chosen) executeCommand(chosen);
+}
+
+// Horizontal extent of each menu label, matching paintMenuBar().
+int menuLabelWidth(int index) {
+    const size_t length = wcslen(kMenus[index].label);
+    return static_cast<int>(length) * S(7) + S(16);
+}
+
+int hitMenuBar(int x) {
+    int offset = S(12);
+    for (int k = 0; k < static_cast<int>(std::size(kMenus)); ++k) {
+        const int width = menuLabelWidth(k);
+        if (x >= offset && x < offset + width) return k;
+        offset += width;
+    }
+    return -1;
+}
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
@@ -1121,12 +1525,52 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 runFindInFilesWith("add");
             }
             return 0;
+        case WM_MOUSEMOVE: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (g_showWelcome) {
+                const POINT previous = g_mousePoint;
+                g_mousePoint = pt;
+                if (previous.x != pt.x || previous.y != pt.y) {
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             Layout layout = computeLayout(hwnd);
+
+            // Menu bar.
+            if (PtInRect(&layout.menuBar, pt)) {
+                const int index = hitMenuBar(pt.x);
+                if (index >= 0) {
+                    POINT screen{pt.x, pt.y};
+                    ClientToScreen(hwnd, &screen);
+                    screen.y += S(kMenuBarHeight);
+                    showMenuAt(index, screen);
+                }
+                return 0;
+            }
+
+            // Welcome page shortcuts.
+            if (g_showWelcome && PtInRect(&layout.editor, pt)) {
+                static const int kWelcomeCommands[] = {CmdNew, CmdOpenFile, CmdOpenFolder,
+                                                       CmdFindInFiles};
+                const int rowHeight = S(26);
+                // Mirrors paintWelcome(): title block is 90 + 56 + 40 logical px tall.
+                const int firstRow = layout.editor.top + S(90) + S(56) + S(40);
+                const int index = (pt.y - firstRow) / rowHeight;
+                if (pt.y >= firstRow && index >= 0 &&
+                    index < static_cast<int>(std::size(kWelcomeCommands))) {
+                    executeCommand(kWelcomeCommands[index]);
+                }
+                return 0;
+            }
+
+            // Explorer / search results.
             if (PtInRect(&layout.sidebar, pt)) {
                 const int row = S(22);
-                const int top = S(36) + S(4);
+                const int top = layout.sidebar.top + S(36) + S(4);
                 const int index = (pt.y - top) / row;
                 if (index >= 0) {
                     if (g_showingResults &&
@@ -1134,8 +1578,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_selectedTreeRow = index;
                         openSearchResult(static_cast<size_t>(index));
                     } else if (!g_showingResults &&
-                               static_cast<size_t>(index) < g_treeEntries.size()) {
+                               static_cast<size_t>(index) < g_treeRows.size()) {
                         g_selectedTreeRow = index;
+                        const TreeItem node = g_treeRows[index];
+                        if (node.isDirectory) {
+                            if (!g_expanded.insert(node.path).second) {
+                                g_expanded.erase(node.path);
+                            }
+                            rebuildTree();
+                        } else {
+                            openFile(node.path);
+                            g_showWelcome = false;
+                            layoutChildren();
+                        }
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                 }
@@ -1312,7 +1767,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_diag = true;
                     demoMode = true;
                 } else if (PathFileExistsW(arg.c_str())) {
-                    fileToOpen = arg;
+                    if (PathIsDirectoryW(arg.c_str())) {
+                        g_rootDir = arg;
+                    } else {
+                        fileToOpen = arg;
+                    }
                 }
             }
             LocalFree(argv);
@@ -1330,8 +1789,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         directory = cwd;
     }
 
-    populateTree(directory);
-    if (!fileToOpen.empty()) openFile(fileToOpen);
+    if (!g_rootDir.empty()) {
+        g_expanded.insert(g_rootDir);
+        rebuildTree();
+        g_showWelcome = false;
+    }
+    if (!fileToOpen.empty()) {
+        openFile(fileToOpen);
+        g_showWelcome = false;
+        wchar_t dirBuffer[MAX_PATH]{};
+        wcscpy_s(dirBuffer, fileToOpen.c_str());
+        PathRemoveFileSpecW(dirBuffer);
+        if (g_rootDir.empty()) {
+            g_rootDir = dirBuffer;
+            rebuildTree();
+        }
+    }
     layoutChildren();
 
     ShowWindow(g_main, SW_SHOW);
