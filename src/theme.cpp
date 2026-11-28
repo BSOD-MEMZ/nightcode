@@ -1,0 +1,302 @@
+// NightCode - theme model implementation.
+#include "theme.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <utility>
+
+#include "json.hpp"
+
+namespace nc {
+namespace {
+
+int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+struct ScopeRule {
+    const char *prefix;
+    TokenRole role;
+};
+
+// Ordered from most specific to least: matching is prefix based, so
+// "comment.block.documentation" must be tested before "comment".
+const ScopeRule kScopeRules[] = {
+    {"comment.block.documentation", TokenRole::DocComment},
+    {"comment.line.documentation", TokenRole::DocComment},
+    {"comment", TokenRole::Comment},
+    {"keyword.operator", TokenRole::Operator},
+    {"keyword.control", TokenRole::KeywordControl},
+    {"keyword.type", TokenRole::KeywordType},
+    {"storage.type", TokenRole::KeywordType},
+    {"storage.modifier", TokenRole::Keyword},
+    {"keyword", TokenRole::Keyword},
+    {"constant.numeric", TokenRole::Number},
+    {"constant.character.escape", TokenRole::Escape},
+    {"constant.language", TokenRole::Constant},
+    {"constant", TokenRole::Constant},
+    {"string.regexp", TokenRole::String},
+    {"string", TokenRole::String},
+    {"entity.name.function", TokenRole::Function},
+    {"entity.name.type", TokenRole::Class},
+    {"entity.name.class", TokenRole::Class},
+    {"entity.name.tag", TokenRole::Class},
+    {"entity.other.attribute-name", TokenRole::Identifier},
+    {"support.function", TokenRole::Function},
+    {"support.class", TokenRole::Class},
+    {"support.type", TokenRole::KeywordType},
+    {"variable.parameter", TokenRole::Parameter},
+    {"variable.other", TokenRole::Variable},
+    {"variable", TokenRole::Variable},
+    {"punctuation", TokenRole::Operator},
+    {"meta.preprocessor", TokenRole::Preprocessor},
+    {"source", TokenRole::Default},
+};
+
+bool startsWith(const std::string &s, const char *prefix) {
+    size_t n = std::char_traits<char>::length(prefix);
+    if (s.size() < n) return false;
+    for (size_t k = 0; k < n; ++k) {
+        if (std::tolower(static_cast<unsigned char>(s[k])) !=
+            std::tolower(static_cast<unsigned char>(prefix[k]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void applyColor(const Json &colors, const char *key, Rgba *target) {
+    const Json *v = colors.find(key);
+    if (!v || !v->isString()) return;
+    Rgba parsed;
+    if (parseColor(v->stringValue, &parsed)) *target = parsed;
+}
+
+}  // namespace
+
+Theme::Theme() : tokens(static_cast<size_t>(TokenRole::Count)) {
+    auto set = [this](TokenRole role, const char *hex, bool italic = false) {
+        Rgba c;
+        if (parseColor(hex, &c)) {
+            tokens[static_cast<size_t>(role)].foreground = c;
+            tokens[static_cast<size_t>(role)].italic = italic;
+        }
+    };
+    // VS Code Dark+ baseline.
+    set(TokenRole::Default, "#D4D4D4");
+    set(TokenRole::Comment, "#6A9955");
+    set(TokenRole::DocComment, "#6A9955");
+    set(TokenRole::Keyword, "#569CD6");
+    set(TokenRole::KeywordControl, "#C586C0");
+    set(TokenRole::KeywordType, "#4EC9B0");
+    set(TokenRole::String, "#CE9178");
+    set(TokenRole::Number, "#B5CEA8");
+    set(TokenRole::Operator, "#D4D4D4");
+    set(TokenRole::Preprocessor, "#9B9B9B");
+    set(TokenRole::Identifier, "#9CDCFE");
+    set(TokenRole::Function, "#DCDCAA");
+    set(TokenRole::Class, "#4EC9B0");
+    set(TokenRole::Constant, "#4FC1FF");
+    set(TokenRole::Variable, "#9CDCFE");
+    set(TokenRole::Parameter, "#9CDCFE");
+    set(TokenRole::Escape, "#D7BA7D");
+    for (auto &t : tokens) t.background = editorBackground;
+}
+
+const TokenStyle &Theme::token(TokenRole role) const {
+    size_t index = static_cast<size_t>(role);
+    if (index >= tokens.size()) index = 0;
+    return tokens[index];
+}
+
+bool parseColor(const std::string &text, Rgba *out) {
+    if (text.empty() || text[0] != '#') return false;
+    std::string h = text.substr(1);
+    // Normalise #RGB and #RGBA to #RRGGBB / #RRGGBBAA.
+    if (h.size() == 3 || h.size() == 4) {
+        std::string wide;
+        for (char c : h) {
+            wide.push_back(c);
+            wide.push_back(c);
+        }
+        h = wide;
+    }
+    if (h.size() != 6 && h.size() != 8) return false;
+    // Accept #RRGGBB and #RRGGBBAA; the alpha component is optional.
+    const size_t channels = (h.size() == 8) ? 4u : 3u;
+    unsigned v[4] = {0, 0, 0, 255};
+    for (size_t k = 0; k < channels; ++k) {
+        int hi = hexDigit(h[k * 2]);
+        int lo = hexDigit(h[k * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        v[k] = static_cast<unsigned>(hi * 16 + lo);
+    }
+    if (channels == 3) v[3] = 255;
+    out->r = static_cast<uint8_t>(v[0]);
+    out->g = static_cast<uint8_t>(v[1]);
+    out->b = static_cast<uint8_t>(v[2]);
+    out->a = static_cast<uint8_t>(v[3]);
+    return true;
+}
+
+std::string toHex(Rgba c) {
+    char buf[16];
+    if (c.a == 255) {
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X", c.r, c.g, c.b);
+    } else {
+        std::snprintf(buf, sizeof(buf), "#%02X%02X%02X%02X", c.r, c.g, c.b, c.a);
+    }
+    return buf;
+}
+
+TokenRole roleFromScope(const std::string &scope) {
+    std::string s = scope;
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    size_t start = 0;
+    while (start < s.size() && s[start] == ' ') ++start;
+    s = s.substr(start);
+    for (const auto &rule : kScopeRules) {
+        if (startsWith(s, rule.prefix)) return rule.role;
+    }
+    return TokenRole::Default;
+}
+
+bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error) {
+    std::string parseError;
+    Json root = Json::parse(jsonText, &parseError);
+    if (!root.isObject()) {
+        if (error) *error = parseError.empty() ? "root is not an object" : parseError;
+        return false;
+    }
+
+    if (const Json *n = root.find("name"); n && n->isString()) name = n->stringValue;
+
+    if (const Json *colors = root.find("colors"); colors && colors->isObject()) {
+        applyColor(*colors, "editor.background", &editorBackground);
+        applyColor(*colors, "editor.foreground", &editorForeground);
+        applyColor(*colors, "sideBar.background", &sideBarBackground);
+        applyColor(*colors, "activityBar.background", &activityBarBackground);
+        applyColor(*colors, "statusBar.background", &statusBarBackground);
+        applyColor(*colors, "statusBar.foreground", &statusBarForeground);
+        applyColor(*colors, "tab.activeBackground", &tabActiveBackground);
+        applyColor(*colors, "tab.inactiveBackground", &tabInactiveBackground);
+        applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
+        applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
+        applyColor(*colors, "titleBar.activeBackground", &titleBarBackground);
+        applyColor(*colors, "focusBorder", &focusBorder);
+        applyColor(*colors, "panel.border", &border);
+        applyColor(*colors, "editorGroup.border", &border);
+        applyColor(*colors, "list.hoverBackground", &listHoverBackground);
+        applyColor(*colors, "list.activeSelectionBackground", &listActiveSelectionBackground);
+        applyColor(*colors, "list.activeSelectionForeground", &listActiveSelectionForeground);
+        applyColor(*colors, "editorLineNumber.foreground", &lineNumberForeground);
+        applyColor(*colors, "editorLineNumber.activeForeground", &lineNumberActiveForeground);
+        applyColor(*colors, "editor.selectionBackground", &selectionBackground);
+        applyColor(*colors, "editor.lineHighlightBackground", &currentLineBackground);
+        applyColor(*colors, "editorIndentGuide.background1", &indentGuide);
+        applyColor(*colors, "editorIndentGuide.background", &indentGuide);
+        applyColor(*colors, "editorWidget.background", &widgetBackground);
+        applyColor(*colors, "menu.background", &widgetBackground);
+        applyColor(*colors, "widget.border", &widgetBorder);
+        applyColor(*colors, "menu.border", &widgetBorder);
+        applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
+        applyColor(*colors, "badge.background", &badgeBackground);
+    }
+
+    if (const Json *tokenColors = root.find("tokenColors");
+        tokenColors && tokenColors->isArray()) {
+        for (const Json &entry : tokenColors->arrayValue) {
+            if (!entry.isObject()) continue;
+            const Json *settings = entry.find("settings");
+            if (!settings || !settings->isObject()) continue;
+
+            // Collect the scopes of this entry, then update each matching role.
+            std::vector<std::string> scopes;
+            if (const Json *scope = entry.find("scope"); scope) {
+                if (scope->isString()) {
+                    scopes.push_back(scope->stringValue);
+                } else if (scope->isArray()) {
+                    for (const Json &s : scope->arrayValue)
+                        if (s.isString()) scopes.push_back(s.stringValue);
+                }
+            } else {
+                scopes.emplace_back("source");  // unscoped entry = base style
+            }
+
+            Rgba fg, bg;
+            bool hasFg = false, hasBg = false, italic = false, bold = false, underline = false;
+            if (const Json *f = settings->find("foreground");
+                f && f->isString() && parseColor(f->stringValue, &fg)) {
+                hasFg = true;
+            }
+            if (const Json *b = settings->find("background");
+                b && b->isString() && parseColor(b->stringValue, &bg)) {
+                hasBg = true;
+            }
+            if (const Json *fs = settings->find("fontStyle"); fs && fs->isString()) {
+                const std::string &style = fs->stringValue;
+                italic = style.find("italic") != std::string::npos;
+                bold = style.find("bold") != std::string::npos;
+                underline = style.find("underline") != std::string::npos;
+            }
+
+            for (const std::string &scopeText : scopes) {
+                // A single entry may list several comma separated scopes.
+                std::string list = scopeText;
+                for (auto &part : [&] {
+                         std::vector<std::string> v;
+                         std::string cur;
+                         for (char c : list) {
+                             if (c == ',') {
+                                 v.push_back(cur);
+                                 cur.clear();
+                             } else {
+                                 cur.push_back(c);
+                             }
+                         }
+                         v.push_back(cur);
+                         return v;
+                     }()) {
+                    TokenRole role = roleFromScope(part);
+                    TokenStyle &t = tokens[static_cast<size_t>(role)];
+                    if (hasFg) t.foreground = fg;
+                    if (hasBg) {
+                        t.background = bg;
+                    } else if (role == TokenRole::Default) {
+                        t.background = editorBackground;
+                    }
+                    if (italic) t.italic = true;
+                    if (bold) t.bold = true;
+                    if (underline) t.underline = true;
+                }
+            }
+        }
+    }
+
+    // Comments in VS Code themes often describe a translucent background; keep
+    // token backgrounds opaque relative to the editor so Scintilla antialiasing
+    // does not produce seams.
+    for (auto &t : tokens) {
+        if (t.background.a == 0) t.background = editorBackground;
+    }
+    return true;
+}
+
+bool Theme::loadFromFile(const std::string &path, std::string *error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        if (error) *error = "cannot open " + path;
+        return false;
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return loadFromVsCodeTheme(buffer.str(), error);
+}
+
+}  // namespace nc

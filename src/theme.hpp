@@ -1,0 +1,122 @@
+// NightCode - theme model: loads a VS Code color theme (JSON) and maps its
+// `colors` / `tokenColors` entries onto tokens NightCode understands.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace nc {
+
+struct Rgba {
+    uint8_t r = 0, g = 0, b = 0, a = 255;
+
+    uint32_t argb() const {
+        return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
+               (static_cast<uint32_t>(g) << 8) | b;
+    }
+    // Scintilla wants COLORREF: 0x00BBGGRR
+    uint32_t colorref() const {
+        return (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(g) << 8) | r;
+    }
+};
+
+// One syntax role. Kept independent of both VS Code scopes and Scintilla style
+// ids so the mapping can be swapped without touching the rest of the app.
+enum class TokenRole {
+    Default,
+    Comment,
+    DocComment,
+    Keyword,
+    KeywordControl,
+    KeywordType,
+    String,
+    Number,
+    Operator,
+    Preprocessor,
+    Identifier,
+    Function,
+    Class,
+    Constant,
+    Variable,
+    Parameter,
+    Escape,
+    Count
+};
+
+struct TokenStyle {
+    Rgba foreground{};
+    Rgba background{};
+    bool italic = false;
+    bool bold = false;
+    bool underline = false;
+};
+
+struct Theme {
+    std::string name = "Default";
+
+    // UI surfaces
+    Rgba editorBackground{30, 30, 30, 255};
+    Rgba editorForeground{212, 212, 212, 255};
+    Rgba sideBarBackground{37, 37, 38, 255};
+    Rgba activityBarBackground{51, 51, 51, 255};
+    Rgba statusBarBackground{0, 122, 204, 255};
+    Rgba statusBarForeground{255, 255, 255, 255};
+    Rgba tabActiveBackground{30, 30, 30, 255};
+    Rgba tabInactiveBackground{45, 45, 45, 255};
+    Rgba tabActiveForeground{255, 255, 255, 255};
+    Rgba tabInactiveForeground{151, 151, 151, 255};
+    Rgba titleBarBackground{60, 60, 60, 255};
+    Rgba border{45, 45, 45, 255};
+    Rgba focusBorder{0, 127, 212, 255};
+    Rgba listHoverBackground{42, 45, 46, 255};
+    Rgba listActiveSelectionBackground{4, 57, 94, 255};
+    Rgba listActiveSelectionForeground{255, 255, 255, 255};
+    Rgba lineNumberForeground{133, 133, 133, 255};
+    Rgba lineNumberActiveForeground{198, 198, 198, 255};
+    Rgba selectionBackground{38, 79, 120, 255};
+    Rgba currentLineBackground{40, 40, 40, 255};
+    Rgba indentGuide{64, 64, 64, 255};
+    Rgba widgetBackground{37, 37, 38, 255};
+    Rgba widgetBorder{69, 69, 69, 255};
+    Rgba scrollbarSlider{121, 121, 121, 102};
+    Rgba badgeBackground{0, 122, 204, 255};
+
+    // Typography
+    std::string uiFont = "Segoe UI";
+    std::string editorFont = "Cascadia Code";
+    int editorFontSizePx = 14;
+    int uiFontSizePx = 12;
+
+    // Layout metrics (logical px at 96 dpi)
+    int activityBarWidth = 48;
+    int statusBarHeight = 22;
+    int tabHeight = 35;
+    int titleBarHeight = 35;
+    int sideBarWidth = 260;
+    int radius = 4;
+    int spacingUnit = 4;
+
+    std::vector<TokenStyle> tokens;
+
+    Theme();
+
+    // Replaces UI colors and token styles from a VS Code theme JSON document.
+    // Returns false and leaves the theme untouched when parsing fails.
+    bool loadFromVsCodeTheme(const std::string &jsonText, std::string *error = nullptr);
+    bool loadFromFile(const std::string &path, std::string *error = nullptr);
+
+    const TokenStyle &token(TokenRole role) const;
+};
+
+// Parses "#RGB", "#RRGGBB" or "#RRGGBBAA" into Rgba. Returns false when invalid.
+bool parseColor(const std::string &text, Rgba *out);
+
+// Maps a TextMate scope (e.g. "keyword.control.cpp") to the closest role.
+TokenRole roleFromScope(const std::string &scope);
+
+// Parses a leading "#RGB"/"#RRGGBB[AA]" color out of a text line, handling the
+// values used by Chinese/English desktop icons and status strings.
+std::string toHex(Rgba c);
+
+}  // namespace nc

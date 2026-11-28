@@ -1,0 +1,30 @@
+# Build outputs
+/build/
+/out/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exe
+*.lib
+*.a
+*.exp
+
+# Third-party checkouts, fetched by fetch-deps.ps1
+/third_party/
+/refs/
+
+# Editor / OS
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
+
+# Large benchmark fixtures are generated, never committed
+/bench/data/
+/acl-recovery/
+
+# Sandbox permission recovery artefacts
+/.acl-recovery/
