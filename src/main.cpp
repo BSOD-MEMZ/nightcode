@@ -22,6 +22,7 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
+#include <wincodec.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 
@@ -31,6 +32,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <map>
 #include <unordered_set>
 #include <vector>
 
@@ -68,6 +70,10 @@ IDWriteTextFormat *g_fmtUiBold = nullptr;
 IDWriteTextFormat *g_fmtSection = nullptr;
 IDWriteTextFormat *g_fmtIcons = nullptr;
 IDWriteTextFormat *g_fmtTitle = nullptr;
+IWICImagingFactory *g_wic = nullptr;
+std::map<std::wstring, ID2D1Bitmap *> g_iconCache;
+std::wstring g_assetDir;
+std::wstring g_uiFontFamily;
 
 nc::Theme g_theme;
 int g_dpi = 96;
@@ -307,21 +313,101 @@ IDWriteTextFormat *makeFormat(const wchar_t *family, float sizeDip, DWRITE_FONT_
     return fmt;
 }
 
+const wchar_t *family() {
+    return g_uiFontFamily.empty() ? L"Segoe UI" : g_uiFontFamily.c_str();
+}
+
 void rebuildTextFormats() {
+    // Resolve the family before creating any format: Chinese UI text must use
+    // Microsoft YaHei UI, otherwise DirectWrite falls back to bitmap SimSun.
+    if (g_uiFontFamily.empty()) {
+        g_uiFontFamily = nc::isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    }
     if (g_fmtUi) g_fmtUi->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
     if (g_fmtSection) g_fmtSection->Release();
-    g_fmtUi = makeFormat(L"Segoe UI", static_cast<float>(g_theme.uiFontSizePx),
+    g_fmtUi = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
                          DWRITE_FONT_WEIGHT_NORMAL);
-    g_fmtUiBold = makeFormat(L"Segoe UI", static_cast<float>(g_theme.uiFontSizePx),
+    g_fmtUiBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
                              DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    g_fmtSection = makeFormat(L"Segoe UI", static_cast<float>(g_theme.uiFontSizePx - 2),
+    g_fmtSection = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 2),
                               DWRITE_FONT_WEIGHT_BOLD);
-    // Segoe MDL2 Assets ships with Windows 10; no font file to bundle.
-    g_fmtIcons = makeFormat(L"Segoe MDL2 Assets", 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    // CJK UI text must not fall back to the bitmap SimSun: YaHei UI has real
+    // outlines and ships with every supported Windows. Latin-only builds keep
+    // Segoe UI, which is the font VS Code uses.
+    g_fmtIcons = makeFormat(family(), 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    if (g_fmtIcons) g_fmtIcons->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     g_fmtTitle = makeFormat(L"Segoe UI", 34.0f, DWRITE_FONT_WEIGHT_LIGHT);
 }
 
+// Icons are shipped as PNG files under assets/icons because Windows 7 has no
+// Segoe MDL2 Assets. Two colour variants exist per icon: -normal and -active.
+ID2D1Bitmap *loadIconBitmap(const std::wstring &name, bool active) {
+    const std::wstring key = name + (active ? L"-a" : L"-n");
+    auto it = g_iconCache.find(key);
+    if (it != g_iconCache.end()) return it->second;
+
+    if (!g_wic) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&g_wic));
+        if (!g_wic) return nullptr;
+    }
+
+    // Pick the file that matches the current DPI, falling back to 16 px.
+    const int pref = g_dpi >= 144 ? 32 : 16;
+    const std::wstring variants[] = {
+        g_assetDir + L"\\icons\\" + name + (active ? L"-active-" : L"-normal-") +
+            std::to_wstring(pref) + L".png",
+        g_assetDir + L"\\icons\\" + name + (active ? L"-active-16" : L"-normal-16") + L".png",
+    };
+
+    ID2D1Bitmap *bitmap = nullptr;
+    for (const auto &path : variants) {
+        IWICBitmapDecoder *decoder = nullptr;
+        if (FAILED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                    WICDecodeMetadataCacheOnDemand, &decoder))) {
+            continue;
+        }
+        IWICBitmapFrameDecode *frame = nullptr;
+        decoder->GetFrame(0, &frame);
+
+        IWICFormatConverter *converter = nullptr;
+        if (frame && SUCCEEDED(g_wic->CreateFormatConverter(&converter))) {
+            if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
+                                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                WICBitmapPaletteTypeCustom))) {
+                g_renderTarget->CreateBitmapFromWicBitmap(converter, nullptr, &bitmap);
+            }
+            converter->Release();
+        }
+        if (frame) frame->Release();
+        decoder->Release();
+        if (bitmap) break;
+    }
+
+    g_iconCache[key] = bitmap;
+    return bitmap;
+}
+
+void drawIconBitmap(const wchar_t *name, const RECT &box, bool active) {
+    ID2D1Bitmap *bitmap = loadIconBitmap(name, active);
+    const float cx = static_cast<float>(box.left + box.right) * 0.5f;
+    const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
+    if (!bitmap) {
+        // Fallback so a missing asset is visible but harmless.
+        g_brush->SetColor(toD2D(nc::Rgba{150, 150, 150, 255}));
+        g_renderTarget->FillRectangle(
+            D2D1::RectF(cx - 5.0f, cy - 5.0f, cx + 5.0f, cy + 5.0f), g_brush);
+        return;
+    }
+    const D2D1_SIZE_F size = bitmap->GetSize();
+    const float scale = D(16.0f) / size.width;
+    const float w = size.width * scale;
+    const float h = size.height * scale;
+    g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f,
+                                                   cx + w * 0.5f, cy + h * 0.5f),
+                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+}
 // A DC render target, not an HWND one: an HWND target presents a whole swap
 // chain surface, which paints over the Scintilla child window and makes its
 // scrollbar flicker. Drawing through the window DC respects the WS_CLIPCHILDREN
@@ -730,20 +816,15 @@ void selectAllOccurrences() {
 void paintActivityBar(const Layout &l) {
     fillRect(l.activityBar, g_theme.activityBarBackground);
 
-    // Segoe MDL2 Assets glyphs: files, search, source control, run, settings.
-    static const wchar_t *kGlyphs[] = {L"\uE8B7", L"\uE721", L"\uE8A3", L"\uE768", L"\uE713"};
-    const int iconCount = static_cast<int>(std::size(kGlyphs));
+    static const wchar_t *kIcons[] = {L"files", L"search", L"scm", L"run", L"settings"};
+    const int iconCount = static_cast<int>(std::size(kIcons));
     const int iconSize = S(48);
 
     for (int k = 0; k < iconCount; ++k) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
         const bool active = (k == g_activityIndex);
-        drawText(kGlyphs[k], g_fmtIcons,
-                 active ? nc::Rgba{255, 255, 255, 255} : nc::Rgba{133, 133, 133, 255},
-                 static_cast<float>(box.left), static_cast<float>(box.top),
-                 static_cast<float>(box.right - box.left),
-                 static_cast<float>(box.bottom - box.top));
+        drawIconBitmap(kIcons[k], box, active);
         if (active) {
             RECT indicator = {l.activityBar.left, box.top + S(10), l.activityBar.left + S(2),
                               box.bottom - S(10)};
@@ -864,17 +945,10 @@ void paintSidebar(const Layout &l) {
             // Chevron (directories only) then the type icon, both MDL2 glyphs.
             if (node.isDirectory) {
                 RECT chevron{item.left + indent, y, item.left + indent + S(16), y + row};
-                drawText(node.expanded ? L"\uE70D" : L"\uE76C", g_fmtIcons,
-                         nc::Rgba{160, 160, 160, 255}, static_cast<float>(chevron.left),
-                         static_cast<float>(chevron.top),
-                         static_cast<float>(chevron.right - chevron.left),
-                         static_cast<float>(row));
+                drawIconBitmap(node.expanded ? L"chevron-down" : L"chevron-right", chevron, false);
             }
             RECT icon{item.left + indent + S(16), y, item.left + indent + S(32), y + row};
-            drawText(node.isDirectory ? L"\uE8B7" : L"\uE7C3", g_fmtIcons,
-                     nc::Rgba{160, 160, 160, 255}, static_cast<float>(icon.left),
-                     static_cast<float>(icon.top),
-                     static_cast<float>(icon.right - icon.left), static_cast<float>(row));
+            drawIconBitmap(node.isDirectory ? L"folder" : L"file", icon, false);
 
             drawText(node.name, g_fmtUi, nc::Rgba{204, 204, 204, 255},
                      static_cast<float>(item.left + indent + S(36)), static_cast<float>(item.top),
@@ -1411,6 +1485,9 @@ void executeCommand(int command) {
 
         case CmdToggleLanguage:
             nc::setLanguage(!nc::isChinese());
+            g_uiFontFamily.clear();
+            rebuildTextFormats();
+            rebuildTree();
             break;
         case CmdAbout:
             MessageBoxW(g_main, nc::T(nc::Str::AboutBody), nc::T(nc::Str::About),
@@ -1725,6 +1802,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     InitCommonControls();
+
+    {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        PathRemoveFileSpecW(exePath);
+        g_assetDir = std::wstring(exePath) + L"\\assets";
+    }
 
     // Follow the Windows UI language: Chinese UI gets Chinese menus.
     nc::setLanguage((GetUserDefaultUILanguage() & 0x3FF) == 0x04);
