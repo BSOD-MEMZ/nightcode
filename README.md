@@ -26,7 +26,9 @@ primary development machine has 4 GB of RAM.
 | Welcome page with the "25時、Nightcodeで。" slogan | ✅ |
 | Large files (>20 MB): document created with `SC_DOCUMENTOPTION_STYLES_NONE`, no style array | ✅ |
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
-| Command palette, LSP, terminal, split view, multi-tab, custom menu popup | ❌ next |
+| Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
+| Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
+| Command palette, LSP, terminal, split view, session restore | ❌ next |
 
 ## Keyboard
 
@@ -80,6 +82,8 @@ src/syntax.hpp  Lexilla style id -> token role mapping
 src/json.hpp    Minimal JSON parser
 tests/          Standalone test programs + runner
 themes/         dark_plus.json (VS Code theme), tokens.json (design tokens)
+assets/fonts/   codicon.ttf, seti.ttf (converted from seti.woff), vs-seti-icon-theme.json
+assets/icons/   generated PNGs, 16 and 32 px
 docs/           Design notes, measurements, feature specs
 ```
 

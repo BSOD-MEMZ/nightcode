@@ -80,6 +80,13 @@ look wrong — it answers "is this a theme bug or a lexer bug" immediately.
   target presents a whole-surface swap chain, which paints over the Scintilla child and makes
   its scrollbar flicker. ID2D1DCRenderTarget::BindDC respects WS_CLIPCHILDREN.
 - **Use T(nc::Str::...) for every user-visible string**, never a bare literal.
+- **Never draw an icon by hand.** Chrome glyphs come from codicon.ttf and file types from
+  Seti + `vs-seti-icon-theme.json`; `tools/make-icons.py` rasterises them. If an icon is
+  missing, add the mapping, do not invent a shape.
+- **One Scintilla window per tab.** Switching must only swap `g_editor` + `ShowWindow`;
+  never re-point a document with `SCI_SETDOCPOINTER` (that is what crashed the first attempt).
+- **`syncEditorVisibility()` enumerates real child windows** rather than a bookkeeping list,
+  because an orphaned editor silently sits on top of the active document.
 - **Do not copy Notepad4's SCFIND_* values.** Its patched Scintilla renumbers the flags
   (`WORDSTART/REGEXP/POSIX/CXX11REGEX` = `0x10/0x20/0x40/0x80`) while upstream uses
   `0x00100000+`. NightCode must always use the upstream values from `third_party/`.
