@@ -87,6 +87,23 @@ bool g_demoSearch = false;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
 
+struct Tab {
+    HWND editor = nullptr;
+    std::wstring path;
+    std::wstring title;
+    bool dirty = false;
+};
+
+std::vector<Tab> g_tabs;
+int g_activeTab = -1;
+std::vector<RECT> g_tabRects;
+std::vector<RECT> g_tabCloseRects;
+std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
+
+LRESULT CALLBACK editorSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+void updateTitle();
+void newDocument();
+
 void writeDiagnostics(const std::wstring &path);
 
 std::wstring g_filePath;
@@ -1107,31 +1124,53 @@ void paintSidebar(const Layout &l) {
 void paintTabStrip(const Layout &l) {
     fillRect(l.tabStrip, g_theme.tabInactiveBackground);
 
-    RECT tab = {l.tabStrip.left, l.tabStrip.top, l.tabStrip.left + S(160), l.tabStrip.bottom};
-    fillRect(tab, g_theme.tabActiveBackground);
-    // Top accent line marks the active tab.
-    RECT accent = {tab.left, tab.top, tab.right, tab.top + S(1)};
-    fillRect(accent, g_theme.statusBarBackground);
+    g_tabRects.clear();
+    g_tabCloseRects.clear();
 
-    drawText(g_fileName, g_fmtUi, g_theme.tabActiveForeground,
-             static_cast<float>(tab.left + S(12)), static_cast<float>(tab.top),
-             static_cast<float>(tab.right - tab.left - S(28)),
-             static_cast<float>(tab.bottom - tab.top));
+    int x = l.tabStrip.left;
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        const Tab &tab = g_tabs[i];
+        const int width = S(160);
+        if (x + width > l.tabStrip.right) break;
 
-    // Dirty dot, only when the document has unsaved changes.
-    if (g_dirty) {
-        g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
-        g_renderTarget->FillEllipse(
-            D2D1::Ellipse(D2D1::Point2F(static_cast<float>(tab.right - S(12)),
-                                        static_cast<float>((tab.top + tab.bottom) / 2)),
-                          D(3), D(3)),
-            g_brush);
+        const RECT box{x, l.tabStrip.top, x + width, l.tabStrip.bottom};
+        const bool active = (static_cast<int>(i) == g_activeTab);
+        fillRect(box, active ? g_theme.tabActiveBackground : g_theme.tabInactiveBackground);
+
+        if (active) {
+            RECT accent{box.left, box.top, box.right, box.top + S(1)};
+            fillRect(accent, g_theme.statusBarBackground);
+        } else {
+            RECT divider{box.right - 1, box.top + S(8), box.right, box.bottom - S(8)};
+            fillRect(divider, g_theme.border);
+        }
+
+        drawText(tab.title, g_fmtUi,
+                 active ? g_theme.tabActiveForeground : g_theme.tabInactiveForeground,
+                 static_cast<float>(box.left + S(12)), static_cast<float>(box.top),
+                 static_cast<float>(width - S(34)), static_cast<float>(box.bottom - box.top));
+
+        const RECT close{box.right - S(24), box.top + S(11), box.right - S(8),
+                         box.top + S(24)};
+        if (tab.dirty) {
+            g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
+            g_renderTarget->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(static_cast<float>(close.left + S(8)),
+                                            static_cast<float>((box.top + box.bottom) / 2)),
+                              D(3), D(3)),
+                g_brush);
+        } else {
+            drawIconBitmap("close", close, false);
+        }
+
+        g_tabRects.push_back(box);
+        g_tabCloseRects.push_back(close);
+        x += width;
     }
 
     RECT sep = {l.tabStrip.left, l.tabStrip.bottom - 1, l.tabStrip.right, l.tabStrip.bottom};
     fillRect(sep, g_theme.border);
 }
-
 void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
 
@@ -1229,7 +1268,124 @@ void updateStatusFromCaret() {
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
+// ---------------------------------------------------------------- tabs
+//
+// One Scintilla child window per tab, the way Notepad++ does it: switching
+// hides one HWND and shows another. Nothing is re-pointed at a different
+// document, so scroll position, undo history and selections are per tab for
+// free, and there is no document lifetime to get wrong.
+
+// Exactly one editor window is visible at a time. Every path that changes the
+// active tab ends here, so a missed ShowWindow / SW_HIDE cannot leave two
+// documents stacked on top of each other.
+void syncEditorVisibility() {
+    // Enumerates the real child windows rather than a bookkeeping list: an
+    // orphaned editor would otherwise stay on top of the active document, which
+    // looks exactly like "the tab switched but the text did not".
+    struct Context {
+        HWND keep;
+    } context{g_editor};
+
+    EnumChildWindows(
+        g_main,
+        [](HWND child, LPARAM param) -> BOOL {
+            wchar_t name[64]{};
+            GetClassNameW(child, name, 64);
+            if (wcscmp(name, L"Scintilla") == 0) {
+                const HWND keep = reinterpret_cast<Context *>(param)->keep;
+                ShowWindow(child, child == keep ? SW_SHOW : SW_HIDE);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&context));
+}
+
+void storeActiveTab() {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    g_tabs[static_cast<size_t>(g_activeTab)].dirty = g_dirty;
+}
+
+// Creates a Scintilla child, configures it exactly like the first one and
+// leaves g_editor pointing at it.
+HWND createTabEditor() {
+    HWND editor = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                  0, 0, 100, 100, g_main, nullptr, g_instance, nullptr);
+    if (!editor) return nullptr;
+
+    g_editor = editor;
+    configureEditor();
+    SetWindowSubclass(editor, editorSubclass, 1, 0);
+    return editor;
+}
+
+void activateTab(int index) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+    if (index == g_activeTab) return;
+
+    storeActiveTab();
+
+    if (g_editor) ShowWindow(g_editor, SW_HIDE);
+
+    g_activeTab = index;
+    const Tab &tab = g_tabs[static_cast<size_t>(index)];
+    g_editor = tab.editor;
+
+    const Layout layout = computeLayout(g_main);
+    SetWindowPos(g_editor, nullptr, layout.editor.left, layout.editor.top,
+                 layout.editor.right - layout.editor.left,
+                 layout.editor.bottom - layout.editor.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_editor, SW_SHOW);
+    syncEditorVisibility();
+
+    g_filePath = tab.path;
+    g_fileName = tab.title;
+    g_dirty = tab.dirty;
+
+    updateStatusFromCaret();
+    updateTitle();
+    SetFocus(g_editor);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void closeTab(int index) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+
+    HWND editor = g_tabs[static_cast<size_t>(index)].editor;
+    const bool closingActive = (index == g_activeTab);
+
+    g_tabs.erase(g_tabs.begin() + index);
+    if (closingActive) g_activeTab = -1;
+
+    if (editor) {
+        RemoveWindowSubclass(editor, editorSubclass, 1);
+        DestroyWindow(editor);
+    }
+
+    if (g_tabs.empty()) {
+        g_editor = nullptr;
+        newDocument();
+        return;
+    }
+
+    if (closingActive) {
+        const int next = std::min(index, static_cast<int>(g_tabs.size()) - 1);
+        g_editor = nullptr;
+        g_activeTab = -1;
+        activateTab(next);
+    } else {
+        if (index < g_activeTab) --g_activeTab;
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
+}
 void openFile(const std::wstring &path) {
+    // Already open: just raise its tab.
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (g_tabs[i].path == path) {
+            activateTab(static_cast<int>(i));
+            return;
+        }
+    }
+
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
@@ -1237,8 +1393,20 @@ void openFile(const std::wstring &path) {
     LARGE_INTEGER size{};
     GetFileSizeEx(file, &size);
     if (size.QuadPart <= 0) {
-        SendMessageW(g_editor, SCI_CLEARALL, 0, 0);
         CloseHandle(file);
+        const wchar_t *base = PathFindFileNameW(path.c_str());
+        HWND editor = createTabEditor();
+        if (!editor) return;
+        const std::wstring title = base ? base : L"untitled";
+        g_tabs.push_back({editor, path, title, false});
+        g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+        g_filePath = path;
+        g_fileName = title;
+        g_dirty = false;
+        g_showWelcome = false;
+        layoutChildren();
+        updateTitle();
+        InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
 
@@ -1254,38 +1422,28 @@ void openFile(const std::wstring &path) {
         return;
     }
 
-    g_filePath = path;
-    const wchar_t *base = PathFindFileNameW(path.c_str());
-    g_fileName = base ? base : L"untitled";
+    const size_t length = static_cast<size_t>(size.QuadPart);
 
-    size_t length = static_cast<size_t>(size.QuadPart);
-
-    // Large-file policy.
-    //
-    // Scintilla stores one style byte per character, so a 50 MB document costs
-    // 50 MB of text plus 50 MB of styles. For big files we install a document
-    // created with SC_DOCUMENTOPTION_STYLES_NONE: no style array at all, which
-    // halves the footprint. Tokenising is meaningless in that mode anyway.
-    constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
-    const bool largeFile = length > kStylingLimit;
-    const bool useStylelessDoc = std::getenv("NIGHTCODE_NO_STYLELESS") == nullptr;
-    if (useStylelessDoc && largeFile != g_largeDocument) {
-        const LRESULT previous = SendMessageW(g_editor, SCI_GETDOCPOINTER, 0, 0);
-        const LRESULT fresh = SendMessageW(
-            g_editor, SCI_CREATEDOCUMENT, 0,
-            largeFile ? (SC_DOCUMENTOPTION_STYLES_NONE | SC_DOCUMENTOPTION_TEXT_LARGE)
-                      : SC_DOCUMENTOPTION_DEFAULT);
-        if (fresh) {
-            // SCI_SETDOCPOINTER takes its own reference and drops the editor's
-            // reference on the previous document, so only our creation reference
-            // is released here. Releasing `previous` too would double-free it.
-            SendMessageW(g_editor, SCI_SETDOCPOINTER, 0, static_cast<LPARAM>(fresh));
-            SendMessageW(g_editor, SCI_RELEASEDOCUMENT, 0, static_cast<LPARAM>(fresh));
-            g_largeDocument = largeFile;
-        }
-        (void)previous;
+    HWND editor = createTabEditor();
+    if (!editor) {
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+        CloseHandle(file);
+        return;
     }
 
+    const wchar_t *base = PathFindFileNameW(path.c_str());
+    const std::wstring title = base ? base : L"untitled";
+    g_tabs.push_back({editor, path, title, false});
+    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+
+    g_filePath = path;
+    g_fileName = title;
+
+    // Below the threshold the doc is tokenised; above it the tab runs without a
+    // lexer so the style array is never allocated.
+    constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
+    const bool largeFile = length > kStylingLimit;
     if (largeFile) {
         Scintilla::ILexer5 *nullLexer = ::CreateLexer("null");
         if (nullLexer) {
@@ -1317,14 +1475,20 @@ void openFile(const std::wstring &path) {
     SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 1, 0);
     SendMessageW(g_editor, SCI_SETEMPTYSELECTION, 0, 0);
     SendMessageW(g_editor, SCI_GOTOPOS, 0, 0);
+    SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
     SendMessageW(g_editor, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_editor, nullptr, TRUE);
+
+    g_dirty = false;
+    g_showWelcome = false;
+    layoutChildren();
+    updateTitle();
+    InvalidateRect(g_main, nullptr, FALSE);
 
     UnmapViewOfFile(view);
     CloseHandle(mapping);
     CloseHandle(file);
 }
-
 void populateTree(const std::wstring &directory) {
     g_treeEntries.clear();
     WIN32_FIND_DATAW data{};
@@ -1528,6 +1692,16 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (ctrl) {
             switch (wParam) {
                 case 'D': addNextOccurrence(); return 0;
+                case 'W':
+                    if (g_activeTab >= 0) closeTab(g_activeTab);
+                    return 0;
+                case VK_TAB: {
+                    if (g_tabs.size() > 1) {
+                        const int next = (g_activeTab + 1) % static_cast<int>(g_tabs.size());
+                        activateTab(next);
+                    }
+                    return 0;
+                }
                 case 'F': g_findBar.toggle(nc::FindBar::Mode::Find); return 0;
                 case 'H': g_findBar.toggle(nc::FindBar::Mode::Replace); return 0;
                 case 'G': g_findBar.show(nc::FindBar::Mode::Goto); return 0;
@@ -1781,6 +1955,25 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            // Tab strip: close button first, then the tab body.
+            if (PtInRect(&layout.tabStrip, pt) && !g_showWelcome) {
+                for (size_t i = 0; i < g_tabCloseRects.size(); ++i) {
+                    RECT hit = g_tabCloseRects[i];
+                    InflateRect(&hit, S(3), S(3));
+                    if (PtInRect(&hit, pt)) {
+                        closeTab(static_cast<int>(i));
+                        return 0;
+                    }
+                }
+                for (size_t i = 0; i < g_tabRects.size(); ++i) {
+                    if (PtInRect(&g_tabRects[i], pt)) {
+                        activateTab(static_cast<int>(i));
+                        return 0;
+                    }
+                }
+                return 0;
+            }
+
             // Activity bar: switch the side view.
             if (PtInRect(&layout.activityBar, pt)) {
                 const int index = (pt.y - layout.activityBar.top) / S(48);
@@ -1998,6 +2191,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     std::wstring directory;
     std::wstring fileToOpen;
+    std::vector<std::wstring> filesToOpen;
     bool demoMode = false;
     if (commandLine && *commandLine) {
         int argc = 0;
@@ -2018,6 +2212,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     if (PathIsDirectoryW(arg.c_str())) {
                         g_rootDir = arg;
                     } else {
+                        filesToOpen.push_back(arg);
                         fileToOpen = arg;
                     }
                 }
@@ -2043,7 +2238,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         g_showWelcome = false;
     }
     if (!fileToOpen.empty()) {
-        openFile(fileToOpen);
+        for (const auto &pending : filesToOpen) openFile(pending);
         g_showWelcome = false;
         wchar_t dirBuffer[MAX_PATH]{};
         wcscpy_s(dirBuffer, fileToOpen.c_str());
