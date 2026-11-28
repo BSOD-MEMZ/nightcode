@@ -42,6 +42,7 @@
 #include "Lexilla.h"
 #include "findbar.hpp"
 #include "i18n.hpp"
+#include "json.hpp"
 #include "menupopup.hpp"
 #include "search.hpp"
 #include "syntax.hpp"
@@ -69,10 +70,12 @@ IDWriteTextFormat *g_fmtUi = nullptr;
 IDWriteTextFormat *g_fmtUiBold = nullptr;
 IDWriteTextFormat *g_fmtSection = nullptr;
 IDWriteTextFormat *g_fmtIcons = nullptr;
+IDWriteTextFormat *g_fmtCodicon = nullptr;
+IDWriteTextFormat *g_fmtSeti = nullptr;
 IDWriteTextFormat *g_fmtTitle = nullptr;
+std::wstring g_assetDir;
 IWICImagingFactory *g_wic = nullptr;
 std::map<std::wstring, ID2D1Bitmap *> g_iconCache;
-std::wstring g_assetDir;
 std::wstring g_uiFontFamily;
 
 nc::Theme g_theme;
@@ -337,13 +340,150 @@ void rebuildTextFormats() {
     // Segoe UI, which is the font VS Code uses.
     g_fmtIcons = makeFormat(family(), 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
     if (g_fmtIcons) g_fmtIcons->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    // Upstream icon fonts. Sizes follow VS Code: 16 px activity-bar icons and
+    // 16 px file icons, both vertically centred in their row.
+    if (g_fmtCodicon) g_fmtCodicon->Release();
+    if (g_fmtSeti) g_fmtSeti->Release();
+    g_fmtCodicon = makeFormat(L"codicon", 16.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    if (g_fmtCodicon) {
+        g_fmtCodicon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        g_fmtCodicon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    g_fmtSeti = makeFormat(L"seti", 15.0f, DWRITE_FONT_WEIGHT_NORMAL);
+    if (g_fmtSeti) {
+        g_fmtSeti->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        g_fmtSeti->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
     g_fmtTitle = makeFormat(L"Segoe UI", 34.0f, DWRITE_FONT_WEIGHT_LIGHT);
 }
 
-// Icons are shipped as PNG files under assets/icons because Windows 7 has no
-// Segoe MDL2 Assets. Two colour variants exist per icon: -normal and -active.
-ID2D1Bitmap *loadIconBitmap(const std::wstring &name, bool active) {
-    const std::wstring key = name + (active ? L"-a" : L"-n");
+// ---------------------------------------------------------------- icon fonts
+//
+// VS Code ships two icon fonts: codicon for UI chrome and seti for file types.
+// Both are loaded as process-private fonts, so nothing is installed on the
+// machine and the glyphs are the upstream ones rather than lookalikes.
+
+constexpr wchar_t kCodiconFiles = 0xEAF0;
+constexpr wchar_t kCodiconSearch = 0xEA6D;
+constexpr wchar_t kCodiconSourceControl = 0xEA68;
+constexpr wchar_t kCodiconRun = 0xEB2C;
+constexpr wchar_t kCodiconSettings = 0xEB51;
+constexpr wchar_t kCodiconChevronRight = 0xEAB6;
+constexpr wchar_t kCodiconChevronDown = 0xEAB4;
+constexpr wchar_t kCodiconClose = 0xEA76;
+constexpr wchar_t kCodiconFolder = 0xEA83;
+constexpr wchar_t kCodiconFile = 0xEA7B;
+
+// The font memory must outlive every use of the font, so the buffers are kept
+// for the process lifetime on purpose.
+std::vector<std::vector<BYTE>> g_fontBuffers;
+
+
+bool loadPrivateFont(const std::wstring &path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    if (size.QuadPart <= 0) {
+        CloseHandle(file);
+        return false;
+    }
+
+    std::vector<BYTE> data(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr);
+    CloseHandle(file);
+    if (!ok || read != data.size()) return false;
+
+    DWORD installed = 0;
+    if (!AddFontMemResourceEx(data.data(), static_cast<DWORD>(data.size()), nullptr, &installed)) {
+        return false;
+    }
+    g_fontBuffers.push_back(std::move(data));
+    return true;
+}
+
+// DirectWrite does not enumerate fonts added with AddFontMemResourceEx, so the
+// glyphs are rasterised at build time by tools/make-icons.py from the upstream
+// codicon.ttf / seti.ttf. These helpers only blit the results.
+struct IconRef {
+    std::string definition;  // seti definition id, or a codicon name
+};
+
+std::map<std::string, std::string> g_setiByExtension;  // ext -> definition id
+std::map<std::string, std::string> g_setiByFileName;   // exact name -> definition id
+std::string g_setiFileDefinition = "file";
+std::string g_setiFolderDefinition = "folder";
+
+std::string readTextFile(const std::wstring &path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    std::string data(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD read = 0;
+    if (!data.empty()) ReadFile(file, data.data(), static_cast<DWORD>(data.size()), &read, nullptr);
+    CloseHandle(file);
+    data.resize(read);
+    return data;
+}
+
+bool loadSetiTheme(const std::wstring &path) {
+    const std::string text = readTextFile(path);
+    if (text.empty()) return false;
+
+    std::string error;
+    const nc::Json root = nc::Json::parse(text, &error);
+    if (!root.isObject()) return false;
+
+    const nc::Json *extensions = root.find("fileExtensions");
+    if (extensions && extensions->isObject()) {
+        for (const auto &entry : extensions->objectValue) {
+            if (entry.second.isString()) {
+                g_setiByExtension[entry.first] = entry.second.stringValue;
+            }
+        }
+    }
+    const nc::Json *names = root.find("fileNames");
+    if (names && names->isObject()) {
+        for (const auto &entry : names->objectValue) {
+            if (entry.second.isString()) {
+                g_setiByFileName[entry.first] = entry.second.stringValue;
+            }
+        }
+    }
+    const nc::Json *file = root.find("file");
+    if (file && file->isString()) g_setiFileDefinition = file->stringValue;
+    const nc::Json *folder = root.find("folder");
+    if (folder && folder->isString()) g_setiFolderDefinition = folder->stringValue;
+    return true;
+}
+
+// Resolves a file name to the same definition id VS Code uses, so the icon is
+// literally the one the theme file selects.
+std::string setiDefinitionFor(const std::wstring &name) {
+    const std::string utf8 = narrow(name);
+    auto byName = g_setiByFileName.find(utf8);
+    if (byName != g_setiByFileName.end()) return byName->second;
+
+    const size_t dot = utf8.find_last_of('.');
+    if (dot != std::string::npos) {
+        std::string ext = utf8.substr(dot + 1);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        auto it = g_setiByExtension.find(ext);
+        if (it != g_setiByExtension.end()) return it->second;
+    }
+    return g_setiFileDefinition;
+}
+
+ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active) {
+    const std::wstring wide = widen(name);
+    const std::wstring key = wide + (active ? L"-a" : L"-n");
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
 
@@ -353,12 +493,11 @@ ID2D1Bitmap *loadIconBitmap(const std::wstring &name, bool active) {
         if (!g_wic) return nullptr;
     }
 
-    // Pick the file that matches the current DPI, falling back to 16 px.
     const int pref = g_dpi >= 144 ? 32 : 16;
     const std::wstring variants[] = {
-        g_assetDir + L"\\icons\\" + name + (active ? L"-active-" : L"-normal-") +
+        g_assetDir + L"\\icons\\" + wide + (active ? L"-active-" : L"-normal-") +
             std::to_wstring(pref) + L".png",
-        g_assetDir + L"\\icons\\" + name + (active ? L"-active-16" : L"-normal-16") + L".png",
+        g_assetDir + L"\\icons\\" + wide + (active ? L"-active-16" : L"-normal-16") + L".png",
     };
 
     ID2D1Bitmap *bitmap = nullptr;
@@ -389,44 +528,12 @@ ID2D1Bitmap *loadIconBitmap(const std::wstring &name, bool active) {
     return bitmap;
 }
 
-// Maps a file name to its explorer icon. VS Code picks the icon from the file
-// type; the generated set uses "type-<ext>" names so the mapping stays readable.
-const wchar_t *iconForFile(const std::wstring &name) {
-    const size_t dot = name.find_last_of(L'.');
-    if (dot == std::wstring::npos) return L"file";
-
-    std::wstring ext = name.substr(dot + 1);
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
-
-    static const std::pair<const wchar_t *, const wchar_t *> kTypes[] = {
-        {L"cpp", L"type-cpp"}, {L"cc", L"type-cpp"}, {L"cxx", L"type-cpp"},
-        {L"hpp", L"type-h"},   {L"hxx", L"type-h"},  {L"hh", L"type-h"},
-        {L"h", L"type-h"},     {L"c", L"type-c"},    {L"cs", L"type-cs"},
-        {L"js", L"type-js"},   {L"mjs", L"type-js"}, {L"ts", L"type-ts"},
-        {L"tsx", L"type-ts"},  {L"jsx", L"type-js"}, {L"json", L"type-json"},
-        {L"md", L"type-md"},   {L"markdown", L"type-md"},
-        {L"py", L"type-py"},   {L"rs", L"type-rs"},  {L"go", L"type-go"},
-        {L"html", L"type-html"},{L"htm", L"type-html"},{L"css", L"type-css"},
-        {L"scss", L"type-css"}, {L"ps1", L"type-ps1"}, {L"txt", L"type-txt"},
-    };
-    for (const auto &entry : kTypes) {
-        if (ext == entry.first) return entry.second;
-    }
-    return L"file";
-}
-void drawIconBitmap(const wchar_t *name, const RECT &box, bool active) {
+void drawIconBitmap(const std::string &name, const RECT &box, bool active) {
     ID2D1Bitmap *bitmap = loadIconBitmap(name, active);
+    if (!bitmap) return;
+    const D2D1_SIZE_F size = bitmap->GetSize();
     const float cx = static_cast<float>(box.left + box.right) * 0.5f;
     const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
-    if (!bitmap) {
-        // Fallback so a missing asset is visible but harmless.
-        g_brush->SetColor(toD2D(nc::Rgba{150, 150, 150, 255}));
-        g_renderTarget->FillRectangle(
-            D2D1::RectF(cx - 5.0f, cy - 5.0f, cx + 5.0f, cy + 5.0f), g_brush);
-        return;
-    }
-    const D2D1_SIZE_F size = bitmap->GetSize();
     const float scale = D(16.0f) / size.width;
     const float w = size.width * scale;
     const float h = size.height * scale;
@@ -842,7 +949,7 @@ void selectAllOccurrences() {
 void paintActivityBar(const Layout &l) {
     fillRect(l.activityBar, g_theme.activityBarBackground);
 
-    static const wchar_t *kIcons[] = {L"files", L"search", L"scm", L"run", L"settings"};
+    static const char *kIcons[] = {"files", "search", "scm", "run", "settings"};
     const int iconCount = static_cast<int>(std::size(kIcons));
     const int iconSize = S(48);
 
@@ -971,10 +1078,12 @@ void paintSidebar(const Layout &l) {
             // Chevron (directories only) then the type icon, both MDL2 glyphs.
             if (node.isDirectory) {
                 RECT chevron{item.left + indent, y, item.left + indent + S(16), y + row};
-                drawIconBitmap(node.expanded ? L"chevron-down" : L"chevron-right", chevron, false);
+                drawIconBitmap(node.expanded ? "chevron-down" : "chevron-right", chevron, false);
             }
             RECT icon{item.left + indent + S(16), y, item.left + indent + S(32), y + row};
-            drawIconBitmap(node.isDirectory ? L"folder" : iconForFile(node.name), icon, false);
+            const std::string definition =
+                node.isDirectory ? g_setiFolderDefinition : setiDefinitionFor(node.name);
+            drawIconBitmap("seti-" + definition, icon, false);
 
             drawText(node.name, g_fmtUi, nc::Rgba{204, 204, 204, 255},
                      static_cast<float>(item.left + indent + S(36)), static_cast<float>(item.top),
@@ -1835,6 +1944,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         PathRemoveFileSpecW(exePath);
         g_assetDir = std::wstring(exePath) + L"\\assets";
     }
+
+    // Icon fonts must be registered before the DirectWrite factory is created,
+    // so the system collection already contains them.
+    loadPrivateFont(g_assetDir + L"\\fonts\\codicon.ttf");
+    loadPrivateFont(g_assetDir + L"\\fonts\\seti.ttf");
+    loadSetiTheme(g_assetDir + L"\\fonts\\vs-seti-icon-theme.json");
 
     // Follow the Windows UI language: Chinese UI gets Chinese menus.
     nc::setLanguage((GetUserDefaultUILanguage() & 0x3FF) == 0x04);

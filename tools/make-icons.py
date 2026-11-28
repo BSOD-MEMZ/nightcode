@@ -1,0 +1,125 @@
+"""Rasterises VS Code's own icon fonts into PNGs.
+
+DirectWrite does not enumerate fonts registered with AddFontMemResourceEx, so the
+glyphs are rendered here, at build time, straight from the upstream fonts:
+
+  * assets/fonts/codicon.ttf  (npm @vscode/codicons)      -> UI chrome icons
+  * assets/fonts/seti.ttf     (extensions/theme-seti)     -> file type icons
+
+Nothing is drawn by hand: every pixel comes from the upstream font, and the file
+type list comes from VS Code's own vs-seti-icon-theme.json.
+
+    python tools/make-icons.py
+"""
+
+import json
+import os
+import sys
+
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FONTS = os.path.join(ROOT, "assets", "fonts")
+OUT = os.path.join(ROOT, "assets", "icons")
+SIZES = (16, 32)
+
+# UI chrome icons, with the codepoints VS Code's codicon.css assigns.
+CODICONS = {
+    "files": 0xEAF0,
+    "search": 0xEA6D,
+    "scm": 0xEA68,
+    "run": 0xEB2C,
+    "settings": 0xEB51,
+    "chevron-right": 0xEAB6,
+    "chevron-down": 0xEAB4,
+    "close": 0xEA76,
+}
+
+# VS Code draws chrome icons in the foreground colour; the inactive state uses
+# the activity bar's inactive foreground.
+CODICON_VARIANTS = {
+    "normal": (133, 133, 133),
+    "active": (255, 255, 255),
+}
+
+
+def hex_to_rgb(value, fallback=(204, 204, 204)):
+    if not value or not value.startswith("#"):
+        return fallback
+    value = value[1:]
+    if len(value) == 8:
+        value = value[:6]
+    if len(value) != 6:
+        return fallback
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def render(font_path, codepoint, size, rgb):
+    """Renders one glyph centred in a square bitmap, the way VS Code lays it out."""
+    font = ImageFont.truetype(font_path, size)
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    text = chr(codepoint)
+    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+    width = right - left
+    height = bottom - top
+    x = (size - width) / 2 - left
+    y = (size - height) / 2 - top
+    draw.text((x, y), text, font=font, fill=rgb + (255,))
+    return image
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    for name in os.listdir(OUT):
+        if name.endswith(".png"):
+            os.remove(os.path.join(OUT, name))
+
+    codicon_font = os.path.join(FONTS, "codicon.ttf")
+    seti_font = os.path.join(FONTS, "seti.ttf")
+    for path in (codicon_font, seti_font):
+        if not os.path.exists(path):
+            sys.exit("missing font: " + path)
+
+    written = 0
+
+    # UI chrome.
+    for name, codepoint in CODICONS.items():
+        for variant, rgb in CODICON_VARIANTS.items():
+            for size in SIZES:
+                image = render(codicon_font, codepoint, size, rgb)
+                image.save(os.path.join(OUT, f"{name}-{variant}-{size}.png"))
+                written += 1
+
+    # File types: take the mapping straight out of VS Code's theme file.
+    theme_path = os.path.join(FONTS, "vs-seti-icon-theme.json")
+    with open(theme_path, encoding="utf-8") as handle:
+        theme = json.load(handle)
+
+    definitions = theme.get("iconDefinitions", {})
+    wanted = set()
+
+    for mapping in ("fileExtensions", "fileNames"):
+        for definition_id in theme.get(mapping, {}).values():
+            wanted.add(definition_id)
+    wanted.update({"file", "folder", "folderExpanded", "_default"})
+
+    for definition_id in sorted(wanted):
+        definition = definitions.get(definition_id)
+        if not definition:
+            continue
+        character = definition.get("fontCharacter")
+        if not character:
+            continue
+        codepoint = int(character.lstrip("\\/"), 16)
+        rgb = hex_to_rgb(definition.get("fontColor"))
+        for size in SIZES:
+            image = render(seti_font, codepoint, size, rgb)
+            image.save(os.path.join(OUT, f"seti-{definition_id}-normal-{size}.png"))
+            written += 1
+
+    print(f"wrote {written} icons to {OUT}")
+
+
+if __name__ == "__main__":
+    main()
