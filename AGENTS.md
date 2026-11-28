@@ -75,6 +75,9 @@ look wrong — it answers "is this a theme bug or a lexer bug" immediately.
   the autocomplete style.
 - Notepad4's prebuilt `libscintilla.a` is **not** linkable: it references Notepad4-internal
   symbols. Always build from the upstream sources in `third_party/`.
+- **Do not copy Notepad4's `SCFIND_*` values.** Its patched Scintilla renumbers the flags
+  (`WORDSTART/REGEXP/POSIX/CXX11REGEX` = `0x10/0x20/0x40/0x80`) while upstream uses
+  `0x00100000+`. NightCode must always use the upstream values from `third_party/`.
 
 ## Conventions
 

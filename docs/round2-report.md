@@ -88,6 +88,11 @@ Scintilla 原生（`SCI_UNDO`/`SCI_REDO`），`Ctrl+Z`/`Ctrl+Y` 直接可用；`
 `Ctrl+Shift+F` 取光标处单词或选区，8 线程 + `mmap` + 字面量预筛，结果进侧栏列表
 （`demo.cpp:13  Point add(...)`），点击跳转。样例工程 3 个命中 **1 ms**。
 
+**这一条不是"对齐 Notepad4"，是超越它。** 读源码发现 **Notepad4 根本没有 Find in Files**——
+没有对话框资源、没有菜单命令、`src/` 里一个 `FindFirstFile` 都没有，官方文档是让用户
+自己去用 ripgrep 的 GUI（`doc/release.md:34`）。有它的是 Notepad++，而且 NPP 是单线程的。
+所以这块我们是纯增量。
+
 引擎单独成模块并有测试（`tests/search_test.cpp`）：字面量、大小写、全词、正则、
 扩展名过滤、二进制判定、行列换算、预览裁剪，共 12 个断言。
 
