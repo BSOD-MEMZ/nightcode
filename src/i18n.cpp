@@ -1,0 +1,83 @@
+#include "i18n.hpp"
+
+#include <windows.h>
+
+#include <iterator>
+
+namespace nc {
+namespace {
+
+struct Entry {
+    const wchar_t *en;
+    const wchar_t *zh;
+};
+
+// Indexed by Str. Kept as a plain table so adding a language is one more column.
+constexpr Entry kStrings[] = {
+    {L"NightCode", L"NightCode"},                                     // AppName
+    {L"File", L"文件"},                                                // MenuFile
+    {L"Edit", L"编辑"},                                                // MenuEdit
+    {L"Selection", L"选择"},                                           // MenuSelection
+    {L"View", L"视图"},                                                // MenuView
+    {L"Go", L"转到"},                                                  // MenuGo
+    {L"Help", L"帮助"},                                                // MenuHelp
+    {L"New File", L"新建文件"},                                        // NewFile
+    {L"Open File...", L"打开文件..."},                                 // OpenFile
+    {L"Open Folder...", L"打开文件夹..."},                             // OpenFolder
+    {L"Save", L"保存"},                                                // Save
+    {L"Save As...", L"另存为..."},                                     // SaveAs
+    {L"Exit", L"退出"},                                                // Exit
+    {L"Undo", L"撤销"},                                                // Undo
+    {L"Redo", L"重做"},                                                // Redo
+    {L"Cut", L"剪切"},                                                 // Cut
+    {L"Copy", L"复制"},                                                // Copy
+    {L"Paste", L"粘贴"},                                               // Paste
+    {L"Select All", L"全选"},                                          // SelectAll
+    {L"Find", L"查找"},                                                // Find
+    {L"Replace", L"替换"},                                             // Replace
+    {L"Add Next Occurrence", L"添加下一个匹配项"},                     // AddNextOccurrence
+    {L"Select All Occurrences", L"选择所有匹配项"},                    // SelectAllOccurrences
+    {L"Explorer", L"资源管理器"},                                      // Explorer
+    {L"Search Results", L"搜索结果"},                                  // SearchResults
+    {L"Word Wrap", L"自动换行"},                                       // WordWrap
+    {L"Zoom In", L"放大"},                                             // ZoomIn
+    {L"Zoom Out", L"缩小"},                                            // ZoomOut
+    {L"Reset Zoom", L"重置缩放"},                                      // ResetZoom
+    {L"Go to Line...", L"转到行..."},                                  // GotoLine
+    {L"Search in Files", L"在文件中查找"},                             // SearchInFiles
+    {L"About NightCode", L"关于 NightCode"},                           // About
+    {L"25\u6642\u3001Nightcode\u3067\u3002", L"25時、Nightcodeで。"},   // Slogan
+    {L"Start", L"开始"},                                               // WelcomeStart
+    {L"Open Folder", L"打开文件夹"},                                   // WelcomeOpenFolder
+    {L"untitled", L"未命名"},                                          // Untitled
+    {L"No folder open", L"未打开文件夹"},                              // NoFolder
+    {L"(empty folder)", L"（空文件夹）"},                              // EmptyFolder
+    {L"Ln %d, Col %d", L"行 %d，列 %d"},                               // LnCol
+    {L"No results", L"无结果"},                                        // NoResults
+    {L"%d matches", L"%d 个匹配"},                                     // Matches
+    {L"%d replaced", L"已替换 %d 处"},                                 // Replaced
+    {L"Wrapped", L"已回绕"},                                           // Wrapped
+    {L"Out of range", L"超出范围"},                                    // OutOfRange
+    {L"NightCode\n\n25\u6642\u3001Nightcode\u3067\u3002\n\n"
+     L"Pure Win32 + Scintilla + Direct2D. No Electron, no Qt.",
+     L"NightCode\n\n25時、Nightcodeで。\n\n"
+     L"纯 Win32 + Scintilla + Direct2D，没有 Electron，没有 Qt。"},     // AboutBody
+    {L"Search in files", L"在文件中搜索"},                             // SearchPlaceholder
+    {L"Switch Language", L"切换语言"},                                  // SwitchLanguage
+};
+
+bool g_chinese = false;
+
+}  // namespace
+
+void setLanguage(bool chinese) { g_chinese = chinese; }
+
+bool isChinese() { return g_chinese; }
+
+const wchar_t *T(Str id) {
+    const size_t index = static_cast<size_t>(id);
+    if (index >= std::size(kStrings)) return L"";
+    return g_chinese ? kStrings[index].zh : kStrings[index].en;
+}
+
+}  // namespace nc

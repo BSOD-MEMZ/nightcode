@@ -1,0 +1,41 @@
+// NightCode - tiny string table. Two languages, no dependency, no allocation on
+// the hot path: T() returns a pointer into a static table.
+#pragma once
+
+namespace nc {
+
+enum class Str {
+    AppName,
+    // Menu bar
+    MenuFile, MenuEdit, MenuSelection, MenuView, MenuGo, MenuHelp,
+    // File menu
+    NewFile, OpenFile, OpenFolder, Save, SaveAs, Exit,
+    // Edit menu
+    Undo, Redo, Cut, Copy, Paste, SelectAll, Find, Replace,
+    // Selection
+    AddNextOccurrence, SelectAllOccurrences,
+    // View
+    Explorer, SearchResults, WordWrap, ZoomIn, ZoomOut, ResetZoom,
+    // Go
+    GotoLine, SearchInFiles,
+    // Help
+    About,
+    // Welcome
+    Slogan, WelcomeStart, WelcomeOpenFolder,
+    // Explorer / status
+    Untitled, NoFolder, EmptyFolder, LnCol, NoResults, Matches, Replaced,
+    Wrapped, OutOfRange, AboutBody,
+    // Search panel
+    SearchPlaceholder,
+    SwitchLanguage,
+    Count
+};
+
+// Selects the language: true = Simplified Chinese, false = English.
+void setLanguage(bool chinese);
+bool isChinese();
+
+// Returns the string for the current language.
+const wchar_t *T(Str id);
+
+}  // namespace nc

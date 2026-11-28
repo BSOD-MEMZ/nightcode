@@ -22,6 +22,7 @@ Hard constraints — do not violate these without asking:
 src/main.cpp    Win32 shell: window, Direct2D chrome, Scintilla setup, commands
 src/theme.*     Theme model; loads VS Code theme JSON (colors + tokenColors)
 src/syntax.hpp  Lexilla style id -> TokenRole mapping
+src/i18n.*     String table (en/zh), follows the Windows UI language
 src/json.hpp    Minimal JSON parser (no dependencies)
 src/search.*    Multithreaded "find in files" engine
 tests/          Standalone checks, built and run by tests/run.ps1
@@ -75,7 +76,11 @@ look wrong — it answers "is this a theme bug or a lexer bug" immediately.
   the autocomplete style.
 - Notepad4's prebuilt `libscintilla.a` is **not** linkable: it references Notepad4-internal
   symbols. Always build from the upstream sources in `third_party/`.
-- **Do not copy Notepad4's `SCFIND_*` values.** Its patched Scintilla renumbers the flags
+- **Chrome must be drawn through a DC render target, not an HWND render target.** An HWND
+  target presents a whole-surface swap chain, which paints over the Scintilla child and makes
+  its scrollbar flicker. ID2D1DCRenderTarget::BindDC respects WS_CLIPCHILDREN.
+- **Use T(nc::Str::...) for every user-visible string**, never a bare literal.
+- **Do not copy Notepad4's SCFIND_* values.** Its patched Scintilla renumbers the flags
   (`WORDSTART/REGEXP/POSIX/CXX11REGEX` = `0x10/0x20/0x40/0x80`) while upstream uses
   `0x00100000+`. NightCode must always use the upstream values from `third_party/`.
 

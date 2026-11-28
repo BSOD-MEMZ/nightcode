@@ -25,7 +25,8 @@ primary development machine has 4 GB of RAM.
 | Menu bar: File / Edit / Selection / View / Go / Help with working commands | ✅ |
 | Welcome page with the "25時、Nightcodeで。" slogan | ✅ |
 | Large files (>20 MB): document created with `SC_DOCUMENTOPTION_STYLES_NONE`, no style array | ✅ |
-| Command palette, LSP, terminal, split view, multi-tab | ❌ next |
+| Chinese / English UI, follows the Windows display language, switchable | ✅ |
+| Command palette, LSP, terminal, split view, multi-tab, custom menu popup | ❌ next |
 
 ## Keyboard
 
@@ -64,7 +65,7 @@ Win10 x64, same machine, same files (see `docs/prototype-report.md`):
 |---|---|---|---|
 | idle | 50.3 MB / 32 ms | 71.5 MB / 45 ms | 50.4 MB / 45 ms |
 | 5 MB file | 60.7 MB / 50 ms | 82.2 MB / 50 ms | 64.9 MB / 40 ms |
-| 50 MB file | **113 MB** / ~300 ms | 134 MB / ~310 ms | 114.2 MB / 46 ms |
+| 50 MB file | **115 MB** / ~230 ms | — | 114.2 MB / 46 ms |
 | find in files, 3 hits | 1 ms | 1 ms | — |
 | welcome page, idle | 65 MB | 85 MB | — |
 

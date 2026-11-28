@@ -39,6 +39,7 @@
 #include "ILexer.h"
 #include "Lexilla.h"
 #include "findbar.hpp"
+#include "i18n.hpp"
 #include "search.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
@@ -58,7 +59,7 @@ HWND g_editor = nullptr;
 
 ID2D1Factory *g_d2dFactory = nullptr;
 IDWriteFactory *g_dwFactory = nullptr;
-ID2D1HwndRenderTarget *g_renderTarget = nullptr;
+ID2D1DCRenderTarget *g_renderTarget = nullptr;
 ID2D1SolidColorBrush *g_brush = nullptr;
 
 IDWriteTextFormat *g_fmtUi = nullptr;
@@ -130,6 +131,7 @@ std::set<std::wstring> g_expanded;
 bool g_showWelcome = true;
 POINT g_mousePoint{};
 bool g_wrapLines = false;
+int g_activityIndex = 0;
 
 void rebuildTree() {
     g_treeRows.clear();
@@ -194,66 +196,68 @@ enum Command {
     CmdZoomOut,
     CmdResetZoom,
     CmdGotoLine = 40,
+    CmdToggleLanguage = 51,
     CmdAbout = 50,
 };
 
 struct MenuEntry {
     int command;
-    const wchar_t *label;
+    nc::Str label;
     const wchar_t *shortcut;
 };
 
 const MenuEntry kFileMenu[] = {
-    {CmdNew, L"New File", L"Ctrl+N"},
-    {CmdOpenFile, L"Open File...", L"Ctrl+O"},
-    {CmdOpenFolder, L"Open Folder...", L""},
-    {CmdSave, L"Save", L"Ctrl+S"},
-    {CmdSaveAs, L"Save As...", L"Ctrl+Shift+S"},
-    {CmdExit, L"Exit", L""},
+    {CmdNew, nc::Str::NewFile, L"Ctrl+N"},
+    {CmdOpenFile, nc::Str::OpenFile, L"Ctrl+O"},
+    {CmdOpenFolder, nc::Str::OpenFolder, L""},
+    {CmdSave, nc::Str::Save, L"Ctrl+S"},
+    {CmdSaveAs, nc::Str::SaveAs, L"Ctrl+Shift+S"},
+    {CmdExit, nc::Str::Exit, L""},
 };
 const MenuEntry kEditMenu[] = {
-    {CmdUndo, L"Undo", L"Ctrl+Z"},
-    {CmdRedo, L"Redo", L"Ctrl+Y"},
-    {CmdCut, L"Cut", L"Ctrl+X"},
-    {CmdCopy, L"Copy", L"Ctrl+C"},
-    {CmdPaste, L"Paste", L"Ctrl+V"},
-    {CmdSelectAll, L"Select All", L"Ctrl+A"},
-    {CmdFind, L"Find", L"Ctrl+F"},
-    {CmdReplace, L"Replace", L"Ctrl+H"},
+    {CmdUndo, nc::Str::Undo, L"Ctrl+Z"},
+    {CmdRedo, nc::Str::Redo, L"Ctrl+Y"},
+    {CmdCut, nc::Str::Cut, L"Ctrl+X"},
+    {CmdCopy, nc::Str::Copy, L"Ctrl+C"},
+    {CmdPaste, nc::Str::Paste, L"Ctrl+V"},
+    {CmdSelectAll, nc::Str::SelectAll, L"Ctrl+A"},
+    {CmdFind, nc::Str::Find, L"Ctrl+F"},
+    {CmdReplace, nc::Str::Replace, L"Ctrl+H"},
 };
 const MenuEntry kSelectionMenu[] = {
-    {CmdAddNext, L"Add Next Occurrence", L"Ctrl+D"},
-    {CmdSelectAllOccurrences, L"Select All Occurrences", L""},
+    {CmdAddNext, nc::Str::AddNextOccurrence, L"Ctrl+D"},
+    {CmdSelectAllOccurrences, nc::Str::SelectAllOccurrences, L""},
 };
 const MenuEntry kViewMenu[] = {
-    {CmdToggleExplorer, L"Explorer", L"Ctrl+E"},
-    {CmdFindInFiles, L"Search Results", L"Ctrl+Shift+F"},
-    {CmdToggleWrap, L"Word Wrap", L"Alt+Z"},
-    {CmdZoomIn, L"Zoom In", L"Ctrl++"},
-    {CmdZoomOut, L"Zoom Out", L"Ctrl+-"},
-    {CmdResetZoom, L"Reset Zoom", L"Ctrl+0"},
+    {CmdToggleExplorer, nc::Str::Explorer, L"Ctrl+E"},
+    {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
+    {CmdToggleWrap, nc::Str::WordWrap, L"Alt+Z"},
+    {CmdZoomIn, nc::Str::ZoomIn, L"Ctrl++"},
+    {CmdZoomOut, nc::Str::ZoomOut, L"Ctrl+-"},
+    {CmdResetZoom, nc::Str::ResetZoom, L"Ctrl+0"},
 };
 const MenuEntry kGoMenu[] = {
-    {CmdGotoLine, L"Go to Line...", L"Ctrl+G"},
-    {CmdFindInFiles, L"Search in Files", L"Ctrl+Shift+F"},
+    {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
+    {CmdFindInFiles, nc::Str::SearchInFiles, L"Ctrl+Shift+F"},
 };
 const MenuEntry kHelpMenu[] = {
-    {CmdAbout, L"About NightCode", L""},
+    {CmdToggleLanguage, nc::Str::SwitchLanguage, L""},
+    {CmdAbout, nc::Str::About, L""},
 };
 
 struct MenuDef {
-    const wchar_t *label;
+    nc::Str label;
     const MenuEntry *entries;
     int count;
 };
 
 const MenuDef kMenus[] = {
-    {L"File", kFileMenu, static_cast<int>(std::size(kFileMenu))},
-    {L"Edit", kEditMenu, static_cast<int>(std::size(kEditMenu))},
-    {L"Selection", kSelectionMenu, static_cast<int>(std::size(kSelectionMenu))},
-    {L"View", kViewMenu, static_cast<int>(std::size(kViewMenu))},
-    {L"Go", kGoMenu, static_cast<int>(std::size(kGoMenu))},
-    {L"Help", kHelpMenu, static_cast<int>(std::size(kHelpMenu))},
+    {nc::Str::MenuFile, kFileMenu, static_cast<int>(std::size(kFileMenu))},
+    {nc::Str::MenuEdit, kEditMenu, static_cast<int>(std::size(kEditMenu))},
+    {nc::Str::MenuSelection, kSelectionMenu, static_cast<int>(std::size(kSelectionMenu))},
+    {nc::Str::MenuView, kViewMenu, static_cast<int>(std::size(kViewMenu))},
+    {nc::Str::MenuGo, kGoMenu, static_cast<int>(std::size(kGoMenu))},
+    {nc::Str::MenuHelp, kHelpMenu, static_cast<int>(std::size(kHelpMenu))},
 };
 
 
@@ -317,43 +321,26 @@ void rebuildTextFormats() {
     g_fmtTitle = makeFormat(L"Segoe UI", 34.0f, DWRITE_FONT_WEIGHT_LIGHT);
 }
 
+// A DC render target, not an HWND one: an HWND target presents a whole swap
+// chain surface, which paints over the Scintilla child window and makes its
+// scrollbar flicker. Drawing through the window DC respects the WS_CLIPCHILDREN
+// region, so the editor area is never touched.
 bool ensureRenderTarget(HWND hwnd) {
-    if (g_renderTarget) {
-        D2D1_SIZE_U size = g_renderTarget->GetPixelSize();
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        if (static_cast<UINT>(rc.right - rc.left) != size.width ||
-            static_cast<UINT>(rc.bottom - rc.top) != size.height) {
-            g_renderTarget->Resize(
-                D2D1::SizeU(static_cast<UINT32>(rc.right - rc.left),
-                            static_cast<UINT32>(rc.bottom - rc.top)));
-        }
-        return true;
-    }
-
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    D2D1_SIZE_U size = D2D1::SizeU(static_cast<UINT32>(rc.right - rc.left),
-                                   static_cast<UINT32>(rc.bottom - rc.top));
-    if (size.width == 0 || size.height == 0) return false;
+    (void)hwnd;
+    if (g_renderTarget) return true;
 
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
         static_cast<float>(g_dpi), static_cast<float>(g_dpi));
-    D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps =
-        D2D1::HwndRenderTargetProperties(hwnd, size, D2D1_PRESENT_OPTIONS_NONE);
 
-    if (FAILED(g_d2dFactory->CreateHwndRenderTarget(props, hwndProps, &g_renderTarget))) {
-        return false;
-    }
+    if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_renderTarget))) return false;
     if (FAILED(g_renderTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White),
                                                      &g_brush))) {
         return false;
     }
     return true;
 }
-
 void discardRenderTarget() {
     if (g_brush) {
         g_brush->Release();
@@ -750,7 +737,7 @@ void paintActivityBar(const Layout &l) {
     for (int k = 0; k < iconCount; ++k) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
-        const bool active = (k == 0);
+        const bool active = (k == g_activityIndex);
         drawText(kGlyphs[k], g_fmtIcons,
                  active ? nc::Rgba{255, 255, 255, 255} : nc::Rgba{133, 133, 133, 255},
                  static_cast<float>(box.left), static_cast<float>(box.top),
@@ -769,7 +756,7 @@ void paintMenuBar(const Layout &l) {
 
     float x = D(S(12));
     for (const MenuDef &menu : kMenus) {
-        const std::wstring label = menu.label;
+        const std::wstring label = nc::T(menu.label);
         // Rough advance: the menu labels are short and ASCII, 7 px per char is
         // close enough at 13 px and keeps this allocation-free per frame.
         const float width = D(static_cast<int>(label.size()) * S(7) + S(16));
@@ -803,14 +790,15 @@ void paintWelcome(const Layout &l) {
     y += D(S(40));
 
     struct Entry {
-        const wchar_t *label;
+        nc::Str label;
+        const wchar_t *shortcut;
         int command;
     };
     static const Entry kStart[] = {
-        {L"New File            Ctrl+N", CmdNew},
-        {L"Open File...        Ctrl+O", CmdOpenFile},
-        {L"Open Folder...", CmdOpenFolder},
-        {L"Find in Files       Ctrl+Shift+F", CmdFindInFiles},
+        {nc::Str::NewFile, L"Ctrl+N", CmdNew},
+        {nc::Str::OpenFile, L"Ctrl+O", CmdOpenFile},
+        {nc::Str::OpenFolder, L"", CmdOpenFolder},
+        {nc::Str::SearchInFiles, L"Ctrl+Shift+F", CmdFindInFiles},
     };
     for (const Entry &entry : kStart) {
         RECT row{static_cast<int>(cx),
@@ -820,7 +808,10 @@ void paintWelcome(const Layout &l) {
         if (PtInRect(&row, g_mousePoint)) {
             fillRound(row, g_theme.listHoverBackground, D(4));
         }
-        drawText(entry.label, g_fmtUi, nc::Rgba{0, 122, 204, 255}, cx, y, D(S(360)), D(S(24)));
+        drawText(nc::T(entry.label), g_fmtUi, nc::Rgba{0, 122, 204, 255}, cx, y, D(S(240)),
+                 D(S(24)));
+        drawText(entry.shortcut, g_fmtUi, nc::Rgba{120, 120, 120, 255}, cx + D(S(200)), y,
+                 D(S(160)), D(S(24)));
         y += D(S(26));
     }
 }
@@ -828,7 +819,7 @@ void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
     RECT header = {l.sidebar.left + S(16), l.sidebar.top, l.sidebar.right, l.sidebar.top + S(36)};
-    drawText(g_showingResults ? L"SEARCH RESULTS" : L"EXPLORER", g_fmtSection,
+    drawText(g_showingResults ? nc::T(nc::Str::SearchResults) : nc::T(nc::Str::Explorer), g_fmtSection,
              nc::Rgba{187, 187, 187, 255}, static_cast<float>(header.left),
              static_cast<float>(header.top), static_cast<float>(header.right - header.left),
              static_cast<float>(header.bottom - header.top));
@@ -941,11 +932,13 @@ void paintStatusBar(const Layout &l) {
              static_cast<float>(l.statusBar.right - l.statusBar.left),
              static_cast<float>(l.statusBar.bottom - l.statusBar.top));
 
-    wchar_t buffer[160];
+    wchar_t buffer[200];
     if (!g_statusMessage.empty()) {
         swprintf_s(buffer, L"%s", g_statusMessage.c_str());
     } else {
-        swprintf_s(buffer, L"Ln %d, Col %d    UTF-8    C++    ", g_statusLine, g_statusColumn);
+        wchar_t position[96];
+        swprintf_s(position, nc::T(nc::Str::LnCol), g_statusLine, g_statusColumn);
+        swprintf_s(buffer, L"%s    UTF-8    C++    ", position);
     }
     float width = D(S(240));
     drawText(buffer, g_fmtUi, g_theme.statusBarForeground,
@@ -955,15 +948,28 @@ void paintStatusBar(const Layout &l) {
 }
 
 void paint() {
-    if (!ensureRenderTarget(g_main)) return;
     PAINTSTRUCT ps;
-    BeginPaint(g_main, &ps);
+    HDC dc = BeginPaint(g_main, &ps);
+    if (!dc) return;
 
-    g_renderTarget->BeginDraw();
-    g_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (!ensureRenderTarget(g_main)) {
+        EndPaint(g_main, &ps);
+        return;
+    }
 
     RECT client;
     GetClientRect(g_main, &client);
+    if (client.right <= client.left || client.bottom <= client.top) {
+        EndPaint(g_main, &ps);
+        return;
+    }
+    if (FAILED(g_renderTarget->BindDC(dc, &client))) {
+        EndPaint(g_main, &ps);
+        return;
+    }
+
+    g_renderTarget->BeginDraw();
+    g_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
     fillRect(client, g_theme.editorBackground);
 
     Layout l = computeLayout(g_main);
@@ -1052,7 +1058,8 @@ void openFile(const std::wstring &path) {
     // halves the footprint. Tokenising is meaningless in that mode anyway.
     constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
     const bool largeFile = length > kStylingLimit;
-    if (largeFile != g_largeDocument) {
+    const bool useStylelessDoc = std::getenv("NIGHTCODE_NO_STYLELESS") == nullptr;
+    if (useStylelessDoc && largeFile != g_largeDocument) {
         const LRESULT previous = SendMessageW(g_editor, SCI_GETDOCPOINTER, 0, 0);
         const LRESULT fresh = SendMessageW(
             g_editor, SCI_CREATEDOCUMENT, 0,
@@ -1094,11 +1101,7 @@ void openFile(const std::wstring &path) {
     SendMessageW(g_editor, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 0, 0);
     SendMessageW(g_editor, SCI_CLEARALL, 0, 0);
-    if (largeFile) {
-        // Pre-allocate the whole document: appending 50 MB without this makes the
-        // gap buffer reallocate repeatedly and costs 3x the time.
-        SendMessageW(g_editor, SCI_ALLOCATE, static_cast<WPARAM>(length - offset), 0);
-    }
+
     SendMessageW(g_editor, SCI_APPENDTEXT, static_cast<WPARAM>(length - offset),
                  reinterpret_cast<LPARAM>(view + offset));
     SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 1, 0);
@@ -1190,9 +1193,10 @@ void runFindInFilesWith(const std::string &query) {
     g_showingResults = true;
     g_selectedTreeRow = 0;
 
-    wchar_t status[160];
-    swprintf_s(status, L"%d matches in %d files (%.0f ms)", static_cast<int>(g_searchResults.size()),
-               result.filesMatched, result.elapsedMs);
+    wchar_t status[200];
+    wchar_t matches[96];
+    swprintf_s(matches, nc::T(nc::Str::Matches), static_cast<int>(g_searchResults.size()));
+    swprintf_s(status, L"%s  %d F  %.0f ms", matches, result.filesMatched, result.elapsedMs);
     g_statusMessage = status;
 
     InvalidateRect(g_main, nullptr, FALSE);
@@ -1404,11 +1408,12 @@ void executeCommand(int command) {
 
         case CmdGotoLine: g_findBar.show(nc::FindBar::Mode::Goto); break;
 
+        case CmdToggleLanguage:
+            nc::setLanguage(!nc::isChinese());
+            break;
         case CmdAbout:
-            MessageBoxW(g_main,
-                        L"NightCode\n\n25\u6642\u3001Nightcode\u3067\u3002\n\n"
-                        L"Pure Win32 + Scintilla + Direct2D. No Electron, no Qt.",
-                        L"About NightCode", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(g_main, nc::T(nc::Str::AboutBody), nc::T(nc::Str::About),
+                        MB_OK | MB_ICONINFORMATION);
             break;
         default:
             break;
@@ -1423,7 +1428,7 @@ void showMenuAt(int menuIndex, POINT screenPoint) {
     HMENU popup = CreatePopupMenu();
     for (int k = 0; k < menu.count; ++k) {
         const MenuEntry &entry = menu.entries[k];
-        std::wstring text = entry.label;
+        std::wstring text = nc::T(entry.label);
         if (entry.shortcut && entry.shortcut[0]) {
             text += L"\t";
             text += entry.shortcut;
@@ -1439,7 +1444,7 @@ void showMenuAt(int menuIndex, POINT screenPoint) {
 
 // Horizontal extent of each menu label, matching paintMenuBar().
 int menuLabelWidth(int index) {
-    const size_t length = wcslen(kMenus[index].label);
+    const size_t length = wcslen(nc::T(kMenus[index].label));
     return static_cast<int>(length) * S(7) + S(16);
 }
 
@@ -1563,6 +1568,24 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (pt.y >= firstRow && index >= 0 &&
                     index < static_cast<int>(std::size(kWelcomeCommands))) {
                     executeCommand(kWelcomeCommands[index]);
+                }
+                return 0;
+            }
+
+            // Activity bar: switch the side view.
+            if (PtInRect(&layout.activityBar, pt)) {
+                const int index = (pt.y - layout.activityBar.top) / S(48);
+                if (index >= 0 && index < 5) {
+                    g_activityIndex = index;
+                    if (index == 0) {
+                        g_showingResults = false;
+                    } else if (index == 1) {
+                        g_showingResults = true;
+                    } else if (index == 4) {
+                        executeCommand(CmdAbout);
+                    }
+                    if (index < 2) SetFocus(g_editor);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -1705,6 +1728,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     InitCommonControls();
+
+    // Follow the Windows UI language: Chinese UI gets Chinese menus.
+    nc::setLanguage((GetUserDefaultUILanguage() & 0x3FF) == 0x04);
 
     loadTheme();
 
