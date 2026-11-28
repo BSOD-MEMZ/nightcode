@@ -84,16 +84,17 @@ struct Theme {
 
     // Typography
     std::string uiFont = "Segoe UI";
-    std::string editorFont = "Cascadia Code";
+    std::string editorFont = "Consolas";
     int editorFontSizePx = 14;
-    int uiFontSizePx = 12;
+    int uiFontSizePx = 13;
+    float lineHeightRatio = 1.35f;  // Windows/Linux: GOLDEN_LINE_HEIGHT_RATIO
 
     // Layout metrics (logical px at 96 dpi)
     int activityBarWidth = 48;
     int statusBarHeight = 22;
     int tabHeight = 35;
     int titleBarHeight = 35;
-    int sideBarWidth = 260;
+    int sideBarWidth = 300;
     int radius = 4;
     int spacingUnit = 4;
 

@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
@@ -34,6 +35,7 @@
 #include "SciLexer.h"
 #include "ILexer.h"
 #include "Lexilla.h"
+#include "findbar.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
 
@@ -62,6 +64,9 @@ IDWriteTextFormat *g_fmtSection = nullptr;
 nc::Theme g_theme;
 int g_dpi = 96;
 bool g_diag = false;
+bool g_dirty = false;
+bool g_demoFind = false;
+nc::FindBar g_findBar;
 
 void writeDiagnostics(const std::wstring &path);
 
@@ -145,7 +150,7 @@ void rebuildTextFormats() {
                          DWRITE_FONT_WEIGHT_NORMAL);
     g_fmtUiBold = makeFormat(L"Segoe UI", static_cast<float>(g_theme.uiFontSizePx),
                              DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    g_fmtSection = makeFormat(L"Segoe UI", static_cast<float>(g_theme.uiFontSizePx - 1),
+    g_fmtSection = makeFormat(L"Segoe UI", static_cast<float>(g_theme.uiFontSizePx - 2),
                               DWRITE_FONT_WEIGHT_BOLD);
 }
 
@@ -582,7 +587,7 @@ void paintSidebar(const Layout &l) {
              static_cast<float>(header.right - header.left),
              static_cast<float>(header.bottom - header.top));
 
-    int row = S(24);
+    int row = S(22);  // VS Code list row height
     int y = header.bottom + S(4);
     for (size_t k = 0; k < g_treeEntries.size(); ++k) {
         RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
@@ -617,13 +622,15 @@ void paintTabStrip(const Layout &l) {
              static_cast<float>(tab.right - tab.left - S(28)),
              static_cast<float>(tab.bottom - tab.top));
 
-    // Dirty dot.
-    g_brush->SetColor(toD2D(nc::Rgba{151, 151, 151, 255}));
-    g_renderTarget->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(static_cast<float>(tab.right - S(12)),
-                                    static_cast<float>((tab.top + tab.bottom) / 2)),
-                      D(3), D(3)),
-        g_brush);
+    // Dirty dot, only when the document has unsaved changes.
+    if (g_dirty) {
+        g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
+        g_renderTarget->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(static_cast<float>(tab.right - S(12)),
+                                        static_cast<float>((tab.top + tab.bottom) / 2)),
+                          D(3), D(3)),
+            g_brush);
+    }
 
     RECT sep = {l.tabStrip.left, l.tabStrip.bottom - 1, l.tabStrip.right, l.tabStrip.bottom};
     fillRect(sep, g_theme.border);
@@ -681,6 +688,11 @@ void layoutChildren() {
     SetWindowPos(g_editor, nullptr, l.editor.left, l.editor.top,
                  l.editor.right - l.editor.left, l.editor.bottom - l.editor.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
+
+    // Keep the find widget anchored to the editor's top-right corner.
+    RECT editorScreen{};
+    GetWindowRect(g_editor, &editorScreen);
+    g_findBar.reposition(editorScreen);
 }
 
 void updateStatusFromCaret() {
@@ -794,17 +806,111 @@ void populateTree(const std::wstring &directory) {
     if (g_treeEntries.size() > 200) g_treeEntries.resize(200);
 }
 
+// ---------------------------------------------------------------- documents
+
+void updateTitle() {
+    std::wstring title = (g_dirty ? L"\u25CF " : L"") + g_fileName + L" \u2014 NightCode";
+    SetWindowTextW(g_main, title.c_str());
+}
+
+bool writeDocument(const std::wstring &path) {
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    std::string text(static_cast<size_t>(length) + 1, '\0');
+    SendMessageW(g_editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
+                 reinterpret_cast<LPARAM>(text.data()));
+    text.resize(static_cast<size_t>(length));
+
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    DWORD written = 0;
+    BOOL ok = TRUE;
+    if (!text.empty()) {
+        ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    }
+    CloseHandle(file);
+    if (!ok || written != text.size()) return false;
+
+    SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
+    g_dirty = false;
+    updateTitle();
+    return true;
+}
+
+void saveDocument(bool saveAs) {
+    std::wstring target = g_filePath;
+    if (saveAs || target.empty()) {
+        wchar_t buffer[MAX_PATH]{};
+        if (!target.empty()) wcscpy_s(buffer, target.c_str());
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_main;
+        ofn.lpstrFilter = L"All Files\0*.*\0C/C++ Source\0*.cpp;*.h;*.hpp\0";
+        ofn.lpstrFile = buffer;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        if (!GetSaveFileNameW(&ofn)) return;
+        target = buffer;
+    }
+    if (writeDocument(target)) {
+        g_filePath = target;
+        const wchar_t *base = PathFindFileNameW(target.c_str());
+        g_fileName = base ? base : L"untitled";
+        updateTitle();
+    }
+}
+
+void openDocumentDialog() {
+    wchar_t buffer[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_main;
+    ofn.lpstrFilter = L"All Files\0*.*\0C/C++ Source\0*.cpp;*.h;*.hpp\0Text\0*.txt\0";
+    ofn.lpstrFile = buffer;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) openFile(buffer);
+}
+
+void newDocument() {
+    SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 0, 0);
+    SendMessageW(g_editor, SCI_CLEARALL, 0, 0);
+    SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 1, 0);
+    SendMessageW(g_editor, SCI_SETEMPTYSELECTION, 0, 0);
+    SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
+    g_filePath.clear();
+    g_fileName = L"untitled";
+    g_dirty = false;
+    updateTitle();
+}
+
+// ---------------------------------------------------------------- accelerators
+
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
     if (msg == WM_KEYDOWN) {
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (ctrl && wParam == 'D') {
-            addNextOccurrence();
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+        if (ctrl) {
+            switch (wParam) {
+                case 'D': addNextOccurrence(); return 0;
+                case 'F': g_findBar.toggle(nc::FindBar::Mode::Find); return 0;
+                case 'H': g_findBar.toggle(nc::FindBar::Mode::Replace); return 0;
+                case 'G': g_findBar.show(nc::FindBar::Mode::Goto); return 0;
+                case 'S': saveDocument(shift); return 0;
+                case 'O': openDocumentDialog(); return 0;
+                case 'N': newDocument(); return 0;
+                default: break;
+            }
+        }
+        if (wParam == VK_F3) {
+            g_findBar.findAgain(!shift);
             return 0;
         }
-        if (ctrl && wParam == VK_SPACE) {
-            showAutocomplete();
-            return 0;
+        if (wParam == VK_ESCAPE) {
+            g_findBar.hide();
         }
     }
     if (msg == WM_CHAR) {
@@ -858,8 +964,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_NOTIFY: {
             NMHDR *nm = reinterpret_cast<NMHDR *>(lParam);
-            if (nm->hwndFrom == g_editor && nm->code == SCN_UPDATEUI) {
-                updateStatusFromCaret();
+            if (nm->hwndFrom == g_editor) {
+                if (nm->code == SCN_UPDATEUI) {
+                    updateStatusFromCaret();
+                } else if (nm->code == SCN_SAVEPOINTLEFT) {
+                    g_dirty = true;
+                    updateTitle();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (nm->code == SCN_SAVEPOINTREACHED) {
+                    g_dirty = false;
+                    updateTitle();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
             return 0;
         }
@@ -874,6 +990,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     writeDiagnostics(log);
                 }
                 showAutocomplete();
+            }
+            if (wParam == 2) {
+                KillTimer(hwnd, 2);
+                g_findBar.show(nc::FindBar::Mode::Replace);
+                g_findBar.setQuery(L"add");
             }
             return 0;
         case WM_SETFOCUS:
@@ -1022,6 +1143,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     configureEditor();
 
+    if (g_findBar.create(g_main, g_editor)) {
+        g_findBar.setTheme(g_theme);
+    }
+
     std::wstring directory;
     std::wstring fileToOpen;
     bool demoMode = false;
@@ -1033,6 +1158,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                 std::wstring arg = argv[k];
                 if (arg == L"--demo") {
                     demoMode = true;
+                } else if (arg == L"--demo-find") {
+                    g_demoFind = true;
                 } else if (arg == L"--diag") {
                     g_diag = true;
                     demoMode = true;
@@ -1084,6 +1211,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(end), 0);
         SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
         SetTimer(g_main, 1, 350, nullptr);
+    }
+    if (g_demoFind) {
+        SetTimer(g_main, 2, 400, nullptr);
     }
 
     int result = runMessageLoop();
