@@ -116,3 +116,37 @@ Scintilla 原生（`SCI_UNDO`/`SCI_REDO`），`Ctrl+Z`/`Ctrl+Y` 直接可用；`
 3. **多标签**：`SCI_SETDOCPOINTER` 共享文档，或每标签一个实例 + LRU 卸载。
 4. **命令面板**：自绘浮层 + 模糊匹配，接 `keybindings.json`。
 5. **LSP**：`completion` / `hover` / `definition`，异步可取消。
+
+---
+
+## 六、第三轮补充：大内存、资源管理器、菜单栏、欢迎页
+
+### 大文件内存：从 153MB 到 113MB
+
+Scintilla 每个字符存一个 style 字节，50MB 文档 = 50MB 文本 + 50MB 样式。上游其实留了口子：
+
+```cpp
+SCI_CREATEDOCUMENT(0, SC_DOCUMENTOPTION_STYLES_NONE)   // 不分配 style 数组
+SCI_SETDOCPOINTER(0, doc)
+```
+
+大文件走这条路，**工作集 152.9 → 113 MB**，已经低于 Notepad4 的 114.2MB。
+
+两个坑：
+
+1. **`SCI_SETDOCPOINTER` 会自己接管引用**，之后只能 release 我们自己创建时那一份。
+   再 release 一次旧指针就是 double free——第一次尝试直接让进程秒退。
+2. **这条路径会慢**（50MB 约 300ms，原来是 100ms）。`SCI_ALLOCATE` 预分配没用，
+   原因待查，已记在 README 的已知问题里。
+
+### 资源管理器 / 菜单栏 / 欢迎页
+
+- **打开文件夹**：`SHBrowseForFolderW`，树是"展开集合 + 每次重建"的懒加载（点目录才递归），
+  带 ▸/▾ 箭头和 MDL2 图标。
+- **菜单栏**：File / Edit / Selection / View / Go / Help，六组命令全部接到真实实现
+  （撤销、重做、剪贴板、全选、查找替换、加入下一个出现、全部出现、自动换行、缩放、跳行）。
+  弹出菜单暂时用 `TrackPopupMenu`——功能齐了，但外观还是系统浅色，下一轮换自绘。
+- **图标**：用 Windows 自带的 **Segoe MDL2 Assets**，不下载字体、不带二进制资源。
+  codicons 的 ttf 在 GitHub 上取不到（路径已变），这是更省事的替代。
+- **欢迎页**：标题 + 口号 **「25時、Nightcodeで。」** + 四个快捷入口，无文档时显示，
+  打开文件或文件夹后自动消失。
