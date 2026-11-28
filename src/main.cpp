@@ -1292,7 +1292,7 @@ void newDocument() {
     SendMessageW(g_editor, SCI_SETEMPTYSELECTION, 0, 0);
     SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
     g_filePath.clear();
-    g_fileName = L"untitled";
+    g_fileName = nc::T(nc::Str::Untitled);
     g_dirty = false;
     updateTitle();
 }
