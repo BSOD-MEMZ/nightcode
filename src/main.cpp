@@ -102,6 +102,7 @@ std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
 
 LRESULT CALLBACK editorSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 void updateTitle();
+void syncEditorVisibility();
 void newDocument();
 
 void writeDiagnostics(const std::wstring &path);
@@ -1248,6 +1249,7 @@ void layoutChildren() {
                  SWP_NOZORDER | SWP_NOACTIVATE);
 
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
+    syncEditorVisibility();
 
     // Keep the find widget anchored to the editor's top-right corner.
     RECT editorScreen{};
