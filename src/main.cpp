@@ -389,6 +389,32 @@ ID2D1Bitmap *loadIconBitmap(const std::wstring &name, bool active) {
     return bitmap;
 }
 
+// Maps a file name to its explorer icon. VS Code picks the icon from the file
+// type; the generated set uses "type-<ext>" names so the mapping stays readable.
+const wchar_t *iconForFile(const std::wstring &name) {
+    const size_t dot = name.find_last_of(L'.');
+    if (dot == std::wstring::npos) return L"file";
+
+    std::wstring ext = name.substr(dot + 1);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+
+    static const std::pair<const wchar_t *, const wchar_t *> kTypes[] = {
+        {L"cpp", L"type-cpp"}, {L"cc", L"type-cpp"}, {L"cxx", L"type-cpp"},
+        {L"hpp", L"type-h"},   {L"hxx", L"type-h"},  {L"hh", L"type-h"},
+        {L"h", L"type-h"},     {L"c", L"type-c"},    {L"cs", L"type-cs"},
+        {L"js", L"type-js"},   {L"mjs", L"type-js"}, {L"ts", L"type-ts"},
+        {L"tsx", L"type-ts"},  {L"jsx", L"type-js"}, {L"json", L"type-json"},
+        {L"md", L"type-md"},   {L"markdown", L"type-md"},
+        {L"py", L"type-py"},   {L"rs", L"type-rs"},  {L"go", L"type-go"},
+        {L"html", L"type-html"},{L"htm", L"type-html"},{L"css", L"type-css"},
+        {L"scss", L"type-css"}, {L"ps1", L"type-ps1"}, {L"txt", L"type-txt"},
+    };
+    for (const auto &entry : kTypes) {
+        if (ext == entry.first) return entry.second;
+    }
+    return L"file";
+}
 void drawIconBitmap(const wchar_t *name, const RECT &box, bool active) {
     ID2D1Bitmap *bitmap = loadIconBitmap(name, active);
     const float cx = static_cast<float>(box.left + box.right) * 0.5f;
@@ -948,7 +974,7 @@ void paintSidebar(const Layout &l) {
                 drawIconBitmap(node.expanded ? L"chevron-down" : L"chevron-right", chevron, false);
             }
             RECT icon{item.left + indent + S(16), y, item.left + indent + S(32), y + row};
-            drawIconBitmap(node.isDirectory ? L"folder" : L"file", icon, false);
+            drawIconBitmap(node.isDirectory ? L"folder" : iconForFile(node.name), icon, false);
 
             drawText(node.name, g_fmtUi, nc::Rgba{204, 204, 204, 255},
                      static_cast<float>(item.left + indent + S(36)), static_cast<float>(item.top),

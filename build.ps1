@@ -67,6 +67,7 @@ Write-Host "Compiling $($sources.Count) sources -> $exe"
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
 Copy-Item (Join-Path $root 'themes') (Join-Path $outDir 'themes') -Recurse -Force
+Remove-Item (Join-Path $outDir 'assets') -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $root 'assets') (Join-Path $outDir 'assets') -Recurse -Force
 
 $info = Get-Item $exe

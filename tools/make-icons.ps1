@@ -118,3 +118,69 @@ foreach ($size in $sizes) {
 }
 
 Write-Host "wrote $count icons to $out"
+
+# ---------------------------------------------------------------- file types
+#
+# VS Code ships a colour icon per file type (the Seti theme). Shipping SVG would
+# need an SVG rasteriser, so each type is drawn here as a tinted page with a
+# short label — same idea, raster, no dependency.
+
+$fileTypes = @(
+    @{ name = 'cpp';  color = '#519ABA'; label = 'C+' },
+    @{ name = 'h';    color = '#A074C4'; label = 'H'  },
+    @{ name = 'c';    color = '#519ABA'; label = 'C'  },
+    @{ name = 'cs';   color = '#519ABA'; label = 'C#' },
+    @{ name = 'js';   color = '#CBCB41'; label = 'JS' },
+    @{ name = 'ts';   color = '#519ABA'; label = 'TS' },
+    @{ name = 'json'; color = '#CBCB41'; label = '{}' },
+    @{ name = 'md';   color = '#519ABA'; label = 'M'  },
+    @{ name = 'py';   color = '#519ABA'; label = 'PY' },
+    @{ name = 'rs';   color = '#DEA584'; label = 'RS' },
+    @{ name = 'go';   color = '#519ABA'; label = 'GO' },
+    @{ name = 'html'; color = '#E37933'; label = '<>' },
+    @{ name = 'css';  color = '#519ABA'; label = 'CS' },
+    @{ name = 'ps1';  color = '#4B8BBE'; label = 'PS' },
+    @{ name = 'txt';  color = '#9A9A9A'; label = 'T'  }
+)
+
+foreach ($size in $sizes) {
+    foreach ($t in $fileTypes) {
+        $bmp = New-Object System.Drawing.Bitmap($size, $size)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAlias
+        $g.Clear([System.Drawing.Color]::Transparent)
+
+        $base = [System.Drawing.ColorTranslator]::FromHtml($t.color)
+        $brush = New-Object System.Drawing.SolidBrush($base)
+        $radius = [single]($size * 0.18)
+        $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $box = New-Object System.Drawing.RectangleF(1, 1, ($size - 2), ($size - 2))
+        $d = $radius * 2
+        $path.AddArc($box.X, $box.Y, $d, $d, 180, 90)
+        $path.AddArc(($box.Right - $d), $box.Y, $d, $d, 270, 90)
+        $path.AddArc(($box.Right - $d), ($box.Bottom - $d), $d, $d, 0, 90)
+        $path.AddArc($box.X, ($box.Bottom - $d), $d, $d, 90, 90)
+        $path.CloseFigure()
+        $g.FillPath($brush, $path)
+        $path.Dispose(); $brush.Dispose()
+
+        $fontSize = [single]($size * 0.52)
+        $font = New-Object System.Drawing.Font('Segoe UI', $fontSize, [System.Drawing.FontStyle]::Bold,
+                                              [System.Drawing.GraphicsUnit]::Pixel)
+        $white = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+        $fmt = New-Object System.Drawing.StringFormat
+        $fmt.Alignment = [System.Drawing.StringAlignment]::Center
+        $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $rect = New-Object System.Drawing.RectangleF(0, 0, $size, $size)
+        $g.DrawString($t.label, $font, $white, $rect, $fmt)
+        $white.Dispose(); $font.Dispose(); $fmt.Dispose(); $g.Dispose()
+
+        $file = Join-Path $out ("type-{0}-normal-{1}.png" -f $t.name, $size)
+        $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+        $count++
+    }
+}
+
+Write-Host "total files: $((Get-ChildItem $out).Count)"
