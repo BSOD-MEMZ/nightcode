@@ -66,8 +66,8 @@ Every document (re)load goes through `EditSetNewText()` (`src/Edit.cpp:137-192`)
 
 So: loading a file always yields an empty undo stack and a clean save point, and even the
 "append text" of the load itself is discarded. Same pattern, with small variations, in
-`EditConvertText()` (`src/Edit.cpp:222-250`), `EditConvertToLargeMode()`
-(`src/Edit.cpp:270-298`) and `EditDetectEOLMode` path.
+`EditConvertText()` (`src/Edit.cpp:222-250`) and `EditConvertToLargeMode()`
+(`src/Edit.cpp:270-298`).
 
 `SciCall_EmptyUndoBuffer()` is `SCI_EMPTYUNDOBUFFER` (2175) — `src/SciCall.h:246-248`.
 
@@ -85,29 +85,48 @@ So: loading a file always yields an empty undo stack and a clean save point, and
 
 Two wrappers exist (`src/SciCall.h:262-276`):
 
-| wrapper | sends | notes |
+| wrapper | sends (wParam, lParam) | effect |
 |---|---|---|
-| `SciCall_BeginUndoAction()` / `EndUndoAction()` | `SCI_BEGINUNDOACTION`, `SCI_ENDUNDOACTION` (2078/2079) | plain grouping |
-| `SciCall_BeginBatchUpdate(bNoUndoGroup=false)` / `EndBatchUpdate()` | same messages, third argument carries the "no undo group" flag | "batch update" naming used for big edits |
+| `SciCall_BeginUndoAction()` / `EndUndoAction()` | `(0, 0)` | plain undo group |
+| `SciCall_BeginBatchUpdate(bNoUndoGroup=false)` / `EndBatchUpdate()` | `(bNoUndoGroup, 1)` | undo group **plus** a UI/notification batch |
+| `SciCall_BeginBatchUpdate(true)` | `(1, 1)` | batch only, no undo group |
 
-Note the second argument is meaningful: Scintilla's `SCI_BEGINUNDOACTION` takes a
-*may-coalesce* boolean (`scintilla/src/UndoHistory.cxx:411-418`). Notepad4 passes
-`bNoUndoGroup` there, i.e. batch updates suppress coalescing with the preceding action.
+**This is a Notepad4 Scintilla patch, and the arguments do not mean what the upstream API
+documents.** The patched handler interprets *both* parameters
+(`scintilla/src/Editor.cxx:6810-6826`):
 
-Grouped operations (each is one undo step). Representative complete list of `BeginUndoAction`
-sites in `src/Edit.cpp`: `2924-2943` (modify-lines: prefix/append per line), `3039-3184`
+- `wParam != 0` → skip the document undo action (`wParam` is literally "no undo group");
+  `wParam == 0` → call `Document::BeginUndoAction()`.
+- `lParam != 0` → also call `Editor::BeginBatchUpdate()` / `EndBatchUpdate()`.
+
+`BeginBatchUpdate` is depth-counted (`scintilla/win32/ScintillaWin.cxx:3034-3058`): at depth 1
+it saves and clears the modification event mask, records the undo-action count and line count,
+and sends `WM_SETREDRAW(FALSE)`. `EndBatchUpdate` restores the mask, re-enables redraw,
+invalidates, and — only if the undo-action count changed — emits **one** synthetic
+`SCN_MODIFIED` carrying the total `linesAdded`. Net effect: a bulk edit produces a single
+undo step, one repaint, and one modification notification instead of thousands.
+
+Upstream Scintilla ignores both arguments and just opens the undo action
+(`third_party/scintilla/src/Editor.cxx:6754-6756`), so NightCode must not rely on the batch
+semantics — it needs its own redraw suppression (e.g. `WM_SETREDRAW` around the loop) and its
+own deferred `SCN_MODIFIED` accounting.
+
+Grouped operations in Notepad4 (each is one undo step). `BeginUndoAction`/`EndUndoAction` sites
+in `src/Edit.cpp`: `2924-2943` (modify-lines: prefix/append per line), `3039-3184`
 (enclose-selection / insert-tag style bulk edit), `3240-3254`, `3334-3402` (case conversion /
 full-width mapping), `3487-3514` (pad with spaces, skipped when the caller already opened a
-batch), `3570-3577` (delete line left), `3606-3616` (delete line right), `3641-3659` (strip
-trailing blanks, non-regex fallback), `3685-3694` (strip leading blanks fallback),
-`3793-3817`, `4115-4260` (sort lines / column sort), and `5818-5855` (Replace All).
+batch — see `bNoUndoGroup`), `3570-3577` (delete line left), `3606-3616` (delete line right),
+`3641-3659` (strip trailing blanks, non-regex fallback), `3685-3694` (strip leading blanks
+fallback), `3793-3817`, `4115-4260` (sort lines / column sort), and `5818-5855` (Replace All).
 
-**Replace All is exactly one undo step**: `SCI_BEGINUNDOACTION` is emitted only when the first
-replacement happens (`src/Edit.cpp:5817-5819`) and `SCI_ENDUNDOACTION` only if at least one
-replacement happened (`src/Edit.cpp:5854-5857`). Replace-In-Selection groups only when the
-caller passes `EditReplaceAllFlag_UndoGroup` (`src/Edit.cpp:5886-5888`, `:5922-5925`); the
-dialog's "In Selection" button passes `EditReplaceAllFlag_Default`, which is
-`UndoGroup | ShowInfo` (enum order at `src/Edit.h:250-254`).
+**Replace All is exactly one undo step and one repaint**: `SciCall_BeginBatchUpdate()` is
+emitted only when the first replacement happens (`src/Edit.cpp:5817-5819`) and the matching
+`EndBatchUpdate` only if at least one replacement happened (`src/Edit.cpp:5854-5857`).
+Replace-In-Selection groups only when the caller passes `EditReplaceAllFlag_UndoGroup`
+(`src/Edit.cpp:5886-5888`, `:5922-5925`); the dialog's "In Selection" button passes
+`EditReplaceAllFlag_Default`, which is `UndoGroup | ShowInfo` (enum order at
+`src/Edit.h:250-254`). The trim commands that replace via regex also use the grouped path:
+`src/Edit.cpp:3631-3635`, `:3674-3679`.
 
 ### 1.5 Save point and the "modified" flag
 
@@ -128,8 +147,9 @@ dialog's "In Selection" button passes `EditReplaceAllFlag_Default`, which is
 - "Modified" is a Boolean OR of two independent facts:
   `bDocumentModified || iCurrentEncoding != iOriginalEncoding`
   (`src/Notepad4.cpp:404-406`). Changing the encoding (via the Encoding menu) therefore marks
-  the document dirty *without any text edit* and without touching the undo stack; reverting
-  to the original encoding un-dirties it only through the save-point notification.
+  the document dirty *without any text edit* and without touching the undo stack; switching
+  back to the original encoding un-dirties it immediately, because the test is a direct
+  comparison against `iOriginalEncoding` (which `SCN_SAVEPOINTREACHED` refreshes).
 - `SCN_MODIFIED` bumps a revision counter used by autosave (`dwCurrentDocReversion`,
   `src/Notepad4.cpp:4880-4885`) and refreshes the cached line/column status
   (`src/Notepad4.cpp:4883`).
@@ -171,6 +191,9 @@ save-time normalisation:
 
 ### 1.8 Clever vs crude
 
+- **Clever:** the `begin/end` "batch update" wrapper, which combines undo grouping with redraw
+  and notification suppression and synthesises a single `SCN_MODIFIED` at the end
+  (§1.4) — bulk commands stay one undo step *and* one repaint.
 - **Clever:** the guard before `SCI_CONVERTEOLS`, which is a rare case of an app reasoning
   about Scintilla's internal `int` action index (`src/Edit.cpp:4394-4398`).
 - **Clever:** "Save Copy" not moving the save point, so the main document correctly stays
@@ -189,7 +212,9 @@ save-time normalisation:
    `SCN_SAVEPOINTREACHED`/`LEFT`.
 2. Keep "encoding differs from load-time encoding" as a second dirty cause if you copy the
    recode feature.
-3. Wrap every multi-caret/multi-line command in one begin/end pair.
+3. Wrap every multi-caret/multi-line command in one begin/end pair, and pair it with your own
+   redraw suppression plus a single deferred modification notification (upstream Scintilla will
+   not do the batch part for you — §1.4).
 4. Replace All must be exactly one undo step, emitted lazily (only if a hit occurred).
 5. Do not promise an undo-depth setting; there is none. If you add one, it is an invention.
 
@@ -329,10 +354,12 @@ dialog state into `(searchFlags, szFind, findTextLength, replaceMessage, szRepla
   to line boundaries — `scintilla/src/Document.cxx:3604-3616`, `:3630-3632`, `:3663-3697`.
   Compiled regexes are cached and recompiled only when pattern bytes or flags change
   (`Document.cxx:3673-3681`); compile errors surface as `RegexError` (`Document.cxx:3690-3692`).
-- Built-in path is a line-by-line backtracking matcher, POSIX syntax, with special handling so
-  that `^` only matches at a real line start and `$` only at a real line end
-  (`scintilla/src/Document.cxx:3838-3923`). It is single-line by nature: a pattern can never
-  cross a newline unless the app feeds it one (hence the extended-mode `\n` note above).
+- Built-in path is a line-by-line matcher with POSIX syntax, with special handling so that `^`
+  only matches at a real line start and `$` only at a real line end
+  (`scintilla/src/Document.cxx:3838-3923`). Its per-line search window stops before the line
+  terminator, so a *regex* cannot match across a newline; a multi-line regex requires the Boost
+  engine, which runs one `regex_search` over the whole range
+  (`scintilla/src/Document.cxx:3624-3633`).
 - Wildcard always uses this built-in engine (`src/Edit.cpp:5262`).
 
 ### 2.4 Case handling (subtle, easy to get wrong)
@@ -359,8 +386,8 @@ trick is applied to mark-occurrences (`src/Edit.cpp:5713-5721`).
 
 Forward (`EditFindNext`, `src/Edit.cpp:5311-5348`):
 
-1. Range = `[SCI_GETSELECTIONEND, SCI_GETLENGTH]`. Search type depends on the selection, and
-   the search starts *at the end of the selection*, so repeated Find Next advances.
+1. Range = `[SCI_GETSELECTIONEND, SCI_GETLENGTH]`. Because the search starts at the end of the
+   current selection, repeated Find Next advances through the document.
 2. If no match, `cpMin > 0`, "Don't wrap around" is **not** set and this is not a
    shift-extend: show a modal `MB_OKCANCEL` box ("Reached the end of the document, restarting
    search at the beginning.", `rc:1841`) and only search `[0, len]` if the user presses OK —
@@ -403,8 +430,10 @@ never wrap (`src/Edit.cpp:5323`, `:5367`).
     `src/Edit.cpp:5281-5285`), `cpMin` is pushed to the start of the *next* line to avoid
     looping on the same line start (`:5837-5847`).
 - One undo group, emitted lazily (`:5817-5819`, `:5854-5857`).
-- Result is reported as a modal info box: "N occurrences replaced" using the formatted number
-  (`src/Edit.cpp:5787-5795`, called at `:5861`); zero hits → "not found" box.
+- Result is reported as a modal info box: `"%s occurrences of the specified text have been
+  replaced."` with the number formatted via `FormatNumber` (`src/Edit.cpp:5787-5795`, called at
+  `:5861`; string `src/Notepad4.rc:1844`); zero hits → `"The specified text was not found."`
+  (`:1843`).
 
 **Replace In Selection** — `src/Edit.cpp:5868-5946`:
 - Rejects rectangular selections with a warning first (`:5869-5872`).
@@ -642,11 +671,12 @@ How each value is computed (`UpdateStatusbar()`, `src/Notepad4.cpp:6483-6669`):
 | Encoding / EOL / Lexer / OVR / Zoom | cached labels refreshed through `UpdateStatusBarCache()` (`src/Notepad4.cpp:2178-2203`) |
 
 - `SCI_COUNTCHARACTERSANDCOLUMNS` (2522) is a **Notepad4-only Scintilla patch**; upstream has
-  only `SCI_COUNTCHARACTERS` (2633). Its implementation walks the range once, treating `\t` as
-  `NextTab(column, tabInChars)` and every other character (ASCII or not) as one column
-  (`scintilla/src/Document.cxx:1777-1800`). Upstream equivalent for NightCode: loop
-  `SCI_GETCHARACTERANDWIDTH`/`SCI_COUNTCHARACTERS`, or compute the column with
-  `SCI_GETCOLUMN`-style logic over the line prefix.
+  only `SCI_COUNTCHARACTERS` (2633) and `SCI_GETCOLUMN` (2129)
+  (`third_party/scintilla/include/Scintilla.h:488-489`). The patched implementation walks the
+  range once, treating `\t` as `NextTab(column, tabInChars)` and every other character (ASCII or
+  not) as one column (`scintilla/src/Document.cxx:1777-1800`). Upstream equivalent for
+  NightCode: `SCI_COUNTCHARACTERS` for the character index and `SCI_GETCOLUMN` (or your own
+  tab-aware walk from `SCI_GETLINEINDENTPOSITION`) for the column; cache per line.
 - The per-line Ch/Col totals (denominators) are only recomputed when the caret moves to a new
   line: `cachedStatusItem.iLine` compares (`:6505-6518`), which avoids an O(document) recount
   per keystroke.
@@ -694,8 +724,9 @@ How each value is computed (`UpdateStatusbar()`, `src/Notepad4.cpp:6483-6669`):
    the user forced a UTF-16 reload (`:2367-2387`). The returned index encodes BOM-ness and
    byte order through the enum's ordering (`static_assert`s at `:2381-2385`).
 4. **UTF-8 BOM** (`EF BB BF`): `:2389-2397`.
-5. **Huge file** (`>= MAX_NON_UTF8_SIZE`, `(1<<30)-16`, `src/Edit.h:509`): no transcoding
-   attempt; ANSI unless the bytes are valid UTF-8 (`:2399-2405`).
+5. **Huge file** (`>= MAX_NON_UTF8_SIZE`, `(1<<30)-16`, `src/Edit.h:509`): no transcoding is
+   attempted. The result stays ANSI unless the carried-over source encoding is not plain ANSI
+   and the bytes carry a UTF-8 BOM or validate as UTF-8 (`:2399-2405`).
 6. **UTF-16 without BOM, Latin-Extended heuristic**: requires even size and that the first
    UTF-16 unit looks like a C0 control in one of the two byte lanes
    (`(bom & 0xF800) == 0 || (bom & 0x00F8) == 0`) and that the file has no encoding
@@ -716,8 +747,9 @@ How each value is computed (`UpdateStatusbar()`, `src/Notepad4.cpp:6483-6669`):
 10. **Brute force over four candidates**, in order: weak source encoding, extension hint,
     sniffed declaration, default encoding — each accepted if `MultiByteToWideChar` with
     `MB_ERR_INVALID_CHARS` accepts the tail (`:2473-2496`; validity test `:1050-1052`).
-    Step 3 remaps ISO-8859-1/9 to the corresponding Windows code page when that also validates
-    (`:2486-2493`, alias table `:50-58`).
+    For the sniffed-declaration candidate (third), ISO-8859-1/9 are remapped to the
+    corresponding Windows code page when that also validates (`:2486-2493`, alias table
+    `:50-58`).
 11. **System ANSI code page test**, and if it fails: mark `EncodingFlag_Invalid`, run the
     binary test, and only then try UTF-16-without-BOM via `DetectUnicode()` (which is
     `IsTextUnicode` + a strict `WC_ERR_INVALID_CHARS` round-trip, `:1060-1101`), returning
@@ -775,9 +807,10 @@ How each value is computed (`UpdateStatusbar()`, `src/Notepad4.cpp:6483-6669`):
 - Result is applied with `SCI_SETEOLMODE` (`src/Notepad4.cpp:6941`,
   `src/SciCall.h:606-612`), and a mixed-endings file triggers the "inconsistent line endings"
   dialog (`src/Notepad4.cpp:7038-7050`) unless `WarnLineEndings` is off
-  (`src/Notepad4.cpp:5274`). Accepting it calls `ConvertLineEndings()`, one
-  `SCI_CONVERTEOLS` (`src/Edit.cpp:4389-4416`). Default button is "No" for diff/patch and for
-  unknown-lexer+unknown-encoding files (`src/Notepad4.cpp:7041-7044`).
+  (`src/Notepad4.cpp:5274`). Accepting it calls `ConvertLineEndings()`, which sets the EOL mode
+  and then runs one `SCI_CONVERTEOLS` via `EditEnsureConsistentLineEndings()`
+  (`src/Notepad4.cpp:2658-2665`, `src/Edit.cpp:4389-4416`). Default button is "No" for
+  diff/patch and for unknown-lexer+unknown-encoding files (`src/Notepad4.cpp:7041-7044`).
 - `FixLineEndings` (default off) normalises at save time instead (§1.6).
 - The EOL pane label is literally `CR+LF`, `LF`, `CR` (`src/Notepad4.cpp:2189-2191`).
 
@@ -939,6 +972,7 @@ same design as the patched copy), so §1.1 holds for NightCode unchanged.
 | `SCI_FINDCOLUMNEX` (2759) | goto-line with selectable column type (`scintilla/src/Editor.cxx:7427`; upstream has only `SCI_FINDCOLUMN`) | convert line+column to a position yourself (`SCI_POSITIONFROMLINE` + tab expansion) |
 | `SCFIND_REGEX_DOT_ALL` (0x100) | "regex dot matches newline" (`scintilla/src/Document.cxx:3630-3632`) | upstream Boost path already supports it internally; expose via your own flag and translate to `match_not_dot_newline` control, or compile `(?s)` into the pattern |
 | `SCFIND_MATCH_TO_WORD_END` (0x8) | autocomplete word-prefix match (`src/EditAutoC.cpp:822`) | irrelevant to the areas in this spec |
+| **`SCI_BEGINUNDOACTION`/`SCI_ENDUNDOACTION` argument reinterpretation + `Editor::BeginBatchUpdate`** | lets one message open an undo group *and* freeze redraw/notifications (`scintilla/src/Editor.cxx:6810-6826`, `scintilla/win32/ScintillaWin.cxx:3034-3058`) | upstream ignores the arguments (`third_party/scintilla/src/Editor.cxx:6754-6756`); implement redraw/notification batching yourself (§1.4) |
 | **`SCFIND_*` renumbering** | compacted `WORDSTART/REGEXP/POSIX/CXX11REGEX` from `0x0010_0000…` down to `0x10/0x20/0x40/0x80` so the ini can pack flags+options into one int | do not copy Notepad4's numeric flag values or its `PackFindFlagOption` shift-by-10 scheme (`src/Edit.h:67-69`) |
 
 Verified absent from both trees: `SCI_SETUNDOSAVE`; any undo-depth setting; any directory-walk

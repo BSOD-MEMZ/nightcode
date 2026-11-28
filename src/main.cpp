@@ -36,6 +36,7 @@
 #include "ILexer.h"
 #include "Lexilla.h"
 #include "findbar.hpp"
+#include "search.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
 
@@ -66,6 +67,7 @@ int g_dpi = 96;
 bool g_diag = false;
 bool g_dirty = false;
 bool g_demoFind = false;
+bool g_demoSearch = false;
 nc::FindBar g_findBar;
 
 void writeDiagnostics(const std::wstring &path);
@@ -74,6 +76,9 @@ std::wstring g_filePath;
 std::wstring g_fileName = L"untitled";
 std::vector<std::wstring> g_treeEntries;
 int g_selectedTreeRow = 0;
+std::vector<nc::SearchMatch> g_searchResults;
+bool g_showingResults = false;
+std::wstring g_statusMessage;
 int g_statusLine = 1;
 int g_statusColumn = 1;
 
@@ -582,25 +587,50 @@ void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
     RECT header = {l.sidebar.left + S(16), l.sidebar.top, l.sidebar.right, l.sidebar.top + S(36)};
-    drawText(L"EXPLORER", g_fmtSection, nc::Rgba{187, 187, 187, 255},
-             static_cast<float>(header.left), static_cast<float>(header.top),
-             static_cast<float>(header.right - header.left),
+    drawText(g_showingResults ? L"SEARCH RESULTS" : L"EXPLORER", g_fmtSection,
+             nc::Rgba{187, 187, 187, 255}, static_cast<float>(header.left),
+             static_cast<float>(header.top), static_cast<float>(header.right - header.left),
              static_cast<float>(header.bottom - header.top));
 
     int row = S(22);  // VS Code list row height
     int y = header.bottom + S(4);
-    for (size_t k = 0; k < g_treeEntries.size(); ++k) {
-        RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
-        if (static_cast<int>(k) == g_selectedTreeRow) {
-            fillRect(item, g_theme.listActiveSelectionBackground);
+
+    if (g_showingResults) {
+        for (size_t k = 0; k < g_searchResults.size(); ++k) {
+            if (y + row > l.sidebar.bottom) break;
+            RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
+            if (static_cast<int>(k) == g_selectedTreeRow) {
+                fillRect(item, g_theme.listActiveSelectionBackground);
+            }
+            const nc::SearchMatch &m = g_searchResults[k];
+            std::wstring label = PathFindFileNameW(m.path.c_str());
+            label += L":" + std::to_wstring(m.line) + L"  " + widen(m.preview);
+            drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
+                     static_cast<float>(item.left + S(12)), static_cast<float>(item.top),
+                     static_cast<float>(item.right - item.left - S(16)),
+                     static_cast<float>(row));
+            y += row;
         }
-        std::wstring label = g_treeEntries[k];
-        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
-                 static_cast<float>(item.left + S(24)), static_cast<float>(item.top),
-                 static_cast<float>(item.right - item.left - S(32)),
-                 static_cast<float>(row));
-        y += row;
-        if (y > l.sidebar.bottom - row) break;
+        if (g_searchResults.empty()) {
+            drawText(L"No results", g_fmtUi, nc::Rgba{133, 133, 133, 255},
+                     static_cast<float>(l.sidebar.left + S(16)), static_cast<float>(y),
+                     static_cast<float>(l.sidebar.right - l.sidebar.left - S(32)),
+                     static_cast<float>(row));
+        }
+    } else {
+        for (size_t k = 0; k < g_treeEntries.size(); ++k) {
+            RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
+            if (static_cast<int>(k) == g_selectedTreeRow) {
+                fillRect(item, g_theme.listActiveSelectionBackground);
+            }
+            std::wstring label = g_treeEntries[k];
+            drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
+                     static_cast<float>(item.left + S(24)), static_cast<float>(item.top),
+                     static_cast<float>(item.right - item.left - S(32)),
+                     static_cast<float>(row));
+            y += row;
+            if (y > l.sidebar.bottom - row) break;
+        }
     }
 
     // 1px separator between sidebar and editor.
@@ -647,8 +677,11 @@ void paintStatusBar(const Layout &l) {
              static_cast<float>(l.statusBar.bottom - l.statusBar.top));
 
     wchar_t buffer[160];
-    swprintf_s(buffer, L"Ln %d, Col %d    UTF-8    C++    ",
-               g_statusLine, g_statusColumn);
+    if (!g_statusMessage.empty()) {
+        swprintf_s(buffer, L"%s", g_statusMessage.c_str());
+    } else {
+        swprintf_s(buffer, L"Ln %d, Col %d    UTF-8    C++    ", g_statusLine, g_statusColumn);
+    }
     float width = D(S(240));
     drawText(buffer, g_fmtUi, g_theme.statusBarForeground,
              static_cast<float>(l.statusBar.right) - width,
@@ -806,6 +839,83 @@ void populateTree(const std::wstring &directory) {
     if (g_treeEntries.size() > 200) g_treeEntries.resize(200);
 }
 
+// ---------------------------------------------------------------- find in files
+
+std::string currentQueryFromEditor() {
+    auto getRange = [](Sci_Position from, Sci_Position to) {
+        std::string text(static_cast<size_t>(to - from), '\0');
+        Sci_TextRangeFull range{};
+        range.chrg.cpMin = from;
+        range.chrg.cpMax = to;
+        range.lpstrText = text.data();
+        SendMessageW(g_editor, SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range));
+        return text;
+    };
+
+    Sci_Position selStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    Sci_Position selEnd = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (selEnd > selStart) return getRange(selStart, selEnd);
+
+    Sci_Position pos = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(pos), 1));
+    Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_WORDENDPOSITION, static_cast<WPARAM>(pos), 1));
+    if (end <= start) return {};
+    return getRange(start, end);
+}
+
+void runFindInFilesWith(const std::string &query) {
+    if (query.empty()) return;
+
+    nc::SearchRequest request;
+    request.query = query;
+    request.includeExtensions = {".cpp", ".h",   ".hpp", ".c",  ".cc",  ".cxx",
+                                 ".md",  ".txt", ".json", ".ps1", ".py", ".rs"};
+
+    if (!g_filePath.empty()) {
+        wchar_t dir[MAX_PATH]{};
+        wcscpy_s(dir, g_filePath.c_str());
+        PathRemoveFileSpecW(dir);
+        request.root = dir;
+    } else {
+        wchar_t cwd[MAX_PATH]{};
+        GetCurrentDirectoryW(MAX_PATH, cwd);
+        request.root = cwd;
+    }
+
+    const nc::SearchResult result = nc::findInFiles(request);
+    g_searchResults = result.matches;
+    g_showingResults = true;
+    g_selectedTreeRow = 0;
+
+    wchar_t status[160];
+    swprintf_s(status, L"%d matches in %d files (%.0f ms)", static_cast<int>(g_searchResults.size()),
+               result.filesMatched, result.elapsedMs);
+    g_statusMessage = status;
+
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void runFindInFiles() {
+    const std::string query = currentQueryFromEditor();
+    if (query.empty()) return;
+    runFindInFilesWith(query);
+}
+
+void openSearchResult(size_t index) {
+    if (index >= g_searchResults.size()) return;
+    const nc::SearchMatch &m = g_searchResults[index];
+    if (m.path != g_filePath) openFile(m.path);
+    SendMessageW(g_editor, SCI_GOTOLINE, static_cast<WPARAM>(m.line - 1), 0);
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    SetFocus(g_editor);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 // ---------------------------------------------------------------- documents
 
 void updateTitle() {
@@ -893,6 +1003,16 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
+        if (ctrl && wParam == 'F' && shift) {
+            runFindInFiles();
+            return 0;
+        }
+        if (ctrl && wParam == 'E') {
+            g_showingResults = false;
+            g_selectedTreeRow = 0;
+            InvalidateRect(g_main, nullptr, FALSE);
+            return 0;
+        }
         if (ctrl) {
             switch (wParam) {
                 case 'D': addNextOccurrence(); return 0;
@@ -996,7 +1116,33 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_findBar.show(nc::FindBar::Mode::Replace);
                 g_findBar.setQuery(L"add");
             }
+            if (wParam == 3) {
+                KillTimer(hwnd, 3);
+                runFindInFilesWith("add");
+            }
             return 0;
+        case WM_LBUTTONDOWN: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            Layout layout = computeLayout(hwnd);
+            if (PtInRect(&layout.sidebar, pt)) {
+                const int row = S(22);
+                const int top = S(36) + S(4);
+                const int index = (pt.y - top) / row;
+                if (index >= 0) {
+                    if (g_showingResults &&
+                        static_cast<size_t>(index) < g_searchResults.size()) {
+                        g_selectedTreeRow = index;
+                        openSearchResult(static_cast<size_t>(index));
+                    } else if (!g_showingResults &&
+                               static_cast<size_t>(index) < g_treeEntries.size()) {
+                        g_selectedTreeRow = index;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+                return 0;
+            }
+            return 0;
+        }
         case WM_SETFOCUS:
             if (g_editor) SetFocus(g_editor);
             return 0;
@@ -1160,6 +1306,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     demoMode = true;
                 } else if (arg == L"--demo-find") {
                     g_demoFind = true;
+                } else if (arg == L"--demo-search") {
+                    g_demoSearch = true;
                 } else if (arg == L"--diag") {
                     g_diag = true;
                     demoMode = true;
@@ -1214,6 +1362,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_demoFind) {
         SetTimer(g_main, 2, 400, nullptr);
+    }
+    if (g_demoSearch) {
+        SetTimer(g_main, 3, 400, nullptr);
     }
 
     int result = runMessageLoop();
