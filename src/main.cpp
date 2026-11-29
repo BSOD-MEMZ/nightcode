@@ -84,6 +84,7 @@ bool g_diag = false;
 bool g_dirty = false;
 bool g_demoFind = false;
 bool g_demoSearch = false;
+bool g_demoWrap = false;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
 
@@ -103,6 +104,7 @@ std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
 LRESULT CALLBACK editorSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 void updateTitle();
 void syncEditorVisibility();
+void layoutChildren();
 void newDocument();
 
 void writeDiagnostics(const std::wstring &path);
@@ -112,6 +114,7 @@ std::wstring g_fileName = L"untitled";
 std::vector<std::wstring> g_treeEntries;
 int g_selectedTreeRow = 0;
 int g_hoverTreeRow = -1;
+int g_listScroll = 0;  // pixels scrolled in the explorer / results list
 std::vector<nc::SearchMatch> g_searchResults;
 bool g_showingResults = false;
 std::wstring g_statusMessage;
@@ -297,8 +300,10 @@ struct Layout {
     RECT activityBar;
     RECT sidebar;
     RECT tabStrip;
-    RECT editor;
-    RECT scrollbar;  // VS Code style overlay scrollbar, painted by the shell
+    RECT editor;      // where the Scintilla child goes (excludes the scrollbars)
+    RECT scrollbar;   // VS Code-style overlay scrollbar, painted by the shell
+    RECT hScroll;     // horizontal scrollbar under the editor
+    RECT sidebarScroll;  // explorer / results list scrollbar
     RECT statusBar;
 };
 
@@ -317,11 +322,27 @@ Layout computeLayout(HWND hwnd) {
                  rc.bottom - S(g_theme.statusBarHeight)};
     l.tabStrip = {l.sidebar.right, bodyTop, rc.right, bodyTop + S(g_theme.tabHeight)};
     const int scrollWidth = S(g_theme.scrollbarWidth);
-    l.scrollbar = {rc.right - scrollWidth, l.tabStrip.bottom, rc.right,
-                   rc.bottom - S(g_theme.statusBarHeight)};
-    l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right - scrollWidth,
-                rc.bottom - S(g_theme.statusBarHeight)};
-    l.statusBar = {0, rc.bottom - S(g_theme.statusBarHeight), rc.right, rc.bottom};
+    const int statusTop = rc.bottom - S(g_theme.statusBarHeight);
+
+    // The horizontal scrollbar is only reserved when the content is wider than
+    // the view, so a normal file keeps the full height.
+    bool needsHScroll = false;
+    if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL")) {
+        const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
+        const int viewWidth = (rc.right - scrollWidth) - l.sidebar.right;
+        needsHScroll = contentWidth > viewWidth && viewWidth > 0;
+    }
+    const int hScrollHeight = needsHScroll ? S(g_theme.scrollbarHorizontalSize) : 0;
+    const int editorBottom = statusTop - hScrollHeight;
+
+    l.hScroll = {l.sidebar.right, editorBottom, rc.right - scrollWidth, statusTop};
+    l.scrollbar = {rc.right - scrollWidth, l.tabStrip.bottom, rc.right, editorBottom};
+    l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right - scrollWidth, editorBottom};
+
+    // Explorer scrollbar: a narrow strip on the right edge of the sidebar.
+    const int listBar = S(g_theme.listScrollbarWidth);
+    l.sidebarScroll = {l.sidebar.right - listBar, l.sidebar.top, l.sidebar.right, statusTop};
+    l.statusBar = {0, statusTop, rc.right, rc.bottom};
     return l;
 }
 
@@ -909,6 +930,33 @@ void showAutocomplete() {
                  reinterpret_cast<LPARAM>(list.c_str()));
 }
 
+// Word wrap is a layout-heavy operation: Scintilla has to re-measure every
+// wrapped line. It stays off by default, and is refused on documents large
+// enough that enabling it would freeze the window.
+void toggleWordWrap() {
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+    constexpr long long kWrapLengthLimit = 8ll * 1024 * 1024;
+    constexpr long long kWrapLineLimit = 200000;
+
+    if (!g_wrapLines && (length > kWrapLengthLimit || lines > kWrapLineLimit)) {
+        g_statusMessage = nc::isChinese() ? L"文件过大，已跳过自动换行" : L"Word wrap skipped: file too large";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+
+    g_wrapLines = !g_wrapLines;
+    SendMessageW(g_editor, SCI_SETWRAPMODE, g_wrapLines ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+    // Wrapped text has no horizontal extent, so the scroll width has to be
+    // recomputed; otherwise the horizontal scrollbar keeps its old range.
+    SendMessageW(g_editor, SCI_SETSCROLLWIDTHTRACKING, g_wrapLines ? 0 : 1, 0);
+
+    g_statusMessage = g_wrapLines ? (nc::isChinese() ? L"自动换行：开" : L"Word wrap: on")
+                                  : (nc::isChinese() ? L"自动换行：关" : L"Word wrap: off");
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
 void addNextOccurrence() {
     Sci_Position selStart = static_cast<Sci_Position>(
         SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
@@ -1079,10 +1127,14 @@ void paintSidebar(const Layout &l) {
              static_cast<float>(header.bottom - header.top));
 
     const int row = S(g_theme.listRowHeight);
-    int y = header.bottom;
+    // The list scrolls by pixels, so the first visible row starts partially
+    // above the viewport by (g_listScroll % row).
+    const int firstRow = row > 0 ? g_listScroll / row : 0;
+    const int rowOffset = row > 0 ? g_listScroll % row : 0;
+    int y = header.bottom - rowOffset;
 
     if (g_showingResults) {
-        for (size_t k = 0; k < g_searchResults.size(); ++k) {
+        for (size_t k = static_cast<size_t>(firstRow); k < g_searchResults.size(); ++k) {
             if (y + row > l.sidebar.bottom) break;
             RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
             if (static_cast<int>(k) == g_selectedTreeRow) {
@@ -1104,7 +1156,7 @@ void paintSidebar(const Layout &l) {
                      static_cast<float>(row));
         }
     } else {
-        for (size_t k = 0; k < g_treeRows.size(); ++k) {
+        for (size_t k = static_cast<size_t>(firstRow); k < g_treeRows.size(); ++k) {
             if (y + row > l.sidebar.bottom) break;
             RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
             if (static_cast<int>(k) == g_selectedTreeRow) {
@@ -1198,8 +1250,73 @@ void paintTabStrip(const Layout &l) {
     RECT sep = {l.tabStrip.left, l.tabStrip.bottom - 1, l.tabStrip.right, l.tabStrip.bottom};
     fillRect(sep, g_theme.border);
 }
-// VS Code's editor scrollbar: a thin slider over the content, no arrows, no
-// track buttons. Scintilla's native scrollbar is hidden in configureEditor().
+// Horizontal scrollbar under the editor. Scintilla's own is hidden, so the
+// shell draws the thumb from the document width and the current x offset.
+void paintHorizontalScrollbar(const Layout &l) {
+    if (l.hScroll.bottom <= l.hScroll.top) return;
+
+    fillRect(l.hScroll, g_theme.editorBackground);
+
+    const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
+    const int viewWidth = l.editor.right - l.editor.left;
+    if (contentWidth <= 0 || viewWidth <= 0 || contentWidth <= viewWidth) return;
+
+    const int trackLeft = l.hScroll.left + S(2);
+    const int trackRight = l.hScroll.right - S(2);
+    const int trackWidth = trackRight - trackLeft;
+    if (trackWidth <= 0) return;
+
+    int thumbWidth = static_cast<int>(trackWidth * viewWidth / contentWidth);
+    thumbWidth = std::max(thumbWidth, S(20));
+    thumbWidth = std::min(thumbWidth, trackWidth);
+
+    const long long scrollable = contentWidth - viewWidth;
+    const long long offset = SendMessageW(g_editor, SCI_GETXOFFSET, 0, 0);
+    const int travel = trackWidth - thumbWidth;
+    const int thumbLeft = trackLeft + (scrollable > 0
+                                           ? static_cast<int>(travel * offset / scrollable)
+                                           : 0);
+
+    RECT thumb{thumbLeft, l.hScroll.top + S(2), thumbLeft + thumbWidth,
+               l.hScroll.bottom - S(2)};
+    fillRound(thumb, g_theme.scrollbarSlider,
+              static_cast<float>(g_theme.scrollbarSliderRadius));
+}
+
+// Explorer / results scrollbar. The list is drawn from g_listScroll, so the
+// thumb is derived from the same numbers the paint loop uses.
+void paintSidebarScrollbar(const Layout &l) {
+    if (l.sidebarScroll.right <= l.sidebarScroll.left) return;
+    if (l.sidebar.right <= l.sidebar.left) return;
+
+    const int rowCount = g_showingResults ? static_cast<int>(g_searchResults.size())
+                                          : static_cast<int>(g_treeRows.size());
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int headerHeight = S(g_theme.paneHeaderHeight);
+    const int viewHeight = (l.sidebar.bottom - l.sidebar.top) - headerHeight;
+    const int contentHeight = rowCount * rowHeight;
+    if (rowHeight <= 0 || contentHeight <= viewHeight || viewHeight <= 0) return;
+
+    fillRect(l.sidebarScroll, g_theme.sideBarBackground);
+
+    int thumbHeight = static_cast<int>(viewHeight * viewHeight / contentHeight);
+    thumbHeight = std::max(thumbHeight, S(20));
+    thumbHeight = std::min(thumbHeight, viewHeight);
+
+    const int scrollable = contentHeight - viewHeight;
+    const int travel = viewHeight - thumbHeight;
+    const int thumbTop = l.sidebar.top + headerHeight +
+                         (scrollable > 0
+                              ? static_cast<int>(travel * g_listScroll / scrollable)
+                              : 0);
+
+    RECT thumb{l.sidebarScroll.left + S(2), thumbTop, l.sidebarScroll.right - S(2),
+               thumbTop + thumbHeight};
+    fillRound(thumb, g_theme.scrollbarSlider,
+              static_cast<float>(g_theme.scrollbarSliderRadius));
+}
+
+
 void paintScrollbar(const Layout &l) {
     if (l.scrollbar.right <= l.scrollbar.left) return;
 
@@ -1324,6 +1441,8 @@ void paint() {
         paintTabStrip(l);
     }
     paintScrollbar(l);
+    paintHorizontalScrollbar(l);
+    paintSidebarScrollbar(l);
     paintStatusBar(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
@@ -1340,6 +1459,9 @@ void layoutChildren() {
     SetWindowPos(g_editor, nullptr, l.editor.left, l.editor.top,
                  l.editor.right - l.editor.left, l.editor.bottom - l.editor.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
+    // Resizing the Scintilla child does not always repaint its surface; without
+    // this the area comes back black after the scrollbar strip is added.
+    InvalidateRect(g_editor, nullptr, TRUE);
 
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
     syncEditorVisibility();
@@ -1415,6 +1537,9 @@ HWND createTabEditor() {
 
     g_editor = editor;
     configureEditor();
+    if (g_wrapLines) {
+        SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
+    }
     SetWindowSubclass(editor, editorSubclass, 1, 0);
     return editor;
 }
@@ -1776,7 +1901,7 @@ void newDocument() {
 
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
-    if (msg == WM_KEYDOWN) {
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
@@ -1789,6 +1914,21 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_selectedTreeRow = 0;
             InvalidateRect(g_main, nullptr, FALSE);
             return 0;
+        }
+        // Alt+Z toggles word wrap, like VS Code. Wrapping is off by default and
+        // refuses to engage on documents where re-laying out every line would
+        // stall the UI.
+        if (GetKeyState(VK_MENU) & 0x8000) {
+            if (wParam == 'Z') {
+                toggleWordWrap();
+                {
+                    wchar_t path[MAX_PATH]{};
+                    GetModuleFileNameW(nullptr, path, MAX_PATH);
+                    PathRemoveFileSpecW(path);
+                    writeDiagnostics(std::wstring(path) + L"\\nightcode-diag.txt");
+                }
+                return 0;
+            }
         }
         if (ctrl) {
             switch (wParam) {
@@ -2025,6 +2165,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_findBar.show(nc::FindBar::Mode::Replace);
                 g_findBar.setQuery(L"add");
             }
+            if (wParam == 5) {
+                KillTimer(hwnd, 5);
+                toggleWordWrap();
+                {
+                    wchar_t path[MAX_PATH]{};
+                    GetModuleFileNameW(nullptr, path, MAX_PATH);
+                    PathRemoveFileSpecW(path);
+                    writeDiagnostics(std::wstring(path) + L"\\nightcode-diag.txt");
+                }
+            }
             if (wParam == 3) {
                 KillTimer(hwnd, 3);
                 runFindInFilesWith("add");
@@ -2055,9 +2205,71 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        case WM_MOUSEWHEEL: {
+            // The shell owns the explorer scrollbar, so wheel events over the
+            // sidebar scroll the list instead of going to the editor.
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            const Layout layout = computeLayout(hwnd);
+            if (PtInRect(&layout.sidebar, pt) && !g_showWelcome) {
+                const int rowCount = g_showingResults
+                                         ? static_cast<int>(g_searchResults.size())
+                                         : static_cast<int>(g_treeRows.size());
+                const int rowHeight = S(g_theme.listRowHeight);
+                const int viewHeight = (layout.sidebar.bottom - layout.sidebar.top) -
+                                       S(g_theme.paneHeaderHeight);
+                const int maxScroll = std::max(0, rowCount * rowHeight - viewHeight);
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                const int step = rowHeight * 3 * (delta > 0 ? -1 : 1);
+                g_listScroll = std::max(0, std::min(maxScroll, g_listScroll + step));
+                InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             Layout layout = computeLayout(hwnd);
+
+            // Explorer scrollbar: jump to the clicked fraction.
+            if (!g_showWelcome && PtInRect(&layout.sidebarScroll, pt) &&
+                layout.sidebarScroll.right > layout.sidebarScroll.left) {
+                const int rowCount = g_showingResults
+                                         ? static_cast<int>(g_searchResults.size())
+                                         : static_cast<int>(g_treeRows.size());
+                const int rowHeight = S(g_theme.listRowHeight);
+                const int headerHeight = S(g_theme.paneHeaderHeight);
+                const int viewHeight = (layout.sidebar.bottom - layout.sidebar.top) - headerHeight;
+                const int contentHeight = rowCount * rowHeight;
+                if (contentHeight > viewHeight && viewHeight > 0) {
+                    const double ratio =
+                        static_cast<double>(pt.y - layout.sidebar.top - headerHeight) /
+                        static_cast<double>(viewHeight);
+                    g_listScroll = std::max(
+                        0, std::min(contentHeight - viewHeight,
+                                    static_cast<int>(ratio * (contentHeight - viewHeight))));
+                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                }
+                return 0;
+            }
+
+            // Horizontal scrollbar: jump to the clicked fraction of the width.
+            if (PtInRect(&layout.hScroll, pt) && layout.hScroll.bottom > layout.hScroll.top &&
+                layout.editor.right > layout.editor.left) {
+                const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
+                const int viewWidth = layout.editor.right - layout.editor.left;
+                if (contentWidth > viewWidth && viewWidth > 0) {
+                    const double ratio =
+                        static_cast<double>(pt.x - layout.hScroll.left) /
+                        static_cast<double>(layout.hScroll.right - layout.hScroll.left);
+                    const long long target =
+                        static_cast<long long>(ratio * (contentWidth - viewWidth) + 0.5);
+                    SendMessageW(g_editor, SCI_SETXOFFSET,
+                                 static_cast<WPARAM>(std::max<long long>(0, target)), 0);
+                    InvalidateRect(hwnd, &layout.hScroll, FALSE);
+                }
+                return 0;
+            }
 
             // Menu bar.
             if (PtInRect(&layout.menuBar, pt)) {
@@ -2226,6 +2438,10 @@ void writeDiagnostics(const std::wstring &path) {
                      return buf;
                  }());
 
+    std::fprintf(f, "wrap=%lld xoffset=%lld scrollwidth=%lld`n",
+                 static_cast<long long>(SendMessageW(g_editor, SCI_GETWRAPMODE, 0, 0)),
+                 static_cast<long long>(SendMessageW(g_editor, SCI_GETXOFFSET, 0, 0)),
+                 static_cast<long long>(SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0)));
     std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d\n", g_showWelcome ? 1 : 0,
                  static_cast<int>(g_tabs.size()), g_filePath.empty() ? 0 : 1,
                  g_rootDir.empty() ? 0 : 1, g_sidebarVisible ? 1 : 0);
@@ -2351,6 +2567,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoFind = true;
                 } else if (arg == L"--demo-search") {
                     g_demoSearch = true;
+                } else if (arg == L"--demo-wrap") {
+                    g_demoWrap = true;
                 } else if (arg == L"--diag") {
                     g_diag = true;
                     demoMode = true;
@@ -2427,6 +2645,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_demoFind) {
         SetTimer(g_main, 2, 400, nullptr);
+    }
+    if (g_demoWrap) {
+        SetTimer(g_main, 5, 500, nullptr);
     }
     if (g_demoSearch) {
         SetTimer(g_main, 3, 400, nullptr);

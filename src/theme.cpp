@@ -336,6 +336,8 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("radiusControl", &radius);
     metric("spacingUnit", &spacingUnit);
     metric("scrollbarWidth", &scrollbarWidth);
+    metric("scrollbarHorizontal", &scrollbarHorizontalSize);
+    metric("listScrollbarWidth", &listScrollbarWidth);
     metric("activityBarActionSize", &activityBarActionSize);
     metric("activityBarIconSize", &activityBarIconSize);
     metric("paneHeaderHeight", &paneHeaderHeight);

@@ -101,6 +101,8 @@ struct Theme {
     int tabPaddingLeft = 10;   // VS Code: .tab { padding-left: 10px }
     int sectionFontSizePx = 11; // VS Code: .title-label h2 { font-size: 11px }
     int scrollbarWidth = 14;    // VS Code: verticalScrollbarSize
+    int scrollbarHorizontalSize = 12;  // VS Code: horizontalScrollbarSize
+    int listScrollbarWidth = 10;       // VS Code: workbench list scrollbar
     int activityBarActionSize = 48;  // VS Code: .action-label { width/height: 48px }
     int activityBarIconSize = 24;    // VS Code: .action-label.codicon { font-size: 24px }
     int paneHeaderHeight = 22;       // VS Code: .pane-header { height: 22px }
