@@ -125,6 +125,9 @@ struct Theme {
     int scrollbarMinSliderSize = 20; // VS Code: MINIMUM_SLIDER_SIZE
     int scrollbarTrackPadding = 2;   // thumb inset inside the track
     int activityBarIndicatorWidth = 2;
+    int activityBarIndicatorInset = 10;
+    int menuBarPadding = 4;
+    int menuBarTitleReserve = 120;
 
     std::vector<TokenStyle> tokens;
 

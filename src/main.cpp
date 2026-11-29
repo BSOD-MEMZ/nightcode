@@ -1079,9 +1079,9 @@ void paintActivityBar(const Layout &l) {
         drawIconBitmap(kIcons[k], box, active, g_theme.activityBarIconSize);
         if (active) {
             // 2 px indicator, inset 10 px from both ends: activitybarpart.css.
-            RECT indicator = {l.activityBar.left, box.top + S(10),
+            RECT indicator = {l.activityBar.left, box.top + S(g_theme.activityBarIndicatorInset),
                              l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
-                              box.bottom - S(10)};
+                              box.bottom - S(g_theme.activityBarIndicatorInset)};
             fillRect(indicator, nc::Rgba{255, 255, 255, 255});
         }
     }
@@ -1098,7 +1098,7 @@ int menuLabelWidth(int index) {
 void paintMenuBar(const Layout &l) {
     fillRect(l.menuBar, g_theme.titleBarBackground);
 
-    float x = D(S(4));
+    float x = D(S(g_theme.menuBarPadding));
     for (const MenuDef &menu : kMenus) {
         const std::wstring label = nc::T(menu.label);
         const float width = D(menuLabelWidth(static_cast<int>(&menu - kMenus)));
@@ -1107,7 +1107,8 @@ void paintMenuBar(const Layout &l) {
         x += width;
     }
 
-    RECT title{l.menuBar.right - S(120), l.menuBar.top, l.menuBar.right - S(12),
+    RECT title{l.menuBar.right - S(g_theme.menuBarTitleReserve), l.menuBar.top,
+               l.menuBar.right - S(g_theme.menuBarPadding),
                l.menuBar.bottom};
     drawText(L"NightCode", g_fmtUi, nc::Rgba{120, 120, 120, 255},
              static_cast<float>(title.left), static_cast<float>(title.top),
@@ -1185,15 +1186,17 @@ void paintSidebar(const Layout &l) {
             std::wstring label = PathFindFileNameW(m.path.c_str());
             label += L":" + std::to_wstring(m.line) + L"  " + widen(m.preview);
             drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
-                     static_cast<float>(item.left + S(12)), static_cast<float>(item.top),
-                     static_cast<float>(item.right - item.left - S(16)),
+                     static_cast<float>(item.left + S(g_theme.treeIndent) + S(g_theme.listIconGap)),
+                     static_cast<float>(item.top),
+                     static_cast<float>(item.right - item.left - 2 * S(g_theme.listIconGap)),
                      static_cast<float>(row));
             y += row;
         }
         if (g_searchResults.empty()) {
             drawText(L"No results", g_fmtUi, nc::Rgba{133, 133, 133, 255},
-                     static_cast<float>(l.sidebar.left + S(16)), static_cast<float>(y),
-                     static_cast<float>(l.sidebar.right - l.sidebar.left - S(32)),
+                     static_cast<float>(l.sidebar.left + S(g_theme.treeIndent) + S(g_theme.listIconGap)),
+                     static_cast<float>(y),
+                     static_cast<float>(l.sidebar.right - l.sidebar.left - 2 * S(g_theme.listIconGap)),
                      static_cast<float>(row));
         }
     } else {
@@ -1235,8 +1238,9 @@ void paintSidebar(const Layout &l) {
         }
         if (g_treeRows.empty() && !g_rootDir.empty()) {
             drawText(L"(empty folder)", g_fmtUi, nc::Rgba{133, 133, 133, 255},
-                     static_cast<float>(l.sidebar.left + S(16)), static_cast<float>(y),
-                     static_cast<float>(l.sidebar.right - l.sidebar.left - S(32)),
+                     static_cast<float>(l.sidebar.left + S(g_theme.treeIndent) + S(g_theme.listIconGap)),
+                     static_cast<float>(y),
+                     static_cast<float>(l.sidebar.right - l.sidebar.left - 2 * S(g_theme.listIconGap)),
                      static_cast<float>(row));
         }
     }
@@ -1267,27 +1271,34 @@ void paintTabStrip(const Layout &l) {
                           box.top + S(g_theme.tabActiveBorderTopWidth)};
             fillRect(accent, g_theme.statusBarBackground);
         } else {
-            RECT divider{box.right - 1, box.top + S(8), box.right, box.bottom - S(8)};
+            const int dividerInset = S(g_theme.spacingUnit) * 2;
+            RECT divider{box.right - 1, box.top + dividerInset, box.right,
+                         box.bottom - dividerInset};
             fillRect(divider, g_theme.border);
         }
+
+        // The label stops where the close button starts; both derive from tokens
+        // so the text can never run underneath the button.
+        const int closeSize = S(g_theme.tabCloseIconSize);
+        const int closeReserve = S(g_theme.tabPaddingLeft) + closeSize + S(g_theme.listIconGap);
 
         drawText(tab.title, g_fmtUi,
                  active ? g_theme.tabActiveForeground : g_theme.tabInactiveForeground,
                  static_cast<float>(box.left + S(g_theme.tabPaddingLeft)),
                  static_cast<float>(box.top),
-                 static_cast<float>(width - S(34)), static_cast<float>(box.bottom - box.top));
+                 static_cast<float>(width - closeReserve),
+                 static_cast<float>(box.bottom - box.top));
 
-        const int closeSize = S(g_theme.tabCloseIconSize);
         const int closeX = box.right - S(g_theme.tabPaddingLeft) - closeSize;
         const int closeY = box.top + (box.bottom - box.top - closeSize) / 2;
         const RECT close{closeX, closeY, closeX + closeSize, closeY + closeSize};
         if (tab.dirty) {
+            // Unsaved tab: a small dot centred exactly where the close glyph is.
             g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
+            const float cxDot = static_cast<float>((close.left + close.right) / 2);
+            const float cyDot = static_cast<float>((box.top + box.bottom) / 2);
             g_renderTarget->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(static_cast<float>(close.left + S(8)),
-                                            static_cast<float>((box.top + box.bottom) / 2)),
-                              D(3), D(3)),
-                g_brush);
+                D2D1::Ellipse(D2D1::Point2F(cxDot, cyDot), D(3), D(3)), g_brush);
         } else {
             drawIconBitmap("close", close, false, g_theme.tabCloseIconSize);
         }
@@ -1415,7 +1426,7 @@ void paintStatusBar(const Layout &l) {
     if (!g_statusMessage.empty()) {
         drawText(g_statusMessage, g_fmtUi, g_theme.statusBarForeground,
                  static_cast<float>(l.statusBar.left + S(g_theme.sideBarWidth) * 0.6f),
-                 static_cast<float>(l.statusBar.top), D(S(360)), height);
+                 static_cast<float>(l.statusBar.top), measureText(g_fmtUi, g_statusMessage), height);
         return;
     }
 
