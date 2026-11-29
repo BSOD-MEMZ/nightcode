@@ -1,7 +1,8 @@
 # NightCode
 
 A Windows-native code editor: **pure Win32 + Scintilla + Direct2D**. No Electron, no
-Chromium, no Qt, no .NET. 4.4 MB single executable, ~50 MB idle with GDI text rendering.
+Chromium, no Qt, no .NET. 4.7 MB single executable, **~31 MB private working set idle**
+(52 MB total working set; Task Manager's "内存" column shows the former).
 
 The target is a VS Code-like editing experience at Notepad4-class memory, because the
 primary development machine has 4 GB of RAM.
@@ -28,13 +29,17 @@ primary development machine has 4 GB of RAM.
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
-| Design tokens pinned to VS Code 1.104.0 (Sept 2025), loaded from themes/tokens.json | ✅ 51 metrics / 36 colours |
-| Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0) | ✅ |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025), read from themes/tokens.json | ✅ 65 metrics / 51 colours |
+| Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0), panel title (35, tabs 11px/pad 10/indicator inset 10, actions 22/16/gap 4), terminal tabs (120/22), terminal find (419, 20px buttons, 73px count) | ✅ |
 | Still hardcoded: the welcome page only — it is NightCode's own screen, not VS Code CSS | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
 | Shell-drawn editor scrollbar (14 px, theme slider, no arrows) | ✅ |
 | Command palette (Ctrl+Shift+P, fuzzy, matches EN and ZH labels) | ✅ |
-| Interactive terminal (ConPTY, VT subset) — Ctrl+` | ✅ |
+| **Bottom panel with VS Code's five views** — 问题 / 输出 / 调试控制台 / 终端 / 端口, 35 px title bar, 11 px tabs, maximise/close, 4 px draggable sash | ✅ |
+| **Problems view backed by clangd** (error/warning icons, message + `Ln, Col`, click jumps to the line) | ✅ |
+| **Multi-session terminal** (ConPTY, UTF-8): session list (120 px, 22 px rows), `+` new session, kill, clear, Ctrl+PageUp/PageDown switching; 1000-line scrollback | ✅ |
+| **Terminal mouse**: click-to-focus, drag selection, double-click word, wheel scrollback, right-click copy/paste, Ctrl+C/Ctrl+Shift+C | ✅ |
+| **Terminal find** (Ctrl+F): 419 px widget, match count (`1 / 11`), prev/next, case/word/regex toggles, searches scrollback | ✅ |
 | LSP client: clangd diagnostics, completion, F12 go-to-definition | ✅ |
 | Split view: two editor groups, per-group tab strips — Ctrl+\ | ✅ |
 | New tab creates its own document (never clears the open one) | ✅ |
@@ -50,6 +55,9 @@ primary development machine has 4 GB of RAM.
 | `Ctrl+Shift+F` | Find in files (word under caret or selection) |
 | `Ctrl+Shift+P` | Command palette |
 | `` Ctrl+` `` | Toggle terminal panel |
+| `Ctrl+Shift+`` ` `` | New terminal session |
+| `Ctrl+PageDown` / `Ctrl+PageUp` | Next / previous terminal session (terminal focused) |
+| `Ctrl+F` in the terminal | Terminal find widget |
 | `Ctrl+\` | Split / unsplit the editor |
 | `Alt+Z` | Toggle word wrap |
 | `F12` | Go to definition (clangd) |
@@ -71,8 +79,10 @@ winget install MartinStorsjo.LLVM-MinGW.UCRT   # clang + UCRT, no MSVC needed
 ```
 
 `NIGHTCODE_GDI=1` switches text rendering from DirectWrite to GDI: **−21 MB** working set,
-slightly softer glyphs. `--demo`, `--demo-find`, `--demo-search` set up deterministic states
-for screenshots; `--diag` dumps lexer and style state to `build\nightcode-diag.txt`.
+slightly softer glyphs. `--demo`, `--demo-find`, `--demo-search`, `--demo-terminal`,
+`--demo-terminal-find`, `--demo-palette`, `--demo-split`, `--demo-new` set up deterministic
+states for screenshots; `--diag` dumps lexer, style, tab and terminal state to
+`build\nightcode-diag.txt`.
 
 ## Measured
 
@@ -86,20 +96,27 @@ Win10 x64, same machine, same files (see `docs/prototype-report.md`):
 | find in files, 3 hits | 1 ms | 1 ms | — |
 | welcome page, idle | 65 MB | 85 MB | — |
 
+Current build with the bottom panel (measured with `Get-Counter`): idle **31.5 MB private /
+56.5 MB total working set**; two terminal sessions + clangd **56.9 MB / 82.3 MB**. The
+private number is what Task Manager shows, and it is flat over time — the rest is pages
+shared with system DLLs plus Scintilla/Lexilla/DirectWrite.
+
 ## Layout
 
 ```
-src/main.cpp    Win32 shell, Direct2D chrome, Scintilla setup, commands
-src/findbar.*   Find / Replace / Go-to-line overlay
-src/search.*    Multithreaded find-in-files engine
-src/theme.*     Theme model, VS Code theme loader, colour parsing
-src/syntax.hpp  Lexilla style id -> token role mapping
-src/json.hpp    Minimal JSON parser
-tests/          Standalone test programs + runner
-themes/         dark_plus.json (VS Code theme), tokens.json (design tokens)
-assets/fonts/   codicon.ttf, seti.ttf (converted from seti.woff), vs-seti-icon-theme.json
-assets/icons/   generated PNGs, 16 and 32 px
-docs/           Design notes, measurements, feature specs
+src/main.cpp        Win32 shell, Direct2D chrome, Scintilla setup, commands
+src/findbar.*       Find / Replace / Go-to-line overlay
+src/search.*        Multithreaded find-in-files engine
+src/terminal.*      VT interpreter (scrollback, OSC titles) + ConPTY process
+src/terminalpanel.* Bottom panel: title bar, sessions, terminal grid, find widget
+src/theme.*         Theme model, VS Code theme loader, colour parsing
+src/syntax.hpp      Lexilla style id -> token role mapping
+src/json.hpp        Minimal JSON parser
+tests/              Standalone test programs + runner, plus ConPTY probes
+themes/             dark_plus.json (VS Code theme), tokens.json (design tokens)
+assets/fonts/       codicon.ttf, seti.ttf (converted from seti.woff), vs-seti-icon-theme.json
+assets/icons/       generated PNGs, 16 and 32 px
+docs/               Design notes, measurements, feature specs
 ```
 
 ## Design decisions

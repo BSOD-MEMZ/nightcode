@@ -137,6 +137,53 @@ int main() {
         check(screen.cell(0, 8).codepoint == L'c', "tab advances to the next 8-column stop");
     }
 
+    // ---- scrollback ------------------------------------------------------
+    {
+        nc::VtScreen screen(10, 3);
+        feed(screen, "one\r\ntwo\r\nthree\r\nfour");
+        check(screen.scrollbackLines() == 1, "scrolling keeps the first line in history");
+        check(screen.lineText(0) == L"one", "history line 0 is the oldest scrolled line");
+        check(screen.scrolledLines() == 1, "the scroll count matches the lines pushed out");
+        screen.clearScrollFlag();
+        check(screen.scrolledLines() == 0, "clearScrollFlag resets the scroll count");
+        check(screen.lineText(1) == L"two", "line 1 is the first visible row after history");
+        check(screen.totalLines() == 4, "totalLines includes history and the visible grid");
+        check(screen.lineCell(0, 0).codepoint == L'o', "lineCell reads history cells");
+    }
+
+    {
+        nc::VtScreen screen(10, 2);
+        screen.setScrollbackLimit(2);
+        feed(screen, "a\r\nb\r\nc\r\nd\r\ne");
+        check(screen.scrollbackLines() <= 2, "scrollback honours the configured limit");
+        check(screen.lineText(screen.scrollbackLines() - 1) == L"c",
+              "the newest history line survives the limit");
+    }
+
+    {
+        // Resizing the grid keeps history; the extra columns are blanks.
+        nc::VtScreen screen(10, 2);
+        feed(screen, "a\r\nb\r\nc\r\nd");
+        const int history = screen.scrollbackLines();
+        screen.resize(20, 4);
+        check(history > 0, "history exists before the resize");
+        check(screen.scrollbackLines() == history, "resize keeps every history line");
+        check(screen.lineText(0) == L"a", "history text survives a wider grid");
+        check(screen.cell(0, 0).codepoint == L'c', "visible text survives the resize");
+    }
+
+    // ---- OSC window title ------------------------------------------------
+    {
+        nc::VtScreen screen(10, 2);
+        feed(screen, "\x1b]0;my title\x07");
+        check(screen.title() == L"my title", "OSC 0 sets the window title");
+        check(screen.titleChanged(), "a title change is reported to the UI");
+        screen.clearTitleChanged();
+        feed(screen, "\x1b]2;another\x1b\\");
+        check(screen.title() == L"another", "OSC 2 with ST sets the title too");
+        check(screen.titleChanged(), "the second title change is reported");
+    }
+
     if (failures == 0) {
         std::printf("all terminal tests passed\n");
         return 0;

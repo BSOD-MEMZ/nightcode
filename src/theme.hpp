@@ -85,6 +85,24 @@ struct Theme {
     Rgba editorInfoForeground{55, 148, 255, 255};      // VS Code: editorInfo.foreground
     Rgba scrollbarSlider{121, 121, 121, 102};
     Rgba badgeBackground{0, 122, 204, 255};
+    Rgba badgeForeground{255, 255, 255, 255};
+
+    // Bottom panel and integrated terminal (VS Code 1.104.0 defaults).
+    Rgba panelBackground{30, 30, 30, 255};              // panel.background = editor.background
+    Rgba panelBorder{45, 45, 45, 255};                  // panel.border
+    Rgba panelTitleActiveForeground{231, 231, 231, 255};   // panelTitle.activeForeground
+    Rgba panelTitleInactiveForeground{138, 138, 138, 255}; // transparent(activeForeground, .6)
+    Rgba panelTitleActiveBorder{231, 231, 231, 255};    // panelTitle.activeBorder
+    Rgba terminalForeground{204, 204, 204, 255};        // terminal.foreground (dark)
+    Rgba terminalSelectionBackground{38, 79, 120, 255}; // terminal.selectionBackground
+    Rgba terminalTabActiveBorder{0, 127, 212, 255};     // terminal.tab.activeBorder
+    Rgba findMatchBackground{81, 92, 106, 255};         // terminal.findMatchBackground
+    Rgba findMatchHighlight{234, 92, 0, 68};            // terminal.findMatchHighlightBackground
+    Rgba inputBackground{60, 60, 60, 255};              // input.background
+    Rgba inputForeground{204, 204, 204, 255};           // input.foreground
+    Rgba inputPlaceholderForeground{166, 166, 166, 255};
+    Rgba toolbarHoverBackground{90, 93, 94, 80};        // toolbar.hoverBackground
+    Rgba disabledForeground{204, 204, 204, 128};
 
     // Typography
     std::string uiFont = "Segoe UI";
@@ -132,6 +150,21 @@ struct Theme {
     int activityBarIndicatorInset = 10;
     int splitSashWidth = 4;
     int panelHeight = 220;
+    int panelTitleHeight = 35;        // part.css:32 (.part > .title)
+    int panelTabFontSize = 11;        // paneCompositePart.css:80
+    int panelTabPaddingX = 10;        // paneCompositePart.css:78-79
+    int panelTabIndicatorInset = 10;  // paneCompositePart.css:280-283
+    int panelActionSize = 22;         // actionbar.css:48-53 (16px icon + 3px padding)
+    int panelActionIconSize = 16;
+    int panelActionGap = 4;           // paneCompositePart.css:20-23
+    int panelTitlePaddingX = 8;       // part.css:38-41
+    int terminalTabListWidth = 120;   // terminalTabsList.ts:62-69 DefaultWidth
+    int terminalTabHeight = 22;       // terminalTabsList.ts:62 TabHeight
+    int terminalLeftPadding = 20;     // terminal.css ".xterm { padding-left: 20px }"
+    int terminalFindWidth = 419;      // terminalFindWidget.ts:26
+    int terminalFindInputHeight = 25;  // inputBox.css padding + 13px font
+    int terminalFindButtonSize = 20;  // simpleFindWidget.css:71-102
+    int terminalFindCountWidth = 73;  // simpleFindWidget.ts:53
     int quickInputWidth = 600;
     int quickInputTop = 8;
     int quickInputInputHeight = 26;

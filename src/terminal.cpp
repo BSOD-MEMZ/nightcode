@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace nc {
 namespace {
@@ -83,6 +85,26 @@ uint32_t decodeUtf8(const std::string &data, size_t offset, size_t &consumed) {
     return value;
 }
 
+TermCell blankCell() {
+    TermCell cell;
+    cell.codepoint = L' ';
+    cell.foreground = 16;
+    cell.background = 16;
+    return cell;
+}
+
+// OSC payloads are UTF-8; the window title is drawn as UTF-16.
+std::wstring utf8ToWide(const std::string &text) {
+    if (text.empty()) return {};
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                           static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) return {};
+    std::wstring out(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
+                        length);
+    return out;
+}
+
 }  // namespace
 
 // ---- VtScreen --------------------------------------------------------------
@@ -93,27 +115,73 @@ VtScreen::VtScreen(int columns, int rows) : columns_(columns), rows_(rows) {
 
 void VtScreen::resize(int columns, int rows) {
     if (columns == columns_ && rows == rows_) return;
-    std::vector<TermCell> next(static_cast<size_t>(std::max(1, columns)) *
-                               std::max(1, rows));
-    const int copyRows = std::min(rows, rows_);
-    const int copyColumns = std::min(columns, columns_);
+    const int nextColumns = std::max(1, columns);
+    const int nextRows = std::max(1, rows);
+
+    // Scrollback lines keep their leftmost cells; the terminal does not reflow
+    // history (xterm in VS Code does, but the extra bookkeeping buys little for
+    // a panel at 100 columns and would risk reordering the user's output).
+    for (auto &line : history_) {
+        line.resize(static_cast<size_t>(nextColumns), blankCell());
+    }
+
+    std::vector<TermCell> next(static_cast<size_t>(nextColumns) * nextRows, blankCell());
+    const int copyRows = std::min(nextRows, rows_);
+    const int copyColumns = std::min(nextColumns, columns_);
     for (int r = 0; r < copyRows; ++r) {
         for (int c = 0; c < copyColumns; ++c) {
-            next[static_cast<size_t>(r) * columns + c] =
+            next[static_cast<size_t>(r) * nextColumns + c] =
                 cells_[static_cast<size_t>(r) * columns_ + c];
         }
     }
     cells_.swap(next);
-    columns_ = std::max(1, columns);
-    rows_ = std::max(1, rows);
+    columns_ = nextColumns;
+    rows_ = nextRows;
     cursorRow_ = std::min(cursorRow_, rows_ - 1);
     cursorColumn_ = std::min(cursorColumn_, columns_ - 1);
+    dirty_ = true;
 }
 
 const TermCell &VtScreen::cell(int row, int column) const {
     static const TermCell blank{};
     if (row < 0 || row >= rows_ || column < 0 || column >= columns_) return blank;
     return cells_[static_cast<size_t>(row) * columns_ + column];
+}
+
+const TermCell &VtScreen::lineCell(int line, int column) const {
+    static const TermCell blank{};
+    if (column < 0 || column >= columns_) return blank;
+    const int history = scrollbackLines();
+    if (line < 0) return blank;
+    if (line < history) {
+        return history_[static_cast<size_t>(line)][static_cast<size_t>(column)];
+    }
+    const int row = line - history;
+    if (row >= rows_) return blank;
+    return cells_[static_cast<size_t>(row) * columns_ + column];
+}
+
+std::wstring VtScreen::lineText(int line) const {
+    std::wstring text(static_cast<size_t>(columns_), L' ');
+    for (int column = 0; column < columns_; ++column) {
+        uint32_t codepoint = lineCell(line, column).codepoint;
+        if (codepoint == 0) codepoint = L' ';
+        text[static_cast<size_t>(column)] = static_cast<wchar_t>(codepoint);
+    }
+    const size_t last = text.find_last_not_of(L' ');
+    if (last != std::wstring::npos) text.resize(last + 1);
+    return text;
+}
+
+void VtScreen::setScrollbackLimit(int lines) {
+    scrollbackLimit_ = std::max(0, lines);
+    while (static_cast<int>(history_.size()) > scrollbackLimit_) history_.pop_front();
+}
+
+void VtScreen::pushHistoryLine(const TermCell *line) {
+    if (scrollbackLimit_ <= 0) return;
+    history_.emplace_back(line, line + columns_);
+    while (static_cast<int>(history_.size()) > scrollbackLimit_) history_.pop_front();
 }
 
 void VtScreen::resetAttributes() {
@@ -138,6 +206,10 @@ void VtScreen::putCodepoint(uint32_t cp) {
     }
     if (cp == L'\t') {
         tab();
+        return;
+    }
+    if (cp == 0x07) {  // BEL
+        bell_ = true;
         return;
     }
     if (cp < 0x20) return;  // other control characters are ignored
@@ -174,15 +246,27 @@ void VtScreen::tab() {
 
 void VtScreen::scrollUp() {
     if (rows_ <= 0) return;
+    pushHistoryLine(cells_.data());
     std::memmove(cells_.data(), cells_.data() + columns_,
                  sizeof(TermCell) * static_cast<size_t>(columns_) * (rows_ - 1));
     for (int c = 0; c < columns_; ++c) {
-        TermCell blank;
-        blank.foreground = 16;
-        blank.background = 16;
-        cells_[static_cast<size_t>(rows_ - 1) * columns_ + c] = blank;
+        cells_[static_cast<size_t>(rows_ - 1) * columns_ + c] = blankCell();
     }
     scrolled_ = true;
+    ++scrolledLines_;
+}
+
+void VtScreen::finishOsc() {
+    // OSC 0 (icon + title) and OSC 2 (title) carry the window title. Everything
+    // else (hyperlinks, colours, cwd) is dropped.
+    if (osc_.size() > 3 && osc_[1] == ';' && (osc_[0] == '0' || osc_[0] == '2')) {
+        const std::wstring title = utf8ToWide(osc_.substr(2));
+        if (!title.empty() && title != title_) {
+            title_ = title;
+            titleChanged_ = true;
+        }
+    }
+    osc_.clear();
 }
 
 void VtScreen::eraseInDisplay(int mode) {
@@ -352,6 +436,7 @@ void VtScreen::feed(const char *data, size_t length) {
                 ++i;
             } else if (byte == ']') {
                 state_ = State::Osc;
+                osc_.clear();
                 ++i;
             } else {
                 state_ = State::Ground;  // two-byte escape, ignore
@@ -378,22 +463,26 @@ void VtScreen::feed(const char *data, size_t length) {
             } else {
                 ++i;  // intermediate byte, skip
             }
-        } else {  // Osc: swallow until BEL or ST
+        } else {  // Osc: collect the payload until BEL or ST
             if (byte == 0x07) {
+                finishOsc();
                 state_ = State::Ground;
                 ++i;
             } else if (byte == 0x1B) {
                 if (i + 1 < pending_.size() && pending_[i + 1] == '\\') {
+                    finishOsc();
                     state_ = State::Ground;
                     i += 2;
                 } else {
                     // ESC that starts something else: abandon the OSC instead of
                     // swallowing the rest of the stream. ConPTY sends titles this
                     // way, and being stuck here made the whole terminal blank.
+                    osc_.clear();
                     state_ = State::Escape;
                     ++i;
                 }
             } else {
+                if (osc_.size() < 2048) osc_.push_back(static_cast<char>(byte));
                 ++i;
             }
         }
@@ -413,7 +502,7 @@ bool Terminal::available() { return conpty().ok(); }
 
 Terminal::~Terminal() { stop(); }
 
-bool Terminal::start(int columns, int rows) {
+bool Terminal::start(int columns, int rows, const std::wstring &command) {
     if (!available() || running_.load()) return false;
 
     SECURITY_ATTRIBUTES attributes{};
@@ -446,11 +535,14 @@ bool Terminal::start(int columns, int rows) {
 
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
-    // The child must inherit our pipe ends as its standard handles *and* receive
-    // the pseudo console attribute; dropping these makes it write straight to the
-    // parent console instead of through ConPTY (measured: 0 bytes received).
+    // Output must be redirected to the pipe or the child writes to the parent
+    // console (measured: 0 bytes received). Input must NOT be: ConPTY itself
+    // reads the input pipe and feeds the pseudo console, so pointing the child's
+    // stdin at the same pipe made cmd race ConPTY for the bytes and lose every
+    // keystroke (measured: terminal_input grew, output never echoed). Passing a
+    // null stdin is the combination that works.
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = inputRead;
+    startup.StartupInfo.hStdInput = nullptr;
     startup.StartupInfo.hStdOutput = outputWrite;
     startup.StartupInfo.hStdError = outputWrite;
 
@@ -461,6 +553,10 @@ bool Terminal::start(int columns, int rows) {
         reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
     if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attributeSize)) {
         conpty().close(pseudo);
+        if (job_) {
+            CloseHandle(job_);
+            job_ = nullptr;
+        }
         CloseHandle(inputRead);
         CloseHandle(inputWrite);
         CloseHandle(outputRead);
@@ -471,9 +567,32 @@ bool Terminal::start(int columns, int rows) {
                               PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pseudo,
                               sizeof(pseudo), nullptr, nullptr);
 
-    std::wstring commandLine = L"cmd.exe";
+    std::wstring commandLine = command;
+    if (commandLine.empty()) {
+        // The Windows default shell, like VS Code's "Command Prompt" profile.
+        // chcp runs as part of the start-up command line: sending it as input
+        // *after* the banner made ConPTY re-render (and wipe) the buffer on the
+        // code page change, which left brand-new terminals blank. The nested
+        // cmd is the one that ends up interactive: it inherits console code
+        // page 65001, so its banner and the shell's output are UTF-8.
+        wchar_t comspec[MAX_PATH]{};
+        const DWORD length = GetEnvironmentVariableW(L"COMSPEC", comspec, MAX_PATH);
+        const std::wstring shell = (length > 0) ? std::wstring(comspec) : std::wstring(L"cmd.exe");
+        commandLine = shell + L" /k \"chcp 65001>nul & " + shell + L"\"";
+    }
     std::vector<wchar_t> writable(commandLine.begin(), commandLine.end());
     writable.push_back(L'\0');
+
+    // The nested shell means the process that matters is a grandchild. A job
+    // with kill-on-close takes the whole tree down when the session is killed,
+    // instead of leaking an interactive cmd under a dead ConPTY.
+    job_ = CreateJobObjectW(nullptr, nullptr);
+    if (job_) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits,
+                                sizeof(limits));
+    }
 
     PROCESS_INFORMATION process{};
     const BOOL created = CreateProcessW(nullptr, writable.data(), nullptr, nullptr, TRUE,
@@ -483,7 +602,15 @@ bool Terminal::start(int columns, int rows) {
     CloseHandle(inputRead);
     CloseHandle(outputWrite);
 
+    if (created && job_) {
+        AssignProcessToJobObject(job_, process.hProcess);
+    }
+
     if (!created) {
+        if (job_) {
+            CloseHandle(job_);
+            job_ = nullptr;
+        }
         conpty().close(pseudo);
         CloseHandle(inputWrite);
         CloseHandle(outputRead);
@@ -495,16 +622,20 @@ bool Terminal::start(int columns, int rows) {
     inputWrite_ = inputWrite;
     outputRead_ = outputRead;
     screen_.resize(columns, rows);
+    startColumns_ = columns;
+    startRows_ = rows;
     running_.store(true);
     reader_ = std::thread([this] { readerLoop(); });
-    // Ask the shell to speak UTF-8 (the VtScreen decoder does too). Sent as input
-    // rather than via /k so the banner still appears and the prompt is not delayed.
-    write("chcp 65001\r");
     return true;
 }
 
 void Terminal::stop() {
-    if (!running_.exchange(false)) return;
+    running_.store(false);
+    if (job_) {
+        TerminateJobObject(job_, 0);
+        CloseHandle(job_);
+        job_ = nullptr;
+    }
     if (process_.hProcess) {
         TerminateProcess(process_.hProcess, 0);
         WaitForSingleObject(process_.hProcess, 500);
@@ -534,10 +665,25 @@ void Terminal::stop() {
     }
 }
 
+void Terminal::resize(int columns, int rows) {
+    columns = std::max(1, columns);
+    rows = std::max(1, rows);
+    if (columns == screen_.columns() && rows == screen_.rows()) return;
+    screen_.resize(columns, rows);
+    ++resizeCount_;
+    if (pseudoConsole_ && running_.load()) {
+        suppressUntil_ = GetTickCount64() + 400;
+        const COORD size{static_cast<SHORT>(columns), static_cast<SHORT>(rows)};
+        conpty().resize(pseudoConsole_, size);
+    }
+}
+
 void Terminal::write(const std::string &text) {
     if (!inputWrite_ || text.empty()) return;
     DWORD written = 0;
-    WriteFile(inputWrite_, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    if (WriteFile(inputWrite_, text.data(), static_cast<DWORD>(text.size()), &written, nullptr)) {
+        written_.fetch_add(written);
+    }
 }
 
 void Terminal::readerLoop() {
@@ -545,13 +691,15 @@ void Terminal::readerLoop() {
     while (running_.load()) {
         DWORD read = 0;
         if (!ReadFile(outputRead_, buffer, sizeof(buffer), &read, nullptr) || read == 0) {
+            lastReadError_.store(GetLastError());
             break;
         }
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             queue_.append(buffer, read);
             received_.fetch_add(read);
-            if (sample_.size() < 256) sample_.append(buffer, std::min<size_t>(read, 256 - sample_.size()));
+            if (sample_.size() < 2048)
+                sample_.append(buffer, std::min<size_t>(read, 2048 - sample_.size()));
         }
     }
     running_.store(false);
@@ -562,6 +710,16 @@ void Terminal::pump() {
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
         chunk.swap(queue_);
+    }
+    if (suppressUntil_ != 0) {
+        const ULONGLONG now = GetTickCount64();
+        if (now < suppressUntil_) {
+            // Extend while the re-render is still streaming; it ends with a
+            // quiet period rather than a single marker.
+            if (!chunk.empty()) suppressUntil_ = now + 150;
+            return;
+        }
+        suppressUntil_ = 0;
     }
     if (!chunk.empty()) screen_.feed(chunk.data(), chunk.size());
 }

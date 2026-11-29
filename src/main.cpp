@@ -90,6 +90,7 @@ bool g_demoSearch = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
+bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
 bool g_largeDocument = false;
@@ -104,13 +105,21 @@ std::wstring g_lspServer;
 std::wstring g_lspLastUri;
 int g_diagnosticErrors = 0;
 int g_diagnosticWarnings = 0;
+std::vector<nc::TerminalPanel::Problem> g_problems;
 bool g_terminalVisible = false;
+bool g_terminalMaximized = false;
+int g_terminalHeight = 0;              // 0 = use the themed default
+bool g_terminalSashDrag = false;
+bool g_terminalSashHover = false;
+int g_terminalDragStartY = 0;
+int g_terminalDragStartHeight = 0;
 
 nc::PaletteModel g_palette;
 bool g_paletteOpen = false;
 void openPalette();
 void closePalette(bool restoreFocus);
 void toggleTerminal();
+void executeCommand(int command);
 void layoutChildren();
 
 struct Tab {
@@ -261,6 +270,10 @@ enum Command {
     CmdGotoLine = 40,
     CmdToggleTerminal = 41,
     CmdSplitEditor = 42,
+    CmdNewTerminal = 43,
+    CmdNextTerminal = 44,
+    CmdPreviousTerminal = 45,
+    CmdToggleMaximizedPanel = 46,
     CmdToggleLanguage = 51,
     CmdAbout = 50,
 };
@@ -298,6 +311,8 @@ const MenuEntry kViewMenu[] = {
     {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
     {CmdToggleWrap, nc::Str::WordWrap, L"Alt+Z"},
     {CmdToggleTerminal, nc::Str::Terminal, L"Ctrl+`"},
+    {CmdNewTerminal, nc::Str::NewTerminal, L"Ctrl+Shift+`"},
+    {CmdToggleMaximizedPanel, nc::Str::MaximizePanel, L""},
     {CmdSplitEditor, nc::Str::SplitEditor, L"Ctrl+\\"},
     {CmdZoomIn, nc::Str::ZoomIn, L"Ctrl++"},
     {CmdZoomOut, nc::Str::ZoomOut, L"Ctrl+-"},
@@ -339,6 +354,7 @@ struct Layout {
     RECT hScroll;     // horizontal scrollbar under the editor
     RECT sidebarScroll;  // explorer / results list scrollbar
     RECT panel;          // terminal panel, when open
+    RECT panelSash;      // 4 px drag handle between editor and panel
     RECT tabStrip2;      // split group tab strip
     RECT editor2;        // split group editor area
     RECT splitter;       // draggable divider between the groups
@@ -366,25 +382,40 @@ Layout computeLayout(HWND hwnd) {
     const int scrollWidth = S(g_theme.scrollbarWidth);
     const int statusTop = rc.bottom - S(g_theme.statusBarHeight);
 
-    // The terminal panel docks above the status bar and shrinks the editor.
+    // The terminal panel docks above the status bar, with VS Code's 4 px grid
+    // sash between it and the editor. The panel height is user-resizable and
+    // survives maximize/restore.
     int editorAreaBottom = statusTop;
+    const int sashHeight = S(g_theme.splitSashWidth);
     if (g_terminalVisible) {
-        const int panelHeight = std::min<int>(S(g_theme.panelHeight),
-                                              (statusTop - l.tabStrip.bottom) / 2);
+        const int available = std::max<int>(0, statusTop - l.tabStrip.bottom);
+        int panelHeight = g_terminalHeight > 0 ? g_terminalHeight : S(g_theme.panelHeight);
+        if (g_terminalMaximized) {
+            panelHeight = available;
+        } else {
+            panelHeight = std::max<int>(S(80), std::min<int>(panelHeight, available - S(40)));
+            panelHeight = std::min(panelHeight, std::max<int>(0, available));
+        }
         l.panel = {l.sidebar.right, statusTop - panelHeight, rc.right, statusTop};
-        editorAreaBottom = l.panel.top;
+        if (!g_terminalMaximized && l.panel.top - sashHeight > l.tabStrip.bottom) {
+            l.panelSash = {l.sidebar.right, l.panel.top - sashHeight, rc.right, l.panel.top};
+            editorAreaBottom = l.panelSash.top;
+        } else {
+            editorAreaBottom = l.panel.top;
+        }
     }
 
     // The horizontal scrollbar is only reserved when the content is wider than
     // the view, so a normal file keeps the full height.
     bool needsHScroll = false;
-    if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL")) {
+    if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL") &&
+        editorAreaBottom > l.tabStrip.bottom + S(8)) {
         const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
         const int viewWidth = (rc.right - scrollWidth) - l.sidebar.right;
         needsHScroll = contentWidth > viewWidth && viewWidth > 0;
     }
     const int hScrollHeight = needsHScroll ? S(g_theme.scrollbarHorizontalSize) : 0;
-    const int editorBottom = editorAreaBottom - hScrollHeight;
+    const int editorBottom = std::max<int>(l.tabStrip.bottom, editorAreaBottom - hScrollHeight);
 
     l.hScroll = {l.sidebar.right, editorBottom, rc.right - scrollWidth, editorAreaBottom};
     l.scrollbar = {rc.right - scrollWidth, l.tabStrip.bottom, rc.right, editorBottom};
@@ -1617,6 +1648,14 @@ void paint() {
     paintScrollbar(l);
     paintHorizontalScrollbar(l);
     paintSidebarScrollbar(l);
+    if (l.panelSash.bottom > l.panelSash.top) {
+        fillRect(l.panelSash, g_theme.editorBackground);
+        if (g_terminalSashHover || g_terminalSashDrag) {
+            const int middle = (l.panelSash.top + l.panelSash.bottom) / 2;
+            RECT line{l.panelSash.left, middle - S(1), l.panelSash.right, middle + S(1)};
+            fillRect(line, g_theme.focusBorder);
+        }
+    }
     paintStatusBar(l);
     paintPalette(l);
 
@@ -1629,8 +1668,14 @@ void paint() {
 // ---------------------------------------------------------------- window
 
 void layoutChildren() {
-    if (!g_editor) return;
     Layout l = computeLayout(g_main);
+
+    // The panel exists even on the welcome page (no editor window yet), so it is
+    // positioned before the early return that used to leave it at 0x0.
+    if (g_terminalVisible && g_terminal.hwnd()) {
+        g_terminal.layout(l.panel);
+    }
+    if (!g_editor) return;
 
     // Each group positions its own active editor; g_editor is simply the one in
     // the focused group.
@@ -1650,10 +1695,6 @@ void layoutChildren() {
 
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
     syncEditorVisibility();
-
-    if (g_terminalVisible && g_terminal.hwnd()) {
-        g_terminal.layout(l.panel);
-    }
 
     // Keep the find widget anchored to the editor's top-right corner.
     RECT editorScreen{};
@@ -1906,11 +1947,19 @@ void applyDiagnostics(const nc::LspEvents &events) {
 
     int errors = 0;
     int warnings = 0;
+    g_problems.clear();
     for (const auto &entry : events.diagnostics) {
         const bool active = _wcsicmp(entry.first.c_str(), g_filePath.c_str()) == 0;
         for (const nc::LspDiagnostic &diagnostic : entry.second) {
             if (diagnostic.severity == 1) ++errors;
             if (diagnostic.severity == 2) ++warnings;
+            nc::TerminalPanel::Problem problem;
+            problem.file = entry.first;
+            problem.line = diagnostic.line + 1;
+            problem.column = diagnostic.startChar + 1;
+            problem.severity = diagnostic.severity;
+            problem.message = widen(diagnostic.message);
+            g_problems.push_back(std::move(problem));
             if (!active) continue;
 
             const Sci_Position lineStart = static_cast<Sci_Position>(
@@ -1937,6 +1986,10 @@ void applyDiagnostics(const nc::LspEvents &events) {
     }
     g_diagnosticErrors = errors;
     g_diagnosticWarnings = warnings;
+    if (g_terminal.hwnd()) {
+        g_terminal.setProblemCount(errors, warnings);
+        g_terminal.setProblems(g_problems);
+    }
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -2422,7 +2475,11 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (ctrl && wParam == VK_OEM_3) {
-            toggleTerminal();
+            if (shift) {
+                executeCommand(CmdNewTerminal);
+            } else {
+                toggleTerminal();
+            }
             return 0;
         }
         if (ctrl && wParam == 'P' && shift) {
@@ -2580,20 +2637,57 @@ void buildPalette() {
     g_palette.setItems(std::move(items));
 }
 
+void toggleMaximizedPanel(bool maximize) {
+    if (!g_terminalVisible) return;
+    g_terminalMaximized = maximize;
+    g_terminal.setMaximized(maximize);
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
 void toggleTerminal() {
     if (!g_terminal.hwnd()) {
         if (!g_terminal.create(g_main)) return;
         g_terminal.setTheme(g_theme);
+        g_terminal.setProblemCount(g_diagnosticErrors, g_diagnosticWarnings);
+        // The panel owns its own chrome, so the few actions that belong to the
+        // shell (hide, maximize) travel back through this callback.
+        g_terminal.setActionHandler([](nc::PanelAction action) {
+            switch (action) {
+                case nc::PanelAction::Close:
+                    if (g_terminalVisible) toggleTerminal();
+                    break;
+                case nc::PanelAction::Maximize: toggleMaximizedPanel(true); break;
+                case nc::PanelAction::Restore: toggleMaximizedPanel(false); break;
+            }
+        });
+        g_terminal.setProblemHandler([](int index) {
+            if (index < 0 || index >= static_cast<int>(g_problems.size())) return;
+            const nc::TerminalPanel::Problem problem = g_problems[static_cast<size_t>(index)];
+            openFile(problem.file);
+            if (g_editor) {
+                SendMessageW(g_editor, SCI_GOTOLINE, static_cast<WPARAM>(problem.line - 1), 0);
+                SetFocus(g_editor);
+            }
+        });
+        g_terminal.setProblems(g_problems);
     }
-    g_terminalVisible = !g_terminalVisible;
     if (g_terminalVisible) {
-        g_terminal.show();
-        SetTimer(g_main, 7, 30, nullptr);  // pump shell output while it is open
-    } else {
         g_terminal.hide();
+        g_terminalVisible = false;
+        g_terminalMaximized = false;
+        g_terminal.setMaximized(false);
         KillTimer(g_main, 7);
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, TRUE);
+        if (g_editor) SetFocus(g_editor);
+        return;
     }
-    layoutChildren();
+
+    g_terminalVisible = true;
+    layoutChildren();  // positions the window before it starts a shell
+    g_terminal.show();
+    SetTimer(g_main, 7, 30, nullptr);  // pump shell output while it is open
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
@@ -2738,6 +2832,28 @@ void executeCommand(int command) {
         case CmdResetZoom: SendMessageW(g_editor, SCI_SETZOOM, 0, 0); break;
 
         case CmdToggleTerminal: toggleTerminal(); break;
+        case CmdNewTerminal:
+            if (!g_terminalVisible) {
+                toggleTerminal();
+            } else {
+                g_terminal.newSession();
+                layoutChildren();
+                g_terminal.focusTerminal();
+            }
+            break;
+        case CmdNextTerminal:
+            if (g_terminalVisible) {
+                g_terminal.nextSession();
+                g_terminal.focusTerminal();
+            }
+            break;
+        case CmdPreviousTerminal:
+            if (g_terminalVisible) {
+                g_terminal.previousSession();
+                g_terminal.focusTerminal();
+            }
+            break;
+        case CmdToggleMaximizedPanel: toggleMaximizedPanel(!g_terminalMaximized); break;
         case CmdSplitEditor: toggleSplit(); break;
         case CmdGotoLine: g_findBar.show(nc::FindBar::Mode::Goto); break;
 
@@ -2876,6 +2992,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_PAINT:
             paint();
             return 0;
+        case nc::kTerminalPanelAction:
+            switch (static_cast<nc::PanelAction>(wParam)) {
+                case nc::PanelAction::Close:
+                    if (g_terminalVisible) toggleTerminal();
+                    break;
+                case nc::PanelAction::Maximize: toggleMaximizedPanel(true); break;
+                case nc::PanelAction::Restore: toggleMaximizedPanel(false); break;
+            }
+            return 0;
+        case nc::kTerminalPanelToggle:
+            toggleTerminal();
+            return 0;
         case WM_NOTIFY: {
             NMHDR *nm = reinterpret_cast<NMHDR *>(lParam);
             if (nm->hwndFrom == g_editor) {
@@ -2948,7 +3076,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == 11) { KillTimer(hwnd, 11); { wchar_t dp[MAX_PATH]{}; GetModuleFileNameW(nullptr, dp, MAX_PATH); PathRemoveFileSpecW(dp); writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt"); } }
             if (wParam == 7) {
                 static int pumpTicks = 0;
-                if (++pumpTicks == 60 && g_diag) {
+                if (g_diag && ++pumpTicks % 60 == 0) {
                     wchar_t dp[MAX_PATH]{};
                     GetModuleFileNameW(nullptr, dp, MAX_PATH);
                     PathRemoveFileSpecW(dp);
@@ -2958,8 +3086,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     KillTimer(hwnd, 7);
                 } else {
                     g_terminal.pump();
-                    InvalidateRect(g_terminal.hwnd(), nullptr, FALSE);
                 }
+            }
+            if (wParam == 16) {
+                // --demo-terminal: a second session so the tab list is visible.
+                KillTimer(hwnd, 16);
+                g_terminal.newSession();
+            }
+            if (wParam == 17) {
+                KillTimer(hwnd, 17);
+                g_terminal.setFindQuery(L"Windows");
             }
             if (wParam == 6) {
                 KillTimer(hwnd, 6);
@@ -2984,6 +3120,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (g_terminalSashDrag) {
+                const Layout dragging = computeLayout(hwnd);
+                const int available = dragging.statusBar.top - dragging.tabStrip.bottom;
+                const int wanted = g_terminalDragStartHeight + (g_terminalDragStartY - pt.y);
+                g_terminalHeight =
+                    std::max<int>(S(80), std::min<int>(wanted, available - S(40)));
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
             if (g_showWelcome) {
                 const POINT previous = g_mousePoint;
                 g_mousePoint = pt;
@@ -2994,6 +3140,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Row hover in the explorer / results list, like VS Code's list.
             const Layout layout = computeLayout(hwnd);
+            const bool overSash = g_terminalVisible && !g_terminalMaximized &&
+                                  PtInRect(&layout.panelSash, pt) != 0;
+            if (overSash != g_terminalSashHover) {
+                g_terminalSashHover = overSash;
+                SetCursor(LoadCursorW(nullptr, overSash ? IDC_SIZENS : IDC_ARROW));
+                InvalidateRect(hwnd, &layout.panelSash, FALSE);
+            }
             int hoverRow = -1;
             if (PtInRect(&layout.sidebar, pt)) {
                 const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
@@ -3032,6 +3185,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             Layout layout = computeLayout(hwnd);
+
+            // Panel sash: drag to resize the bottom panel, like VS Code's grid.
+            if (g_terminalVisible && !g_terminalMaximized && PtInRect(&layout.panelSash, pt) &&
+                layout.panelSash.bottom > layout.panelSash.top) {
+                g_terminalSashDrag = true;
+                g_terminalDragStartY = pt.y;
+                g_terminalDragStartHeight = layout.panel.bottom - layout.panel.top;
+                SetCapture(hwnd);
+                return 0;
+            }
 
             // Explorer scrollbar: jump to the clicked fraction.
             if (!g_showWelcome && PtInRect(&layout.sidebarScroll, pt) &&
@@ -3208,6 +3371,25 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        case WM_LBUTTONUP:
+            if (g_terminalSashDrag) {
+                g_terminalSashDrag = false;
+                g_terminalSashHover = false;
+                ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        case WM_CAPTURECHANGED:
+            g_terminalSashDrag = false;
+            return 0;
+        case WM_SETCURSOR:
+            if (g_terminalSashHover && LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+                return TRUE;
+            }
+            break;
         case WM_SETFOCUS:
             if (g_editor) SetFocus(g_editor);
             return 0;
@@ -3266,8 +3448,19 @@ void writeDiagnostics(const std::wstring &path) {
                  g_lspStarted ? 1 : 0, g_lsp.running() ? 1 : 0, g_diagnosticErrors,
                  g_diagnosticWarnings, g_lspServer.c_str(), g_rootDir.c_str());
     std::fprintf(f, "lsp uri=%ls file=%ls\n", g_lspLastUri.c_str(), g_filePath.c_str());
-    std::fprintf(f, "terminal_bytes=%zu panel=%d\n", g_terminal.receivedBytes(),
+    std::fprintf(f, "terminal_bytes=%zu terminal_input=%zu panel=%d\n",
+                 g_terminal.receivedBytes(), g_terminal.writtenBytes(),
                  g_terminalVisible ? 1 : 0);
+    std::fprintf(f, "terminal_sessions=%d active=%d view=%s maximized=%d height=%d\n",
+                 g_terminal.sessionCount(), g_terminal.activeSession(),
+                 narrow(g_terminal.viewName()).c_str(), g_terminalMaximized ? 1 : 0,
+                 g_terminalHeight);
+    for (int s = 0; s < g_terminal.sessionCount(); ++s) {
+        std::fprintf(f, "session[%d] title=%s running=%d readerr=%lu %s\n", s,
+                     narrow(g_terminal.sessionTitle(s)).c_str(),
+                     g_terminal.sessionRunning(s) ? 1 : 0, g_terminal.sessionReadError(s),
+                     narrow(g_terminal.sessionDetail(s)).c_str());
+    }
     {
         const nc::VtScreen &vs = g_terminal.screen();
         const std::string &raw = g_terminal.sample();
@@ -3430,6 +3623,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoSplit = true;
                 } else if (arg == L"--demo-terminal") {
                     g_demoTerminal = true;
+                } else if (arg == L"--demo-terminal-find") {
+                    g_demoTerminal = true;
+                    g_demoTerminalFind = true;
                 } else if (arg == L"--demo-palette") {
                     g_demoPalette = true;
                 } else if (arg == L"--demo-wrap") {
@@ -3524,6 +3720,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_demoSplit) { SetTimer(g_main, 12, 400, nullptr); }
     if (g_demoTerminal) {
         SetTimer(g_main, 8, 400, nullptr);
+        SetTimer(g_main, 16, 1100, nullptr);  // second session -> tab list
+    }
+    if (g_demoTerminalFind) {
+        SetTimer(g_main, 17, 1800, nullptr);  // Ctrl+F find widget with a query
     }
     if (g_demoPalette) {
         SetTimer(g_main, 6, 500, nullptr);

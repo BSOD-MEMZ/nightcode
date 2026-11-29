@@ -1,23 +1,54 @@
+// NightCode - bottom panel: title bar, terminal sessions, find widget.
+//
+// Painting is pure GDI into an offscreen bitmap (one BitBlt per frame, no
+// flicker); the terminal grid is a monospace cell grid, so DirectWrite would
+// only cost memory. Icons are the upstream codicon PNGs rasterised by
+// tools/make-icons.py and alpha-blended where they are needed.
 #include "terminalpanel.hpp"
 
+#include <commctrl.h>
+#include <objbase.h>
+#include <shlwapi.h>
+#include <wincodec.h>
+#include <windowsx.h>
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <vector>
+#include <cstring>
+#include <cwctype>
+#include <iterator>
+#include <map>
+#include <regex>
+
+#include "i18n.hpp"
 
 namespace nc {
 namespace {
 
 constexpr wchar_t kClassName[] = L"NightCodeTerminalPanel";
 
-// The 16 ANSI colours, matching VS Code's terminal defaults closely enough that
-// `ls --color` and git output look familiar.
+// The 16 ANSI colours, VS Code's terminal.ansi* dark defaults.
 constexpr COLORREF kPalette[16] = {
-    RGB(0, 0, 0),       RGB(205, 49, 49),  RGB(13, 188, 121),  RGB(229, 229, 16),
-    RGB(36, 114, 200),  RGB(188, 63, 188), RGB(17, 168, 205),  RGB(229, 229, 229),
-    RGB(102, 102, 102), RGB(241, 76, 76),  RGB(35, 209, 139),  RGB(245, 245, 67),
-    RGB(59, 142, 234),  RGB(214, 112, 214), RGB(41, 184, 219), RGB(255, 255, 255),
+    RGB(0, 0, 0),       RGB(205, 49, 49),   RGB(13, 188, 121),  RGB(229, 229, 16),
+    RGB(36, 114, 200),  RGB(188, 63, 188),  RGB(17, 168, 205),  RGB(229, 229, 229),
+    RGB(102, 102, 102), RGB(241, 76, 76),   RGB(35, 209, 139),  RGB(245, 245, 67),
+    RGB(59, 142, 234),  RGB(214, 112, 214), RGB(41, 184, 219),  RGB(229, 229, 229),
 };
+
+COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
+
+// Flattens a translucent theme colour over an opaque background. GDI has no
+// alpha brush; every translucent token is pre-blended before it is used.
+Rgba blendOver(Rgba foreground, Rgba background) {
+    const int alpha = foreground.a;
+    if (alpha >= 255) return foreground;
+    auto mix = [alpha](uint8_t f, uint8_t b) {
+        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
+    };
+    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
+                mix(foreground.b, background.b), 255};
+}
 
 std::string utf8FromCodepoint(uint32_t cp) {
     std::string out;
@@ -39,17 +70,118 @@ std::string utf8FromCodepoint(uint32_t cp) {
     return out;
 }
 
+std::wstring utf8ToWide(const std::string &text) {
+    if (text.empty()) return {};
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                           static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) return {};
+    std::wstring out(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
+                        length);
+    return out;
+}
+
+std::string wideToUtf8(const std::wstring &text) {
+    if (text.empty()) return {};
+    const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(),
+                                           static_cast<int>(text.size()), nullptr, 0, nullptr,
+                                           nullptr);
+    if (length <= 0) return {};
+    std::string out(static_cast<size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
+                        length, nullptr, nullptr);
+    return out;
+}
+
+std::wstring upperCase(std::wstring text) {
+    if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
+std::wstring trimTitle(const std::wstring &title) {
+    // ConPTY shells report their executable path as the window title; VS Code
+    // keeps only the file name, so "C:\WINDOWS\system32\cmd.exe" becomes "cmd".
+    std::wstring result = title;
+    const size_t slash = result.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash + 1 < result.size()) {
+        result = result.substr(slash + 1);
+    }
+    if (result.size() > 4) {
+        const wchar_t *tail = result.c_str() + result.size() - 4;
+        if (_wcsicmp(tail, L".exe") == 0) result.resize(result.size() - 4);
+    }
+    // Strip a trailing " - <program>" / " - cmd" decoration cmd.exe adds.
+    const size_t dash = result.find(L" - ");
+    if (dash != std::wstring::npos) result = result.substr(0, dash);
+    return result;
+}
+
+COLORREF color256(int index) {
+    if (index < 16) return kPalette[std::max(0, index)];
+    if (index >= 232) {
+        const int level = 8 + (index - 232) * 10;
+        return RGB(level, level, level);
+    }
+    const int n = index - 16;
+    const int r = n / 36;
+    const int g = (n % 36) / 6;
+    const int b = n % 6;
+    auto level = [](int v) { return v == 0 ? 0 : 55 + v * 40; };
+    return RGB(level(r), level(g), level(b));
+}
+
+bool isWordChar(wchar_t c) { return std::iswalnum(c) || c == L'_' || c == L'-' || c == L'.'; }
+
+void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    HBRUSH brush = CreateSolidBrush(colour);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+}
+
+void fillSolid(HDC dc, const RECT &rect, COLORREF colour) {
+    HBRUSH brush = CreateSolidBrush(colour);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
 }  // namespace
 
+TerminalPanel::TerminalPanel() = default;
+
 TerminalPanel::~TerminalPanel() {
-    terminal_.stop();
-    if (font_) DeleteObject(font_);
-    if (boldFont_) DeleteObject(boldFont_);
+    for (auto &session : sessions_) {
+        if (session && session->terminal) session->terminal->stop();
+    }
+    sessions_.clear();
+    destroyFonts();
+    if (editBrush_) DeleteObject(editBrush_);
+    if (memDC_) {
+        if (memOld_) SelectObject(memDC_, memOld_);
+        DeleteDC(memDC_);
+    }
+    if (memBitmap_) DeleteObject(memBitmap_);
+    for (auto &entry : iconCache_) {
+        if (entry.second) DeleteObject(entry.second);
+    }
+    if (wic_) wic_->Release();
 }
+
+int TerminalPanel::px(int logical) const { return MulDiv(logical, dpi_ > 0 ? dpi_ : 96, 96); }
 
 bool TerminalPanel::create(HWND owner) {
     if (window_) return true;
     owner_ = owner;
+    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    if (dpi_ <= 0) dpi_ = 96;
+
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    PathRemoveFileSpecW(exePath);
+    assetDir_ = std::wstring(exePath) + L"\\assets";
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -60,9 +192,25 @@ bool TerminalPanel::create(HWND owner) {
     wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);
 
-    window_ = CreateWindowExW(0, kClassName, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0,
-                              owner, nullptr, GetModuleHandleW(nullptr), this);
-    return window_ != nullptr;
+    window_ = CreateWindowExW(0, kClassName, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                              0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), this);
+    if (!window_) return false;
+
+    ensureFonts();
+
+    edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_LEFT | ES_AUTOHSCROLL, 0, 0, 0, 0,
+                            window_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (edit_) {
+        SendMessageW(edit_, EM_SETLIMITTEXT, 512, 0);
+        SendMessageW(edit_, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(T(Str::TerminalFind)));
+        SetWindowLongPtrW(edit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        oldEditProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&TerminalPanel::editProc)));
+        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        ShowWindow(edit_, SW_HIDE);
+    }
+    return true;
 }
 
 LRESULT CALLBACK TerminalPanel::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -78,36 +226,138 @@ LRESULT CALLBACK TerminalPanel::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     return self->handle(msg, wParam, lParam);
 }
 
+LRESULT CALLBACK TerminalPanel::editProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto *self = reinterpret_cast<TerminalPanel *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg == WM_KEYDOWN) {
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (wParam == VK_RETURN) {
+            self->findNext(!shift);  // VS Code: Enter = previous match
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            self->closeFind();
+            return 0;
+        }
+        if (wParam == VK_F3) {
+            self->findNext(!shift);
+            return 0;
+        }
+        if (alt && wParam == 'C') {
+            self->toggleCaseSensitive();
+            return 0;
+        }
+        if (alt && wParam == 'W') {
+            self->toggleWholeWord();
+            return 0;
+        }
+        if (alt && wParam == 'R') {
+            self->toggleRegex();
+            return 0;
+        }
+    }
+    return CallWindowProcW(self->oldEditProc_ ? self->oldEditProc_ : DefWindowProcW, hwnd, msg,
+                           wParam, lParam);
+}
+
+void TerminalPanel::destroyFonts() {
+    HFONT *fonts[] = {&headerFont_, &uiFont_, &smallFont_, &countFont_, &monoFont_,
+                      &boldMonoFont_};
+    for (HFONT *font : fonts) {
+        if (*font) {
+            DeleteObject(*font);
+            *font = nullptr;
+        }
+    }
+}
+
+void TerminalPanel::ensureFonts() {
+    destroyFonts();
+    const wchar_t *uiFamily = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    auto make = [this](int sizePx, int weight, const wchar_t *family) {
+        return CreateFontW(-px(sizePx), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH,
+                           family);
+    };
+    headerFont_ = make(theme_.panelTabFontSize, FW_NORMAL, uiFamily);
+    uiFont_ = make(theme_.uiFontSizePx, FW_NORMAL, uiFamily);
+    smallFont_ = make(10, FW_NORMAL, uiFamily);
+    countFont_ = make(12, FW_NORMAL, uiFamily);
+    monoFont_ = make(theme_.editorFontSizePx, FW_NORMAL, L"Consolas");
+    boldMonoFont_ = make(theme_.editorFontSizePx, FW_BOLD, L"Consolas");
+
+    if (edit_) SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+
+    // Cell metrics come from the monospace font, not from a guess. The panel is
+    // a grid; every drawing coordinate is an integer multiple of these.
+    HDC dc = GetDC(window_);
+    if (dc) {
+        HGDIOBJ previous = SelectObject(dc, monoFont_);
+        TEXTMETRICW metrics{};
+        GetTextMetricsW(dc, &metrics);
+        cellHeight_ = std::max<int>(1, metrics.tmHeight);
+        SIZE size{};
+        GetTextExtentPoint32W(dc, L"M", 1, &size);
+        cellWidth_ = std::max<int>(1, size.cx);
+        SelectObject(dc, previous);
+        ReleaseDC(window_, dc);
+    }
+}
+
 void TerminalPanel::setTheme(const Theme &theme) {
     theme_ = theme;
-    if (font_) DeleteObject(font_);
-    if (boldFont_) DeleteObject(boldFont_);
-    font_ = CreateFontW(-MulDiv(theme.editorFontSizePx, GetDpiForWindow(owner_), 96), 0, 0, 0,
-                        FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH,
-                        L"Consolas");
-    boldFont_ = CreateFontW(-MulDiv(theme.editorFontSizePx, GetDpiForWindow(owner_), 96), 0, 0,
-                            0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+    ensureFonts();
+    if (editBrush_) {
+        DeleteObject(editBrush_);
+        editBrush_ = nullptr;
+    }
     if (window_) InvalidateRect(window_, nullptr, TRUE);
+}
+
+void TerminalPanel::setActionHandler(ActionHandler handler) {
+    actionHandler_ = std::move(handler);
+}
+
+void TerminalPanel::setProblemCount(int errors, int warnings) {
+    if (errors == errors_ && warnings == warnings_) return;
+    errors_ = std::max(0, errors);
+    warnings_ = std::max(0, warnings);
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::setProblems(std::vector<Problem> problems) {
+    problems_ = std::move(problems);
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::setProblemHandler(std::function<void(int)> handler) {
+    problemHandler_ = std::move(handler);
+}
+
+void TerminalPanel::setMaximized(bool maximized) {
+    if (maximized_ == maximized) return;
+    maximized_ = maximized;
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
 }
 
 void TerminalPanel::layout(const RECT &rect) {
     if (!window_) return;
     SetWindowPos(window_, HWND_TOP, rect.left, rect.top, rect.right - rect.left,
                  rect.bottom - rect.top, SWP_NOACTIVATE);
+    ensureSize();
+    if (visible_) ensureSession();
+    updateFindGeometry();
 }
 
 void TerminalPanel::show() {
     if (!window_) return;
     visible_ = true;
     ShowWindow(window_, SW_SHOW);
-    if (!started_ && Terminal::available()) {
-        ensureSize();
-        started_ = terminal_.start(std::max(20, 80), std::max(5, 24));
-    }
-    InvalidateRect(window_, nullptr, TRUE);
+    ensureSize();
+    ensureSession();
     SetFocus(window_);
+    InvalidateRect(window_, nullptr, TRUE);
 }
 
 void TerminalPanel::hide() {
@@ -123,166 +373,1600 @@ void TerminalPanel::toggle() {
     }
 }
 
+void TerminalPanel::ensureSize() {
+    if (!window_) return;
+    Bounds bounds{};
+    composeBounds(&bounds);
+    const int width = bounds.grid.right - bounds.grid.left;
+    const int height = bounds.grid.bottom - bounds.grid.top;
+    if (width <= 4 || height <= 4) return;
+
+    const int columns = std::max(20, width / std::max(1, cellWidth_));
+    const int rows = std::max(5, height / std::max(1, cellHeight_));
+    if (columns == gridColumns_ && rows == gridRows_) return;
+    gridColumns_ = columns;
+    gridRows_ = rows;
+    // Resizing the pseudo console is not free: it makes the shell redraw. It is
+    // only issued here when the cell count actually changed.
+    for (auto &session : sessions_) {
+        if (session && session->terminal && session->started) {
+            session->terminal->resize(columns, rows);
+        }
+    }
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::composeBounds(Bounds *b) const {
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int width = client.right;
+    const int height = client.bottom;
+    const int header = px(theme_.panelTitleHeight);
+    b->header = RECT{0, 0, width, header};
+    b->body = RECT{0, header, width, height};
+
+    // Composite tabs: text only (workbench.panel.showLabels defaults to true).
+    HDC dc = GetDC(window_);
+    const int padding = px(theme_.panelTabPaddingX);
+    int x = px(theme_.panelTitlePaddingX);
+    for (int i = 0; i < 5; ++i) {
+        Str id = Str::Problems;
+        switch (i) {
+            case 0: id = Str::Problems; break;
+            case 1: id = Str::Output; break;
+            case 2: id = Str::DebugConsole; break;
+            case 3: id = Str::Terminal; break;
+            default: id = Str::Ports; break;
+        }
+        std::wstring label = upperCase(T(id));
+        SIZE size{};
+        if (dc) {
+            HGDIOBJ previous = SelectObject(dc, headerFont_);
+            GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
+            SelectObject(dc, previous);
+        }
+        int tabWidth = size.cx + 2 * padding;
+        if (i == 0 && (errors_ + warnings_) > 0) tabWidth += px(22);
+        b->viewTab[i] = RECT{x, 0, x + tabWidth, header};
+        b->viewTabLabel[i] = RECT{x + padding, 0, x + padding + size.cx, header};
+        x += tabWidth;
+    }
+
+    // Title actions, right aligned. The terminal view adds New / Kill / Clear in
+    // front of the panel's global Maximize / Hide actions.
+    const int action = px(theme_.panelActionSize);
+    const int gap = px(theme_.panelActionGap);
+    int right = width - px(theme_.panelTitlePaddingX);
+    auto place = [&](RECT &target) {
+        const int top = (header - action) / 2;
+        target = RECT{right - action, top, right, top + action};
+        right -= action + gap;
+    };
+    b->actionClose = RECT{};
+    b->actionMaximize = RECT{};
+    b->actionNew = RECT{};
+    b->actionKill = RECT{};
+    b->actionClear = RECT{};
+    b->sessionPill = RECT{};
+    if (view_ == View::Terminal) {
+        place(b->actionClose);
+        place(b->actionMaximize);
+        right -= px(12);  // global-actions separator (1 px line, 4 + 8 px margins)
+        place(b->actionClear);
+        place(b->actionKill);
+        place(b->actionNew);
+        // With one session the tabs list is hidden; the title shows that single
+        // terminal instead, exactly like VS Code's single-tab title item.
+        if (sessions_.size() == 1 && !sessions_.empty()) {
+            SIZE size{};
+            if (dc) {
+                HGDIOBJ previous = SelectObject(dc, uiFont_);
+                GetTextExtentPoint32W(dc, sessions_[0]->title.c_str(),
+                                      static_cast<int>(sessions_[0]->title.size()), &size);
+                SelectObject(dc, previous);
+            }
+            const int pillWidth =
+                std::min(width / 3, static_cast<int>(size.cx) + px(16 + 4 + 8 + 8));
+            if (right - pillWidth > x + padding) {
+                b->sessionPill = RECT{right - pillWidth, 0, right, header};
+            }
+        }
+    } else {
+        place(b->actionClose);
+        place(b->actionMaximize);
+    }
+
+    const bool terminalView = (view_ == View::Terminal);
+    const int tabListWidth = px(theme_.terminalTabListWidth);
+    b->hasTabList = terminalView && sessions_.size() > 1 && width > px(320);
+    if (b->hasTabList) {
+        const int listWidth = std::min(tabListWidth, std::max(px(90), width / 3));
+        b->tabList = RECT{width - listWidth, header, width, height};
+    } else {
+        b->tabList = RECT{};
+    }
+    const int contentRight = b->hasTabList ? b->tabList.left : width;
+    const int scrollbarWidth = px(14);
+    b->grid = RECT{px(theme_.terminalLeftPadding), header, contentRight - scrollbarWidth - px(2),
+                   height};
+    b->scrollbar = RECT{contentRight - scrollbarWidth, header, contentRight, height};
+    if (b->grid.right < b->grid.left) b->grid.right = b->grid.left;
+    if (b->scrollbar.left < b->grid.right) b->scrollbar.left = b->grid.right;
+
+    // Session rows (right hand list, 22 px rows, 120 px wide by default).
+    b->sessionRowCount = 0;
+    b->sessionRowOffset = tabListOffset_;
+    if (b->hasTabList) {
+        const int rowHeight = px(theme_.terminalTabHeight);
+        const int visibleRows = std::max(0, (height - header - px(4)) / std::max(1, rowHeight));
+        const int start = std::min(tabListOffset_, std::max(0, static_cast<int>(sessions_.size()) - 1));
+        b->sessionRowOffset = start;
+        const int rows = std::min({visibleRows, 16, static_cast<int>(sessions_.size()) - start});
+        for (int i = 0; i < rows; ++i) {
+            b->sessionRow[i] = RECT{b->tabList.left, header + i * rowHeight, b->tabList.right,
+                                    header + (i + 1) * rowHeight};
+        }
+        b->sessionRowCount = rows;
+    }
+
+    // Problems rows: 22 px, one line per diagnostic, message then location.
+    b->problemRowCount = 0;
+    if (view_ == View::Problems) {
+        const int rowHeight = px(theme_.listRowHeight);
+        const int rows = std::min({16, static_cast<int>(problems_.size()),
+                                   std::max(0, (height - header - px(8)) / std::max(1, rowHeight))});
+        for (int i = 0; i < rows; ++i) {
+            b->problemRow[i] = RECT{0, header + i * rowHeight, width,
+                                    header + (i + 1) * rowHeight};
+        }
+        b->problemRowCount = rows;
+    }
+
+    // Find widget: 419 px wide, top right of the terminal, 33 px tall.
+    b->findBox = RECT{};
+    if (findOpen_ && terminalView) {
+        const int available = b->grid.right - b->grid.left - px(60);
+        const int boxWidth = std::max(px(260), std::min(px(theme_.terminalFindWidth), available));
+        const int boxHeight = px(34);
+        const int boxRight = b->grid.right - px(18);
+        const int boxLeft = std::max(static_cast<int>(b->grid.left) + px(8),
+                                     boxRight - boxWidth);
+        const int boxTop = b->body.top + px(6);
+        b->findBox = RECT{boxLeft, boxTop, boxLeft + boxWidth, boxTop + boxHeight};
+        const int inner = px(4);
+        const int button = px(theme_.terminalFindButtonSize);
+        const int buttonGap = px(3);
+        int cursor = b->findBox.right - inner;
+        for (int i = 2; i >= 0; --i) {
+            b->findNav[i] = RECT{cursor - button, b->findBox.top + (boxHeight - button) / 2,
+                                 cursor, b->findBox.top + (boxHeight + button) / 2};
+            cursor -= button + buttonGap;
+        }
+        cursor -= px(3);
+        const int countWidth = px(theme_.terminalFindCountWidth);
+        b->findCount = RECT{cursor - countWidth, b->findBox.top, cursor, b->findBox.bottom};
+        cursor -= countWidth;
+        const int editRight = cursor - px(2);
+        const int togglesWidth = 3 * button + 2 * px(2) + px(2);
+        b->findEdit = RECT{b->findBox.left + inner, b->findBox.top + inner,
+                           editRight - togglesWidth, b->findBox.bottom - inner};
+        int toggle = editRight - px(2);
+        for (int i = 2; i >= 0; --i) {
+            b->findButton[i] = RECT{toggle - button, b->findBox.top + inner + 1, toggle,
+                                    b->findBox.top + inner + 1 + button};
+            toggle -= button + px(2);
+        }
+    }
+    if (dc) ReleaseDC(window_, dc);
+}
+
+TerminalPanel::Hit TerminalPanel::hitTest(int x, int y) {
+    Bounds b{};
+    composeBounds(&b);
+    POINT point{x, y};
+    auto hit = [&point](const RECT &rect) { return PtInRect(&rect, point) != 0; };
+
+    if (findOpen_) {
+        for (int i = 0; i < 3; ++i) {
+            if (hit(b.findButton[i])) return Hit{Target::FindCase, i};
+        }
+        if (hit(b.findNav[0])) return Hit{Target::FindPrev, 0};
+        if (hit(b.findNav[1])) return Hit{Target::FindNext, 0};
+        if (hit(b.findNav[2])) return Hit{Target::FindClose, 0};
+    }
+    if (hit(b.header)) {
+        for (int i = 0; i < 5; ++i) {
+            if (hit(b.viewTab[i])) return Hit{Target::ViewTab, i};
+        }
+        if (hit(b.actionNew)) return Hit{Target::ActionNew, 0};
+        if (hit(b.actionKill)) return Hit{Target::ActionKill, 0};
+        if (hit(b.actionClear)) return Hit{Target::ActionClear, 0};
+        if (hit(b.actionMaximize)) return Hit{Target::ActionMaximize, 0};
+        if (hit(b.actionClose)) return Hit{Target::ActionClose, 0};
+        if (hit(b.sessionPill)) return Hit{Target::SessionPill, 0};
+        return Hit{};
+    }
+    if (b.hasTabList) {
+        for (int i = 0; i < b.sessionRowCount; ++i) {
+            if (hit(b.sessionRow[i])) {
+                return Hit{Target::SessionRow, b.sessionRowOffset + i};
+            }
+        }
+        if (hit(b.tabList)) return Hit{};
+    }
+    if (view_ == View::Problems) {
+        for (int i = 0; i < b.problemRowCount; ++i) {
+            if (hit(b.problemRow[i])) return Hit{Target::ProblemRow, i};
+        }
+    }
+    if (hit(b.scrollbar)) return Hit{Target::Scrollbar, 0};
+    if (hit(b.grid)) return Hit{Target::Grid, 0};
+    return Hit{};
+}
+
+void TerminalPanel::setView(View view) {
+    if (view_ == view) return;
+    view_ = view;
+    if (view_ == View::Terminal) ensureSession();
+    updateFindGeometry();
+    if (window_) InvalidateRect(window_, nullptr, TRUE);
+}
+
+const TerminalPanel::Session *TerminalPanel::active() const {
+    if (activeSession_ < 0 || activeSession_ >= static_cast<int>(sessions_.size())) return nullptr;
+    return sessions_[static_cast<size_t>(activeSession_)].get();
+}
+
+TerminalPanel::Session *TerminalPanel::active() {
+    if (activeSession_ < 0 || activeSession_ >= static_cast<int>(sessions_.size())) return nullptr;
+    return sessions_[static_cast<size_t>(activeSession_)].get();
+}
+
+std::wstring TerminalPanel::processTitle() const {
+    wchar_t comspec[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"COMSPEC", comspec, MAX_PATH);
+    const std::wstring command = (length > 0) ? std::wstring(comspec) : std::wstring(L"cmd.exe");
+    return trimTitle(command);
+}
+
+void TerminalPanel::startSession(Session &session) {
+    session.terminal = std::make_unique<Terminal>();
+    if (!Terminal::available()) {
+        session.started = false;
+        return;
+    }
+    const int columns = std::max(20, gridColumns_);
+    const int rows = std::max(5, gridRows_);
+    session.started = session.terminal->start(columns, rows);
+    session.viewOffset = 0;
+    session.title = processTitle();
+    session.bytesAtStart = 0;
+    session.hasSelection = false;
+}
+
+void TerminalPanel::ensureSession() {
+    if (!sessions_.empty()) {
+        if (activeSession_ < 0) activeSession_ = 0;
+        return;
+    }
+    if (!window_ || !visible_) return;
+    if (gridColumns_ <= 0 || gridRows_ <= 0) ensureSize();
+    if (gridColumns_ <= 0 || gridRows_ <= 0) return;
+
+    auto session = std::make_unique<Session>();
+    startSession(*session);
+    sessions_.push_back(std::move(session));
+    activeSession_ = 0;
+    ensureSize();
+    updateFindGeometry();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::newSession() {
+    if (!window_) return;
+    view_ = View::Terminal;
+    // Insert the session first and recompute the layout so the shell starts at
+    // its final grid size. Resizing a ConPTY immediately after CreateProcess
+    // races its first paint: the resize re-render can be empty and wipe the
+    // banner/prompt that was queued at the same time.
+    sessions_.push_back(std::make_unique<Session>());
+    activeSession_ = static_cast<int>(sessions_.size()) - 1;
+    tabListOffset_ = std::max(0, activeSession_ - 15);
+    ensureSize();
+    startSession(*sessions_[static_cast<size_t>(activeSession_)]);
+    ensureSize();
+    updateFindGeometry();
+    if (findOpen_) refreshFindMatches();
+    SetFocus(window_);
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void TerminalPanel::stopSession(Session &session) {
+    if (session.terminal) session.terminal->stop();
+    session.started = false;
+}
+
+void TerminalPanel::setActiveSession(int index) {
+    if (index < 0 || index >= static_cast<int>(sessions_.size())) return;
+    if (activeSession_ == index) return;
+    activeSession_ = index;
+    if (findOpen_) refreshFindMatches();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::nextSession() {
+    if (sessions_.size() < 2) return;
+    setActiveSession((activeSession_ + 1) % static_cast<int>(sessions_.size()));
+}
+
+void TerminalPanel::previousSession() {
+    const int count = static_cast<int>(sessions_.size());
+    if (count < 2) return;
+    setActiveSession((activeSession_ + count - 1) % count);
+}
+
+void TerminalPanel::killActiveSession() {
+    if (activeSession_ < 0 || activeSession_ >= static_cast<int>(sessions_.size())) return;
+    stopSession(*sessions_[static_cast<size_t>(activeSession_)]);
+    sessions_.erase(sessions_.begin() + activeSession_);
+    if (sessions_.empty()) {
+        activeSession_ = -1;
+        ensureSession();
+    } else if (activeSession_ >= static_cast<int>(sessions_.size())) {
+        activeSession_ = static_cast<int>(sessions_.size()) - 1;
+    }
+    tabListOffset_ = std::clamp(tabListOffset_, 0,
+                                std::max(0, static_cast<int>(sessions_.size()) - 1));
+    ensureSize();
+    updateFindGeometry();
+    if (findOpen_) refreshFindMatches();
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void TerminalPanel::clearActiveSession() {
+    Session *session = active();
+    if (!session || !session->terminal) return;
+    VtScreen &screen = session->terminal->screen();
+    screen.clearScrollback();
+    screen.feed("\x1b[2J\x1b[H", 7);
+    screen.clearDirty();
+    session->viewOffset = 0;
+    clearSelection();
+    if (findOpen_) refreshFindMatches();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
 void TerminalPanel::pump() {
-    if (!started_) return;
-    terminal_.pump();
-    if (terminal_.screen().dirty()) {
-        terminal_.screen().clearDirty();
-        InvalidateRect(window_, nullptr, FALSE);
+    if (!window_) return;
+    if (sessions_.empty() && visible_) ensureSession();
+    bool dirty = false;
+    for (auto &session : sessions_) {
+        if (!session || !session->terminal) continue;
+        session->terminal->pump();
+        VtScreen &screen = session->terminal->screen();
+        if (screen.scrolledLines() > 0) {
+            if (session->viewOffset > 0) {
+                session->viewOffset = std::min(screen.scrollbackLines(),
+                                                session->viewOffset + screen.scrolledLines());
+            }
+        }
+        screen.clearScrollFlag();
+        if (screen.dirty()) {
+            screen.clearDirty();
+            if (session.get() == active()) dirty = true;
+        }
+        if (screen.titleChanged()) {
+            screen.clearTitleChanged();
+            const std::wstring title = trimTitle(screen.title());
+            if (!title.empty() && title != session->title) {
+                session->title = title;
+                dirty = true;
+            }
+        }
+    }
+    if (dirty) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::focusTerminal() {
+    view_ = View::Terminal;
+    ensureSession();
+    if (window_) {
+        SetFocus(window_);
+        InvalidateRect(window_, nullptr, TRUE);
     }
 }
 
-void TerminalPanel::ensureSize() {
-    if (!window_) return;
-    RECT client{};
-    GetClientRect(window_, &client);
-    HDC dc = GetDC(window_);
-    if (dc) {
-        HGDIOBJ previous = SelectObject(dc, font_ ? font_ : GetStockObject(ANSI_FIXED_FONT));
-        TEXTMETRICW metrics{};
-        GetTextMetricsW(dc, &metrics);
-        cellHeight_ = metrics.tmHeight;
-        // Measure a representative glyph rather than trusting tmAveCharWidth.
-        SIZE size{};
-        GetTextExtentPoint32W(dc, L"M", 1, &size);
-        cellWidth_ = std::max(1L, size.cx);
-        SelectObject(dc, previous);
-        ReleaseDC(window_, dc);
+size_t TerminalPanel::receivedBytes() const {
+    size_t total = 0;
+    for (const auto &session : sessions_) {
+        if (session && session->terminal) total += session->terminal->receivedBytes();
     }
-    const int columns = std::max<int>(20, (client.right - 2 * 4) / std::max<int>(1, cellWidth_));
-    const int rows = std::max<int>(5, (client.bottom - 2 * 4) / std::max<int>(1, cellHeight_));
-    terminal_.screen().resize(columns, rows);
-    terminal_.pump();
+    return total;
+}
+
+size_t TerminalPanel::writtenBytes() const {
+    size_t total = 0;
+    for (const auto &session : sessions_) {
+        if (session && session->terminal) total += session->terminal->writtenBytes();
+    }
+    return total;
+}
+
+const std::string &TerminalPanel::sample() const {
+    const Session *session = active();
+    if (session && session->terminal) return session->terminal->sample();
+    static const std::string empty;
+    return empty;
+}
+
+const VtScreen &TerminalPanel::screen() const {
+    const Session *session = active();
+    if (session && session->terminal) return session->terminal->screen();
+    static VtScreen empty(1, 1);
+    return empty;
+}
+
+const std::wstring &TerminalPanel::sessionTitle(int index) const {
+    static const std::wstring empty;
+    if (index < 0 || index >= static_cast<int>(sessions_.size())) return empty;
+    return sessions_[static_cast<size_t>(index)]->title;
+}
+
+bool TerminalPanel::sessionRunning(int index) const {
+    if (index < 0 || index >= static_cast<int>(sessions_.size())) return false;
+    const Session &session = *sessions_[static_cast<size_t>(index)];
+    return session.terminal && session.terminal->running();
+}
+
+unsigned long TerminalPanel::sessionReadError(int index) const {
+    if (index < 0 || index >= static_cast<int>(sessions_.size())) return 0;
+    const Session &session = *sessions_[static_cast<size_t>(index)];
+    return session.terminal ? session.terminal->lastReadError() : 0;
+}
+
+std::wstring TerminalPanel::sessionDetail(int index) const {
+    if (index < 0 || index >= static_cast<int>(sessions_.size())) return {};
+    const Session &session = *sessions_[static_cast<size_t>(index)];
+    if (!session.terminal) return L"start=0x0 resizes=0";
+    wchar_t buffer[96]{};
+    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, L"start=%dx%d resizes=%d",
+                 session.terminal->startColumns(), session.terminal->startRows(),
+                 session.terminal->resizeCount());
+    return buffer;
+}
+
+const wchar_t *TerminalPanel::viewName() const {
+    switch (view_) {
+        case View::Problems: return T(Str::Problems);
+        case View::Output: return T(Str::Output);
+        case View::DebugConsole: return T(Str::DebugConsole);
+        case View::Terminal: return T(Str::Terminal);
+        case View::Ports: return T(Str::Ports);
+    }
+    return T(Str::Terminal);
+}
+
+// ----------------------------------------------------------------- painting
+
+HBITMAP TerminalPanel::loadIcon(const std::string &name, const char *variant, int size) {
+    const std::wstring wide = utf8ToWide(name);
+    const std::string key = name + "-" + variant + "-" + std::to_string(size);
+    auto found = iconCache_.find(key);
+    if (found != iconCache_.end()) return found->second;
+
+    if (!wic_) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&wic_));
+        if (!wic_) {
+            iconCache_[key] = nullptr;
+            return nullptr;
+        }
+    }
+    const std::wstring path = assetDir_ + L"\\icons\\" + wide + L"-" + utf8ToWide(variant) +
+                              L"-" + std::to_wstring(size) + L".png";
+
+    HBITMAP bitmap = nullptr;
+    IWICBitmapDecoder *decoder = nullptr;
+    if (SUCCEEDED(wic_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnDemand, &decoder))) {
+        IWICBitmapFrameDecode *frame = nullptr;
+        decoder->GetFrame(0, &frame);
+        IWICFormatConverter *converter = nullptr;
+        if (frame && SUCCEEDED(wic_->CreateFormatConverter(&converter))) {
+            if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
+                                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                WICBitmapPaletteTypeCustom))) {
+                BITMAPINFO info{};
+                info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                info.bmiHeader.biWidth = size;
+                info.bmiHeader.biHeight = -size;  // top-down
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                info.bmiHeader.biCompression = BI_RGB;
+                void *bits = nullptr;
+                bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (bitmap && bits) {
+                    const UINT stride = static_cast<UINT>(size) * 4;
+                    if (FAILED(converter->CopyPixels(nullptr, stride, stride * size,
+                                                     static_cast<BYTE *>(bits)))) {
+                        DeleteObject(bitmap);
+                        bitmap = nullptr;
+                    }
+                }
+            }
+            converter->Release();
+        }
+        if (frame) frame->Release();
+        decoder->Release();
+    }
+    iconCache_[key] = bitmap;
+    return bitmap;
+}
+
+void TerminalPanel::drawIcon(HDC dc, const char *name, const char *variant, const RECT &box,
+                             int sizePx) {
+    const int size = px(sizePx);
+    const int pref = size >= px(24) ? 32 : 16;    HBITMAP bitmap = loadIcon(name, variant, pref);
+    if (!bitmap) return;
+    HDC source = CreateCompatibleDC(dc);
+    if (!source) return;
+    HGDIOBJ previous = SelectObject(source, bitmap);
+    const int x = box.left + ((box.right - box.left) - size) / 2;
+    const int y = box.top + ((box.bottom - box.top) - size) / 2;
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    AlphaBlend(dc, x, y, size, size, source, 0, 0, pref, pref, blend);
+    SelectObject(source, previous);
+    DeleteDC(source);
+}
+
+HBITMAP TerminalPanel::memoryBitmap(HDC dc, int width, int height) {
+    if (memDC_ && memWidth_ == width && memHeight_ == height) return memBitmap_;
+    if (memDC_) {
+        if (memOld_) SelectObject(memDC_, memOld_);
+        DeleteDC(memDC_);
+        memDC_ = nullptr;
+        memOld_ = nullptr;
+    }
+    if (memBitmap_) {
+        DeleteObject(memBitmap_);
+        memBitmap_ = nullptr;
+    }
+    memDC_ = CreateCompatibleDC(dc);
+    if (!memDC_) return nullptr;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = std::max(1, width);
+    info.bmiHeader.biHeight = -std::max(1, height);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    memBitmap_ = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!memBitmap_) {
+        DeleteDC(memDC_);
+        memDC_ = nullptr;
+        return nullptr;
+    }
+    memOld_ = SelectObject(memDC_, memBitmap_);
+    memWidth_ = width;
+    memHeight_ = height;
+    return memBitmap_;
 }
 
 void TerminalPanel::paint(HDC dc) {
     RECT client{};
     GetClientRect(window_, &client);
+    const int width = client.right;
+    const int height = client.bottom;
+    if (width <= 0 || height <= 0) return;
 
-    const COLORREF background = RGB(theme_.editorBackground.r, theme_.editorBackground.g,
-                                    theme_.editorBackground.b);
-    HBRUSH brush = CreateSolidBrush(background);
-    FillRect(dc, &client, brush);
-    DeleteObject(brush);
+    HDC target = dc;
+    if (memoryBitmap(dc, width, height)) target = memDC_;
 
-    if (!started_) {
-        const wchar_t *message = Terminal::available()
-                                     ? L"Shell is starting..."
-                                     : L"ConPTY is unavailable (Windows 10 1809+ required).";
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(theme_.editorForeground.r, theme_.editorForeground.g,
-                             theme_.editorForeground.b));
-        SelectObject(dc, font_ ? font_ : GetStockObject(ANSI_FIXED_FONT));
-        TextOutW(dc, 4, 4, message, static_cast<int>(wcslen(message)));
+    HBRUSH background = CreateSolidBrush(toColor(theme_.panelBackground));
+    FillRect(target, &client, background);
+    DeleteObject(background);
+
+    Bounds bounds{};
+    composeBounds(&bounds);
+    paintHeader(target, bounds);
+    if (view_ == View::Terminal) {
+        paintTerminal(target, bounds);
+        paintSessionList(target, bounds);
+        paintScrollbar(target, bounds);
+        paintFind(target, bounds);
+    } else if (view_ == View::Problems) {
+        paintProblems(target, bounds);
+    } else {
+        paintEmptyView(target, bounds);
+    }
+
+    if (target != dc) BitBlt(dc, 0, 0, width, height, target, 0, 0, SRCCOPY);
+}
+
+void TerminalPanel::paintHeader(HDC dc, const Bounds &bounds) {
+    SetBkMode(dc, TRANSPARENT);
+    const int headerHeight = bounds.header.bottom;
+
+    // 1 px panel.border along the top, like .part.panel.bottom .composite.title.
+    RECT border{0, 0, bounds.header.right, std::max(1, px(1))};
+    HBRUSH borderBrush = CreateSolidBrush(toColor(theme_.panelBorder));
+    FillRect(dc, &border, borderBrush);
+    DeleteObject(borderBrush);
+
+    // Composite tabs: 11 px, uppercase, no icons; 1 px active indicator inset by
+    // 10 px on both sides and sitting 6 px above the bottom edge.
+    HGDIOBJ previous = SelectObject(dc, headerFont_);
+    for (int i = 0; i < 5; ++i) {
+        Str id = Str::Problems;
+        switch (i) {
+            case 0: id = Str::Problems; break;
+            case 1: id = Str::Output; break;
+            case 2: id = Str::DebugConsole; break;
+            case 3: id = Str::Terminal; break;
+            default: id = Str::Ports; break;
+        }
+        const bool active = static_cast<int>(view_) == i;
+        const bool hovered = hoverTarget_ == static_cast<int>(Target::ViewTab) && hoverIndex_ == i;
+        COLORREF colour = toColor(active || hovered ? theme_.panelTitleActiveForeground
+                                                    : theme_.panelTitleInactiveForeground);
+        SetTextColor(dc, colour);
+        std::wstring label = upperCase(T(id));
+        RECT text = bounds.viewTab[i];
+        text.bottom = headerHeight;
+        DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &text,
+                  DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        if (active) {
+            const int inset = px(theme_.panelTabIndicatorInset);
+            RECT indicator{bounds.viewTab[i].left + inset, headerHeight - px(6),
+                           bounds.viewTab[i].right - inset, headerHeight - px(6) + std::max(1, px(1))};
+            HBRUSH brush = CreateSolidBrush(toColor(theme_.panelTitleActiveBorder));
+            FillRect(dc, &indicator, brush);
+            DeleteObject(brush);
+        }
+        if (i == 0 && (errors_ + warnings_) > 0) {
+            wchar_t count[16]{};
+            _snwprintf_s(count, std::size(count), _TRUNCATE, L"%d", errors_ + warnings_);
+            const int badgeHeight = px(16);
+            const int badgeWidth = std::max(px(16), px(16) + px(2) * 2);
+            RECT badge{bounds.viewTabLabel[i].right + px(4), (headerHeight - badgeHeight) / 2,
+                       bounds.viewTabLabel[i].right + px(4) + badgeWidth,
+                       (headerHeight + badgeHeight) / 2};
+            fillRounded(dc, badge, toColor(theme_.badgeBackground), badgeHeight);
+            HGDIOBJ oldFont = SelectObject(dc, smallFont_);
+            SetTextColor(dc, toColor(theme_.badgeForeground));
+            RECT textRect = badge;
+            DrawTextW(dc, count, -1, &textRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            SelectObject(dc, oldFont);
+        }
+    }
+    SelectObject(dc, previous);
+
+    if (view_ != View::Terminal) {
+        // Only the two global actions exist for the other panel views.
+        if (hoverTarget_ == static_cast<int>(Target::ActionMaximize)) {
+            RECT box = bounds.actionMaximize;
+            InflateRect(&box, -px(1), -px(1));
+            fillRounded(dc, box,
+                        toColor(blendOver(theme_.toolbarHoverBackground, theme_.panelBackground)),
+                        px(5));
+        }
+        drawIcon(dc, maximized_ ? "screen-normal" : "screen-full", "muted", bounds.actionMaximize,
+                 theme_.panelActionIconSize);
+        drawIcon(dc, "close", "muted", bounds.actionClose, theme_.panelActionIconSize);
         return;
     }
 
+    // ---- terminal title actions ------------------------------------------
+    const struct {
+        Target target;
+        RECT rect;
+        const char *icon;
+    } actions[] = {
+        {Target::ActionNew, bounds.actionNew, "plus"},
+        {Target::ActionKill, bounds.actionKill, "trash"},
+        {Target::ActionClear, bounds.actionClear, "clear-all"},
+        {Target::ActionMaximize, bounds.actionMaximize,
+         maximized_ ? "screen-normal" : "screen-full"},
+        {Target::ActionClose, bounds.actionClose, "close"},
+    };
+    for (const auto &action : actions) {
+        if (action.rect.right <= action.rect.left) continue;
+        const bool hovered = hoverTarget_ == static_cast<int>(action.target);
+        if (hovered) {
+            RECT box = action.rect;
+            InflateRect(&box, -px(1), -px(1));
+            fillRounded(dc, box,
+                        toColor(blendOver(theme_.toolbarHoverBackground, theme_.panelBackground)),
+                        px(5));
+        }
+        drawIcon(dc, action.icon, "muted", action.rect, theme_.panelActionIconSize);
+    }
 
-    const VtScreen &screen = terminal_.screen();
-    SetBkMode(dc, OPAQUE);
-    // Background runs first so glyph antialiasing sits on the right colour.
-    for (int row = 0; row < screen.rows(); ++row) {
+    // Separator between view actions and the panel's global actions.
+    if (bounds.actionMaximize.right > 0) {
+        const int x = bounds.actionMaximize.left - px(6);
+        RECT separator{x, (headerHeight - px(16)) / 2, x + std::max(1, px(1)),
+                       (headerHeight + px(16)) / 2};
+        HBRUSH brush = CreateSolidBrush(
+            toColor(blendOver(theme_.disabledForeground, theme_.panelBackground)));
+        FillRect(dc, &separator, brush);
+        DeleteObject(brush);
+    }
+
+    // Single terminal title item (tabs are hidden for one session).
+    if (bounds.sessionPill.right > bounds.sessionPill.left) {
+        const bool hovered = hoverTarget_ == static_cast<int>(Target::SessionPill);
+        if (hovered) {
+            RECT box = bounds.sessionPill;
+            InflateRect(&box, -px(1), -px(3));
+            fillRounded(dc, box,
+                        toColor(blendOver(theme_.toolbarHoverBackground, theme_.panelBackground)),
+                        px(5));
+        }
+        RECT iconBox{bounds.sessionPill.left + px(4), 0, bounds.sessionPill.left + px(20),
+                     headerHeight};
+        drawIcon(dc, "terminal", "muted", iconBox, 16);
+        RECT text{bounds.sessionPill.left + px(24), 0, bounds.sessionPill.right - px(6),
+                  headerHeight};
+        HGDIOBJ oldFont = SelectObject(dc, uiFont_);
+        SetTextColor(dc, toColor(theme_.panelTitleActiveForeground));
+        const std::wstring &title = sessions_.empty() ? std::wstring() : sessions_[0]->title;
+        DrawTextW(dc, title.c_str(), static_cast<int>(title.size()), &text,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
+    }
+}
+
+void TerminalPanel::paintProblems(HDC dc, const Bounds &bounds) {
+    SetBkMode(dc, TRANSPARENT);
+    if (problems_.empty()) {
+        HGDIOBJ oldFont = SelectObject(dc, uiFont_);
+        SetTextColor(dc, toColor(theme_.descriptionForeground));
+        RECT text = bounds.body;
+        text.left += px(20);
+        text.right -= px(20);
+        DrawTextW(dc, T(Str::NoProblems), -1, &text,
+                  DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
+        return;
+    }
+
+    HGDIOBJ oldFont = SelectObject(dc, uiFont_);
+    for (int i = 0; i < bounds.problemRowCount; ++i) {
+        const RECT &row = bounds.problemRow[i];
+        const Problem &problem = problems_[static_cast<size_t>(i)];
+        if (hoverTarget_ == static_cast<int>(Target::ProblemRow) && hoverIndex_ == i) {
+            fillSolid(dc, row, toColor(theme_.listHoverBackground));
+        }
+        const bool isError = problem.severity == 1;
+        RECT iconBox{px(12), row.top, px(12) + px(16), row.bottom};
+        const char *colour = isError ? "red" : (problem.severity == 2 ? "yellow" : "blue");
+        drawIcon(dc, isError ? "error" : (problem.severity == 2 ? "warning" : "info"), colour,
+                 iconBox, 16);
+        const int messageRight = row.right - std::min<int>(px(320), row.right / 2);
+        RECT message{iconBox.right + px(8), row.top, messageRight, row.bottom};
+        SetTextColor(dc, toColor(theme_.terminalForeground));
+        DrawTextW(dc, problem.message.c_str(), static_cast<int>(problem.message.size()),
+                  &message, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        RECT location{messageRight, row.top, row.right - px(12), row.bottom};
+        SetTextColor(dc, toColor(theme_.descriptionForeground));
+        const std::wstring name = [&] {
+            const size_t slash = problem.file.find_last_of(L"\\/");
+            return slash == std::wstring::npos ? problem.file : problem.file.substr(slash + 1);
+        }();
+        wchar_t position[64]{};
+        _snwprintf_s(position, std::size(position), _TRUNCATE, T(Str::LnCol), problem.line,
+                     problem.column);
+        const std::wstring shown = name + L"  " + position;
+        DrawTextW(dc, shown.c_str(), static_cast<int>(shown.size()), &location,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    SelectObject(dc, oldFont);
+}
+
+void TerminalPanel::paintEmptyView(HDC dc, const Bounds &bounds) {
+    // Output / Debug Console / Ports have no native content yet. VS Code shows an
+    // empty Output view until a channel is selected, so a blank body is honest.
+    (void)dc;
+    (void)bounds;
+}
+
+void TerminalPanel::paintTerminal(HDC dc, const Bounds &bounds) {
+    const Session *session = active();
+    if (!session || !session->terminal || !session->started) {
+        SetBkMode(dc, TRANSPARENT);
+        HGDIOBJ oldFont = SelectObject(dc, monoFont_);
+        SetTextColor(dc, toColor(theme_.terminalForeground));
+        RECT text = bounds.grid;
+        text.left += px(4);
+        DrawTextW(dc,
+                  Terminal::available() ? L"Shell is starting..."
+                                        : L"ConPTY is unavailable (Windows 10 1809+ required).",
+                  -1, &text, DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
+        return;
+    }
+
+    const VtScreen &screen = session->terminal->screen();
+    const int columns = screen.columns();
+    const int rows = screen.rows();
+    const int total = screen.totalLines();
+    const int top = std::max(0, total - rows - session->viewOffset);
+    const int left = bounds.grid.left;
+    const int topY = bounds.grid.top;
+
+    SetBkMode(dc, TRANSPARENT);
+
+    // 1. Cell backgrounds (SGR 40-47 / 100-107 / 48;n;m).
+    for (int row = 0; row < rows; ++row) {
+        const int line = top + row;
+        if (line >= total) break;
+        const int y = topY + row * cellHeight_;
         int column = 0;
-        while (column < screen.columns()) {
-            const TermCell &cell = screen.cell(row, column);
+        while (column < columns) {
+            const TermCell &cell = screen.lineCell(line, column);
             const bool transparent = (cell.background == 16 && !cell.bgTrue);
             if (transparent) {
                 ++column;
                 continue;
             }
+            const uint8_t background = cell.background;
+            const bool trueBackground = cell.bgTrue;
+            const uint32_t trueValue = cell.trueBg;
             const int start = column;
-            while (column < screen.columns()) {
-                const TermCell &run = screen.cell(row, column);
-                if (run.background != cell.background || run.bgTrue != cell.bgTrue ||
-                    run.trueBg != cell.trueBg) {
+            while (column < columns) {
+                const TermCell &run = screen.lineCell(line, column);
+                if (run.background != background || run.bgTrue != trueBackground ||
+                    run.trueBg != trueValue) {
                     break;
                 }
                 ++column;
             }
-            RECT run_rect{4 + start * cellWidth_, 4 + row * cellHeight_,
-                          4 + column * cellWidth_, 4 + (row + 1) * cellHeight_};
-            COLORREF colour = cell.bgTrue
-                                  ? RGB((cell.trueBg >> 16) & 0xFF, (cell.trueBg >> 8) & 0xFF,
-                                        cell.trueBg & 0xFF)
-                                  : kPalette[std::min<int>(cell.background, 15)];
-            HBRUSH runBrush = CreateSolidBrush(colour);
-            FillRect(dc, &run_rect, runBrush);
-            DeleteObject(runBrush);
+            const COLORREF colour =
+                trueBackground ? RGB((trueValue >> 16) & 0xFF, (trueValue >> 8) & 0xFF,
+                                     trueValue & 0xFF)
+                               : color256(background);
+            RECT rect{left + start * cellWidth_, y, left + column * cellWidth_,
+                      y + cellHeight_};
+            HBRUSH brush = CreateSolidBrush(colour);
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
         }
     }
 
-    // Text: one pass per row, switching font/colour only when they change.
-    std::wstring line;
-    for (int row = 0; row < screen.rows(); ++row) {
-        line.assign(screen.columns(), L' ');
-        for (int column = 0; column < screen.columns(); ++column) {
-            const TermCell &cell = screen.cell(row, column);
-            line[static_cast<size_t>(column)] = static_cast<wchar_t>(cell.codepoint);
+    // 2. Selection. A translucent terminal.selectionBackground is flattened onto
+    // the terminal background once, then used as an opaque fill.
+    if (session->hasSelection) {
+        int startLine = session->selAnchorLine;
+        int startColumn = session->selAnchorColumn;
+        int endLine = session->selFocusLine;
+        int endColumn = session->selFocusColumn;
+        if (endLine < startLine || (endLine == startLine && endColumn < startColumn)) {
+            std::swap(startLine, endLine);
+            std::swap(startColumn, endColumn);
         }
-        // Trailing blanks do not need drawing.
-        const size_t last = line.find_last_not_of(L' ');
-        if (last == std::wstring::npos) continue;
-        line.resize(last + 1);
+        if (endColumn == 0 && endLine > startLine) {
+            --endLine;
+            endColumn = columns;
+        }
+        const COLORREF selection = toColor(theme_.terminalSelectionBackground);
+        for (int row = 0; row < rows; ++row) {
+            const int line = top + row;
+            if (line < startLine || line > endLine) continue;
+            int from = (line == startLine) ? startColumn : 0;
+            int to = (line == endLine) ? endColumn : columns;
+            from = std::clamp(from, 0, columns);
+            to = std::clamp(to, 0, columns);
+            if (to <= from) continue;
+            RECT rect{left + from * cellWidth_, topY + row * cellHeight_,
+                      left + to * cellWidth_, topY + (row + 1) * cellHeight_};
+            HBRUSH brush = CreateSolidBrush(selection);
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+        }
+    }
 
-        SelectObject(dc, font_ ? font_ : GetStockObject(ANSI_FIXED_FONT));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(theme_.editorForeground.r, theme_.editorForeground.g,
-                             theme_.editorForeground.b));
-        TextOutW(dc, 4, 4 + row * cellHeight_, line.c_str(), static_cast<int>(line.size()));
+    // 3. Find matches (all in view, current one highlighted differently).
+    if (findOpen_ && !matches_.empty()) {
+        const COLORREF current = toColor(theme_.findMatchBackground);
+        const COLORREF highlight =
+            toColor(blendOver(theme_.findMatchHighlight, theme_.panelBackground));
+        for (size_t i = 0; i < matches_.size(); ++i) {
+            const Match &match = matches_[i];
+            if (match.line < top || match.line >= top + rows) continue;
+            const int row = match.line - top;
+            RECT rect{left + match.start * cellWidth_, topY + row * cellHeight_,
+                      left + match.end * cellWidth_, topY + (row + 1) * cellHeight_};
+            HBRUSH brush = CreateSolidBrush(static_cast<int>(i) == currentMatch_ ? current
+                                                                                : highlight);
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+        }
+    }
 
-        // Overlay coloured runs on top of the base text.
+    // 4. Text: one pass, switching font and colour per run.
+    HGDIOBJ previous = SelectObject(dc, monoFont_);
+    std::wstring run;
+    for (int row = 0; row < rows; ++row) {
+        const int line = top + row;
+        if (line >= total) break;
+        const int y = topY + row * cellHeight_;
         int column = 0;
-        while (column < screen.columns()) {
-            const TermCell &cell = screen.cell(row, column);
-            const bool defaultFg = (cell.foreground == 16 && !cell.fgTrue);
-            if (defaultFg || cell.codepoint == L' ') {
-                ++column;
-                continue;
-            }
+        while (column < columns) {
+            const TermCell &cell = screen.lineCell(line, column);
+            const bool defaultColour = (cell.foreground == 16 && !cell.fgTrue);
+            const COLORREF colour =
+                cell.fgTrue ? RGB((cell.trueFg >> 16) & 0xFF, (cell.trueFg >> 8) & 0xFF,
+                                  cell.trueFg & 0xFF)
+                            : (defaultColour ? toColor(theme_.terminalForeground)
+                                             : color256(cell.foreground));
+            const bool bold = cell.bold;
+            const bool underline = cell.underline;
             const int start = column;
-            std::wstring run;
-            while (column < screen.columns()) {
-                const TermCell &next = screen.cell(row, column);
-                if (next.foreground != cell.foreground || next.fgTrue != cell.fgTrue ||
-                    next.trueFg != cell.trueFg || next.bold != cell.bold) {
+            run.clear();
+            while (column < columns) {
+                const TermCell &next = screen.lineCell(line, column);
+                const bool nextDefault = (next.foreground == 16 && !next.fgTrue);
+                const COLORREF nextColour =
+                    next.fgTrue ? RGB((next.trueFg >> 16) & 0xFF, (next.trueFg >> 8) & 0xFF,
+                                      next.trueFg & 0xFF)
+                                : (nextDefault ? toColor(theme_.terminalForeground)
+                                               : color256(next.foreground));
+                if (nextColour != colour || next.bold != bold || next.underline != underline) {
                     break;
                 }
-                run.push_back(next.codepoint == 0 ? L' ' : static_cast<wchar_t>(next.codepoint));
+                uint32_t codepoint = next.codepoint;
+                if (codepoint == 0 || codepoint > 0xFFFF) codepoint = L' ';
+                run.push_back(static_cast<wchar_t>(codepoint));
                 ++column;
             }
-            if (start + static_cast<int>(run.size()) < static_cast<int>(line.size())) {
-                // Erase the base-coloured glyphs under the run before overdrawing.
-            }
-            const COLORREF colour = cell.fgTrue
-                                        ? RGB((cell.trueFg >> 16) & 0xFF,
-                                              (cell.trueFg >> 8) & 0xFF, cell.trueFg & 0xFF)
-                                        : kPalette[std::min<int>(cell.foreground, 15)];
-            SelectObject(dc, cell.bold && boldFont_ ? boldFont_ : font_);
+            if (run.empty()) continue;
+            const size_t last = run.find_last_not_of(L' ');
+            if (last == std::wstring::npos) continue;
+            const int x = left + start * cellWidth_;
+            SelectObject(dc, bold && boldMonoFont_ ? boldMonoFont_ : monoFont_);
             SetTextColor(dc, colour);
-            TextOutW(dc, 4 + start * cellWidth_, 4 + row * cellHeight_, run.c_str(),
-                     static_cast<int>(run.size()));
+            TextOutW(dc, x, y, run.c_str(), static_cast<int>(run.size()));
+            if (underline) {
+                RECT lineRect{x, y + cellHeight_ - px(2),
+                              x + static_cast<int>(run.size()) * cellWidth_,
+                              y + cellHeight_ - px(2) + std::max(1, px(1))};
+                HBRUSH brush = CreateSolidBrush(colour);
+                FillRect(dc, &lineRect, brush);
+                DeleteObject(brush);
+            }
         }
     }
 
-    if (screen.cursorVisible() && GetFocus() == window_) {
-        RECT caret{4 + screen.cursorColumn() * cellWidth_, 4 + screen.cursorRow() * cellHeight_,
-                   4 + (screen.cursorColumn() + 1) * cellWidth_,
-                   4 + (screen.cursorRow() + 1) * cellHeight_};
-        HBRUSH caretBrush = CreateSolidBrush(RGB(theme_.editorForeground.r,
-                                                 theme_.editorForeground.g,
-                                                 theme_.editorForeground.b));
-        FrameRect(dc, &caret, caretBrush);
-        DeleteObject(caretBrush);
+    // 5. Cursor. A filled block like xterm, hollow when the panel lost focus.
+    if (session->viewOffset == 0 && screen.cursorVisible() && top + screen.cursorRow() < total) {
+        const int row = screen.cursorRow();
+        const int column = screen.cursorColumn();
+        RECT caret{left + column * cellWidth_, topY + row * cellHeight_,
+                   left + (column + 1) * cellWidth_, topY + (row + 1) * cellHeight_};
+        const bool focused = GetFocus() == window_;
+        if (focused) {
+            HBRUSH brush = CreateSolidBrush(toColor(theme_.terminalForeground));
+            FillRect(dc, &caret, brush);
+            DeleteObject(brush);
+            const TermCell &cell = screen.lineCell(top + row, column);
+            if (cell.codepoint > L' ' && cell.codepoint <= 0xFFFF) {
+                SelectObject(dc, monoFont_);
+                SetTextColor(dc, toColor(theme_.panelBackground));
+                wchar_t ch = static_cast<wchar_t>(cell.codepoint);
+                TextOutW(dc, caret.left, caret.top, &ch, 1);
+            }
+        } else {
+            HBRUSH brush = CreateSolidBrush(toColor(theme_.terminalForeground));
+            FrameRect(dc, &caret, brush);
+            DeleteObject(brush);
+        }
+    }
+    SelectObject(dc, previous);
+}
+
+void TerminalPanel::paintSessionList(HDC dc, const Bounds &bounds) {
+    if (!bounds.hasTabList) return;
+    // 1 px border on the left (terminal.border defaults to panel.border).
+    RECT border{bounds.tabList.left, bounds.tabList.top,
+                bounds.tabList.left + std::max(1, px(1)), bounds.tabList.bottom};
+    HBRUSH borderBrush = CreateSolidBrush(toColor(theme_.panelBorder));
+    FillRect(dc, &border, borderBrush);
+    DeleteObject(borderBrush);
+
+    for (int i = 0; i < bounds.sessionRowCount; ++i) {
+        const int index = bounds.sessionRowOffset + i;
+        if (index < 0 || index >= static_cast<int>(sessions_.size())) break;
+        const RECT &row = bounds.sessionRow[i];
+        const bool activeRow = index == activeSession_;
+        const bool hovered = hoverTarget_ == static_cast<int>(Target::SessionRow) &&
+                             hoverIndex_ == index;
+        if (activeRow) {
+            HBRUSH brush = CreateSolidBrush(toColor(theme_.listActiveSelectionBackground));
+            FillRect(dc, &row, brush);
+            DeleteObject(brush);
+            RECT marker{row.left, row.top, row.left + std::max(1, px(1)), row.bottom};
+            HBRUSH markerBrush = CreateSolidBrush(toColor(theme_.terminalTabActiveBorder));
+            FillRect(dc, &marker, markerBrush);
+            DeleteObject(markerBrush);
+        } else if (hovered) {
+            HBRUSH brush = CreateSolidBrush(toColor(theme_.listHoverBackground));
+            FillRect(dc, &row, brush);
+            DeleteObject(brush);
+        }
+
+        RECT iconBox{row.left + px(8), row.top, row.left + px(8) + px(16), row.bottom};
+        drawIcon(dc, "terminal", activeRow ? "active" : "muted", iconBox, 16);
+        RECT text{iconBox.right + px(4), row.top, row.right - px(4), row.bottom};
+        HGDIOBJ oldFont = SelectObject(dc, uiFont_);
+        SetTextColor(dc, toColor(activeRow ? theme_.listActiveSelectionForeground
+                                          : theme_.terminalForeground));
+        const std::wstring &title = sessions_[static_cast<size_t>(index)]->title;
+        DrawTextW(dc, title.c_str(), static_cast<int>(title.size()), &text,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
     }
 }
 
-void TerminalPanel::sendText(const std::string &utf8) {
-    if (!started_) return;
-    terminal_.write(utf8);
+void TerminalPanel::paintScrollbar(HDC dc, const Bounds &bounds) {
+    const Session *session = active();
+    if (!session || !session->terminal) return;
+    const VtScreen &screen = session->terminal->screen();
+    const int total = screen.totalLines();
+    if (total <= screen.rows()) return;
+
+    const int trackTop = bounds.scrollbar.top + px(2);
+    const int trackHeight = bounds.scrollbar.bottom - px(2) - trackTop;
+    if (trackHeight <= 0) return;
+    const int thumbHeight =
+        std::max(px(theme_.scrollbarMinSliderSize), trackHeight * screen.rows() / total);
+    const int maxOffset = std::max(1, screen.scrollbackLines());
+    const int fromBottom = session->viewOffset;
+    const int thumbTop = trackTop + (trackHeight - thumbHeight) *
+                                         (maxOffset - std::min(fromBottom, maxOffset)) / maxOffset;
+    RECT thumb{bounds.scrollbar.left + px(2), thumbTop, bounds.scrollbar.right - px(2),
+               thumbTop + thumbHeight};
+    HBRUSH brush = CreateSolidBrush(toColor(
+        blendOver(theme_.scrollbarSlider, theme_.panelBackground)));
+    FillRect(dc, &thumb, brush);
+    DeleteObject(brush);
+}
+
+void TerminalPanel::paintFind(HDC dc, const Bounds &bounds) {
+    if (!findOpen_ || bounds.findBox.right <= bounds.findBox.left) return;
+    HBRUSH background = CreateSolidBrush(toColor(theme_.widgetBackground));
+    FillRect(dc, &bounds.findBox, background);
+    DeleteObject(background);
+    HBRUSH border = CreateSolidBrush(toColor(theme_.widgetBorder));
+    FrameRect(dc, &bounds.findBox, border);
+    DeleteObject(border);
+
+    // Input field behind the EDIT child.
+    HBRUSH input = CreateSolidBrush(toColor(theme_.inputBackground));
+    RECT inputRect = bounds.findEdit;
+    inputRect.right = bounds.findButton[0].left - px(2);
+    FillRect(dc, &inputRect, input);
+    DeleteObject(input);
+
+    const bool hoveredCase = hoverTarget_ == static_cast<int>(Target::FindCase) && hoverIndex_ == 0;
+    const bool hoveredWord = hoverTarget_ == static_cast<int>(Target::FindCase) && hoverIndex_ == 1;
+    const bool hoveredRegex = hoverTarget_ == static_cast<int>(Target::FindCase) && hoverIndex_ == 2;
+    const bool hoveredPrev = hoverTarget_ == static_cast<int>(Target::FindPrev);
+    const bool hoveredNext = hoverTarget_ == static_cast<int>(Target::FindNext);
+    const bool hoveredClose = hoverTarget_ == static_cast<int>(Target::FindClose);
+    const struct {
+        RECT rect;
+        bool hovered;
+    } buttons[] = {
+        {bounds.findButton[0], hoveredCase}, {bounds.findButton[1], hoveredWord},
+        {bounds.findButton[2], hoveredRegex}, {bounds.findNav[0], hoveredPrev},
+        {bounds.findNav[1], hoveredNext},     {bounds.findNav[2], hoveredClose},
+    };
+    for (const auto &button : buttons) {
+        if (!button.hovered) continue;
+        fillRounded(dc, button.rect,
+                    toColor(blendOver(theme_.toolbarHoverBackground, theme_.widgetBackground)),
+                    px(5));
+    }
+    drawIcon(dc, "case-sensitive", caseSensitive_ ? "active" : "muted", bounds.findButton[0], 16);
+    drawIcon(dc, "whole-word", wholeWord_ ? "active" : "muted", bounds.findButton[1], 16);
+    drawIcon(dc, "regex", regex_ ? "active" : "muted", bounds.findButton[2], 16);
+    drawIcon(dc, "arrow-up", "muted", bounds.findNav[0], 16);
+    drawIcon(dc, "arrow-down", "muted", bounds.findNav[1], 16);
+    drawIcon(dc, "close", "muted", bounds.findNav[2], 16);
+
+    HGDIOBJ oldFont = SelectObject(dc, countFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, toColor(countError_ ? theme_.editorErrorForeground
+                                         : theme_.descriptionForeground));
+    RECT count = bounds.findCount;
+    count.left += px(5);
+    DrawTextW(dc, countText_.c_str(), static_cast<int>(countText_.size()), &count,
+              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    SelectObject(dc, oldFont);
+}
+
+// -------------------------------------------------------------- find widget
+
+std::wstring TerminalPanel::findQuery() const {
+    if (!edit_) return {};
+    wchar_t buffer[512]{};
+    const int length = GetWindowTextW(edit_, buffer, static_cast<int>(std::size(buffer)));
+    if (length <= 0) return {};
+    return std::wstring(buffer, static_cast<size_t>(length));
+}
+
+void TerminalPanel::openFind() {
+    if (!window_) return;
+    if (view_ != View::Terminal) setView(View::Terminal);
+    findOpen_ = true;
+    if (edit_) {
+        SetWindowTextW(edit_, L"");
+        updateFindGeometry();
+        ShowWindow(edit_, SW_SHOW);
+        SetFocus(edit_);
+    }
+    refreshFindMatches();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
-void TerminalPanel::sendKey(WPARAM key) {
+void TerminalPanel::setFindQuery(const std::wstring &query) {
+    if (!edit_) return;
+    if (!findOpen_) openFind();
+    SetWindowTextW(edit_, query.c_str());
+    refreshFindMatches();
+}
+
+void TerminalPanel::closeFind() {
+    if (!findOpen_) return;
+    findOpen_ = false;
+    if (edit_) ShowWindow(edit_, SW_HIDE);
+    matches_.clear();
+    currentMatch_ = -1;
+    countText_.clear();
+    if (window_) {
+        SetFocus(window_);
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void TerminalPanel::updateFindGeometry() {
+    if (!window_ || !edit_) return;
+    // The widget belongs to the terminal view; switching to Problems/Output hides
+    // it without discarding the query, and coming back shows it again.
+    if (!findOpen_ || view_ != View::Terminal) {
+        ShowWindow(edit_, SW_HIDE);
+        return;
+    }
+    Bounds bounds{};
+    composeBounds(&bounds);
+    if (bounds.findEdit.right <= bounds.findEdit.left) {
+        ShowWindow(edit_, SW_HIDE);
+        return;
+    }
+    SetWindowPos(edit_, HWND_TOP, bounds.findEdit.left, bounds.findEdit.top,
+                 bounds.findEdit.right - bounds.findEdit.left,
+                 bounds.findEdit.bottom - bounds.findEdit.top, SWP_NOACTIVATE);
+    ShowWindow(edit_, SW_SHOW);
+}
+
+void TerminalPanel::updateFindCountText() {
+    countError_ = false;
+    if (query_.empty()) {
+        countText_.clear();
+        return;
+    }
+    if (matches_.empty()) {
+        countText_ = T(Str::TerminalNoResults);
+        countError_ = true;
+        return;
+    }
+    wchar_t buffer[64]{};
+    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, T(Str::TerminalMatchCount),
+                 currentMatch_ + 1, static_cast<int>(matches_.size()));
+    countText_ = buffer;
+}
+
+void TerminalPanel::refreshFindMatches() {
+    query_ = findQuery();
+    matches_.clear();
+    currentMatch_ = -1;
+    const Session *session = active();
+    if (!query_.empty() && session && session->terminal) {
+        const VtScreen &screen = session->terminal->screen();
+        const int limit = 20000;
+        std::wregex expression;
+        bool usableRegex = false;
+        if (regex_) {
+            try {
+                auto flags = std::regex::ECMAScript;
+                if (!caseSensitive_) flags |= std::regex::icase;
+                expression = std::wregex(query_, flags);
+                usableRegex = true;
+            } catch (const std::regex_error &) {
+                usableRegex = false;
+            }
+        }
+        for (int line = 0; line < screen.totalLines() && static_cast<int>(matches_.size()) < limit;
+             ++line) {
+            const std::wstring text = screen.lineText(line);
+            if (text.empty()) continue;
+            if (regex_ && usableRegex) {
+                for (std::wsregex_iterator it(text.begin(), text.end(), expression), end;
+                     it != end; ++it) {
+                    Match match{line, static_cast<int>(it->position()),
+                                static_cast<int>(it->position() + it->length())};
+                    if (match.end <= match.start) continue;
+                    if (wholeWord_ &&
+                        ((match.start > 0 && isWordChar(text[match.start - 1])) ||
+                         (match.end < static_cast<int>(text.size()) &&
+                          isWordChar(text[match.end])))) {
+                        continue;
+                    }
+                    matches_.push_back(match);
+                    if (static_cast<int>(matches_.size()) >= limit) break;
+                }
+            } else {
+                std::wstring haystack = text;
+                std::wstring needle = query_;
+                if (!caseSensitive_) {
+                    for (wchar_t &ch : haystack) ch = std::towlower(ch);
+                    for (wchar_t &ch : needle) ch = std::towlower(ch);
+                }
+                for (size_t position = haystack.find(needle); position != std::wstring::npos;
+                     position = haystack.find(needle, position + 1)) {
+                    const int start = static_cast<int>(position);
+                    const int end = start + static_cast<int>(needle.size());
+                    if (wholeWord_ &&
+                        ((start > 0 && isWordChar(text[start - 1])) ||
+                         (end < static_cast<int>(text.size()) && isWordChar(text[end])))) {
+                        continue;
+                    }
+                    matches_.push_back(Match{line, start, end});
+                    if (static_cast<int>(matches_.size()) >= limit) break;
+                    if (position + 1 >= haystack.size()) break;
+                }
+            }
+        }
+        if (!matches_.empty()) {
+            currentMatch_ = 0;
+            revealMatch();
+        }
+    }
+    updateFindCountText();
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::findNext(bool forward) {
+    if (matches_.empty()) return;
+    const int count = static_cast<int>(matches_.size());
+    currentMatch_ = (currentMatch_ + (forward ? 1 : count - 1)) % count;
+    if (currentMatch_ < 0) currentMatch_ = 0;
+    revealMatch();
+    updateFindCountText();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::revealMatch() {
+    if (currentMatch_ < 0 || currentMatch_ >= static_cast<int>(matches_.size())) return;
+    Session *session = active();
+    if (!session) return;
+    const int line = matches_[static_cast<size_t>(currentMatch_)].line;
+    const int total = session->terminal->screen().totalLines();
+    const int rows = std::max(1, gridRows_);
+    const int top = total - rows - session->viewOffset;
+    if (line < top) {
+        session->viewOffset = std::clamp(total - rows - line, 0,
+                                         session->terminal->screen().scrollbackLines());
+    } else if (line >= top + rows) {
+        session->viewOffset = std::clamp(total - rows - (line - rows + 1), 0,
+                                         session->terminal->screen().scrollbackLines());
+    }
+}
+
+void TerminalPanel::toggleCaseSensitive() {
+    caseSensitive_ = !caseSensitive_;
+    refreshFindMatches();
+}
+
+void TerminalPanel::toggleWholeWord() {
+    wholeWord_ = !wholeWord_;
+    refreshFindMatches();
+}
+
+void TerminalPanel::toggleRegex() {
+    regex_ = !regex_;
+    refreshFindMatches();
+}
+
+// --------------------------------------------------------------- selection
+
+bool TerminalPanel::cellFromPoint(int x, int y, int *line, int *column) const {
+    Bounds bounds{};
+    composeBounds(&bounds);
+    POINT point{x, y};
+    if (!PtInRect(&bounds.grid, point)) return false;
+    const Session *session = active();
+    if (!session || !session->terminal) return false;
+    const VtScreen &screen = session->terminal->screen();
+    const int total = screen.totalLines();
+    const int rows = screen.rows();
+    const int top = std::max(0, total - rows - session->viewOffset);
+    int columnIndex = (x - bounds.grid.left) / std::max(1, cellWidth_);
+    int rowIndex = (y - bounds.grid.top) / std::max(1, cellHeight_);
+    columnIndex = std::clamp(columnIndex, 0, std::max(0, screen.columns() - 1));
+    rowIndex = std::clamp(rowIndex, 0, std::max(0, rows - 1));
+    *line = std::clamp(top + rowIndex, 0, std::max(0, total - 1));
+    *column = columnIndex;
+    return true;
+}
+
+void TerminalPanel::beginSelection(int x, int y, bool extend) {
+    Session *session = active();
+    if (!session) return;
+    int line = 0, column = 0;
+    if (!cellFromPoint(x, y, &line, &column)) return;
+    if (!extend || !session->hasSelection) {
+        session->selAnchorLine = line;
+        session->selAnchorColumn = column;
+    }
+    session->selFocusLine = line;
+    session->selFocusColumn = column;
+    session->hasSelection = true;
+}
+
+void TerminalPanel::updateSelection(int x, int y) {
+    Session *session = active();
+    if (!session) return;
+    int line = 0, column = 0;
+    if (!cellFromPoint(x, y, &line, &column)) return;
+    session->selFocusLine = line;
+    session->selFocusColumn = column;
+    session->hasSelection = true;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::selectWordAt(int line, int column) {
+    Session *session = active();
+    if (!session || !session->terminal) return;
+    const VtScreen &screen = session->terminal->screen();
+    const std::wstring text = screen.lineText(line);
+    if (text.empty()) return;
+    int start = std::clamp(column, 0, static_cast<int>(text.size()) - 1);
+    if (start > 0 && !isWordChar(text[static_cast<size_t>(start)])) {
+        // Clicking just past a word should select that word.
+        --start;
+    }
+    if (!isWordChar(text[static_cast<size_t>(start)])) {
+        session->hasSelection = false;
+        return;
+    }
+    int from = start;
+    int to = start + 1;
+    while (from > 0 && isWordChar(text[static_cast<size_t>(from - 1)])) --from;
+    while (to < static_cast<int>(text.size()) && isWordChar(text[static_cast<size_t>(to)])) ++to;
+    session->selAnchorLine = line;
+    session->selAnchorColumn = from;
+    session->selFocusLine = line;
+    session->selFocusColumn = to;
+    session->hasSelection = true;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool TerminalPanel::hasSelection() const {
+    const Session *session = active();
+    if (!session || !session->hasSelection) return false;
+    return session->selAnchorLine != session->selFocusLine ||
+           session->selAnchorColumn != session->selFocusColumn;
+}
+
+std::wstring TerminalPanel::selectionText() const {
+    const Session *session = active();
+    if (!session || !session->terminal) return {};
+    int startLine = session->selAnchorLine;
+    int startColumn = session->selAnchorColumn;
+    int endLine = session->selFocusLine;
+    int endColumn = session->selFocusColumn;
+    if (endLine < startLine || (endLine == startLine && endColumn < startColumn)) {
+        std::swap(startLine, endLine);
+        std::swap(startColumn, endColumn);
+    }
+    const VtScreen &screen = session->terminal->screen();
+    if (endColumn == 0 && endLine > startLine) {
+        --endLine;
+        endColumn = screen.columns();
+    }
+    std::wstring result;
+    for (int line = startLine; line <= endLine; ++line) {
+        std::wstring text = screen.lineText(line);
+        const int from = std::clamp((line == startLine) ? startColumn : 0, 0,
+                                    static_cast<int>(text.size()));
+        const int to = std::clamp((line == endLine) ? endColumn : static_cast<int>(text.size()),
+                                  0, static_cast<int>(text.size()));
+        if (to > from) result.append(text, static_cast<size_t>(from),
+                                     static_cast<size_t>(to - from));
+        // VS Code copies a line selection as-is; trailing blanks are not part of
+        // it because lineText() already trimmed them.
+        if (line != endLine) result.append(L"\r\n");
+    }
+    return result;
+}
+
+void TerminalPanel::clearSelection() {
+    Session *session = active();
+    if (!session) return;
+    session->hasSelection = false;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::copySelection(bool clear) {
+    if (!hasSelection()) return;
+    const std::wstring text = selectionText();
+    if (!text.empty() && OpenClipboard(window_)) {
+        EmptyClipboard();
+        const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (memory) {
+            void *destination = GlobalLock(memory);
+            if (destination) {
+                memcpy(destination, text.c_str(), bytes);
+                GlobalUnlock(memory);
+                SetClipboardData(CF_UNICODETEXT, memory);
+            } else {
+                GlobalFree(memory);
+            }
+        }
+        CloseClipboard();
+    }
+    if (clear) clearSelection();
+}
+
+void TerminalPanel::paste() {
+    if (!OpenClipboard(window_)) return;
+    std::string text;
+    if (HANDLE handle = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t *wide = static_cast<const wchar_t *>(GlobalLock(handle))) {
+            text = wideToUtf8(wide);
+            GlobalUnlock(handle);
+        }
+    }
+    CloseClipboard();
+    if (text.empty()) return;
+    // A pasted newline must execute in cmd, which expects CR.
+    std::string converted;
+    converted.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+        converted.push_back(text[i] == '\n' ? '\r' : text[i]);
+    }
+    sendText(converted);
+}
+
+void TerminalPanel::sendText(const std::string &utf8) {
+    Session *session = active();
+    if (!session || !session->terminal || utf8.empty()) return;
+    session->terminal->write(utf8);
+    if (session->viewOffset != 0) {
+        session->viewOffset = 0;
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void TerminalPanel::scrollBy(int lines) {
+    Session *session = active();
+    if (!session || !session->terminal) return;
+    const int limit = session->terminal->screen().scrollbackLines();
+    const int next = std::clamp(session->viewOffset + lines, 0, limit);
+    if (next == session->viewOffset) return;
+    session->viewOffset = next;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::scrollToBottom() {
+    Session *session = active();
+    if (!session) return;
+    if (session->viewOffset == 0) return;
+    session->viewOffset = 0;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::charInput(uint32_t codepoint) {
+    // A UTF-16 surrogate pair arrives as two WM_CHAR messages.
+    if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
+        pendingHighSurrogate_ = static_cast<wchar_t>(codepoint);
+        return;
+    }
+    if (codepoint >= 0xDC00 && codepoint <= 0xDFFF && pendingHighSurrogate_) {
+        const uint32_t high = static_cast<uint32_t>(pendingHighSurrogate_) - 0xD800;
+        const uint32_t low = codepoint - 0xDC00;
+        pendingHighSurrogate_ = 0;
+        sendText(utf8FromCodepoint(0x10000 + (high << 10) + low));
+        return;
+    }
+    pendingHighSurrogate_ = 0;
+    sendText(utf8FromCodepoint(codepoint));
+}
+
+void TerminalPanel::keyDown(UINT key, bool ctrl, bool shift, bool alt) {
+    if (ctrl && shift && key == VK_OEM_3) {
+        newSession();
+        return;
+    }
+    if (ctrl && key == VK_OEM_3) {
+        PostMessageW(owner_, kTerminalPanelToggle, 0, 0);
+        return;
+    }
+    if (view_ != View::Terminal) return;
+    if (ctrl && shift && key == 'C') {
+        if (hasSelection()) copySelection(false);
+        return;
+    }
+    if (ctrl && !alt && key == 'C') {
+        if (hasSelection()) {
+            copySelection(true);
+        } else {
+            sendText("\x03");
+        }
+        return;
+    }
+    if (ctrl && !alt && !shift && key == 'V') {
+        paste();
+        return;
+    }
+    if (ctrl && !alt && !shift && key == 'F') {
+        openFind();
+        return;
+    }
+    if (ctrl && !alt && !shift && key == 'A') {
+        return;  // select-all is not a terminal selection in VS Code on Windows
+    }
+    if (ctrl && !alt && key == VK_END) {
+        scrollToBottom();
+        return;
+    }
+    if (ctrl && !alt && key == VK_HOME) {
+        Session *session = active();
+        if (session && session->terminal) {
+            session->viewOffset = session->terminal->screen().scrollbackLines();
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+        return;
+    }
+    if (ctrl && alt && key == VK_PRIOR) {
+        scrollBy(1);
+        return;
+    }
+    if (ctrl && alt && key == VK_NEXT) {
+        scrollBy(-1);
+        return;
+    }
+    if (shift && key == VK_PRIOR) {
+        scrollBy(std::max(1, gridRows_ - 1));
+        return;
+    }
+    if (shift && key == VK_NEXT) {
+        scrollBy(-std::max(1, gridRows_ - 1));
+        return;
+    }
+    if (ctrl && key == VK_NEXT) {
+        nextSession();
+        return;
+    }
+    if (ctrl && key == VK_PRIOR) {
+        previousSession();
+        return;
+    }
+    if (key == VK_ESCAPE) {
+        if (hasSelection()) {
+            clearSelection();
+            return;
+        }
+        if (findOpen_) {
+            closeFind();
+            return;
+        }
+    }
     switch (key) {
         case VK_RETURN: sendText("\r"); break;
         case VK_BACK: sendText("\x7f"); break;
@@ -295,9 +1979,24 @@ void TerminalPanel::sendKey(WPARAM key) {
         case VK_HOME: sendText("\x1b[H"); break;
         case VK_END: sendText("\x1b[F"); break;
         case VK_DELETE: sendText("\x1b[3~"); break;
+        case VK_INSERT: sendText("\x1b[2~"); break;
+        case VK_PRIOR: sendText("\x1b[5~"); break;
+        case VK_NEXT: sendText("\x1b[6~"); break;
+        case VK_F1: case VK_F2: case VK_F3: case VK_F4:
+        case VK_F5: case VK_F6: case VK_F7: case VK_F8:
+        case VK_F9: case VK_F10: case VK_F11: case VK_F12: {
+            static const char *kSequences[] = {
+                "\x1bOP", "\x1bOQ", "\x1bOR", "\x1bOS", "\x1b[15~", "\x1b[17~",
+                "\x1b[18~", "\x1b[19~", "\x1b[20~", "\x1b[21~", "\x1b[23~", "\x1b[24~",
+            };
+            sendText(kSequences[key - VK_F1]);
+            break;
+        }
         default: break;
     }
 }
+
+// ----------------------------------------------------------------- messages
 
 LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -309,41 +2008,211 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_ERASEBKGND:
-            return 1;  // paint() fills the background, avoids the flash
+            return 1;
         case WM_SIZE:
+            if (memDC_) {
+                if (memOld_) SelectObject(memDC_, memOld_);
+                DeleteDC(memDC_);
+                memDC_ = nullptr;
+                memOld_ = nullptr;
+            }
+            if (memBitmap_) {
+                DeleteObject(memBitmap_);
+                memBitmap_ = nullptr;
+            }
+            memWidth_ = 0;
+            memHeight_ = 0;
             ensureSize();
+            updateFindGeometry();
             InvalidateRect(window_, nullptr, TRUE);
             return 0;
         case WM_SETFOCUS:
-            InvalidateRect(window_, nullptr, FALSE);
-            return 0;
         case WM_KILLFOCUS:
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
-        case WM_KEYDOWN: {
-            if (GetKeyState(VK_CONTROL) & 0x8000) {
-                if (wParam == 'C') {
-                    sendText("\x03");  // Ctrl+C is SIGINT, not copy, in a terminal
-                    return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT point{};
+                GetCursorPos(&point);
+                ScreenToClient(window_, &point);
+                const Hit hit = hitTest(point.x, point.y);
+                const bool text = hit.target == Target::Grid;
+                SetCursor(LoadCursorW(nullptr, text ? IDC_IBEAM : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            if (selecting_) {
+                updateSelection(x, y);
+                return 0;
+            }
+            const Hit hit = hitTest(x, y);
+            const int target = static_cast<int>(hit.target);
+            if (target != hoverTarget_ || hit.index != hoverIndex_) {
+                hoverTarget_ = target;
+                hoverIndex_ = hit.index;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (hoverTarget_ != -1) {
+                hoverTarget_ = -1;
+                hoverIndex_ = -1;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            SetFocus(window_);
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            const Hit hit = hitTest(x, y);
+            switch (hit.target) {
+                case Target::ViewTab: setView(static_cast<View>(hit.index)); break;
+                case Target::ActionNew: newSession(); break;
+                case Target::ActionKill: killActiveSession(); break;
+                case Target::ActionClear: clearActiveSession(); break;
+                case Target::ActionMaximize:
+                    if (actionHandler_) {
+                        actionHandler_(maximized_ ? PanelAction::Restore : PanelAction::Maximize);
+                    }
+                    break;
+                case Target::ActionClose:
+                    if (actionHandler_) actionHandler_(PanelAction::Close);
+                    break;
+                case Target::SessionPill: focusTerminal(); break;
+                case Target::SessionRow: setActiveSession(hit.index); break;
+                case Target::ProblemRow:
+                    if (problemHandler_) problemHandler_(hit.index);
+                    break;
+                case Target::Grid:
+                    beginSelection(x, y, false);
+                    selecting_ = true;
+                    SetCapture(window_);
+                    InvalidateRect(window_, nullptr, FALSE);
+                    break;
+                case Target::Scrollbar: {
+                    Session *session = active();
+                    if (session && session->terminal) {
+                        Bounds bounds{};
+                        composeBounds(&bounds);
+                        const int height = std::max<int>(1, bounds.scrollbar.bottom - bounds.scrollbar.top);
+                        const double ratio = static_cast<double>(y - bounds.scrollbar.top) / height;
+                        const int limit = session->terminal->screen().scrollbackLines();
+                        session->viewOffset =
+                            std::clamp(static_cast<int>((1.0 - ratio) * limit), 0, limit);
+                        InvalidateRect(window_, nullptr, FALSE);
+                    }
+                    break;
                 }
-                if (wParam == 'D') {
-                    sendText("\x04");
-                    return 0;
+                case Target::FindCase:
+                    if (hit.index == 0) toggleCaseSensitive();
+                    else if (hit.index == 1) toggleWholeWord();
+                    else toggleRegex();
+                    break;
+                case Target::FindPrev: findNext(false); break;
+                case Target::FindNext: findNext(true); break;
+                case Target::FindClose: closeFind(); break;
+                default: break;
+            }
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            const Hit hit = hitTest(x, y);
+            if (hit.target == Target::Grid) {
+                int line = 0, column = 0;
+                if (cellFromPoint(x, y, &line, &column)) selectWordAt(line, column);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (selecting_) {
+                selecting_ = false;
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_RBUTTONDOWN: {
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            const Hit hit = hitTest(x, y);
+            if (hit.target == Target::Grid) {
+                // VS Code's Windows default is copyPaste: a selection is copied
+                // and cleared, otherwise the clipboard is pasted.
+                if (hasSelection()) {
+                    copySelection(true);
+                } else {
+                    paste();
                 }
             }
-            sendKey(wParam);
+            return 0;
+        }
+        case WM_MBUTTONDOWN: {
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            const Hit hit = hitTest(x, y);
+            if (hit.target == Target::SessionRow) {
+                setActiveSession(hit.index);
+                killActiveSession();
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(window_, &point);
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (delta == 0) return 0;
+            const int step = delta > 0 ? 3 : -3;
+            const Hit hit = hitTest(point.x, point.y);
+            if (hit.target == Target::SessionRow) {
+                const int maxOffset = std::max(0, static_cast<int>(sessions_.size()) - 1);
+                tabListOffset_ = std::clamp(tabListOffset_ - step, 0, maxOffset);
+                InvalidateRect(window_, nullptr, FALSE);
+            } else {
+                scrollBy(step);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            keyDown(static_cast<UINT>(wParam), ctrl, shift, alt);
             return 0;
         }
         case WM_CHAR: {
-            const uint32_t cp = static_cast<uint32_t>(wParam);
-            if (cp < 0x20 && cp != L'\b') return 0;
-            if (cp == 0x7F) return 0;  // handled as VK_BACK
-            sendText(utf8FromCodepoint(cp));
+            const uint32_t codepoint = static_cast<uint32_t>(wParam);
+            if (codepoint < 0x20) return 0;
+            if (codepoint == 0x7F) return 0;
+            charInput(codepoint);
             return 0;
         }
+        case WM_COMMAND:
+            if (reinterpret_cast<HWND>(lParam) == edit_ && HIWORD(wParam) == EN_CHANGE) {
+                refreshFindMatches();
+                return 0;
+            }
+            break;
+        case WM_CTLCOLOREDIT:
+            if (reinterpret_cast<HWND>(lParam) == edit_) {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, toColor(theme_.inputForeground));
+                SetBkColor(dc, toColor(theme_.inputBackground));
+                if (!editBrush_) {
+                    editBrush_ = CreateSolidBrush(toColor(theme_.inputBackground));
+                }
+                return reinterpret_cast<LRESULT>(editBrush_);
+            }
+            break;
         default:
-            return DefWindowProcW(window_, msg, wParam, lParam);
+            break;
     }
+    return DefWindowProcW(window_, msg, wParam, lParam);
 }
 
 }  // namespace nc

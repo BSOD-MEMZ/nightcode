@@ -29,6 +29,25 @@ enum class Str {
     // Search panel
     SearchPlaceholder,
     SwitchLanguage,
+    // Bottom panel / terminal (appended: keeps every earlier index stable)
+    Problems,
+    Output,
+    DebugConsole,
+    Ports,
+    NewTerminal,
+    NextTerminal,
+    PreviousTerminal,
+    KillTerminal,
+    ClearTerminal,
+    MaximizePanel,
+    RestorePanel,
+    ClosePanel,
+    TerminalFind,
+    TerminalMatchCount,
+    TerminalNoResults,
+    ProcessExited,
+    DragViewHere,
+    NoProblems,
     Count
 };
 

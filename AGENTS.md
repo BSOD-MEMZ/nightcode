@@ -34,8 +34,10 @@ src/search.*          Multithreaded "find in files" engine
 src/findbar.*         Find / replace / goto overlay (top-level popup window)
 src/menupopup.*       Themed popup menu (replaces TrackPopupMenu)
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
-src/terminal.*        VT interpreter (VtScreen) + ConPTY process (Terminal)
-src/terminalpanel.*   GDI child window that draws the VtScreen
+src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY process
+src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
+                      Console / Terminal / Ports), session list, GDI terminal grid,
+                      terminal find widget, mouse selection
 src/lsp.*             LSP client: JSON-RPC framing, clangd process, diagnostics/completion
 tests/                Standalone checks, built and run by tests/run.ps1
 themes/               dark_plus.json and tokens.json (design tokens)
@@ -50,11 +52,13 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 51 metrics + 36 colours, each
+2. **Every geometry value comes from `themes/tokens.json`.** 65 metrics + 51 colours, each
    with a `file:line` from VS Code **1.104.0** (`f220831`, 2025-09-09). Infered values are
    marked `inferred` in their `source` field — keep that honesty. Read them through `Theme`;
    never add a layout constant to C++. The only allowed literals are inside `paintWelcome`,
-   which is NightCode's own screen, not a VS Code one.
+   which is NightCode's own screen, not a VS Code one. (`Theme` still carries the values as
+   defaults: `loadTokens()` exists but nothing calls it, so editing `tokens.json` alone does
+   not change the binary.)
 
 ## Build and test
 
@@ -89,9 +93,12 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   first three terminal rows. Query Scintilla directly with `SendMessage` for anything else
   (e.g. `SCI_INDICATORALLONFOR` to prove an indicator is set).
 - **`--demo-*` flags drive deterministic states**: `--demo`, `--demo-find`, `--demo-search`,
-  `--demo-wrap`, `--demo-terminal`, `--demo-palette`, `--demo-split`, `--demo-new`.
-  Add one whenever you add a feature that is otherwise hard to reach without keyboard input
-  (synthetic keys need a foreground window, which the test environment rarely has).
+  `--demo-wrap`, `--demo-terminal`, `--demo-terminal-find`, `--demo-palette`, `--demo-split`,
+  `--demo-new`. `--demo-terminal` opens the panel with two sessions (the tab list is hidden
+  for a single one, like VS Code); `--demo-terminal-find` additionally opens the find widget
+  with a query. Add a flag whenever you add a feature that is otherwise hard to reach without
+  keyboard input (synthetic keys need a foreground window, which the test environment rarely
+  has).
 
 ## Rules that have already caused bugs
 
@@ -150,11 +157,33 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   destroying the user's file. Regression check: `--demo-new` → `tabs=2`, `tab[0]` unchanged.
 
 **Terminal (ConPTY)**
-- **ConPTY needs `STARTF_USESTDHANDLES` pointing at the pipe ends *and* the pseudo console
-  attribute.** Without the handles the child writes to the parent console: `terminal_bytes=0`.
+- **ConPTY output needs `STARTF_USESTDHANDLES`; input must NOT be redirected.** With no std
+  handles the child writes to the parent console (`terminal_bytes=0`). With
+  `hStdInput = inputRead` the child and ConPTY race for the same pipe and **every keystroke
+  is lost** (`terminal_input` grew, nothing echoed: this is what made the terminal look
+  "completely unusable"). The working combination is `hStdInput = nullptr` plus stdout/stderr
+  piped.
+- **`chcp 65001` must be on the start command line, not sent as input.** Sending it after the
+  banner makes ConPTY re-render the console buffer on the code page change; on Windows 10 that
+  re-render is emitted with an empty buffer and the cursor at home, so a fresh terminal came up
+  blank / misaligned. `Terminal::start` runs `cmd /k "chcp 65001>nul & cmd"`; the inner cmd is
+  the interactive shell, inherits code page 65001, and its output is UTF-8 (the banner is no
+  longer mojibake).
+- **A ConPTY resize re-renders the buffer with the cursor left at home** on Windows 10.
+  `Terminal::resize` opens a suppression window that discards the re-render (extended while
+  bytes keep arriving) so the grid and cursor stay where the shell's console cursor really is.
+  For the same reason `newSession()` inserts the session and recomputes the layout *before*
+  starting it, so a fresh shell never gets resized right after `CreateProcess`.
+- **Each session owns a kill-on-close job object.** The interactive shell is a grandchild
+  (`cmd -> cmd`), so `TerminateProcess` on the root leaked it; `TerminateJobObject` takes the
+  whole tree down (`cmds` drops by two per killed session).
+- **A custom child window does not take keyboard focus on click.** `WM_LBUTTONDOWN` must call
+  `SetFocus(hwnd)`. The panel also passes focus to its `EDIT` find field and back.
 - **An unterminated OSC swallows the stream.** Abandon the `ESC ]` state on any ESC that is
   not ST, otherwise the panel stays blank forever.
 - **The panel needs its own pump timer** (30 ms, timer id 7), armed when it is shown.
+- **`ConPTY` is resized only when the cell count changes**, never on every paint: each resize
+  costs a shell redraw (and is suppressed, see above).
 
 **LSP**
 - **clangd from LLVM-MinGW rejects `--stdio`.** Launch it with no arguments (upstream speaks
@@ -167,29 +196,48 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
 - Editor group state lives in `g_tabs[i].group`, `g_activeGroup`, `g_groupActive[2]`, with
   the invariant `g_groupActive[g_activeGroup] == g_activeTab` and
   `g_editor == g_tabs[g_activeTab].editor`. `layoutChildren()` positions *both* groups.
+- Bottom-panel state lives in `src/terminalpanel.cpp`: `view_` (Problems..Ports),
+  `sessions_` + `activeSession_`, per-session `viewOffset`/selection, and `findOpen_` +
+  `matches_`. The shell owns `g_terminalVisible`, `g_terminalMaximized`, `g_terminalHeight`
+  (device pixels, 0 = themed default) and `g_problems`.
 - Timers: 1 diag/demo, 2 find demo, 3 search demo, 5 wrap demo, 6 palette demo, 7 terminal
   pump, 8 terminal demo, 9 LSP pump, 11 late diag, 12/13 split demo, 14 frame bench,
-  15 new-document demo.
+  15 new-document demo, 16 terminal second session, 17 terminal find demo.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
 
 | What | Value |
 |---|---|
-| Idle working set | ~80 MB (85 MB with split + terminal + clangd) |
+| Idle, Task Manager "Memory" (private working set) | **~31 MB** |
+| Idle, total working set (includes shared DLL pages) | ~52–57 MB |
+| Panel open with two `cmd` sessions + clangd | 57 MB private / 82 MB total WS |
 | Chrome repaint, whole surface | **7.0–7.1 ms** (GDI text 6.99, DirectWrite 7.12) |
 | 60 fps budget | 16.67 ms — chrome alone is 42% |
 | Large file (50 MB) | ~115 MB working set, ~230 ms open |
 | `NIGHTCODE_GDI=1` | −21 MB |
 
+The 30-something MB the user sees in Task Manager is the *private* working set, not the
+total: `Get-Counter '\Process(NightCode)\Working Set - Private'` reports 30.1 MB while
+`WorkingSet64` is 51.9 MB. It is flat over time (no leak); the rest is Scintilla + Lexilla +
+Direct2D/DirectWrite plus pages shared with system DLLs.
+
 ## Known limitations (do not pretend these work)
 
 - Split sash is drawn but **not draggable**; split ratio is fixed at 50%.
-- Terminal banner shows GBK mojibake because `cmd.exe` prints it before `chcp 65001` lands.
+- Terminal: **no split panes** (`Split Terminal` is not implemented; `+` creates a new
+  session instead), **no shell integration** (title is always `cmd`), **no sixel/alt-screen
+  mouse reporting**, and **no session restore**. Scrollback is 1000 lines per session and is
+  not reflowed when the panel narrows (history is truncated to the new column count).
+- Panel: **Output / Debug Console / Ports are empty placeholders** (Problems is real, backed by
+  clangd diagnostics). The find widget searches with `std::wregex` ECMAScript; there is no
+  preserve-case, no search history and no "search selection".
+- Right-click follows VS Code's Windows default `copyPaste`; Shift+right-click does not open a
+  context menu yet.
 - LSP completion is basic (`SCI_AUTOCSHOW` over labels, no filtering/snippets); diagnostics
   are tracked for the reported file, not per tab.
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
-- No session restore, no quick-open (Ctrl+P), no terminal tabs, no scrollback.
+- No session restore, no quick-open (Ctrl+P).
 - Animation is not implemented. The renderer is immediate-mode D2D into a window DC: no
   back buffer, no vsync, no dirty-rect tracking. Any animation work should start with a frame
   clock + offscreen chrome bitmap + dirty rects, not with per-frame full repaints (see

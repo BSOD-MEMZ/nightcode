@@ -2,7 +2,9 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-Last updated after the "New clears the open file" fix (`--demo-new` regression hook).
+Last updated after the bottom-panel rewrite: VS Code-style panel title bar, multi-session
+terminal, terminal find, scrollback, mouse selection, and the ConPTY fixes that made the
+terminal actually usable.
 
 ## What works
 
@@ -11,96 +13,125 @@ Last updated after the "New clears the open file" fix (`--demo-new` regression h
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
 | Scintilla editor, Lexilla C/C++ highlighting | ✅ | `--diag` style dump |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 51 metrics / 36 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 65 metrics / 51 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
-| **New tab (Ctrl+N / menu / palette)** | ✅ fixed | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
-| Split view, two groups, per-group tab strips (Ctrl+\) | ✅ | two 399x462 children visible; collapse verified |
+| New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
+| Split view, two groups, per-group tab strips (Ctrl+\\) | ✅ | two children visible; collapse verified |
 | Find / replace / goto overlay | ✅ | `--demo-find` |
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
-| Shell-drawn vertical + horizontal scrollbars, explorer scrollbar | ✅ | screenshot |
-| Word wrap (Alt+Z, refused above 8 MB / 200k lines) | ✅ | `--demo-wrap` → `wrap=1` |
-| Command palette (Ctrl+Shift+P, fuzzy, EN+ZH matching) | ✅ | `tests/palette_test.cpp`, `--demo-palette` |
-| Terminal (ConPTY, VT subset, Ctrl+`) | ✅ | `tests/terminal_test.cpp`, live capture |
-| LSP via clangd: diagnostics, completion, F12 definition | ✅ | `tests/lsp_test.cpp`; indicator probe on exact range |
+| Command palette (Ctrl+Shift+P, EN+ZH) | ✅ | `tests/palette_test.cpp`, `--demo-palette` |
+| **Bottom panel: 问题 / 输出 / 调试控制台 / 终端 / 端口** | ✅ | screenshot, `--demo-terminal` |
+| **Panel title bar metrics** (35 px, 11 px uppercase tabs, 10 px padding, 1 px inset active border, 22 px action icons, 1 px panel border) | ✅ | `themes/tokens.json` sources |
+| **Problems view** (clangd errors/warnings, icon colours, `Ln, Col`, click to jump) | ✅ | screenshot, 1 real error in `main.cpp` |
+| **Terminal sessions** (120 px tab list, 22 px rows, active left bar, kill/clear/new, Ctrl+PageUp/PageDown) | ✅ | `--demo-terminal`, diag `terminal_sessions` |
+| **Terminal scrollback** (1000 lines/session, wheel, scrollbar, stays put while output arrives) | ✅ | `for /l %i in (1,1,40) do @echo line-%i` + wheel |
+| **Terminal mouse** (click focus, drag select, double-click word, right-click copyPaste) | ✅ | selection screenshot + clipboard read |
+| **Terminal find** (Ctrl+F, 419 px widget, count `1 / 11`, prev/next, Aa/ab/.*, whole scrollback) | ✅ | `--demo-terminal-find`, screenshot |
+| **Panel maximise/restore and draggable 4 px sash** | ✅ | panel rect h 220 ↔ 474, drag to 300 |
+| UTF-8 terminal output and banner (nested cmd + `chcp 65001`) | ✅ | Chinese banner renders correctly |
+| LSP via clangd: diagnostics, completion, F12 definition | ✅ | `tests/lsp_test.cpp` |
 | i18n (en / zh, follows Windows UI language) | ✅ | static_assert on table size |
 
-## Just fixed
+## Why the terminal used to be unusable (fixed)
 
-**Clicking "New" wiped the open document.** `newDocument()` reused `g_editor` and sent
-`SCI_CLEARALL` (undo collection off/on), so the file's buffer was replaced and the undo
-history discarded — indistinguishable from data loss. It now creates a separate tab via
-`createTabEditor()`, titles it `未命名` / `Untitled` (numbered when several are open), assigns
-it to the focused group, and leaves the previous tab untouched.
+Three independent bugs, each enough on its own:
 
-Regression hook: `--demo-new` opens a file, waits 600 ms, calls `newDocument()`, writes diag.
+1. **Mouse**: the panel is a custom child window; `DefWindowProc` does not move focus on
+   click, so typing kept going to the editor. `WM_LBUTTONDOWN` now calls `SetFocus`.
+2. **Input was swallowed by ConPTY**: `STARTF_USESTDHANDLES` pointed the child's stdin at the
+   same pipe that `CreatePseudoConsole` reads. The child and ConPTY raced for every byte and
+   the shell lost. Fix: `hStdInput = nullptr`, stdout/stderr still piped. Diagnostic:
+   `terminal_input` grew while `terminal_bytes` stayed frozen.
+3. **The shell was not UTF-8 and its first paint could be wiped**: `chcp 65001` sent as input
+   made ConPTY re-render the buffer on the code page change, with the cursor at home. The
+   shell now starts as `cmd /k "chcp 65001>nul & cmd"`; the inner cmd inherits code page
+   65001, so both the banner and all output are UTF-8.
+
+Every session also owns a kill-on-close job object, because the interactive shell is now a
+grandchild (`cmd -> cmd`): killing a session drops two `cmd.exe` processes, not one.
+
+## Memory: what the 30-something MB means
+
+Task Manager's "Memory" column is the **private working set**. Measured with
+`Get-Counter "\Process(NightCode)\Working Set - Private"`:
 
 ```
-tab[0] group=0 len=149381 title=main.cpp path=D:\Dev\nightcode\src\main.cpp
-tab[1] group=0 len=0      title=未命名   path=
-tabs=2
+idle, no panel:                 31.5 MB private / 56.5 MB total working set
+panel + 2 sessions + clangd:    56.9 MB private / 82.3 MB total working set
 ```
+
+The private number is flat over time (measured at 1 s and 10 s: no leak). The extra ~25 MB in
+the total is pages shared with system DLLs, plus Scintilla/Lexilla code pages; it is not
+duplicated heap. The project target is 50–90 MB idle, so the current build is at the low end.
+The remaining floor is Scintilla + Lexilla + Direct2D/DirectWrite; `NIGHTCODE_GDI=1` trims
+roughly another 20 MB by dropping DirectWrite from the editor.
 
 ## Known bugs / limitations
 
 | Item | Detail |
 |---|---|
-| Split sash not draggable | Layout fixed at 50%; `splitSashWidth` token exists, ratio does not |
-| Terminal banner mojibake | `cmd.exe` prints the banner before `chcp 65001` applies (GBK read as UTF-8) |
+| No terminal split panes | `+` creates a new session (new tab), not a side-by-side split; VS Code's Ctrl+Shift+5 is not implemented |
+| No shell integration | Tab title is always `cmd`; no cwd/command decorations, no task detection |
+| Output / Debug Console / Ports | Empty placeholder bodies; only Problems and Terminal have content |
+| Scrollback reflow | 1000 lines per session; resizing truncates history to the new column count instead of reflowing |
+| Terminal context menu | Right-click is copyPaste (VS Code's Windows default); Shift+right-click does not open a menu |
+| Find | `std::wregex` ECMAScript; no preserve-case, no history, no "search selection" |
+| Right pane in the 1.147 UI | This build follows 1.104's 35 px flat panel title, not 1.147's rounded redesign |
+| Split sash (editor) | Still drawn but not draggable; split ratio fixed at 50% |
 | LSP completion | `SCI_AUTOCSHOW` over raw labels; no filtering, snippets, or detail column |
-| LSP diagnostics | Kept for the reported URI, only drawn when it matches the active file |
-| Line height | VS Code's 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
-| No session restore / quick open / terminal tabs / scrollback | not implemented |
-| Explorer tooltip, breadcrumbs, minimap | not implemented |
-| Palette shows commands only | no file quick-open (`Ctrl+P`) yet |
+| Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
+| Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
+| Session restore / quick open | Not implemented |
+| Animation | Not implemented; renderer is immediate-mode D2D into a window DC |
 
-## Rendering and animation (open design question)
+## Terminal internals worth knowing
 
-Three renderers coexist:
-
-- **Chrome**: Direct2D `ID2D1DCRenderTarget::BindDC` + DirectWrite, immediate into the paint
-  DC. No back buffer, no `Present`, no vsync.
-- **Editor**: Scintilla with `SC_TECHNOLOGY_DIRECTWRITE` (GDI via `NIGHTCODE_GDI=1`).
-- **Terminal panel**: pure GDI (`FillRect` + `TextOutW`).
-
-Measured with `NIGHTCODE_FRAME_BENCH=1` (300 forced synchronous frames):
-
-```
-two tabs + one editor : 7.123 ms/frame
-split view            : 7.050 ms/frame
-GDI text instead of DW: 6.990 ms/frame
-```
-
-A whole-chrome repaint costs ~7 ms of the 16.67 ms 60 fps budget, so per-frame full repaints
-are not a viable animation strategy. Recommended path, in order:
-
-1. **Offscreen chrome bitmap + dirty-rect tracking + QPC frame clock** (medium, no
-   architecture change; ~2.8 MB for a 1100x640 surface). Enables sidebar/panel slides and
-   opacity fades by repainting only the animated band.
-2. **Chrome-only child window with `ID2D1HwndRenderTarget`** (larger change) for vsync and a
-   real back buffer. It must not cover the editor area, or the original child-overdraw
-   flicker returns.
-3. **DirectComposition** (best quality, most work and GPU memory).
-
-`WM_TIMER` is too coarse (15.6 ms granularity, low priority) to drive animation on its own.
+- `VtScreen` (`src/terminal.cpp`) holds the visible grid plus a bounded `deque` of history
+  lines and the OSC 0/2 title. `lineCell()`/`lineText()` address history then the visible
+  grid; `scrolledLines()` lets a scrolled-up view stay on the same text while output arrives.
+- `Terminal` owns the ConPTY, reader thread, and a 300–400 ms "suppress the post-resize
+  re-render" window. `resize()` calls `ResizePseudoConsole` only when the cell count changes.
+- `TerminalPanel` is one GDI window: offscreen `BitBlt`, header, session list, terminal grid,
+  scrollbar, find widget. It owns all mouse/keyboard handling, so the shell only docks it.
+- The find widget is a real `EDIT` child (IME/caret for free) with codicon toggles and count
+  painted around it; EN_CHANGE re-runs the search over the whole scrollback (limit 20000).
+- The session list is hidden with one session (VS Code `tabs.hideCondition: singleTerminal`);
+  the title bar then shows the single session as a pill.
 
 ## Where the code is
 
 | Concern | File |
 |---|---|
 | Shell, layout, tabs/split, explorer, status bar, scrollbars | `src/main.cpp` |
+| Panel window, title bar, sessions, find, selection | `src/terminalpanel.cpp` |
+| VT parser + scrollback + title + ConPTY | `src/terminal.cpp` |
 | Command palette model | `src/palette.cpp` |
-| Terminal VT parser + ConPTY | `src/terminal.cpp` |
-| Terminal GDI window | `src/terminalpanel.cpp` |
 | LSP client | `src/lsp.cpp` |
 | Theme + token loading | `src/theme.cpp`, `themes/tokens.json` |
 | Strings | `src/i18n.cpp` (positional table, static_assert) |
+| Icon rasteriser | `tools/make-icons.py` (codicon + seti, 6 colour variants) |
+
+## Design notes from this round
+
+- **Panel title metrics** are VS Code 1.104: 35 px, 1 px `panel.border` on top, 11 px
+  uppercase labels, 2 px×10 px padding, 1 px active indicator inset 10 px and 6 px above the
+  bottom edge, 22 px action buttons (16 px icon), 1 px × 16 px separator before
+  maximise/close. Terminal session list: 120 px wide, 22 px rows, 1 px
+  `terminal.tab.activeBorder` on the active row's left edge.
+- **Terminal find metrics**: 419 px wide, 4 px padding, 20×20 buttons with 3 px gaps, 73 px
+  result column, 13 px input font, placeholder "Find". Enter = previous, Shift+Enter = next
+  (VS Code's inverted binding for the terminal).
+- **Icons** are still baked PNGs because DirectWrite cannot see `AddFontMemResourceEx`
+  fonts. `make-icons.py` now emits `normal`, `muted`, `active`, `red`, `yellow`, `blue`
+  variants so the Problems list can use the real severity colours without hand-drawing.
 
 ## Suggested next steps
 
-1. Drag the split sash (ratio state in `Layout`, clamp 20–80%).
-2. Animation groundwork: frame clock + offscreen chrome surface + dirty rects, then a pilot
-   animation (sidebar `Ctrl+B` slide) with a measured per-frame cost.
-3. `Ctrl+P` quick open over the workspace file list (the palette model already does the
-   scoring; it needs a file provider).
-4. Session restore: tabs, split state, cursor positions, explorer expansion.
+1. Terminal split panes (two grids side by side, resize both ConPTYs, split annotation in
+   the tab list).
+2. Right-click context menu for the terminal (Copy / Paste / Select All / Clear / Kill).
+3. Session rename (F2 on the tab list) and per-session colour/icon, like VS Code.
+4. Output channel + Debug Console wiring, so those panel tabs stop being placeholders.
+5. Drag the editor split sash (ratio state in `Layout`, clamp 20–80%).
+6. `Ctrl+P` quick open over the workspace file list (palette model already scores).

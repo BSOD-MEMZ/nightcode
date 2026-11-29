@@ -33,13 +33,40 @@ CODICONS = {
     "chevron-right": 0xEAB6,
     "chevron-down": 0xEAB4,
     "close": 0xEA76,
+    # Bottom panel tabs, title actions and the terminal find widget.
+    "terminal": 0xEA85,
+    "output": 0xEB9D,
+    "debug-console": 0xEB9B,
+    "warning": 0xEA6C,
+    "error": 0xEA87,
+    "info": 0xEA74,
+    "plug": 0xEB2D,
+    "plus": 0xEA60,
+    "split-horizontal": 0xEB56,
+    "trash": 0xEA81,
+    "clear-all": 0xEABF,
+    "screen-full": 0xEB4C,
+    "screen-normal": 0xEB4D,
+    "more": 0xEA7C,
+    "case-sensitive": 0xEAB1,
+    "whole-word": 0xEB7E,
+    "regex": 0xEB38,
+    "arrow-up": 0xEAA1,
+    "arrow-down": 0xEA9A,
+    "terminal-cmd": 0xEBC4,
+    "terminal-powershell": 0xEBC7,
 }
 
 # VS Code draws chrome icons in the foreground colour; the inactive state uses
 # the activity bar's inactive foreground.
 CODICON_VARIANTS = {
     "normal": (133, 133, 133),
+    "muted": (204, 204, 204),
     "active": (255, 255, 255),
+    # Problems list severity colours: editorError/Warning/Info.foreground.
+    "red": (241, 76, 76),
+    "yellow": (204, 167, 0),
+    "blue": (55, 148, 255),
 }
 
 

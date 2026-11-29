@@ -17,6 +17,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -55,8 +56,36 @@ public:
     const TermCell &cell(int row, int column) const;
 
     // True when rows were added/removed by a scroll; the UI uses it to repaint.
-    void clearScrollFlag() { scrolled_ = false; }
+    void clearScrollFlag() {
+        scrolled_ = false;
+        scrolledLines_ = 0;
+    }
     bool scrolled() const { return scrolled_; }
+    // Number of lines that scrolled out of the top since the last clear. Lets a
+    // scrolled-up view stay on the same text while new output arrives.
+    int scrolledLines() const { return scrolledLines_; }
+
+    // ---- scrollback ------------------------------------------------------
+    // Lines that scrolled off the top. `line` 0 is the oldest kept line, the
+    // visible grid starts at scrollbackLines(). Bounded by scrollbackLimit()
+    // (VS Code's terminal.integrated.scrollback default is 1000).
+    int scrollbackLines() const { return static_cast<int>(history_.size()); }
+    int totalLines() const { return scrollbackLines() + rows_; }
+    const TermCell &lineCell(int line, int column) const;
+    // Text of a line with trailing blanks removed; NUL cells read as spaces.
+    std::wstring lineText(int line) const;
+    void setScrollbackLimit(int lines);
+    int scrollbackLimit() const { return scrollbackLimit_; }
+    void clearScrollback() { history_.clear(); }
+
+    // ---- OSC 0/2 window title -------------------------------------------
+    const std::wstring &title() const { return title_; }
+    bool titleChanged() const { return titleChanged_; }
+    void clearTitleChanged() { titleChanged_ = false; }
+
+    // Set by BEL; the panel can use it for a bell indicator.
+    bool bell() const { return bell_; }
+    void clearBell() { bell_ = false; }
 
 private:
     void parse();
@@ -72,19 +101,28 @@ private:
     void sgr(const std::vector<int> &params);
     void handleCsi(char final);
     void resetAttributes();
+    void pushHistoryLine(const TermCell *line);
+    void finishOsc();
 
     std::vector<TermCell> cells_;
+    std::deque<std::vector<TermCell>> history_;
+    int scrollbackLimit_ = 1000;
     int columns_ = 80;
     int rows_ = 24;
     int cursorRow_ = 0;
     int cursorColumn_ = 0;
     bool cursorVisible_ = true;
     bool scrolled_ = false;
+    int scrolledLines_ = 0;
     bool dirty_ = false;
 
     TermCell current_{};
     std::vector<int> params_;
     std::string pending_;  // incomplete UTF-8 or escape sequence
+    std::string osc_;      // payload of the current OSC, with its number prefix
+    std::wstring title_;
+    bool titleChanged_ = false;
+    bool bell_ = false;
     enum class State { Ground, Escape, Csi, Osc };
     State state_ = State::Ground;
 };
@@ -94,10 +132,12 @@ public:
     Terminal() = default;
     ~Terminal();
 
-    // Spawns `command` (default: the user's shell) in a ConPTY of the given size.
-    bool start(int columns, int rows);
+    // Spawns `command` (default: %COMSPEC% or cmd.exe) in a ConPTY of the size.
+    bool start(int columns, int rows, const std::wstring &command = std::wstring());
     void stop();
     bool running() const { return running_.load(); }
+    // Resizes both the pseudo console (the shell reflows) and the screen.
+    void resize(int columns, int rows);
 
     // Keyboard input, UTF-8 encoded.
     void write(const std::string &text);
@@ -107,6 +147,8 @@ public:
 
     VtScreen &screen() { return screen_; }
     const VtScreen &screen() const { return screen_; }
+    // OSC 0/2 title reported by the shell, empty when it never set one.
+    const std::wstring &title() const { return screen_.title(); }
 
     // ConPTY is only available on Windows 10 1809 and later.
     static bool available();
@@ -115,6 +157,14 @@ public:
     const std::string &sample() const { return sample_; }
     // Bytes received from the shell so far (diagnostics only).
     size_t receivedBytes() const { return received_.load(); }
+    // Bytes written to the shell's stdin so far (diagnostics only).
+    size_t writtenBytes() const { return written_.load(); }
+    // Reader thread state (diagnostics): last ReadFile error, and whether the
+    // output pipe reached EOF.
+    DWORD lastReadError() const { return lastReadError_.load(); }
+    int resizeCount() const { return resizeCount_.load(); }
+    int startColumns() const { return startColumns_; }
+    int startRows() const { return startRows_; }
 
 private:
     void readerLoop();
@@ -123,15 +173,26 @@ private:
 
     HANDLE inputWrite_ = nullptr;   // our end of the child's stdin
     HANDLE outputRead_ = nullptr;   // our end of the child's stdout
+    HANDLE job_ = nullptr;          // kill-on-close job for the shell's tree
     HPCON pseudoConsole_ = nullptr;
     PROCESS_INFORMATION process_{};
     std::thread reader_;
     std::atomic<bool> running_{false};
     std::atomic<size_t> received_{0};
+    std::atomic<size_t> written_{0};
+    std::atomic<DWORD> lastReadError_{0};
+    std::atomic<int> resizeCount_{0};
+    int startColumns_ = 0;
+    int startRows_ = 0;
     std::string sample_;
 
     std::mutex queueMutex_;
     std::string queue_;
+    // Window during which ConPTY's post-resize re-render is discarded. Windows
+    // 10's ConPTY replays the whole buffer with the cursor left at home after
+    // ResizePseudoConsole; keeping our grid and cursor is the only way to stay
+    // consistent with the shell's own cursor.
+    unsigned long long suppressUntil_ = 0;
 };
 
 }  // namespace nc

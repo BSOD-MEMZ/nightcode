@@ -67,6 +67,25 @@ constexpr Entry kStrings[] = {
      L"纯 Win32 + Scintilla + Direct2D，没有 Electron，没有 Qt。"},     // AboutBody
     {L"Search in files", L"在文件中搜索"},                             // SearchPlaceholder
     {L"Switch Language", L"切换语言"},                                  // SwitchLanguage
+    {L"Problems", L"问题"},                                             // Problems
+    {L"Output", L"输出"},                                               // Output
+    {L"Debug Console", L"调试控制台"},                                  // DebugConsole
+    {L"Ports", L"端口"},                                                // Ports
+    {L"New Terminal", L"新建终端"},                                     // NewTerminal
+    {L"Next Terminal", L"下一个终端"},                                  // NextTerminal
+    {L"Previous Terminal", L"上一个终端"},                              // PreviousTerminal
+    {L"Kill Terminal", L"终止终端"},                                    // KillTerminal
+    {L"Clear Terminal", L"清除终端"},                                   // ClearTerminal
+    {L"Maximize Panel Size", L"最大化面板大小"},                        // MaximizePanel
+    {L"Restore Panel Size", L"还原面板大小"},                           // RestorePanel
+    {L"Hide Panel", L"隐藏面板"},                                       // ClosePanel
+    {L"Find", L"查找"},                                                 // TerminalFind
+    {L"%d of %d", L"%d / %d"},                                          // TerminalMatchCount
+    {L"No results", L"无结果"},                                         // TerminalNoResults
+    {L"Process exited", L"进程已退出"},                                 // ProcessExited
+    {L"Drag a view here to display.", L"将视图拖放到此处以显示。"},      // DragViewHere
+    {L"No problems have been detected in the workspace so far.",
+     L"到目前为止，未检测到工作区中的问题。"},                            // NoProblems
 };
 
 bool g_chinese = false;

@@ -62,7 +62,7 @@ Write-Host "Compiling $($sources.Count) sources -> $exe"
 
 & $cxx @common @mode $sources $scintillaLib `
     '-ld2d1' '-ldwrite' '-ldwmapi' '-lcomctl32' '-lgdi32' '-luser32' `
-    '-lole32' '-loleaut32' '-luuid' '-lshell32' '-lshlwapi' '-limm32' '-luxtheme' '-lwindowscodecs' `
+    '-lole32' '-loleaut32' '-luuid' '-lshell32' '-lshlwapi' '-limm32' '-luxtheme' '-lwindowscodecs' '-lmsimg32' `
     '-static' '-o' $exe
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 

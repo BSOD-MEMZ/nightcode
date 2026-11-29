@@ -211,6 +211,23 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "menu.border", &widgetBorder);
         applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
         applyColor(*colors, "badge.background", &badgeBackground);
+        applyColor(*colors, "badge.foreground", &badgeForeground);
+        // Bottom panel + terminal (VS Code 1.104.0 colour registry defaults).
+        applyColor(*colors, "panel.background", &panelBackground);
+        applyColor(*colors, "panel.border", &panelBorder);
+        applyColor(*colors, "panelTitle.activeForeground", &panelTitleActiveForeground);
+        applyColor(*colors, "panelTitle.inactiveForeground", &panelTitleInactiveForeground);
+        applyColor(*colors, "panelTitle.activeBorder", &panelTitleActiveBorder);
+        applyColor(*colors, "terminal.foreground", &terminalForeground);
+        applyColor(*colors, "terminal.selectionBackground", &terminalSelectionBackground);
+        applyColor(*colors, "terminal.tab.activeBorder", &terminalTabActiveBorder);
+        applyColor(*colors, "terminal.findMatchBackground", &findMatchBackground);
+        applyColor(*colors, "terminal.findMatchHighlightBackground", &findMatchHighlight);
+        applyColor(*colors, "input.background", &inputBackground);
+        applyColor(*colors, "input.foreground", &inputForeground);
+        applyColor(*colors, "input.placeholderForeground", &inputPlaceholderForeground);
+        applyColor(*colors, "toolbar.hoverBackground", &toolbarHoverBackground);
+        applyColor(*colors, "disabledForeground", &disabledForeground);
     }
 
     if (const Json *tokenColors = root.find("tokenColors");
