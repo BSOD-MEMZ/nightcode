@@ -959,6 +959,12 @@ void showAutocomplete() {
                  reinterpret_cast<LPARAM>(list.c_str()));
 }
 
+// Line height note: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO (1.35 on
+// Windows). Scintilla 5.6.9 here ignores SCI_SETEXTRAASCENT/DESCENT — measured
+// SCI_TEXTHEIGHT is 17 px either way, and applying them before the document has
+// text renders an empty view — so the ratio stays in tokens.json unapplied until
+// the cause is understood. Do not re-add it without a measurement that proves it.
+
 // Word wrap is a layout-heavy operation: Scintilla has to re-measure every
 // wrapped line. It stays off by default, and is refused on documents large
 // enough that enabling it would freeze the window.

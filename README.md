@@ -28,9 +28,10 @@ primary development machine has 4 GB of RAM.
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
-| Design tokens pinned to VS Code 1.104.0 (Sept 2025), loaded from themes/tokens.json | ✅ 28 metrics / 33 colours |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025), loaded from themes/tokens.json | ✅ 40 metrics / 33 colours |
 | Tokenised: activity bar (48/24), pane header (22), list rows (22), tree indent (8), tab height/padding, status bar, scrollbar | ✅ |
-| Still hardcoded: menubar item metrics, welcome-page layout (NightCode's own screen), split view, panel | ⚠️ |
+| Still hardcoded: welcome-page layout (NightCode's own screen), split view, panel | ⚠️ |
+| Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
 | Shell-drawn editor scrollbar (14 px, theme slider, no arrows) | ✅ |
 | Command palette, LSP, terminal, split view, session restore | ❌ next |
 
