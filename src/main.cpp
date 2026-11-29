@@ -2256,7 +2256,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int hoverRow = -1;
             if (PtInRect(&layout.sidebar, pt)) {
                 const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
-                const int index = (pt.y - top) / S(g_theme.listRowHeight);
+                const int index = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
                 if (index >= 0) hoverRow = index;
             }
             if (hoverRow != g_hoverTreeRow) {
@@ -2418,7 +2418,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (PtInRect(&layout.sidebar, pt)) {
                 const int row = S(g_theme.listRowHeight);
                 const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
-                const int index = (pt.y - top) / row;
+                // The list is drawn from g_listScroll, so the hit test has to add
+                // it back; without this, clicking a scrolled list opened whichever
+                // row happened to sit at that y before scrolling.
+                const int index = (pt.y - top + g_listScroll) / row;
                 if (index >= 0) {
                     if (g_showingResults &&
                         static_cast<size_t>(index) < g_searchResults.size()) {
