@@ -28,7 +28,7 @@ primary development machine has 4 GB of RAM.
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
-| Design tokens pinned to VS Code 1.104.0 (Sept 2025), loaded from themes/tokens.json | ✅ 44 metrics / 33 colours |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025), loaded from themes/tokens.json | ✅ 51 metrics / 36 colours |
 | Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0) | ✅ |
 | Still hardcoded: the welcome page only — it is NightCode's own screen, not VS Code CSS | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
@@ -37,6 +37,7 @@ primary development machine has 4 GB of RAM.
 | Interactive terminal (ConPTY, VT subset) — Ctrl+` | ✅ |
 | LSP client: clangd diagnostics, completion, F12 go-to-definition | ✅ |
 | Split view: two editor groups, per-group tab strips — Ctrl+\ | ✅ |
+| New tab creates its own document (never clears the open one) | ✅ |
 | Session restore | ❌ next |
 
 ## Keyboard
@@ -47,6 +48,11 @@ primary development machine has 4 GB of RAM.
 | `Ctrl+G` | Go to line |
 | `F3` / `Shift+F3` | Find next / previous |
 | `Ctrl+Shift+F` | Find in files (word under caret or selection) |
+| `Ctrl+Shift+P` | Command palette |
+| `` Ctrl+` `` | Toggle terminal panel |
+| `Ctrl+\` | Split / unsplit the editor |
+| `Alt+Z` | Toggle word wrap |
+| `F12` | Go to definition (clangd) |
 | `Ctrl+E` | Back to the explorer |
 | `Ctrl+D` | Select next occurrence |
 | `Ctrl+Space` | Force completion list |

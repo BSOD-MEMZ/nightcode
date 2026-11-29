@@ -91,6 +91,7 @@ bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
 bool g_demoSplit = false;
+bool g_demoNew = false;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
 
@@ -2361,16 +2362,43 @@ void openDocumentDialog() {
     if (GetOpenFileNameW(&ofn)) openFile(buffer);
 }
 
+// Creates a new untitled tab. It must never clear the editor it happens to find
+// in g_editor: doing so silently destroyed the open document (and the undo
+// collection), which looked exactly like data loss.
 void newDocument() {
-    SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 0, 0);
-    SendMessageW(g_editor, SCI_CLEARALL, 0, 0);
-    SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 1, 0);
-    SendMessageW(g_editor, SCI_SETEMPTYSELECTION, 0, 0);
-    SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
+    storeActiveTab();
+
+    HWND editor = createTabEditor();
+    if (!editor) return;
+
+    // Untitled documents get a number so several can coexist, like VS Code.
+    int untitled = 0;
+    for (const Tab &tab : g_tabs) {
+        if (tab.path.empty()) ++untitled;
+    }
+    std::wstring title = nc::T(nc::Str::Untitled);
+    if (untitled > 0) title += L"-" + std::to_wstring(untitled + 1);
+
+    Tab tab;
+    tab.editor = editor;
+    tab.title = title;
+    tab.dirty = false;
+    tab.group = g_activeGroup;
+    g_tabs.push_back(tab);
+
+    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+    g_groupActive[g_activeGroup] = g_activeTab;
+    g_editor = editor;
     g_filePath.clear();
-    g_fileName = nc::T(nc::Str::Untitled);
+    g_fileName = title;
     g_dirty = false;
+    g_showWelcome = false;
+
+    layoutChildren();
     updateTitle();
+    updateStatusFromCaret();
+    SetFocus(editor);
+    InvalidateRect(g_main, nullptr, TRUE);
 }
 
 // ---------------------------------------------------------------- accelerators
@@ -2866,6 +2894,34 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER:
+            if (wParam == 15) {
+                KillTimer(hwnd, 15);
+                newDocument();
+                { wchar_t dp[MAX_PATH]{}; GetModuleFileNameW(nullptr, dp, MAX_PATH); PathRemoveFileSpecW(dp); writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt"); }
+            }
+            if (wParam == 14) {
+                // Chrome paint benchmark: 300 forced frames, average cost. Used to
+                // decide whether 60 fps animation is affordable on this surface.
+                KillTimer(hwnd, 14);
+                LARGE_INTEGER frequency{}, begin{}, end{};
+                QueryPerformanceFrequency(&frequency);
+                QueryPerformanceCounter(&begin);
+                for (int frame = 0; frame < 300; ++frame) {
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    UpdateWindow(hwnd);
+                }
+                QueryPerformanceCounter(&end);
+                const double averageMs =
+                    static_cast<double>(end.QuadPart - begin.QuadPart) * 1000.0 /
+                    static_cast<double>(frequency.QuadPart) / 300.0;
+                FILE *out = nullptr;
+                fopen_s(&out, "D:\\Dev\\nightcode\\build\\frame-bench.txt", "w");
+                if (out) {
+                    std::fprintf(out, "chrome frame: %.3f ms  (budget at 60 fps: 16.667 ms)\n",
+                                 averageMs);
+                    std::fclose(out);
+                }
+            }
             if (wParam == 1) {
                 KillTimer(hwnd, 1);
                 if (g_diag) {
@@ -3231,10 +3287,18 @@ void writeDiagnostics(const std::wstring &path) {
             std::fprintf(f, "\n");
         }
     }
-    std::fprintf(f, "wrap=%lld xoffset=%lld scrollwidth=%lld`n",
+    std::fprintf(f, "wrap=%lld xoffset=%lld scrollwidth=%lld\n",
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETWRAPMODE, 0, 0)),
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETXOFFSET, 0, 0)),
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0)));
+    for (size_t ti = 0; ti < g_tabs.size(); ++ti) {
+        const long long length = static_cast<long long>(
+            SendMessageW(g_tabs[ti].editor, SCI_GETLENGTH, 0, 0));
+        // Narrow the strings: mixing %ls with a narrow fprintf aborts the rest of
+        // the format string on UCRT when a wide pointer is awkward.
+        std::fprintf(f, "tab[%zu] group=%d len=%lld title=%s path=%s\n", ti, g_tabs[ti].group,
+                     length, narrow(g_tabs[ti].title).c_str(), narrow(g_tabs[ti].path).c_str());
+    }
     std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d\n", g_showWelcome ? 1 : 0,
                  static_cast<int>(g_tabs.size()), g_filePath.empty() ? 0 : 1,
                  g_rootDir.empty() ? 0 : 1, g_sidebarVisible ? 1 : 0);
@@ -3360,6 +3424,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoFind = true;
                 } else if (arg == L"--demo-search") {
                     g_demoSearch = true;
+                } else if (arg == L"--demo-new") {
+                    g_demoNew = true;
                 } else if (arg == L"--demo-split") {
                     g_demoSplit = true;
                 } else if (arg == L"--demo-terminal") {
@@ -3453,6 +3519,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         SetTimer(g_main, 7, 30, nullptr);
     }
     if (g_diag) { SetTimer(g_main, 11, 4000, nullptr); }
+    if (std::getenv("NIGHTCODE_FRAME_BENCH")) { SetTimer(g_main, 14, 1500, nullptr); }
+    if (g_demoNew) { SetTimer(g_main, 15, 600, nullptr); }
     if (g_demoSplit) { SetTimer(g_main, 12, 400, nullptr); }
     if (g_demoTerminal) {
         SetTimer(g_main, 8, 400, nullptr);
