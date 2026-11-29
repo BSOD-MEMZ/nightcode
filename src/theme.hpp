@@ -66,6 +66,7 @@ struct Theme {
     Rgba tabInactiveBackground{45, 45, 45, 255};
     Rgba tabActiveForeground{255, 255, 255, 255};
     Rgba tabInactiveForeground{151, 151, 151, 255};
+    Rgba tabHoverBackground{42, 45, 46, 255};
     Rgba titleBarBackground{60, 60, 60, 255};
     Rgba border{45, 45, 45, 255};
     Rgba focusBorder{0, 127, 212, 255};
@@ -84,6 +85,7 @@ struct Theme {
     Rgba editorWarningForeground{204, 167, 0, 255};    // VS Code: editorWarning.foreground
     Rgba editorInfoForeground{55, 148, 255, 255};      // VS Code: editorInfo.foreground
     Rgba scrollbarSlider{121, 121, 121, 102};
+    Rgba scrollbarSliderHover{121, 121, 121, 170};
     Rgba badgeBackground{0, 122, 204, 255};
     Rgba badgeForeground{255, 255, 255, 255};
 

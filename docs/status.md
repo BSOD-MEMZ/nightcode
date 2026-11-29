@@ -13,7 +13,7 @@ terminal actually usable.
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
 | Scintilla editor, Lexilla C/C++ highlighting (other files plain text) | ✅ | `--diag` style dump, `lexer=null` for README.md |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 69 metrics / 54 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 69 metrics / 55 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
 | New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
@@ -55,6 +55,13 @@ terminal actually usable.
   (`文件(F)`); the command centre is a 22 px rounded search box with the current file name and
   opens the palette. The Terminal menu is real (toggle/new/next/previous/kill/clear/maximise).
   The Run menu is intentionally absent (no debugger/task runner).
+- **Alignment pass**: dropdowns now open at the menu title's left edge (not the click x),
+  menu labels are inset inside their padded hit boxes, and the quick input is centred on the
+  workbench window instead of the editor area. Hover is tracked for menu titles, tabs and
+  their close buttons, activity-bar icons, the command centre and all three scrollbars;
+  `TrackMouseEvent(TME_LEAVE)` clears it when the cursor leaves. GDI corners use the ellipse
+  diameter (`radius * 2`) and popup borders are stroked with `RoundRect`, so the mixed
+  square-border/rounded-region look is gone.
 
 ## Formatting and icons (2026-11-29)
 
@@ -73,7 +80,11 @@ terminal actually usable.
   order. Folders use the codicon folder / folder-opened glyphs because this Seti theme has
   no folder definition.
 
-## Copilot frontend shell (2026-11-29)
+## Copilot frontend shell (parked, 2026-11-29)
+
+> **Parked by request.** The shell is intentionally left in the tree as a half-finished
+> feature; do not extend it or wire a backend unless asked. Its mock replies are not a
+> model.
 
 The MIT `microsoft/vscode-copilot-chat` repository cannot supply a reusable frontend: it is
 a TypeScript extension (`"main": "./dist/extension"`, `engines.vscode ^1.115`) and the chat

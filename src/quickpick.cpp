@@ -188,7 +188,15 @@ void CommandPalette::relayout() {
     const int editorWidth = static_cast<int>(editorRect_.right - editorRect_.left);
     const int width = std::max(px(320), std::min(px(kWidthDip), editorWidth - px(24)));
     const int height = px(2) + px(kInputHeightDip) + visibleRows() * px(kRowHeightDip);
-    const int left = editorRect_.left + ((editorRect_.right - editorRect_.left) - width) / 2;
+    RECT client{};
+    GetClientRect(owner_, &client);
+    POINT origin{0, 0};
+    ClientToScreen(owner_, &origin);
+    int left = origin.x + client.right / 2 - width / 2;
+    // VS Code centres the quick input on the workbench, not on the editor area;
+    // keeping it inside the window also prevents it sliding under the chat panel.
+    left = std::max<int>(origin.x + px(8),
+                         std::min<int>(left, origin.x + client.right - width - px(8)));
     const int top = editorRect_.top + px(kTopDip);
     SetWindowPos(window_, HWND_TOP, left, top, width, height, SWP_NOACTIVATE);
 
@@ -313,13 +321,17 @@ void CommandPalette::paint(HDC dc) {
                 HBRUSH brush = CreateSolidBrush(toColor(theme_.listActiveSelectionBackground));
                 HGDIOBJ old = SelectObject(target, brush);
                 HGDIOBJ pen = SelectObject(target, GetStockObject(NULL_PEN));
-                RoundRect(target, row.left, row.top, row.right, row.bottom, px(4), px(4));
+                RoundRect(target, row.left, row.top, row.right, row.bottom, px(8), px(8));
                 SelectObject(target, pen);
                 SelectObject(target, old);
                 DeleteObject(brush);
             } else if (index == hover_) {
                 HBRUSH brush = CreateSolidBrush(toColor(theme_.listHoverBackground));
-                FillRect(target, &row, brush);
+                HGDIOBJ old = SelectObject(target, brush);
+                HGDIOBJ pen = SelectObject(target, GetStockObject(NULL_PEN));
+                RoundRect(target, row.left, row.top, row.right, row.bottom, px(8), px(8));
+                SelectObject(target, pen);
+                SelectObject(target, old);
                 DeleteObject(brush);
             }
 

@@ -122,7 +122,7 @@ void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
     HBRUSH brush = CreateSolidBrush(colour);
     HGDIOBJ oldBrush = SelectObject(dc, brush);
     HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
     SelectObject(dc, oldPen);
     SelectObject(dc, oldBrush);
     DeleteObject(brush);
@@ -143,7 +143,9 @@ void paint(State &state, HWND hwnd, HDC dc) {
                                              state.theme.widgetBorder.b));
     HGDIOBJ oldPen = SelectObject(dc, border);
     HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, 0, 0, client.right, client.bottom);
+    // A square frame clipped by the rounded window region leaves chamfered
+    // corners that read as an octagon; stroke the rounded outline instead.
+    RoundRect(dc, 0, 0, client.right, client.bottom, S(state, 10), S(state, 10));
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
     DeleteObject(border);
@@ -182,7 +184,7 @@ void paint(State &state, HWND hwnd, HDC dc) {
                                  : Rgba{204, 204, 204, 255};
         SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
 
-        RECT label{row.left + S(state, kPadX) - S(state, kRowInset), top,
+        RECT label{row.left + S(state, kPadX), top,
                    row.right - S(state, kPadX), top + height};
         DrawTextW(dc, item.label, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -190,8 +192,7 @@ void paint(State &state, HWND hwnd, HDC dc) {
             const Rgba dim = selected ? state.theme.menuSelectionForeground
                                       : Rgba{156, 156, 156, 255};
             SetTextColor(dc, RGB(dim.r, dim.g, dim.b));
-            RECT shortcut{row.left, top, row.right - S(state, kPadX) + S(state, kRowInset),
-                          top + height};
+            RECT shortcut{row.left, top, row.right - S(state, kPadX), top + height};
             DrawTextW(dc, item.shortcut, -1, &shortcut,
                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
@@ -302,6 +303,19 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);
     computeLayout(state, screen);
     ReleaseDC(nullptr, screen);
+
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromPoint(POINT{x, y}, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const int right = static_cast<int>(monitor.rcWork.right);
+        const int bottom = static_cast<int>(monitor.rcWork.bottom);
+        const int left = static_cast<int>(monitor.rcWork.left);
+        const int top = static_cast<int>(monitor.rcWork.top);
+        if (x + state.width > right) x = right - state.width;
+        if (y + state.height > bottom) y = std::max(top, y - state.height);
+        x = std::max(x, left);
+        y = std::max(y, top);
+    }
 
     HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"NC_MenuPopup", L"",
                                 WS_POPUP, x, y, state.width, state.height, owner, nullptr,

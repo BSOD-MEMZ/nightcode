@@ -192,6 +192,7 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "tab.inactiveBackground", &tabInactiveBackground);
         applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
         applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
+        applyColor(*colors, "tab.hoverBackground", &tabHoverBackground);
         applyColor(*colors, "titleBar.activeBackground", &titleBarBackground);
         applyColor(*colors, "focusBorder", &focusBorder);
         applyColor(*colors, "panel.border", &border);
@@ -210,6 +211,7 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "widget.border", &widgetBorder);
         applyColor(*colors, "menu.border", &widgetBorder);
         applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
+        applyColor(*colors, "scrollbarSlider.hoverBackground", &scrollbarSliderHover);
         applyColor(*colors, "badge.background", &badgeBackground);
         applyColor(*colors, "badge.foreground", &badgeForeground);
         // Bottom panel + terminal (VS Code 1.104.0 colour registry defaults).
@@ -421,6 +423,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "tab.inactiveBackground", &tabInactiveBackground);
         applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
         applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
+        applyColor(*colors, "tab.hoverBackground", &tabHoverBackground);
         applyColor(*colors, "tab.border", &border);
         applyColor(*colors, "focusBorder", &focusBorder);
         applyColor(*colors, "list.hoverBackground", &listHoverBackground);
@@ -434,6 +437,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "editorWidget.background", &widgetBackground);
         applyColor(*colors, "widget.border", &widgetBorder);
         applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
+        applyColor(*colors, "scrollbarSlider.hoverBackground", &scrollbarSliderHover);
     }
     return true;
 }

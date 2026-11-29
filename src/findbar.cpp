@@ -50,7 +50,7 @@ void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
     HBRUSH brush = CreateSolidBrush(colour);
     HGDIOBJ oldBrush = SelectObject(dc, brush);
     HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
     SelectObject(dc, oldPen);
     SelectObject(dc, oldBrush);
     DeleteObject(brush);
@@ -61,6 +61,16 @@ void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
     HGDIOBJ oldPen = SelectObject(dc, pen);
     HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+void frameRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    HPEN pen = CreatePen(PS_SOLID, 1, colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
     DeleteObject(pen);
@@ -703,7 +713,7 @@ void FindBar::paint(HDC dc) {
     HBRUSH background = CreateSolidBrush(toColor(theme_.widgetBackground));
     FillRect(target, &client, background);
     DeleteObject(background);
-    frameRect(target, client, toColor(theme_.widgetBorder));
+    frameRound(target, client, toColor(theme_.widgetBorder), MulDiv(4, dpi_, 96));
 
     const Geometry g = geometry();
     auto S = [this](int value) { return MulDiv(value, dpi_, 96); };

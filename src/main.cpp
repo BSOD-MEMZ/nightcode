@@ -222,6 +222,7 @@ std::set<std::wstring> g_expanded;
 bool g_showWelcome = true;
 bool g_sidebarVisible = true;
 POINT g_mousePoint{};
+int g_hoverActivity = -1;
 bool g_wrapLines = false;
 int g_activityIndex = 0;
 
@@ -1255,7 +1256,8 @@ void paintActivityBar(const Layout &l) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
         const bool active = (k == 5) ? g_chatVisible : (k == g_activityIndex);
-        drawIconBitmap(kIcons[k], box, active, g_theme.activityBarIconSize);
+        const bool highlighted = active || k == g_hoverActivity;
+        drawIconBitmap(kIcons[k], box, highlighted, g_theme.activityBarIconSize);
         if (active) {
             // 2 px indicator, inset 10 px from both ends: activitybarpart.css.
             RECT indicator = {l.activityBar.left, box.top + S(g_theme.activityBarIndicatorInset),
@@ -1301,6 +1303,10 @@ RECT commandCenterBounds(const Layout &l) {
 
 int g_hoverMenu = -1;
 int g_openMenu = -1;
+int g_hoverTab = -1;
+bool g_hoverTabClose = false;
+bool g_hoverCommandCenter = false;
+bool g_hoverScrollbar = false;
 
 nc::Rgba blendColor(nc::Rgba foreground, nc::Rgba background) {
     const int alpha = foreground.a;
@@ -1338,7 +1344,11 @@ void paintMenuBar(const Layout &l) {
                      static_cast<int>(x + width), static_cast<int>(itemTop + itemHeight)};
             fillRound(box, hover, 5.0f);
         }
-        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x, itemTop, width, itemHeight);
+        // Inset the label inside its padded hit box; drawing at the box edge made
+        // the hover rectangle look shifted right by one padding step.
+        const float inset = D(S(g_theme.menuBarItemPadding));
+        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x + inset, itemTop,
+                 width - inset * 2, itemHeight);
         x += width;
     }
 
@@ -1346,10 +1356,14 @@ void paintMenuBar(const Layout &l) {
     // bar). It is a real command palette affordance, not decoration.
     const RECT centre = commandCenterBounds(l);
     if (centre.right > centre.left && centre.bottom > centre.top) {
-        const nc::Rgba centreBackground =
-            blendColor(nc::Rgba{255, 255, 255, 13}, g_theme.titleBarBackground);
-        const nc::Rgba centreBorder =
-            blendColor(nc::Rgba{231, 231, 231, 51}, g_theme.titleBarBackground);
+        const nc::Rgba centreBackground = blendColor(
+            nc::Rgba{255, 255, 255,
+                     static_cast<uint8_t>(g_hoverCommandCenter ? 30 : 13)},
+            g_theme.titleBarBackground);
+        const nc::Rgba centreBorder = blendColor(
+            nc::Rgba{231, 231, 231,
+                     static_cast<uint8_t>(g_hoverCommandCenter ? 90 : 51)},
+            g_theme.titleBarBackground);
         fillRound(centre, centreBackground, 6.0f);
         RECT border = centre;
         // 1 px border drawn as four thin rects: D2D has no cheap rounded stroke
@@ -1527,7 +1541,10 @@ void paintTabStripGroup(const RECT &strip, int group) {
 
         const RECT box{x, strip.top, x + width, strip.bottom};
         const bool active = (static_cast<int>(i) == g_activeTab);
-        fillRect(box, active ? g_theme.tabActiveBackground : g_theme.tabInactiveBackground);
+        const bool hovered = (static_cast<int>(i) == g_hoverTab);
+        fillRect(box, active ? g_theme.tabActiveBackground
+                             : (hovered ? g_theme.tabHoverBackground
+                                        : g_theme.tabInactiveBackground));
 
         if (active) {
             RECT accent{box.left, box.top, box.right,
@@ -1546,7 +1563,7 @@ void paintTabStripGroup(const RECT &strip, int group) {
         const int closeReserve = S(g_theme.tabPaddingLeft) + closeSize + S(g_theme.listIconGap);
 
         drawText(tab.title, g_fmtUi,
-                 active ? g_theme.tabActiveForeground : g_theme.tabInactiveForeground,
+                 active || hovered ? g_theme.tabActiveForeground : g_theme.tabInactiveForeground,
                  static_cast<float>(box.left + S(g_theme.tabPaddingLeft)),
                  static_cast<float>(box.top),
                  static_cast<float>(width - closeReserve),
@@ -1555,6 +1572,13 @@ void paintTabStripGroup(const RECT &strip, int group) {
         const int closeX = box.right - S(g_theme.tabPaddingLeft) - closeSize;
         const int closeY = box.top + (box.bottom - box.top - closeSize) / 2;
         const RECT close{closeX, closeY, closeX + closeSize, closeY + closeSize};
+        if (hovered && g_hoverTabClose) {
+            fillRound(close,
+                      blendColor(g_theme.toolbarHoverBackground,
+                                 active ? g_theme.tabActiveBackground
+                                        : g_theme.tabHoverBackground),
+                      3.0f);
+        }
         if (tab.dirty) {
             // Unsaved tab: a small dot centred exactly where the close glyph is.
             g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
@@ -1617,7 +1641,7 @@ void paintHorizontalScrollbar(const Layout &l) {
 
     RECT thumb{thumbLeft, l.hScroll.top + trackPad, thumbLeft + thumbWidth,
                l.hScroll.bottom - trackPad};
-    fillRound(thumb, g_theme.scrollbarSlider,
+    fillRound(thumb, g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider,
               static_cast<float>(g_theme.scrollbarSliderRadius));
 }
 
@@ -1651,7 +1675,7 @@ void paintSidebarScrollbar(const Layout &l) {
     RECT thumb{l.sidebarScroll.left + S(g_theme.scrollbarTrackPadding), thumbTop,
                l.sidebarScroll.right - S(g_theme.scrollbarTrackPadding),
                thumbTop + thumbHeight};
-    fillRound(thumb, g_theme.scrollbarSlider,
+    fillRound(thumb, g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider,
               static_cast<float>(g_theme.scrollbarSliderRadius));
 }
 
@@ -1685,7 +1709,8 @@ void paintScrollbar(const Layout &l) {
 
     RECT thumb{l.scrollbar.left + trackPad, thumbTop, l.scrollbar.right - trackPad,
                thumbTop + thumbHeight};
-    fillRound(thumb, g_theme.scrollbarSlider, static_cast<float>(g_theme.scrollbarSliderRadius));
+    fillRound(thumb, g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider,
+              static_cast<float>(g_theme.scrollbarSliderRadius));
 }
 void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
@@ -3387,8 +3412,21 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 runFindInFilesWith("add");
             }
             return 0;
+        case WM_MOUSELEAVE:
+            g_hoverMenu = -1;
+            g_hoverTab = -1;
+            g_hoverTabClose = false;
+            g_hoverActivity = -1;
+            g_hoverCommandCenter = false;
+            g_hoverScrollbar = false;
+            g_hoverTreeRow = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            g_mousePoint = pt;
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
             if (g_terminalSashDrag) {
                 const Layout dragging = computeLayout(hwnd);
                 const int available = dragging.statusBar.top - dragging.tabStrip.bottom;
@@ -3415,6 +3453,50 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (menuHover != g_hoverMenu) {
                 g_hoverMenu = menuHover;
                 InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
+            const RECT centre = commandCenterBounds(layout);
+            const bool commandCenterHover =
+                PtInRect(&layout.menuBar, pt) && PtInRect(&centre, pt);
+            if (commandCenterHover != g_hoverCommandCenter) {
+                g_hoverCommandCenter = commandCenterHover;
+                InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
+
+            int tabHover = -1;
+            bool tabClose = false;
+            for (size_t i = 0; i < g_tabRects.size(); ++i) {
+                if (PtInRect(&g_tabRects[i], pt)) {
+                    tabHover = g_tabIndices[i];
+                    tabClose = i < g_tabCloseRects.size() && PtInRect(&g_tabCloseRects[i], pt);
+                    break;
+                }
+            }
+            if (tabHover != g_hoverTab || tabClose != g_hoverTabClose) {
+                g_hoverTab = tabHover;
+                g_hoverTabClose = tabClose;
+                InvalidateRect(hwnd, &layout.tabStrip, FALSE);
+                if (g_split) InvalidateRect(hwnd, &layout.tabStrip2, FALSE);
+            }
+
+            int activityHover = -1;
+            if (PtInRect(&layout.activityBar, pt)) {
+                const int index = (pt.y - layout.activityBar.top) /
+                                  S(g_theme.activityBarActionSize);
+                if (index >= 0 && index < 6) activityHover = index;
+            }
+            if (activityHover != g_hoverActivity) {
+                g_hoverActivity = activityHover;
+                InvalidateRect(hwnd, &layout.activityBar, FALSE);
+            }
+
+            const bool scrollbarHover = PtInRect(&layout.scrollbar, pt) ||
+                                        PtInRect(&layout.hScroll, pt) ||
+                                        PtInRect(&layout.sidebarScroll, pt);
+            if (scrollbarHover != g_hoverScrollbar) {
+                g_hoverScrollbar = scrollbarHover;
+                InvalidateRect(hwnd, &layout.scrollbar, FALSE);
+                InvalidateRect(hwnd, &layout.hScroll, FALSE);
+                InvalidateRect(hwnd, &layout.sidebarScroll, FALSE);
             }
             const bool overSash = g_terminalVisible && !g_terminalMaximized &&
                                   PtInRect(&layout.panelSash, pt) != 0;
@@ -3519,9 +3601,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (PtInRect(&layout.menuBar, pt)) {
                 const int index = hitMenuBar(pt.x);
                 if (index >= 0) {
-                    POINT screen{pt.x, pt.y};
+                    // VS Code anchors the dropdown to the menu title's left edge,
+                    // not to wherever inside the title the user clicked.
+                    int itemLeft = layout.menuBar.left + S(g_theme.menuBarPadding);
+                    for (int i = 0; i < index; ++i) itemLeft += menuLabelWidth(i);
+                    POINT screen{itemLeft, layout.menuBar.bottom};
                     ClientToScreen(hwnd, &screen);
-                    screen.y += S(kMenuBarHeight);
                     showMenuAt(index, screen);
                 } else {
                     const RECT centre = commandCenterBounds(layout);

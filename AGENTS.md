@@ -58,7 +58,7 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 69 metrics + 54 colours, each
+2. **Every geometry value comes from `themes/tokens.json`.** 69 metrics + 55 colours, each
    with a `file:line` from VS Code **1.104.0** (`f220831`, 2025-09-09). Infered values are
    marked `inferred` in their `source` field — keep that honesty. Read them through `Theme`;
    never add a layout constant to C++. The only allowed literals are inside `paintWelcome`,
@@ -179,6 +179,16 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   `g_theme.chatWidth` into `contentRight`; every editor/tab/panel/scrollbar right edge uses it,
   and `paint()` excludes `l.chat` from the shell clip. The panel itself is GDI, like the
   terminal panel.
+- **Menu dropdowns anchor to the menu title's left edge, not the click point.** Opening at
+  `pt.x` made 编辑(E) drop down 20–30 px to the right. Labels are also inset by
+  `menuBarItemPadding` inside the padded hover box; drawing text at the box edge made the
+  hover look shifted.
+- **Hover state needs `TrackMouseEvent(TME_LEAVE)` + `WM_MOUSELEAVE`.** Without it the menu /
+  tab / activity / scrollbar highlight sticks after the cursor enters a child or leaves the
+  window. The shell clears every hover id in one place.
+- **GDI `RoundRect` takes the corner ellipse diameter, not the radius.** Helpers multiply the
+  radius by 2; a square frame clipped by a rounded window region leaves chamfered corners
+  that read as an octagon, so popup/find/inline borders are stroked with `RoundRect` too.
 
 **Tab and editor model**
 - **One Scintilla window per tab.** Never re-point a document with `SCI_SETDOCPOINTER`
@@ -285,10 +295,11 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 - Languages: **C/C++ is the only lexer** (`.c/.cc/.cpp/.cxx/.h/.hpp/.hxx/.hh`). Every other
   extension opens as plain text; Seti icons may still show a type icon, but there is no
   syntax highlighting or language server for it.
-- AI/Copilot: **frontend shell only** — right chat sidebar (`ChatPanel`), inline chat
-  (`InlineChat`) and ghost text (`GhostText`) all render, but replies are mock strings. No
-  network client, auth, streaming or model picker is wired. The MIT Copilot Chat extension is
-  TypeScript for the VS Code host and does not provide reusable native assets.
+- AI/Copilot: **parked frontend shell only** — right chat sidebar (`ChatPanel`), inline chat
+  (`InlineChat`) and ghost text (`GhostText`) all render, but replies are mock strings. Do not
+  extend it or wire a backend unless asked. No network client, auth, streaming or model picker
+  is wired. The MIT Copilot Chat extension is TypeScript for the VS Code host and does not
+  provide reusable native assets.
 - Animation is not implemented. The renderer is immediate-mode D2D into a window DC: no
   back buffer, no vsync, no dirty-rect tracking. Any animation work should start with a frame
   clock + offscreen chrome bitmap + dirty rects, not with per-frame full repaints (see
