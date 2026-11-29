@@ -111,6 +111,7 @@ std::wstring g_filePath;
 std::wstring g_fileName = L"untitled";
 std::vector<std::wstring> g_treeEntries;
 int g_selectedTreeRow = 0;
+int g_hoverTreeRow = -1;
 std::vector<nc::SearchMatch> g_searchResults;
 bool g_showingResults = false;
 std::wstring g_statusMessage;
@@ -1108,6 +1109,10 @@ void paintSidebar(const Layout &l) {
             RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
             if (static_cast<int>(k) == g_selectedTreeRow) {
                 fillRect(item, g_theme.listActiveSelectionBackground);
+            } else if (static_cast<int>(k) == g_hoverTreeRow) {
+                // VS Code highlights the row under the pointer with
+                // list.hoverBackground before it is selected.
+                fillRect(item, g_theme.listHoverBackground);
             }
 
             const TreeItem &node = g_treeRows[k];
@@ -2033,6 +2038,20 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (previous.x != pt.x || previous.y != pt.y) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
+            }
+
+            // Row hover in the explorer / results list, like VS Code's list.
+            const Layout layout = computeLayout(hwnd);
+            int hoverRow = -1;
+            if (PtInRect(&layout.sidebar, pt)) {
+                const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                const int index = (pt.y - top) / S(g_theme.listRowHeight);
+                if (index >= 0) hoverRow = index;
+            }
+            if (hoverRow != g_hoverTreeRow) {
+                g_hoverTreeRow = hoverRow;
+                RECT list = layout.sidebar;
+                InvalidateRect(hwnd, &list, FALSE);
             }
             return 0;
         }
