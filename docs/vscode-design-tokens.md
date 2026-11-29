@@ -1,3 +1,6 @@
+> **Version note.** The authoritative values now live in `themes/tokens.json`, measured from
+> **VS Code 1.104.0** (`f220831`, released 2025-09-09). This document was first written against
+> a newer snapshot and some numbers differ; where the two disagree, `tokens.json` wins.
 # VS Code design tokens (measured from source)
 
 Source tree: `D:\Dev\nightcode\refs\vscode` (sparse clone).
