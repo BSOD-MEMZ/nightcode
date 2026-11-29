@@ -13,7 +13,7 @@ terminal actually usable.
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
 | Scintilla editor, Lexilla C/C++ highlighting (other files plain text) | ✅ | `--diag` style dump, `lexer=null` for README.md |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 65 metrics / 54 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 69 metrics / 54 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
 | New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
@@ -22,6 +22,7 @@ terminal actually usable.
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
 | Format Document (Shift+Alt+F via clangd, one undo step) | ✅ | `int main(){...}` → clangd-formatted, clipboard proof |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
+| Copilot frontend shell: right chat sidebar, Ctrl+I inline chat, caret ghost text | ✅ mock | `--demo-chat`, `--demo-inline`, `--demo-ghost` |
 | Menu bar (VS Code 1.104 order + 35 px row + `文件(F)` mnemonics + command centre) | ✅ | screenshot, `NC_MenuPopup` PrintWindow |
 | **Bottom panel: 问题 / 输出 / 调试控制台 / 终端 / 端口** | ✅ | screenshot, `--demo-terminal` |
 | **Panel title bar metrics** (35 px, 11 px uppercase tabs, 10 px padding, 1 px inset active border, 22 px action icons, 1 px panel border) | ✅ | `themes/tokens.json` sources |
@@ -72,15 +73,29 @@ terminal actually usable.
   order. Folders use the codicon folder / folder-opened glyphs because this Seti theme has
   no folder definition.
 
-## AI / Copilot status
+## Copilot frontend shell (2026-11-29)
 
-Not implemented. The GitHub Copilot Chat extension was open-sourced under MIT in June 2025
-([announcement](https://code.visualstudio.com/blogs/2025/06/30/openSourceAIEditorFirstMilestone)),
-but it is a TypeScript VS Code extension that depends on the VS Code extension host and on
-GitHub's proprietary Copilot service; the inline-completion extension and the model backend
-remain closed. There is nothing reusable in a native Win32 C++ editor without a separate
-model endpoint, so no AI feature was added (per the "ignore if closed" instruction). An
-optional OpenAI-compatible adapter would be a separate project.
+The MIT `microsoft/vscode-copilot-chat` repository cannot supply a reusable frontend: it is
+a TypeScript extension (`"main": "./dist/extension"`, `engines.vscode ^1.115`) and the chat
+view itself lives in VS Code core's DOM. There are no chat HTML/CSS assets in the repo (the
+only webview is the old completions suggestions panel), and NightCode bans WebView2. So the
+shell is native:
+
+- **`ChatPanel`** — 300 px right sidebar docked under the menu bar, header (Copilot icon,
+  new chat, close), message list with user bubbles and assistant rows, context chip for the
+  current file, multiline composer with placeholder and send button. Enter sends; Shift+Enter
+  newlines. Replies are `ChatMockReply` after a 450 ms timer.
+- **`InlineChat`** — owned 460×190 popup at the caret (Ctrl+I), input on top and response
+  below, Close/Esc restores the editor. Reply is `InlineChatMockReply`.
+- **`GhostText`** — a click-through layered popup at the caret draws dim text without touching
+  the document or undo. Tab inserts, any other key/Esc/scroll dismisses. Mock suggestions:
+  `std::` → `vector<int>`, `ret` → `urn 0;`, `for`/`if` → statement openings.
+- Tokens: `chatWidth=300`, `chatHeaderHeight=35`, `chatInputHeight=110`, `chatPadding=12`
+  (all marked inferred; VS Code's chat CSS is not in the sparse checkout).
+
+The backend hook is deliberately absent: no HTTP, auth, streaming or model picker. The UI is
+ready for an OpenAI-compatible `POST /v1/chat/completions` implementation; that is a separate
+change with its own key handling.
 
 ## Why the terminal used to be unusable (fixed)
 
@@ -132,6 +147,9 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
 | Session restore / quick open | Not implemented |
+| Copilot backend | Shell only: mock replies, no network/auth/streaming/model picker |
+| Copilot rendering | Plain-text messages; no markdown, code-block highlighting or tool cards |
+| Ghost suggestions | Deterministic mock (`std::`, `ret`, `for`, `if`); not model output |
 | Animation | Not implemented; renderer is immediate-mode D2D into a window DC |
 
 ## Terminal internals worth knowing

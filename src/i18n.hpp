@@ -54,6 +54,15 @@ enum class Str {
     Formatted,
     NoFormatChanges,
     NoFormatter,
+    CopilotChat,
+    Copilot,
+    AskCopilot,
+    NewChat,
+    SendMessage,
+    ChatMockReply,
+    InlineChatMockReply,
+    ChatContext,
+    ChatWelcome,
     Count
 };
 

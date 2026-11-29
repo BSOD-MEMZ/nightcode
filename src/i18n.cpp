@@ -92,6 +92,20 @@ constexpr Entry kStrings[] = {
     {L"Formatted document", L"已格式化文档"},                            // Formatted
     {L"No formatting changes", L"没有需要格式化的内容"},                  // NoFormatChanges
     {L"No formatter available for this file", L"此文件没有可用的格式化程序"},  // NoFormatter
+    {L"Copilot Chat", L"Copilot Chat"},                                  // CopilotChat
+    {L"Copilot", L"Copilot"},                                            // Copilot
+    {L"Ask Copilot...", L"询问 Copilot..."},                             // AskCopilot
+    {L"New Chat", L"新建对话"},                                           // NewChat
+    {L"Send", L"发送"},                                                  // SendMessage
+    {L"Mock reply: the chat backend is not connected yet. This bubble proves the "
+     L"frontend shell, not a model answer.",
+     L"模拟回复：聊天后端尚未接入。这条消息只用于验证前端壳子，不是模型回答。"},  // ChatMockReply
+    {L"Mock inline reply: the backend is not connected. Wire an OpenAI-compatible "
+     L"endpoint to replace this text.",
+     L"模拟内联回复：后端尚未接入。接入 OpenAI 兼容端点后替换这段文字。"},  // InlineChatMockReply
+    {L"Current file", L"当前文件"},                                       // ChatContext
+    {L"Ask about the current file, or start a new chat.",
+     L"询问当前文件，或开始新对话。"},                                     // ChatWelcome
 };
 
 bool g_chinese = false;

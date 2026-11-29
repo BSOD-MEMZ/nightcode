@@ -33,6 +33,9 @@ src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* help
 src/search.*          Multithreaded "find in files" engine
 src/findbar.*         Find / replace / goto overlay (owned popup window over the editor)
 src/quickpick.*       Command palette overlay (owned popup + real EDIT field)
+src/chatpanel.*       Copilot chat sidebar (child window, mock backend)
+src/inlinechat.*      Ctrl+I inline chat popup (mock backend)
+src/ghosttext.*       Layered ghost-text preview at the caret
 src/menupopup.*       Themed popup menu (replaces TrackPopupMenu)
 src/icons.*           Asset PNG alpha-blitting for GDI windows (shared icon cache)
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
@@ -55,7 +58,7 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 65 metrics + 54 colours, each
+2. **Every geometry value comes from `themes/tokens.json`.** 69 metrics + 54 colours, each
    with a `file:line` from VS Code **1.104.0** (`f220831`, 2025-09-09). Infered values are
    marked `inferred` in their `source` field — keep that honesty. Read them through `Theme`;
    never add a layout constant to C++. The only allowed literals are inside `paintWelcome`,
@@ -97,11 +100,11 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   (e.g. `SCI_INDICATORALLONFOR` to prove an indicator is set).
 - **`--demo-*` flags drive deterministic states**: `--demo`, `--demo-find`, `--demo-search`,
   `--demo-wrap`, `--demo-terminal`, `--demo-terminal-find`, `--demo-palette`, `--demo-split`,
-  `--demo-new`. `--demo-terminal` opens the panel with two sessions (the tab list is hidden
-  for a single one, like VS Code); `--demo-terminal-find` additionally opens the find widget
-  with a query. Add a flag whenever you add a feature that is otherwise hard to reach without
-  keyboard input (synthetic keys need a foreground window, which the test environment rarely
-  has).
+  `--demo-new`, `--demo-chat`, `--demo-inline`, `--demo-ghost`. `--demo-terminal` opens the
+  panel with two sessions (the tab list is hidden for a single one, like VS Code);
+  `--demo-terminal-find` additionally opens the find widget with a query. Add a flag whenever
+  you add a feature that is otherwise hard to reach without keyboard input (synthetic keys
+  need a foreground window, which the test environment rarely has).
 
 ## Rules that have already caused bugs
 
@@ -167,6 +170,15 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   (so their EDIT fields receive keys), and `hide()` re-activates the owner. A child overlay
   (the terminal panel) only works because it is a sibling of Scintilla in a region the shell
   never paints.
+- **Ghost text must not be inserted into the document.** A preview inserted with
+  `SCI_INSERTTEXT` pollutes undo, saves and LSP diagnostics. `GhostText` is a layered,
+  click-through popup (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) positioned at
+  `SCI_POINTXFROMPOSITION`; the text is rendered to a 32bpp DIB and converted to premultiplied
+  alpha for `UpdateLayeredWindow`. Tab calls `SCI_INSERTTEXT` once, everything else hides it.
+- **`ChatPanel` is a child to the right of the editor.** `computeLayout` subtracts
+  `g_theme.chatWidth` into `contentRight`; every editor/tab/panel/scrollbar right edge uses it,
+  and `paint()` excludes `l.chat` from the shell clip. The panel itself is GDI, like the
+  terminal panel.
 
 **Tab and editor model**
 - **One Scintilla window per tab.** Never re-point a document with `SCI_SETDOCPOINTER`
@@ -223,7 +235,8 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   (device pixels, 0 = themed default) and `g_problems`.
 - Timers: 1 diag/demo, 2 find demo, 3 search demo, 5 wrap demo, 6 palette demo, 7 terminal
   pump, 8 terminal demo, 9 LSP pump, 11 late diag, 12/13 split demo, 14 frame bench,
-  15 new-document demo, 16 terminal second session, 17 terminal find demo.
+  15 new-document demo, 16 terminal second session, 17 terminal find demo, 18 chat demo,
+  19 ghost idle/demo, 20 inline chat demo, 21 ghost demo.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -272,8 +285,10 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 - Languages: **C/C++ is the only lexer** (`.c/.cc/.cpp/.cxx/.h/.hpp/.hxx/.hh`). Every other
   extension opens as plain text; Seti icons may still show a type icon, but there is no
   syntax highlighting or language server for it.
-- AI/Copilot: not implemented. Copilot Chat is MIT but TypeScript + the proprietary Copilot
-  service; the inline-completion extension and model backend are closed.
+- AI/Copilot: **frontend shell only** — right chat sidebar (`ChatPanel`), inline chat
+  (`InlineChat`) and ghost text (`GhostText`) all render, but replies are mock strings. No
+  network client, auth, streaming or model picker is wired. The MIT Copilot Chat extension is
+  TypeScript for the VS Code host and does not provide reusable native assets.
 - Animation is not implemented. The renderer is immediate-mode D2D into a window DC: no
   back buffer, no vsync, no dirty-rect tracking. Any animation work should start with a frame
   clock + offscreen chrome bitmap + dirty rects, not with per-frame full repaints (see

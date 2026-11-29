@@ -44,6 +44,9 @@
 #include "palette.hpp"
 #include "quickpick.hpp"
 #include "terminalpanel.hpp"
+#include "chatpanel.hpp"
+#include "inlinechat.hpp"
+#include "ghosttext.hpp"
 #include "lsp.hpp"
 #include "i18n.hpp"
 #include "json.hpp"
@@ -94,8 +97,15 @@ bool g_demoTerminal = false;
 bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
+bool g_demoChat = false;
+bool g_demoInline = false;
+bool g_demoGhost = false;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
+nc::ChatPanel g_chat;
+nc::InlineChat g_inlineChat;
+nc::GhostText g_ghost;
+bool g_chatVisible = false;
 
 // Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the drawing
 // and key handling stay here so they can reuse the chrome helpers.
@@ -127,6 +137,10 @@ void executeCommand(int command);
 void layoutChildren();
 void showFind(nc::FindBar::Mode mode);
 void formatDocument();
+void toggleChat();
+void showInlineChat();
+void scheduleGhost();
+void showMockGhost();
 
 struct Tab {
     HWND editor = nullptr;
@@ -285,6 +299,7 @@ enum Command {
     CmdFormat = 49,
     CmdAbout = 50,
     CmdToggleLanguage = 51,
+    CmdToggleChat = 52,
 };
 
 struct MenuEntry {
@@ -319,6 +334,7 @@ const MenuEntry kSelectionMenu[] = {
 };
 const MenuEntry kViewMenu[] = {
     {CmdToggleExplorer, nc::Str::Explorer, L"Ctrl+E"},
+    {CmdToggleChat, nc::Str::CopilotChat, L"Ctrl+Alt+I"},
     {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
     {CmdToggleWrap, nc::Str::WordWrap, L"Alt+Z"},
     {CmdSplitEditor, nc::Str::SplitEditor, L"Ctrl+\\"},
@@ -375,6 +391,7 @@ struct Layout {
     RECT sidebarScroll;  // explorer / results list scrollbar
     RECT panel;          // terminal panel, when open
     RECT panelSash;      // 4 px drag handle between editor and panel
+    RECT chat;           // Copilot chat sidebar, when open
     RECT tabStrip2;      // split group tab strip
     RECT editor2;        // split group editor area
     RECT splitter;       // draggable divider between the groups
@@ -396,7 +413,12 @@ Layout computeLayout(HWND hwnd) {
                      rc.bottom - S(g_theme.statusBarHeight)};
     l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + S(g_theme.sideBarWidth),
                  rc.bottom - S(g_theme.statusBarHeight)};
-    l.tabStrip = {l.sidebar.right, bodyTop, rc.right, bodyTop + S(g_theme.tabHeight)};
+    const int chatWidth = g_chatVisible ? S(g_theme.chatWidth) : 0;
+    const int contentRight = rc.right - chatWidth;
+    if (g_chatVisible) {
+        l.chat = {contentRight, bodyTop, rc.right, rc.bottom - S(g_theme.statusBarHeight)};
+    }
+    l.tabStrip = {l.sidebar.right, bodyTop, contentRight, bodyTop + S(g_theme.tabHeight)};
     const int scrollWidth = S(g_theme.scrollbarWidth);
     const int statusTop = rc.bottom - S(g_theme.statusBarHeight);
 
@@ -414,9 +436,9 @@ Layout computeLayout(HWND hwnd) {
             panelHeight = std::max<int>(S(80), std::min<int>(panelHeight, available - S(40)));
             panelHeight = std::min(panelHeight, std::max<int>(0, available));
         }
-        l.panel = {l.sidebar.right, statusTop - panelHeight, rc.right, statusTop};
+        l.panel = {l.sidebar.right, statusTop - panelHeight, contentRight, statusTop};
         if (!g_terminalMaximized && l.panel.top - sashHeight > l.tabStrip.bottom) {
-            l.panelSash = {l.sidebar.right, l.panel.top - sashHeight, rc.right, l.panel.top};
+            l.panelSash = {l.sidebar.right, l.panel.top - sashHeight, contentRight, l.panel.top};
             editorAreaBottom = l.panelSash.top;
         } else {
             editorAreaBottom = l.panel.top;
@@ -429,29 +451,30 @@ Layout computeLayout(HWND hwnd) {
     if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL") &&
         editorAreaBottom > l.tabStrip.bottom + S(8)) {
         const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
-        const int viewWidth = (rc.right - scrollWidth) - l.sidebar.right;
+        const int viewWidth = (contentRight - scrollWidth) - l.sidebar.right;
         needsHScroll = contentWidth > viewWidth && viewWidth > 0;
     }
     const int hScrollHeight = needsHScroll ? S(g_theme.scrollbarHorizontalSize) : 0;
     const int editorBottom = std::max<int>(l.tabStrip.bottom, editorAreaBottom - hScrollHeight);
 
-    l.hScroll = {l.sidebar.right, editorBottom, rc.right - scrollWidth, editorAreaBottom};
-    l.scrollbar = {rc.right - scrollWidth, l.tabStrip.bottom, rc.right, editorBottom};
-    l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right - scrollWidth, editorBottom};
+    l.hScroll = {l.sidebar.right, editorBottom, contentRight - scrollWidth, editorAreaBottom};
+    l.scrollbar = {contentRight - scrollWidth, l.tabStrip.bottom, contentRight, editorBottom};
+    l.editor = {l.sidebar.right, l.tabStrip.bottom, contentRight - scrollWidth, editorBottom};
 
     // Split view: the same vertical band is shared by two editor groups with a
     // draggable sash between them. Each group gets its own tab strip.
     if (g_split) {
-        const int available = (rc.right - scrollWidth) - l.sidebar.right;
+        const int available = (contentRight - scrollWidth) - l.sidebar.right;
         const int half = available / 2;
         const int sash = S(g_theme.splitSashWidth);
         l.tabStrip = {l.sidebar.right, bodyTop, l.sidebar.right + half - sash / 2,
                       bodyTop + S(g_theme.tabHeight)};
-        l.tabStrip2 = {l.sidebar.right + half + (sash + 1) / 2, bodyTop, rc.right - scrollWidth,
-                       bodyTop + S(g_theme.tabHeight)};
+        l.tabStrip2 = {l.sidebar.right + half + (sash + 1) / 2, bodyTop,
+                       contentRight - scrollWidth, bodyTop + S(g_theme.tabHeight)};
         l.splitter = {l.sidebar.right + half - sash / 2, bodyTop,
                       l.sidebar.right + half + (sash + 1) / 2, editorBottom};
-        l.editor2 = {l.splitter.right, l.tabStrip.bottom, rc.right - scrollWidth, editorBottom};
+        l.editor2 = {l.splitter.right, l.tabStrip.bottom, contentRight - scrollWidth,
+                     editorBottom};
         l.editor = {l.sidebar.right, l.tabStrip.bottom, l.splitter.left, editorBottom};
     }
 
@@ -1224,14 +1247,14 @@ void selectAllOccurrences() {
 void paintActivityBar(const Layout &l) {
     fillRect(l.activityBar, g_theme.activityBarBackground);
 
-    static const char *kIcons[] = {"files", "search", "scm", "run", "settings"};
+    static const char *kIcons[] = {"files", "search", "scm", "run", "settings", "chat-sparkle"};
     const int iconCount = static_cast<int>(std::size(kIcons));
     const int iconSize = S(g_theme.activityBarActionSize);
 
     for (int k = 0; k < iconCount; ++k) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
-        const bool active = (k == g_activityIndex);
+        const bool active = (k == 5) ? g_chatVisible : (k == g_activityIndex);
         drawIconBitmap(kIcons[k], box, active, g_theme.activityBarIconSize);
         if (active) {
             // 2 px indicator, inset 10 px from both ends: activitybarpart.css.
@@ -1743,6 +1766,11 @@ void paint() {
         CombineRgn(clip, clip, editorRegion, RGN_DIFF);
         DeleteObject(editorRegion);
     }
+    if (g_chatVisible) {
+        HRGN chatRegion = CreateRectRgnIndirect(&layout.chat);
+        CombineRgn(clip, clip, chatRegion, RGN_DIFF);
+        DeleteObject(chatRegion);
+    }
     SelectClipRgn(dc, clip);
     DeleteObject(clip);
 
@@ -1835,6 +1863,12 @@ void layoutChildren() {
     GetWindowRect(g_editor, &editorScreen);
     g_findBar.reposition(editorScreen);
     if (g_palette.visible()) g_palette.reposition(l.editor);
+    g_inlineChat.setEditor(g_editor);
+    g_ghost.setEditor(g_editor);
+    if (g_chatVisible) {
+        g_chat.reposition(l.chat);
+        g_chat.setEditorContext(g_fileName);
+    }
 }
 
 void updateStatusFromCaret() {
@@ -2685,6 +2719,18 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
+        if (g_ghost.visible()) {
+            if (wParam == VK_TAB) {
+                g_ghost.accept();
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                g_ghost.hide();
+                return 0;
+            }
+            g_ghost.hide();
+        }
+
         if (ctrl && wParam == 'F' && shift) {
             runFindInFiles();
             return 0;
@@ -2734,9 +2780,18 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
         }
+        if (ctrl && (GetKeyState(VK_MENU) & 0x8000) && wParam == 'I') {
+            toggleChat();
+            return 0;
+        }
+        if (ctrl && !(GetKeyState(VK_MENU) & 0x8000) && wParam == 'I') {
+            showInlineChat();
+            return 0;
+        }
         if (ctrl) {
             switch (wParam) {
-                case 'D': addNextOccurrence(); return 0;                case 'B':
+                case 'D': addNextOccurrence(); return 0;
+                case 'B':
                     g_sidebarVisible = !g_sidebarVisible;
                     layoutChildren();
                     InvalidateRect(g_main, nullptr, TRUE);
@@ -2770,6 +2825,9 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
         }
+    }
+    if (msg == WM_KILLFOCUS || msg == WM_LBUTTONDOWN || msg == WM_MOUSEWHEEL) {
+        g_ghost.hide();
     }
     if (msg == WM_SETFOCUS) {
         // Clicking into the editor dismisses the command palette, like VS Code.
@@ -2847,8 +2905,94 @@ void toggleTerminal();
 void layoutChildren();
 void showFind(nc::FindBar::Mode mode) {
     if (!g_editor) return;
+    g_ghost.hide();
     g_findBar.setEditor(g_editor);
     g_findBar.show(mode);
+}
+
+// ---------------------------------------------------------------- Copilot shell
+
+POINT caretScreenPoint() {
+    POINT point{0, 0};
+    if (!g_editor) return point;
+    const long long position = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0);
+    point.x = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(position)));
+    point.y = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(position)));
+    ClientToScreen(g_editor, &point);
+    return point;
+}
+
+void toggleChat() {
+    if (!g_chat.hwnd()) return;
+    g_chatVisible = !g_chatVisible;
+    if (g_chatVisible) {
+        g_chat.setEditorContext(g_fileName);
+        g_ghost.hide();
+    }
+    layoutChildren();
+    if (g_chatVisible) {
+        g_chat.show();
+    } else {
+        g_chat.hide();
+        if (g_editor) SetFocus(g_editor);
+    }
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+void showInlineChat() {
+    if (!g_editor) return;
+    if (!g_inlineChat.hwnd() && !g_inlineChat.create(g_main, g_editor, g_assetDir)) return;
+    g_inlineChat.setEditor(g_editor);
+    g_ghost.hide();
+    const POINT caret = caretScreenPoint();
+    RECT editor{};
+    GetWindowRect(g_editor, &editor);
+    const int width = S(460);
+    const int height = S(190);
+    int x = caret.x + S(12);
+    int y = caret.y + S(24);
+    x = std::min(x, static_cast<int>(editor.right) - width - S(8));
+    x = std::max(x, static_cast<int>(editor.left) + S(8));
+    if (y + height > static_cast<int>(editor.bottom) - S(8)) {
+        y = caret.y - height - S(8);
+    }
+    y = std::max(y, static_cast<int>(editor.top) + S(8));
+    g_inlineChat.showAt(x, y);
+}
+
+void showMockGhost() {
+    if (!g_editor || GetFocus() != g_editor) return;
+    if (g_chatVisible || g_findBar.visible() || g_palette.visible() || g_inlineChat.visible()) {
+        return;
+    }
+    const long long position = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0);
+    const long long selectionEnd = SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0);
+    if (selectionEnd != position) return;
+    const int line = static_cast<int>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    const std::string lineText = lineUtf8(line);
+    const size_t column = static_cast<size_t>(
+        std::max<long long>(0, position - static_cast<long long>(start)));
+    if (column > lineText.size()) return;
+    const std::wstring suggestion =
+        nc::GhostText::mockCompletion(widen(lineText.substr(0, column)));
+    if (suggestion.empty()) return;
+    if (!g_ghost.hwnd() && !g_ghost.create(g_main, g_editor)) return;
+    g_ghost.setEditor(g_editor);
+    g_ghost.show(suggestion);
+}
+
+void scheduleGhost() {
+    if (!g_editor) return;
+    KillTimer(g_main, 19);
+    if (g_chatVisible || g_findBar.visible() || g_palette.visible() || g_inlineChat.visible()) {
+        return;
+    }
+    SetTimer(g_main, 19, 700, nullptr);
 }
 
 // ---------------------------------------------------------------- palette
@@ -2927,6 +3071,7 @@ void toggleTerminal() {
 }
 
 void openPalette() {
+    g_ghost.hide();
     if (!g_palette.created()) {
         if (!g_palette.create(g_main, g_theme)) return;
         g_palette.setAcceptHandler([](int command) { executeCommand(command); });
@@ -2956,6 +3101,7 @@ void executeCommand(int command) {
         case CmdFind: showFind(nc::FindBar::Mode::Find); break;
         case CmdReplace: showFind(nc::FindBar::Mode::Replace); break;
         case CmdFormat: formatDocument(); break;
+        case CmdToggleChat: toggleChat(); break;
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;
@@ -3110,6 +3256,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (nm->code == SCN_UPDATEUI) {
                     updateStatusFromCaret();
                     g_findBar.onEditorUpdate();
+                } else if (nm->code == SCN_MODIFIED) {
+                    const auto *scn = reinterpret_cast<SCNotification *>(nm);
+                    if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
+                        g_ghost.hide();
+                        scheduleGhost();
+                    }
                 } else if (nm->code == SCN_SAVEPOINTLEFT) {
                     g_dirty = true;
                     updateTitle();
@@ -3172,6 +3324,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 toggleTerminal();
             }
             if (wParam == 9) { lspPump(); }
+    if (wParam == 19) { KillTimer(hwnd, 19); showMockGhost(); }
+    if (wParam == 18) { KillTimer(hwnd, 18); toggleChat(); }
+    if (wParam == 20) { KillTimer(hwnd, 20); showInlineChat(); }
+    if (wParam == 21) {
+        KillTimer(hwnd, 21);
+        if (g_editor) {
+            const Sci_Position lineEnd = static_cast<Sci_Position>(
+                SendMessageW(g_editor, SCI_GETLINEENDPOSITION, 2, 0));
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(lineEnd), 0);
+            SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+            if (!g_ghost.hwnd()) g_ghost.create(g_main, g_editor);
+            g_ghost.setEditor(g_editor);
+            g_ghost.show(L"vector<int>");
+            SetFocus(g_editor);
+        }
+    }
             if (wParam == 12) { KillTimer(hwnd, 12); toggleSplit(); SetTimer(g_main, 13, 900, nullptr); }
             if (wParam == 13) { KillTimer(hwnd, 13); toggleSplit(); }
             if (wParam == 11) { KillTimer(hwnd, 11); { wchar_t dp[MAX_PATH]{}; GetModuleFileNameW(nullptr, dp, MAX_PATH); PathRemoveFileSpecW(dp); writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt"); } }
@@ -3436,6 +3604,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Activity bar: switch the side view.
             if (PtInRect(&layout.activityBar, pt)) {
                 const int index = (pt.y - layout.activityBar.top) / S(g_theme.activityBarActionSize);
+                if (index == 5) {
+                    toggleChat();
+                    return 0;
+                }
                 if (index >= 0 && index < 5) {
                     g_activityIndex = index;
                     if (index == 0) {
@@ -3714,6 +3886,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_findBar.create(g_main, g_editor)) {
         g_findBar.setTheme(g_theme);
     }
+    if (g_chat.create(g_main, g_assetDir)) {
+        g_chat.setTheme(g_theme);
+        g_chat.setCloseHandler([] {
+            g_chatVisible = false;
+            layoutChildren();
+            InvalidateRect(g_main, nullptr, TRUE);
+            if (g_editor) SetFocus(g_editor);
+        });
+    }
+    // The inline widgets need a real editor; they are created lazily on first use
+    // and re-bound to the active tab in layoutChildren().
+    if (g_inlineChat.create(g_main, g_editor, g_assetDir)) g_inlineChat.setTheme(g_theme);
+    if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
 
     std::wstring directory;
     std::wstring fileToOpen;
@@ -3742,6 +3927,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoTerminalFind = true;
                 } else if (arg == L"--demo-palette") {
                     g_demoPalette = true;
+                } else if (arg == L"--demo-chat") {
+                    g_demoChat = true;
+                } else if (arg == L"--demo-inline") {
+                    g_demoInline = true;
+                } else if (arg == L"--demo-ghost") {
+                    g_demoGhost = true;
                 } else if (arg == L"--demo-wrap") {
                     g_demoWrap = true;
                 } else if (arg == L"--diag") {
@@ -3842,6 +4033,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_demoPalette) {
         SetTimer(g_main, 6, 500, nullptr);
     }
+    if (g_demoChat) SetTimer(g_main, 18, 700, nullptr);
+    if (g_demoInline) SetTimer(g_main, 20, 1000, nullptr);
+    if (g_demoGhost) SetTimer(g_main, 21, 1200, nullptr);
     if (g_demoSearch) {
         SetTimer(g_main, 3, 400, nullptr);
     }

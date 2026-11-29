@@ -123,6 +123,10 @@ struct Theme {
     int sideBarWidth = 300;
     int radius = 4;
     int spacingUnit = 4;
+    int chatWidth = 300;             // inferred: secondary sidebar default
+    int chatHeaderHeight = 35;       // inferred: matches the panel title
+    int chatInputHeight = 110;       // inferred: context chip + composer
+    int chatPadding = 12;            // inferred: 4 px grid
     int tabPaddingLeft = 10;   // VS Code: .tab { padding-left: 10px }
     int sectionFontSizePx = 11; // VS Code: .title-label h2 { font-size: 11px }
     int scrollbarWidth = 14;    // VS Code: verticalScrollbarSize

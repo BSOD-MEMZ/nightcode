@@ -59,6 +59,11 @@ CODICONS = {
     "arrow-down": 0xEA9A,
     "terminal-cmd": 0xEBC4,
     "terminal-powershell": 0xEBC7,
+    # Copilot shell: activity bar, chat header, send button.
+    "chat-sparkle": 0xEC4F,
+    "copilot": 0xEC1E,
+    "send": 0xEC0F,
+    "history": 0xEA82,
 }
 
 # VS Code draws chrome icons in the foreground colour; the inactive state uses
