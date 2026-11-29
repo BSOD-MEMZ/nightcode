@@ -367,6 +367,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("activityBarIndicatorWidth", &activityBarIndicatorWidth);
     metric("activityBarIndicatorInset", &activityBarIndicatorInset);
     metric("menuBarPadding", &menuBarPadding);
+    metric("splitSashWidth", &splitSashWidth);
     metric("panelHeight", &panelHeight);
     metric("quickInputWidth", &quickInputWidth);
     metric("quickInputTop", &quickInputTop);

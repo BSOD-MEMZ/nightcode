@@ -15,7 +15,7 @@ enum class Str {
     // Selection
     AddNextOccurrence, SelectAllOccurrences,
     // View
-    Explorer, SearchResults, WordWrap, Terminal, ZoomIn, ZoomOut, ResetZoom,
+    Explorer, SearchResults, WordWrap, Terminal, SplitEditor, ZoomIn, ZoomOut, ResetZoom,
     // Go
     GotoLine, SearchInFiles,
     // Help

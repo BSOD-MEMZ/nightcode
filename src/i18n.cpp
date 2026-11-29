@@ -41,6 +41,7 @@ constexpr Entry kStrings[] = {
     {L"Search Results", L"搜索结果"},                                  // SearchResults
     {L"Word Wrap", L"自动换行"},                                       // WordWrap
     {L"Terminal", L"终端"},                                            // Terminal
+    {L"Split Editor", L"拆分编辑器"},                                  // SplitEditor
     {L"Zoom In", L"放大"},                                             // ZoomIn
     {L"Zoom Out", L"缩小"},                                            // ZoomOut
     {L"Reset Zoom", L"重置缩放"},                                      // ResetZoom

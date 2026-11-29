@@ -90,6 +90,7 @@ bool g_demoSearch = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
+bool g_demoSplit = false;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
 
@@ -116,12 +117,17 @@ struct Tab {
     std::wstring path;
     std::wstring title;
     bool dirty = false;
+    int group = 0;  // 0 = left editor group, 1 = the split group
 };
 
 std::vector<Tab> g_tabs;
 int g_activeTab = -1;
+bool g_split = false;             // whether the second editor group exists
+int g_activeGroup = 0;            // which group has the focus
+int g_groupActive[2] = {-1, -1};  // active tab index per group (-1 = empty)
 std::vector<RECT> g_tabRects;
 std::vector<RECT> g_tabCloseRects;
+std::vector<int> g_tabIndices;  // global tab index for each collected rect
 std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
 
 LRESULT CALLBACK editorSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -253,6 +259,7 @@ enum Command {
     CmdResetZoom,
     CmdGotoLine = 40,
     CmdToggleTerminal = 41,
+    CmdSplitEditor = 42,
     CmdToggleLanguage = 51,
     CmdAbout = 50,
 };
@@ -290,6 +297,7 @@ const MenuEntry kViewMenu[] = {
     {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
     {CmdToggleWrap, nc::Str::WordWrap, L"Alt+Z"},
     {CmdToggleTerminal, nc::Str::Terminal, L"Ctrl+`"},
+    {CmdSplitEditor, nc::Str::SplitEditor, L"Ctrl+\\"},
     {CmdZoomIn, nc::Str::ZoomIn, L"Ctrl++"},
     {CmdZoomOut, nc::Str::ZoomOut, L"Ctrl+-"},
     {CmdResetZoom, nc::Str::ResetZoom, L"Ctrl+0"},
@@ -330,6 +338,9 @@ struct Layout {
     RECT hScroll;     // horizontal scrollbar under the editor
     RECT sidebarScroll;  // explorer / results list scrollbar
     RECT panel;          // terminal panel, when open
+    RECT tabStrip2;      // split group tab strip
+    RECT editor2;        // split group editor area
+    RECT splitter;       // draggable divider between the groups
     RECT statusBar;
 };
 
@@ -377,6 +388,22 @@ Layout computeLayout(HWND hwnd) {
     l.hScroll = {l.sidebar.right, editorBottom, rc.right - scrollWidth, editorAreaBottom};
     l.scrollbar = {rc.right - scrollWidth, l.tabStrip.bottom, rc.right, editorBottom};
     l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right - scrollWidth, editorBottom};
+
+    // Split view: the same vertical band is shared by two editor groups with a
+    // draggable sash between them. Each group gets its own tab strip.
+    if (g_split) {
+        const int available = (rc.right - scrollWidth) - l.sidebar.right;
+        const int half = available / 2;
+        const int sash = S(g_theme.splitSashWidth);
+        l.tabStrip = {l.sidebar.right, bodyTop, l.sidebar.right + half - sash / 2,
+                      bodyTop + S(g_theme.tabHeight)};
+        l.tabStrip2 = {l.sidebar.right + half + (sash + 1) / 2, bodyTop, rc.right - scrollWidth,
+                       bodyTop + S(g_theme.tabHeight)};
+        l.splitter = {l.sidebar.right + half - sash / 2, bodyTop,
+                      l.sidebar.right + half + (sash + 1) / 2, editorBottom};
+        l.editor2 = {l.splitter.right, l.tabStrip.bottom, rc.right - scrollWidth, editorBottom};
+        l.editor = {l.sidebar.right, l.tabStrip.bottom, l.splitter.left, editorBottom};
+    }
 
     // Explorer scrollbar: a narrow strip on the right edge of the sidebar.
     const int listBar = S(g_theme.listScrollbarWidth);
@@ -1296,19 +1323,19 @@ void paintSidebar(const Layout &l) {
     fillRect(sep, g_theme.border);
 }
 
-void paintTabStrip(const Layout &l) {
-    fillRect(l.tabStrip, g_theme.tabInactiveBackground);
+// Draws the tabs of one editor group into `strip`. Rects are collected with the
+// global tab index so the click handler keeps working with two groups.
+void paintTabStripGroup(const RECT &strip, int group) {
+    fillRect(strip, g_theme.tabInactiveBackground);
 
-    g_tabRects.clear();
-    g_tabCloseRects.clear();
-
-    int x = l.tabStrip.left;
+    int x = strip.left;
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         const Tab &tab = g_tabs[i];
+        if (tab.group != group) continue;
         const int width = S(g_theme.tabMaxWidth);
-        if (x + width > l.tabStrip.right) break;
+        if (x + width > strip.right) break;
 
-        const RECT box{x, l.tabStrip.top, x + width, l.tabStrip.bottom};
+        const RECT box{x, strip.top, x + width, strip.bottom};
         const bool active = (static_cast<int>(i) == g_activeTab);
         fillRect(box, active ? g_theme.tabActiveBackground : g_theme.tabInactiveBackground);
 
@@ -1351,11 +1378,24 @@ void paintTabStrip(const Layout &l) {
 
         g_tabRects.push_back(box);
         g_tabCloseRects.push_back(close);
+        g_tabIndices.push_back(static_cast<int>(i));
         x += width;
     }
 
-    RECT sep = {l.tabStrip.left, l.tabStrip.bottom - 1, l.tabStrip.right, l.tabStrip.bottom};
+    RECT sep = {strip.left, strip.bottom - 1, strip.right, strip.bottom};
     fillRect(sep, g_theme.border);
+}
+
+void paintTabStrip(const Layout &l) {
+    g_tabRects.clear();
+    g_tabCloseRects.clear();
+    g_tabIndices.clear();
+
+    paintTabStripGroup(l.tabStrip, 0);
+    if (g_split) paintTabStripGroup(l.tabStrip2, 1);
+    if (g_split) {
+        fillRect(l.splitter, g_theme.border);
+    }
 }
 // Horizontal scrollbar under the editor. Scintilla's own is hidden, so the
 // shell draws the thumb from the document width and the current x offset.
@@ -1590,12 +1630,22 @@ void paint() {
 void layoutChildren() {
     if (!g_editor) return;
     Layout l = computeLayout(g_main);
-    SetWindowPos(g_editor, nullptr, l.editor.left, l.editor.top,
-                 l.editor.right - l.editor.left, l.editor.bottom - l.editor.top,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    // Resizing the Scintilla child does not always repaint its surface; without
-    // this the area comes back black after the scrollbar strip is added.
-    InvalidateRect(g_editor, nullptr, TRUE);
+
+    // Each group positions its own active editor; g_editor is simply the one in
+    // the focused group.
+    for (int group = 0; group < 2; ++group) {
+        if (!g_split && group == 1) break;
+        const int index = g_groupActive[group];
+        if (index < 0 || index >= static_cast<int>(g_tabs.size())) continue;
+        HWND editor = g_tabs[static_cast<size_t>(index)].editor;
+        if (!editor) continue;
+        const RECT &rect = (group == 0) ? l.editor : l.editor2;
+        SetWindowPos(editor, nullptr, rect.left, rect.top, rect.right - rect.left,
+                     rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        // Resizing the Scintilla child does not always repaint its surface;
+        // without this the area comes back black.
+        InvalidateRect(editor, nullptr, TRUE);
+    }
 
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
     syncEditorVisibility();
@@ -1643,9 +1693,24 @@ void syncEditorVisibility() {
     // Enumerates the real child windows rather than a bookkeeping list: an
     // orphaned editor would otherwise stay on top of the active document, which
     // looks exactly like "the tab switched but the text did not".
+    // With a split there are two editors on screen at once: one per group. The
+    // group's active index is the source of truth, not g_editor (both groups can
+    // hold the same document).
+    HWND keepA = g_editor;
+    HWND keepB = nullptr;
+    auto editorOf = [](int index) -> HWND {
+        if (index < 0 || index >= static_cast<int>(g_tabs.size())) return nullptr;
+        return g_tabs[static_cast<size_t>(index)].editor;
+    };
+    if (g_split) {
+        keepA = editorOf(g_groupActive[0]);
+        keepB = editorOf(g_groupActive[1]);
+    }
+
     struct Context {
-        HWND keep;
-    } context{g_editor};
+        HWND a;
+        HWND b;
+    } context{keepA, keepB};
 
     EnumChildWindows(
         g_main,
@@ -1653,8 +1718,9 @@ void syncEditorVisibility() {
             wchar_t name[64]{};
             GetClassNameW(child, name, 64);
             if (wcscmp(name, L"Scintilla") == 0) {
-                const HWND keep = reinterpret_cast<Context *>(param)->keep;
-                ShowWindow(child, child == keep ? SW_SHOW : SW_HIDE);
+                auto *context = reinterpret_cast<Context *>(param);
+                const bool visible = (child == context->a) || (child == context->b);
+                ShowWindow(child, visible ? SW_SHOW : SW_HIDE);
             }
             return TRUE;
         },
@@ -1684,26 +1750,23 @@ HWND createTabEditor() {
 
 void activateTab(int index) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
-    if (index == g_activeTab) return;
+
+    const Tab &target = g_tabs[static_cast<size_t>(index)];
+    if (index == g_activeTab && target.group == g_activeGroup) return;
 
     storeActiveTab();
 
-    if (g_editor) ShowWindow(g_editor, SW_HIDE);
-
+    // Switching to a tab in the other group also moves the focus there.
+    g_activeGroup = target.group;
+    g_groupActive[target.group] = index;
     g_activeTab = index;
-    const Tab &tab = g_tabs[static_cast<size_t>(index)];
-    g_editor = tab.editor;
+    g_editor = target.editor;
 
-    const Layout layout = computeLayout(g_main);
-    SetWindowPos(g_editor, nullptr, layout.editor.left, layout.editor.top,
-                 layout.editor.right - layout.editor.left,
-                 layout.editor.bottom - layout.editor.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    ShowWindow(g_editor, SW_SHOW);
-    syncEditorVisibility();
+    layoutChildren();
 
-    g_filePath = tab.path;
-    g_fileName = tab.title;
-    g_dirty = tab.dirty;
+    g_filePath = target.path;
+    g_fileName = target.title;
+    g_dirty = target.dirty;
 
     updateStatusFromCaret();
     updateTitle();
@@ -1715,10 +1778,35 @@ void closeTab(int index) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
 
     HWND editor = g_tabs[static_cast<size_t>(index)].editor;
+    const int group = g_tabs[static_cast<size_t>(index)].group;
     const bool closingActive = (index == g_activeTab);
 
     g_tabs.erase(g_tabs.begin() + index);
+
+    // Keep both group indices consistent after the erase. Indices above the
+    // removed one shift down by one.
+    for (int g = 0; g < 2; ++g) {
+        int &active = g_groupActive[g];
+        if (active == index) {
+            active = -1;
+        } else if (active > index) {
+            --active;
+        }
+    }
     if (closingActive) g_activeTab = -1;
+
+    // An empty split group collapses the layout back to a single editor.
+    if (g_split) {
+        const bool groupEmpty = std::none_of(g_tabs.begin(), g_tabs.end(),
+                                             [group](const Tab &t) { return t.group == group; });
+        if (groupEmpty) {
+            for (Tab &t : g_tabs) t.group = 0;
+            g_split = false;
+            g_activeGroup = 0;
+            g_groupActive[1] = -1;
+            g_groupActive[0] = g_activeTab;
+        }
+    }
 
     if (editor) {
         RemoveWindowSubclass(editor, editorSubclass, 1);
@@ -1727,12 +1815,30 @@ void closeTab(int index) {
 
     if (g_tabs.empty()) {
         g_editor = nullptr;
+        g_activeTab = -1;
+        g_groupActive[0] = g_groupActive[1] = -1;
         newDocument();
         return;
     }
 
     if (closingActive) {
-        const int next = std::min(index, static_cast<int>(g_tabs.size()) - 1);
+        // Prefer the neighbour inside the same group.
+        int next = -1;
+        for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+            if (g_tabs[static_cast<size_t>(i)].group == (g_split ? g_activeGroup : 0)) {
+                next = i;
+                if (i >= index) break;
+            }
+        }
+        if (next < 0) {
+            for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+                if (g_tabs[static_cast<size_t>(i)].group == 0) {
+                    next = i;
+                    break;
+                }
+            }
+        }
+        if (next < 0) next = 0;
         g_editor = nullptr;
         g_activeTab = -1;
         activateTab(next);
@@ -1918,6 +2024,47 @@ void requestDefinition() {
     (void)lineText;
 }
 
+// Splits the editor area into two groups, or collapses it back. The active tab
+// moves to the right group the way VS Code's "Split Editor" does, and the left
+// group keeps whatever tab was next to it.
+void toggleSplit() {
+    if (g_split) {
+        const int keep = g_groupActive[1] >= 0 ? g_groupActive[1] : g_activeTab;
+        for (Tab &tab : g_tabs) tab.group = 0;
+        g_split = false;
+        g_activeGroup = 0;
+        g_groupActive[1] = -1;
+        if (keep >= 0 && keep < static_cast<int>(g_tabs.size())) {
+            g_activeTab = keep;
+            g_groupActive[0] = keep;
+            g_editor = g_tabs[static_cast<size_t>(keep)].editor;
+        }
+    } else {
+        if (g_tabs.empty()) return;
+        g_split = true;
+
+        int left = -1;
+        for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+            if (i != g_activeTab) {
+                left = i;
+                break;
+            }
+        }
+        if (g_activeTab >= 0) {
+            g_tabs[static_cast<size_t>(g_activeTab)].group = 1;
+            g_groupActive[1] = g_activeTab;
+        }
+        // With a single tab the left group stays empty; opening a file while it
+        // has focus puts the new document there.
+        g_groupActive[0] = left;
+        if (left >= 0) g_tabs[static_cast<size_t>(left)].group = 0;
+    }
+
+    layoutChildren();
+    if (g_editor) SetFocus(g_editor);
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
 void openFile(const std::wstring &path) {
     // Already open: just raise its tab.
     for (size_t i = 0; i < g_tabs.size(); ++i) {
@@ -1939,8 +2086,9 @@ void openFile(const std::wstring &path) {
         HWND editor = createTabEditor();
         if (!editor) return;
         const std::wstring title = base ? base : L"untitled";
-        g_tabs.push_back({editor, path, title, false});
+        g_tabs.push_back({editor, path, title, false, g_activeGroup});
         g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+        g_groupActive[g_activeGroup] = g_activeTab;
         g_filePath = path;
         g_fileName = title;
         g_dirty = false;
@@ -1975,8 +2123,9 @@ void openFile(const std::wstring &path) {
 
     const wchar_t *base = PathFindFileNameW(path.c_str());
     const std::wstring title = base ? base : L"untitled";
-    g_tabs.push_back({editor, path, title, false});
+    g_tabs.push_back({editor, path, title, false, g_activeGroup});
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+    g_groupActive[g_activeGroup] = g_activeTab;
 
     g_filePath = path;
     g_fileName = title;
@@ -2240,6 +2389,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             requestDefinition();
             return 0;
         }
+        if (ctrl && wParam == VK_OEM_5) {
+            toggleSplit();
+            return 0;
+        }
         if (ctrl && wParam == VK_OEM_3) {
             toggleTerminal();
             return 0;
@@ -2302,6 +2455,23 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (wParam == VK_ESCAPE) {
             g_findBar.hide();
+        }
+    }
+    if (msg == WM_SETFOCUS) {
+        // Clicking or tabbing into a group's editor makes that group active.
+        for (size_t i = 0; i < g_tabs.size(); ++i) {
+            if (g_tabs[i].editor == hwnd && g_tabs[i].group != g_activeGroup) {
+                g_activeGroup = g_tabs[i].group;
+                g_activeTab = static_cast<int>(i);
+                g_groupActive[g_activeGroup] = static_cast<int>(i);
+                g_editor = hwnd;
+                g_filePath = g_tabs[i].path;
+                g_fileName = g_tabs[i].title;
+                g_dirty = g_tabs[i].dirty;
+                updateTitle();
+                InvalidateRect(g_main, nullptr, FALSE);
+                break;
+            }
         }
     }
     if (msg == WM_CHAR) {
@@ -2540,6 +2710,7 @@ void executeCommand(int command) {
         case CmdResetZoom: SendMessageW(g_editor, SCI_SETZOOM, 0, 0); break;
 
         case CmdToggleTerminal: toggleTerminal(); break;
+        case CmdSplitEditor: toggleSplit(); break;
         case CmdGotoLine: g_findBar.show(nc::FindBar::Mode::Goto); break;
 
         case CmdToggleLanguage:
@@ -2716,6 +2887,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 toggleTerminal();
             }
             if (wParam == 9) { lspPump(); }
+            if (wParam == 12) { KillTimer(hwnd, 12); toggleSplit(); SetTimer(g_main, 13, 900, nullptr); }
+            if (wParam == 13) { KillTimer(hwnd, 13); toggleSplit(); }
             if (wParam == 11) { KillTimer(hwnd, 11); { wchar_t dp[MAX_PATH]{}; GetModuleFileNameW(nullptr, dp, MAX_PATH); PathRemoveFileSpecW(dp); writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt"); } }
             if (wParam == 7) {
                 static int pumpTicks = 0;
@@ -2889,23 +3062,42 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Tab strip: close button first, then the tab body.
-            if (PtInRect(&layout.tabStrip, pt) && !g_showWelcome) {
+            // Tab strips: close button first, then the tab body. Both groups share
+            // the collected rects; g_tabIndices maps back to the global tab.
+            const bool inStripA = PtInRect(&layout.tabStrip, pt) != 0;
+            const bool inStripB = g_split && PtInRect(&layout.tabStrip2, pt) != 0;
+            if ((inStripA || inStripB) && !g_showWelcome) {
                 for (size_t i = 0; i < g_tabCloseRects.size(); ++i) {
                     RECT hit = g_tabCloseRects[i];
                     InflateRect(&hit, S(3), S(3));
                     if (PtInRect(&hit, pt)) {
-                        closeTab(static_cast<int>(i));
+                        closeTab(g_tabIndices[i]);
                         return 0;
                     }
                 }
                 for (size_t i = 0; i < g_tabRects.size(); ++i) {
                     if (PtInRect(&g_tabRects[i], pt)) {
-                        activateTab(static_cast<int>(i));
+                        activateTab(g_tabIndices[i]);
                         return 0;
                     }
                 }
                 return 0;
+            }
+
+            // Clicking into the left or right editor area moves the focus there.
+            if (g_split) {
+                if (PtInRect(&layout.editor2, pt)) {
+                    if (g_activeGroup != 1 && g_groupActive[1] >= 0) {
+                        activateTab(g_groupActive[1]);
+                    }
+                    return 0;
+                }
+                if (PtInRect(&layout.editor, pt)) {
+                    if (g_activeGroup != 0 && g_groupActive[0] >= 0) {
+                        activateTab(g_groupActive[0]);
+                    }
+                    return 0;
+                }
             }
 
             // Activity bar: switch the side view.
@@ -3168,6 +3360,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoFind = true;
                 } else if (arg == L"--demo-search") {
                     g_demoSearch = true;
+                } else if (arg == L"--demo-split") {
+                    g_demoSplit = true;
                 } else if (arg == L"--demo-terminal") {
                     g_demoTerminal = true;
                 } else if (arg == L"--demo-palette") {
@@ -3259,6 +3453,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         SetTimer(g_main, 7, 30, nullptr);
     }
     if (g_diag) { SetTimer(g_main, 11, 4000, nullptr); }
+    if (g_demoSplit) { SetTimer(g_main, 12, 400, nullptr); }
     if (g_demoTerminal) {
         SetTimer(g_main, 8, 400, nullptr);
     }
