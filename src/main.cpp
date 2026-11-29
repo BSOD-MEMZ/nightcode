@@ -551,13 +551,15 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active) {
     return bitmap;
 }
 
-void drawIconBitmap(const std::string &name, const RECT &box, bool active) {
+// `sizeDip` is the rendered box; VS Code uses 24 px for activity bar actions
+// and 16 px for file icons, both straight from its CSS.
+void drawIconBitmap(const std::string &name, const RECT &box, bool active, int sizeDip = 16) {
     ID2D1Bitmap *bitmap = loadIconBitmap(name, active);
     if (!bitmap) return;
     const D2D1_SIZE_F size = bitmap->GetSize();
     const float cx = static_cast<float>(box.left + box.right) * 0.5f;
     const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
-    const float scale = D(16.0f) / size.width;
+    const float scale = D(static_cast<float>(sizeDip)) / size.width;
     const float w = size.width * scale;
     const float h = size.height * scale;
     g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f,
@@ -978,14 +980,15 @@ void paintActivityBar(const Layout &l) {
 
     static const char *kIcons[] = {"files", "search", "scm", "run", "settings"};
     const int iconCount = static_cast<int>(std::size(kIcons));
-    const int iconSize = S(48);
+    const int iconSize = S(g_theme.activityBarActionSize);
 
     for (int k = 0; k < iconCount; ++k) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
         const bool active = (k == g_activityIndex);
-        drawIconBitmap(kIcons[k], box, active);
+        drawIconBitmap(kIcons[k], box, active, g_theme.activityBarIconSize);
         if (active) {
+            // 2 px indicator, inset 10 px from both ends: activitybarpart.css.
             RECT indicator = {l.activityBar.left, box.top + S(10), l.activityBar.left + S(2),
                               box.bottom - S(10)};
             fillRect(indicator, nc::Rgba{255, 255, 255, 255});
@@ -2089,7 +2092,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Activity bar: switch the side view.
             if (PtInRect(&layout.activityBar, pt)) {
-                const int index = (pt.y - layout.activityBar.top) / S(48);
+                const int index = (pt.y - layout.activityBar.top) / S(g_theme.activityBarActionSize);
                 if (index >= 0 && index < 5) {
                     g_activityIndex = index;
                     if (index == 0) {

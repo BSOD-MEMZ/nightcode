@@ -101,6 +101,8 @@ struct Theme {
     int tabPaddingLeft = 10;   // VS Code: .tab { padding-left: 10px }
     int sectionFontSizePx = 11; // VS Code: .title-label h2 { font-size: 11px }
     int scrollbarWidth = 14;    // VS Code: verticalScrollbarSize
+    int activityBarActionSize = 48;  // VS Code: .action-label { width/height: 48px }
+    int activityBarIconSize = 24;    // VS Code: .action-label.codicon { font-size: 24px }
 
     std::vector<TokenStyle> tokens;
 

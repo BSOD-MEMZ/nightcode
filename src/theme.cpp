@@ -336,6 +336,8 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("radiusControl", &radius);
     metric("spacingUnit", &spacingUnit);
     metric("scrollbarWidth", &scrollbarWidth);
+    metric("activityBarActionSize", &activityBarActionSize);
+    metric("activityBarIconSize", &activityBarIconSize);
 
     if (const Json *entry = metrics->find("lineHeightRatio");
         entry && entry->isObject()) {
