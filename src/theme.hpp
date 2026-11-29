@@ -127,6 +127,7 @@ struct Theme {
     int scrollbarTrackPadding = 2;   // thumb inset inside the track
     int activityBarIndicatorWidth = 2;
     int activityBarIndicatorInset = 10;
+    int panelHeight = 220;
     int quickInputWidth = 600;
     int quickInputTop = 8;
     int quickInputInputHeight = 26;

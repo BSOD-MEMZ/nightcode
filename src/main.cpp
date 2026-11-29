@@ -42,6 +42,7 @@
 #include "Lexilla.h"
 #include "findbar.hpp"
 #include "palette.hpp"
+#include "terminalpanel.hpp"
 #include "i18n.hpp"
 #include "json.hpp"
 #include "menupopup.hpp"
@@ -87,15 +88,21 @@ bool g_demoFind = false;
 bool g_demoSearch = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
+bool g_demoTerminal = false;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
 
 // Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the drawing
 // and key handling stay here so they can reuse the chrome helpers.
+nc::TerminalPanel g_terminal;
+bool g_terminalVisible = false;
+
 nc::PaletteModel g_palette;
 bool g_paletteOpen = false;
 void openPalette();
 void closePalette(bool restoreFocus);
+void toggleTerminal();
+void layoutChildren();
 
 struct Tab {
     HWND editor = nullptr;
@@ -238,6 +245,7 @@ enum Command {
     CmdZoomOut,
     CmdResetZoom,
     CmdGotoLine = 40,
+    CmdToggleTerminal = 41,
     CmdToggleLanguage = 51,
     CmdAbout = 50,
 };
@@ -274,6 +282,7 @@ const MenuEntry kViewMenu[] = {
     {CmdToggleExplorer, nc::Str::Explorer, L"Ctrl+E"},
     {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
     {CmdToggleWrap, nc::Str::WordWrap, L"Alt+Z"},
+    {CmdToggleTerminal, nc::Str::Terminal, L"Ctrl+`"},
     {CmdZoomIn, nc::Str::ZoomIn, L"Ctrl++"},
     {CmdZoomOut, nc::Str::ZoomOut, L"Ctrl+-"},
     {CmdResetZoom, nc::Str::ResetZoom, L"Ctrl+0"},
@@ -313,6 +322,7 @@ struct Layout {
     RECT scrollbar;   // VS Code-style overlay scrollbar, painted by the shell
     RECT hScroll;     // horizontal scrollbar under the editor
     RECT sidebarScroll;  // explorer / results list scrollbar
+    RECT panel;          // terminal panel, when open
     RECT statusBar;
 };
 
@@ -337,6 +347,15 @@ Layout computeLayout(HWND hwnd) {
     const int scrollWidth = S(g_theme.scrollbarWidth);
     const int statusTop = rc.bottom - S(g_theme.statusBarHeight);
 
+    // The terminal panel docks above the status bar and shrinks the editor.
+    int editorAreaBottom = statusTop;
+    if (g_terminalVisible) {
+        const int panelHeight = std::min<int>(S(g_theme.panelHeight),
+                                              (statusTop - l.tabStrip.bottom) / 2);
+        l.panel = {l.sidebar.right, statusTop - panelHeight, rc.right, statusTop};
+        editorAreaBottom = l.panel.top;
+    }
+
     // The horizontal scrollbar is only reserved when the content is wider than
     // the view, so a normal file keeps the full height.
     bool needsHScroll = false;
@@ -346,9 +365,9 @@ Layout computeLayout(HWND hwnd) {
         needsHScroll = contentWidth > viewWidth && viewWidth > 0;
     }
     const int hScrollHeight = needsHScroll ? S(g_theme.scrollbarHorizontalSize) : 0;
-    const int editorBottom = statusTop - hScrollHeight;
+    const int editorBottom = editorAreaBottom - hScrollHeight;
 
-    l.hScroll = {l.sidebar.right, editorBottom, rc.right - scrollWidth, statusTop};
+    l.hScroll = {l.sidebar.right, editorBottom, rc.right - scrollWidth, editorAreaBottom};
     l.scrollbar = {rc.right - scrollWidth, l.tabStrip.bottom, rc.right, editorBottom};
     l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right - scrollWidth, editorBottom};
 
@@ -1554,6 +1573,10 @@ void layoutChildren() {
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
     syncEditorVisibility();
 
+    if (g_terminalVisible && g_terminal.hwnd()) {
+        g_terminal.layout(l.panel);
+    }
+
     // Keep the find widget anchored to the editor's top-right corner.
     RECT editorScreen{};
     GetWindowRect(g_editor, &editorScreen);
@@ -1997,6 +2020,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             runFindInFiles();
             return 0;
         }
+        if (ctrl && wParam == VK_OEM_3) {
+            toggleTerminal();
+            return 0;
+        }
         if (ctrl && wParam == 'P' && shift) {
             openPalette();
             return 0;
@@ -2111,6 +2138,8 @@ void openFolderDialog() {
 void executeCommand(int command);
 void openPalette();
 void closePalette(bool restoreFocus);
+void toggleTerminal();
+void layoutChildren();
 
 // ---------------------------------------------------------------- palette
 
@@ -2131,6 +2160,23 @@ void buildPalette() {
         }
     }
     g_palette.setItems(std::move(items));
+}
+
+void toggleTerminal() {
+    if (!g_terminal.hwnd()) {
+        if (!g_terminal.create(g_main)) return;
+        g_terminal.setTheme(g_theme);
+    }
+    g_terminalVisible = !g_terminalVisible;
+    if (g_terminalVisible) {
+        g_terminal.show();
+        SetTimer(g_main, 7, 30, nullptr);  // pump shell output while it is open
+    } else {
+        g_terminal.hide();
+        KillTimer(g_main, 7);
+    }
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
 }
 
 void openPalette() {
@@ -2273,6 +2319,7 @@ void executeCommand(int command) {
         case CmdZoomOut: SendMessageW(g_editor, SCI_ZOOMOUT, 0, 0); break;
         case CmdResetZoom: SendMessageW(g_editor, SCI_SETZOOM, 0, 0); break;
 
+        case CmdToggleTerminal: toggleTerminal(); break;
         case CmdGotoLine: g_findBar.show(nc::FindBar::Mode::Goto); break;
 
         case CmdToggleLanguage:
@@ -2443,6 +2490,25 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 2);
                 g_findBar.show(nc::FindBar::Mode::Replace);
                 g_findBar.setQuery(L"add");
+            }
+            if (wParam == 8) {
+                KillTimer(hwnd, 8);
+                toggleTerminal();
+            }
+            if (wParam == 7) {
+                static int pumpTicks = 0;
+                if (++pumpTicks == 60 && g_diag) {
+                    wchar_t dp[MAX_PATH]{};
+                    GetModuleFileNameW(nullptr, dp, MAX_PATH);
+                    PathRemoveFileSpecW(dp);
+                    writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt");
+                }
+                if (!g_terminalVisible) {
+                    KillTimer(hwnd, 7);
+                } else {
+                    g_terminal.pump();
+                    InvalidateRect(g_terminal.hwnd(), nullptr, FALSE);
+                }
             }
             if (wParam == 6) {
                 KillTimer(hwnd, 6);
@@ -2726,6 +2792,27 @@ void writeDiagnostics(const std::wstring &path) {
                      return buf;
                  }());
 
+    std::fprintf(f, "terminal_bytes=%zu panel=%d\n", g_terminal.receivedBytes(),
+                 g_terminalVisible ? 1 : 0);
+    {
+        const nc::VtScreen &vs = g_terminal.screen();
+        const std::string &raw = g_terminal.sample();
+        std::fprintf(f, "raw:");
+        for (size_t k = 0; k < raw.size(); ++k) {
+            const unsigned char b = static_cast<unsigned char>(raw[k]);
+            std::fprintf(f, " %02X", b);
+        }
+        std::fprintf(f, "\n");
+        std::fprintf(f, "term %dx%d cur=%d,%d\n", vs.columns(), vs.rows(), vs.cursorRow(),
+                     vs.cursorColumn());
+        for (int r = 0; r < 3 && r < vs.rows(); ++r) {
+            std::fprintf(f, "  row%d:", r);
+            for (int c = 0; c < 24 && c < vs.columns(); ++c) {
+                std::fprintf(f, " %04X", (unsigned)vs.cell(r, c).codepoint);
+            }
+            std::fprintf(f, "\n");
+        }
+    }
     std::fprintf(f, "wrap=%lld xoffset=%lld scrollwidth=%lld`n",
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETWRAPMODE, 0, 0)),
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETXOFFSET, 0, 0)),
@@ -2855,6 +2942,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoFind = true;
                 } else if (arg == L"--demo-search") {
                     g_demoSearch = true;
+                } else if (arg == L"--demo-terminal") {
+                    g_demoTerminal = true;
                 } else if (arg == L"--demo-palette") {
                     g_demoPalette = true;
                 } else if (arg == L"--demo-wrap") {
@@ -2939,6 +3028,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_demoWrap) {
         SetTimer(g_main, 5, 500, nullptr);
+    }
+    if (g_terminalVisible) {
+        SetTimer(g_main, 7, 30, nullptr);
+    }
+    if (g_demoTerminal) {
+        SetTimer(g_main, 8, 400, nullptr);
     }
     if (g_demoPalette) {
         SetTimer(g_main, 6, 500, nullptr);
