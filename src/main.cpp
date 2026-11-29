@@ -646,6 +646,35 @@ void drawText(const std::wstring &text, IDWriteTextFormat *fmt, nc::Rgba color, 
                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+// Real text measurement, cached per (format, text). The menu bar and status bar
+// used to guess 7 px per character, which is wrong for every non-ASCII label and
+// for anything not in the default font.
+std::map<std::wstring, float> g_textWidthCache;
+
+float measureText(IDWriteTextFormat *fmt, const std::wstring &text) {
+    if (!fmt || text.empty()) return 0.0f;
+    std::wstring key = std::to_wstring(reinterpret_cast<uintptr_t>(fmt));
+    key.push_back(L'\x1f');
+    key += text;
+
+    auto it = g_textWidthCache.find(key);
+    if (it != g_textWidthCache.end()) return it->second;
+
+    float width = 0.0f;
+    IDWriteTextLayout *layout = nullptr;
+    if (SUCCEEDED(g_dwFactory->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), fmt,
+                                                4096.0f, 256.0f, &layout)) &&
+        layout) {
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+            width = metrics.widthIncludingTrailingWhitespace;
+        }
+        layout->Release();
+    }
+    g_textWidthCache[key] = width;
+    return width;
+}
+
 void drawIcon(int which, const RECT &box, nc::Rgba color) {
     g_brush->SetColor(toD2D(color));
     const float cx = (box.left + box.right) * 0.5f;
@@ -1044,24 +1073,30 @@ void paintActivityBar(const Layout &l) {
         drawIconBitmap(kIcons[k], box, active, g_theme.activityBarIconSize);
         if (active) {
             // 2 px indicator, inset 10 px from both ends: activitybarpart.css.
-            RECT indicator = {l.activityBar.left, box.top + S(10), l.activityBar.left + S(2),
+            RECT indicator = {l.activityBar.left, box.top + S(10),
+                             l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
                               box.bottom - S(10)};
             fillRect(indicator, nc::Rgba{255, 255, 255, 255});
         }
     }
 }
 
+// Measured label width including the item padding. Shared by the painter and the
+// hit test so the two can never disagree.
+int menuLabelWidth(int index) {
+    const std::wstring label = nc::T(kMenus[index].label);
+    return static_cast<int>(measureText(g_fmtUi, label)) +
+           2 * S(g_theme.menuBarItemPadding);
+}
+
 void paintMenuBar(const Layout &l) {
     fillRect(l.menuBar, g_theme.titleBarBackground);
 
-    float x = D(S(12));
+    float x = D(S(4));
     for (const MenuDef &menu : kMenus) {
         const std::wstring label = nc::T(menu.label);
-        // Rough advance: the menu labels are short and ASCII, 7 px per char is
-        // close enough at 13 px and keeps this allocation-free per frame.
-        const float width = D(static_cast<int>(label.size()) * S(7) + S(16));
-        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x,
-                 static_cast<float>(D(S(0))), width,
+        const float width = D(menuLabelWidth(static_cast<int>(&menu - kMenus)));
+        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x, 0.0f, width,
                  static_cast<float>(D(S(kMenuBarHeight))));
         x += width;
     }
@@ -1168,21 +1203,27 @@ void paintSidebar(const Layout &l) {
             }
 
             const TreeItem &node = g_treeRows[k];
-            const int indent = S(g_theme.treeIndent) + node.depth * S(g_theme.treeIndent);
+            const int step = S(g_theme.treeIndent);
+            const int twisty = S(g_theme.listTwistySize);
+            const int iconSize = S(g_theme.listIconSize);
+            const int gap = S(g_theme.listIconGap);
+            const int indent = step + node.depth * step;
 
-            // Chevron (directories only) then the type icon, both MDL2 glyphs.
+            // Twisty (directories only), then the file type icon, then the label.
             if (node.isDirectory) {
-                RECT chevron{item.left + indent, y, item.left + indent + S(16), y + row};
+                RECT chevron{item.left + indent, y, item.left + indent + twisty, y + row};
                 drawIconBitmap(node.expanded ? "chevron-down" : "chevron-right", chevron, false);
             }
-            RECT icon{item.left + indent + S(16), y, item.left + indent + S(32), y + row};
+            RECT icon{item.left + indent + twisty, y, item.left + indent + twisty + iconSize,
+                      y + row};
             const std::string definition =
                 node.isDirectory ? g_setiFolderDefinition : setiDefinitionFor(node.name);
             drawIconBitmap("seti-" + definition, icon, false);
 
+            const int labelLeft = indent + twisty + iconSize + gap;
             drawText(node.name, g_fmtUi, nc::Rgba{204, 204, 204, 255},
-                     static_cast<float>(item.left + indent + S(36)), static_cast<float>(item.top),
-                     static_cast<float>(item.right - (item.left + indent + S(40))),
+                     static_cast<float>(item.left + labelLeft), static_cast<float>(item.top),
+                     static_cast<float>(item.right - (item.left + labelLeft + gap)),
                      static_cast<float>(row));
             y += row;
         }
@@ -1208,7 +1249,7 @@ void paintTabStrip(const Layout &l) {
     int x = l.tabStrip.left;
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         const Tab &tab = g_tabs[i];
-        const int width = S(160);
+        const int width = S(g_theme.tabMaxWidth);
         if (x + width > l.tabStrip.right) break;
 
         const RECT box{x, l.tabStrip.top, x + width, l.tabStrip.bottom};
@@ -1229,8 +1270,10 @@ void paintTabStrip(const Layout &l) {
                  static_cast<float>(box.top),
                  static_cast<float>(width - S(34)), static_cast<float>(box.bottom - box.top));
 
-        const RECT close{box.right - S(24), box.top + S(11), box.right - S(8),
-                         box.top + S(24)};
+        const int closeSize = S(g_theme.tabCloseIconSize);
+        const int closeX = box.right - S(g_theme.tabPaddingLeft) - closeSize;
+        const int closeY = box.top + (box.bottom - box.top - closeSize) / 2;
+        const RECT close{closeX, closeY, closeX + closeSize, closeY + closeSize};
         if (tab.dirty) {
             g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
             g_renderTarget->FillEllipse(
@@ -1261,13 +1304,14 @@ void paintHorizontalScrollbar(const Layout &l) {
     const int viewWidth = l.editor.right - l.editor.left;
     if (contentWidth <= 0 || viewWidth <= 0 || contentWidth <= viewWidth) return;
 
-    const int trackLeft = l.hScroll.left + S(2);
-    const int trackRight = l.hScroll.right - S(2);
+    const int trackPad = S(g_theme.scrollbarTrackPadding);
+    const int trackLeft = l.hScroll.left + trackPad;
+    const int trackRight = l.hScroll.right - trackPad;
     const int trackWidth = trackRight - trackLeft;
     if (trackWidth <= 0) return;
 
     int thumbWidth = static_cast<int>(trackWidth * viewWidth / contentWidth);
-    thumbWidth = std::max(thumbWidth, S(20));
+    thumbWidth = std::max(thumbWidth, S(g_theme.scrollbarMinSliderSize));
     thumbWidth = std::min(thumbWidth, trackWidth);
 
     const long long scrollable = contentWidth - viewWidth;
@@ -1300,7 +1344,7 @@ void paintSidebarScrollbar(const Layout &l) {
     fillRect(l.sidebarScroll, g_theme.sideBarBackground);
 
     int thumbHeight = static_cast<int>(viewHeight * viewHeight / contentHeight);
-    thumbHeight = std::max(thumbHeight, S(20));
+    thumbHeight = std::max(thumbHeight, S(g_theme.scrollbarMinSliderSize));
     thumbHeight = std::min(thumbHeight, viewHeight);
 
     const int scrollable = contentHeight - viewHeight;
@@ -1328,13 +1372,14 @@ void paintScrollbar(const Layout &l) {
 
     const long long first = SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
 
-    const int trackTop = l.scrollbar.top + S(2);
-    const int trackBottom = l.scrollbar.bottom - S(2);
+    const int trackPad = S(g_theme.scrollbarTrackPadding);
+    const int trackTop = l.scrollbar.top + trackPad;
+    const int trackBottom = l.scrollbar.bottom - trackPad;
     const int trackHeight = trackBottom - trackTop;
     if (trackHeight <= 0) return;
 
     int thumbHeight = static_cast<int>(trackHeight * visible / lines);
-    thumbHeight = std::max(thumbHeight, S(20));
+    thumbHeight = std::max(thumbHeight, S(g_theme.scrollbarMinSliderSize));
     thumbHeight = std::min(thumbHeight, trackHeight);
 
     const long long scrollable = lines - visible;
@@ -2083,13 +2128,8 @@ void showMenuAt(int menuIndex, POINT screenPoint) {
 }
 
 // Horizontal extent of each menu label, matching paintMenuBar().
-int menuLabelWidth(int index) {
-    const size_t length = wcslen(nc::T(kMenus[index].label));
-    return static_cast<int>(length) * S(7) + S(16);
-}
-
 int hitMenuBar(int x) {
-    int offset = S(12);
+    int offset = S(4);
     for (int k = 0; k < static_cast<int>(std::size(kMenus)); ++k) {
         const int width = menuLabelWidth(k);
         if (x >= offset && x < offset + width) return k;

@@ -110,9 +110,20 @@ struct Theme {
     int partTitleLabelPadX = 12;     // VS Code: .title-label { padding-left: 12px }
     int listRowHeight = 22;          // VS Code: explorer row height
     int treeIndent = 8;              // VS Code: workbench.tree.indent
+    int listTwistySize = 16;         // VS Code: twisty width
+    int listIconSize = 16;           // VS Code: file icon size
+    int listIconGap = 4;             // gap between icon and label
     int tabCloseIconSize = 16;       // VS Code: tab action codicon size
     int scrollbarSliderRadius = 0;   // VS Code: editor slider is a rectangle
     int tabHeightCompact = 22;       // VS Code: EDITOR_TAB_HEIGHT.compact
+    int tabMinWidth = 50;            // VS Code: tabSizingFixedMinWidth
+    int tabMaxWidth = 160;           // VS Code: tabSizingFixedMaxWidth
+    int statusBarItemPadding = 5;    // VS Code: .statusbar-item a { padding: 0 5px }
+    int statusBarFirstItemPadding = 7;
+    int menuBarItemPadding = 8;      // menubar item horizontal padding
+    int scrollbarMinSliderSize = 20; // VS Code: MINIMUM_SLIDER_SIZE
+    int scrollbarTrackPadding = 2;   // thumb inset inside the track
+    int activityBarIndicatorWidth = 2;
 
     std::vector<TokenStyle> tokens;
 
