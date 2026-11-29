@@ -1406,12 +1406,13 @@ void paintStatusBar(const Layout &l) {
     // Left group: the active file, the way VS Code shows the workspace/branch.
     std::wstring left = g_fileName;
     drawText(left, g_fmtUi, g_theme.statusBarForeground,
-             static_cast<float>(l.statusBar.left + S(10)), static_cast<float>(l.statusBar.top),
+             static_cast<float>(l.statusBar.left + S(g_theme.statusBarFirstItemPadding)),
+             static_cast<float>(l.statusBar.top),
              static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.4f, height);
 
     if (!g_statusMessage.empty()) {
         drawText(g_statusMessage, g_fmtUi, g_theme.statusBarForeground,
-                 static_cast<float>(l.statusBar.left + S(220)),
+                 static_cast<float>(l.statusBar.left + S(g_theme.sideBarWidth) * 0.6f),
                  static_cast<float>(l.statusBar.top), D(S(360)), height);
         return;
     }
@@ -1421,16 +1422,17 @@ void paintStatusBar(const Layout &l) {
     swprintf_s(position, nc::T(nc::Str::LnCol), g_statusLine, g_statusColumn);
 
     const std::wstring items[] = {position, L"Spaces: 4", L"UTF-8", L"LF", L"C++"};
-    float x = static_cast<float>(l.statusBar.right) - S(8);
+    const float pad = D(S(g_theme.statusBarItemPadding));
+    float x = static_cast<float>(l.statusBar.right) - pad;
     for (int i = static_cast<int>(std::size(items)) - 1; i >= 0; --i) {
         const std::wstring &text = items[i];
-        // 7 px per character is accurate enough for the ASCII items and avoids a
-        // measure round-trip per frame.
-        const float width = D(static_cast<int>(text.size()) * S(7));
+        // Measured, not estimated: "Spaces: 4" and "行 1, 列 1" have very
+        // different advances and the text is cached after the first frame.
+        const float width = measureText(g_fmtUi, text);
         x -= width;
         drawText(text, g_fmtUi, g_theme.statusBarForeground, x,
                  static_cast<float>(l.statusBar.top), width, height);
-        x -= D(S(16));  // item padding
+        x -= pad * 2.0f;
     }
 }
 void paint() {
