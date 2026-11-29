@@ -763,6 +763,15 @@ void applyThemeToEditor() {
     SendMessageW(g_editor, SCI_CALLTIPSETFORE,
                  static_cast<WPARAM>(g_theme.editorForeground.colorref()), 0);
 
+    // Line height: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO (1.35 on
+    // Windows) and distributes the remainder as extra leading. Split it the way
+    // the editor does: a little more below the baseline than above.
+    const int target = static_cast<int>(g_theme.editorFontSizePx * g_theme.lineHeightRatio + 0.5f);
+    const int extra = std::max(0, target - g_theme.editorFontSizePx);
+    SendMessageW(g_editor, SCI_SETEXTRAASCENT, static_cast<WPARAM>(extra / 2), 0);
+    SendMessageW(g_editor, SCI_SETEXTRADESCENT,
+                 static_cast<WPARAM>(extra - extra / 2), 0);
+
     InvalidateRect(g_editor, nullptr, TRUE);
 }
 
@@ -1063,14 +1072,16 @@ void paintWelcome(const Layout &l) {
 void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
-    RECT header = {l.sidebar.left + S(16), l.sidebar.top, l.sidebar.right, l.sidebar.top + S(36)};
+    RECT header = {l.sidebar.left + S(g_theme.partTitlePaddingX), l.sidebar.top, l.sidebar.right,
+                    l.sidebar.top + S(g_theme.paneHeaderHeight)};
     drawText(g_showingResults ? nc::T(nc::Str::SearchResults) : nc::T(nc::Str::Explorer), g_fmtSection,
-             nc::Rgba{187, 187, 187, 255}, static_cast<float>(header.left),
+             nc::Rgba{187, 187, 187, 255},
+             static_cast<float>(header.left + S(g_theme.partTitleLabelPadX)),
              static_cast<float>(header.top), static_cast<float>(header.right - header.left),
              static_cast<float>(header.bottom - header.top));
 
-    int row = S(22);  // VS Code list row height
-    int y = header.bottom + S(4);
+    const int row = S(g_theme.listRowHeight);
+    int y = header.bottom;
 
     if (g_showingResults) {
         for (size_t k = 0; k < g_searchResults.size(); ++k) {
@@ -1103,7 +1114,7 @@ void paintSidebar(const Layout &l) {
             }
 
             const TreeItem &node = g_treeRows[k];
-            const int indent = S(8) + node.depth * S(12);
+            const int indent = S(g_theme.treeIndent) + node.depth * S(g_theme.treeIndent);
 
             // Chevron (directories only) then the type icon, both MDL2 glyphs.
             if (node.isDirectory) {
@@ -1174,7 +1185,7 @@ void paintTabStrip(const Layout &l) {
                               D(3), D(3)),
                 g_brush);
         } else {
-            drawIconBitmap("close", close, false);
+            drawIconBitmap("close", close, false, g_theme.tabCloseIconSize);
         }
 
         g_tabRects.push_back(box);
@@ -1215,7 +1226,7 @@ void paintScrollbar(const Layout &l) {
 
     RECT thumb{l.scrollbar.left + S(3), thumbTop, l.scrollbar.right - S(3),
                thumbTop + thumbHeight};
-    fillRound(thumb, g_theme.scrollbarSlider, 0.0f);
+    fillRound(thumb, g_theme.scrollbarSlider, static_cast<float>(g_theme.scrollbarSliderRadius));
 }
 void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
@@ -1274,8 +1285,9 @@ void paint() {
     // so without this clip any shell repaint also paints over Scintilla and the
     // editor flashes white/grey on every scroll.
     const Layout layout = computeLayout(g_main);
+    const bool editorOnScreen = g_editor != nullptr && !g_showWelcome;
     HRGN clip = CreateRectRgnIndirect(&client);
-    if (!g_showWelcome) {
+    if (editorOnScreen) {
         HRGN editorRegion = CreateRectRgnIndirect(&layout.editor);
         CombineRgn(clip, clip, editorRegion, RGN_DIFF);
         DeleteObject(editorRegion);
@@ -1295,7 +1307,12 @@ void paint() {
     // honour the WS_CLIPCHILDREN exclusion the way GDI does, so painting the
     // whole client also painted over the Scintilla child and every scroll
     // produced a full-window flash. Each chrome region paints itself below.
-    Layout l = computeLayout(g_main);
+    Layout l = layout;
+    if (!editorOnScreen) {
+        // No editor window exists yet (welcome page, or a folder open with no
+        // file): the region is not clipped out, so it has to be painted here.
+        fillRect(l.editor, g_theme.editorBackground);
+    }
     paintMenuBar(l);
     paintActivityBar(l);
     paintSidebar(l);
@@ -2110,8 +2127,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Explorer / search results.
             if (PtInRect(&layout.sidebar, pt)) {
-                const int row = S(22);
-                const int top = layout.sidebar.top + S(36) + S(4);
+                const int row = S(g_theme.listRowHeight);
+                const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
                 const int index = (pt.y - top) / row;
                 if (index >= 0) {
                     if (g_showingResults &&
@@ -2348,11 +2365,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (!g_rootDir.empty()) {
         g_expanded.insert(g_rootDir);
         rebuildTree();
-        g_showWelcome = false;
     }
     if (!fileToOpen.empty()) {
         for (const auto &pending : filesToOpen) openFile(pending);
-        g_showWelcome = false;
         wchar_t dirBuffer[MAX_PATH]{};
         wcscpy_s(dirBuffer, fileToOpen.c_str());
         PathRemoveFileSpecW(dirBuffer);
@@ -2361,6 +2376,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             rebuildTree();
         }
     }
+
+    // Single rule, like VS Code: the welcome page owns the editor area until a
+    // document is open. Opening a folder alone keeps it visible.
+    g_showWelcome = g_filePath.empty();
+
     layoutChildren();
 
     ShowWindow(g_main, SW_SHOW);

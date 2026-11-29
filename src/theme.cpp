@@ -338,6 +338,15 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("scrollbarWidth", &scrollbarWidth);
     metric("activityBarActionSize", &activityBarActionSize);
     metric("activityBarIconSize", &activityBarIconSize);
+    metric("paneHeaderHeight", &paneHeaderHeight);
+    metric("partTitlePaddingX", &partTitlePaddingX);
+    metric("partTitleLabelPadX", &partTitleLabelPadX);
+    metric("paneHeaderFontSize", &sectionFontSizePx);
+    metric("listRowHeight", &listRowHeight);
+    metric("treeIndent", &treeIndent);
+    metric("tabCloseIconSize", &tabCloseIconSize);
+    metric("scrollbarSliderRadius", &scrollbarSliderRadius);
+    metric("tabHeightCompact", &tabHeightCompact);
 
     if (const Json *entry = metrics->find("lineHeightRatio");
         entry && entry->isObject()) {

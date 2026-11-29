@@ -103,6 +103,14 @@ struct Theme {
     int scrollbarWidth = 14;    // VS Code: verticalScrollbarSize
     int activityBarActionSize = 48;  // VS Code: .action-label { width/height: 48px }
     int activityBarIconSize = 24;    // VS Code: .action-label.codicon { font-size: 24px }
+    int paneHeaderHeight = 22;       // VS Code: .pane-header { height: 22px }
+    int partTitlePaddingX = 8;       // VS Code: .part > .title { padding: 0 8px }
+    int partTitleLabelPadX = 12;     // VS Code: .title-label { padding-left: 12px }
+    int listRowHeight = 22;          // VS Code: explorer row height
+    int treeIndent = 8;              // VS Code: workbench.tree.indent
+    int tabCloseIconSize = 16;       // VS Code: tab action codicon size
+    int scrollbarSliderRadius = 0;   // VS Code: editor slider is a rectangle
+    int tabHeightCompact = 22;       // VS Code: EDITOR_TAB_HEIGHT.compact
 
     std::vector<TokenStyle> tokens;
 
