@@ -352,6 +352,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("tabCloseIconSize", &tabCloseIconSize);
     metric("scrollbarSliderRadius", &scrollbarSliderRadius);
     metric("tabHeightCompact", &tabHeightCompact);
+    metric("tabActiveBorderTopWidth", &tabActiveBorderTopWidth);
     metric("tabMinWidth", &tabMinWidth);
     metric("tabMaxWidth", &tabMaxWidth);
     metric("statusBarItemPadding", &statusBarItemPadding);

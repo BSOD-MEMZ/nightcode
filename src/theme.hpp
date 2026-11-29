@@ -116,6 +116,7 @@ struct Theme {
     int tabCloseIconSize = 16;       // VS Code: tab action codicon size
     int scrollbarSliderRadius = 0;   // VS Code: editor slider is a rectangle
     int tabHeightCompact = 22;       // VS Code: EDITOR_TAB_HEIGHT.compact
+    int tabActiveBorderTopWidth = 1; // VS Code: active tab border-top
     int tabMinWidth = 50;            // VS Code: tabSizingFixedMinWidth
     int tabMaxWidth = 160;           // VS Code: tabSizingFixedMaxWidth
     int statusBarItemPadding = 5;    // VS Code: .statusbar-item a { padding: 0 5px }

@@ -1263,7 +1263,8 @@ void paintTabStrip(const Layout &l) {
         fillRect(box, active ? g_theme.tabActiveBackground : g_theme.tabInactiveBackground);
 
         if (active) {
-            RECT accent{box.left, box.top, box.right, box.top + S(1)};
+            RECT accent{box.left, box.top, box.right,
+                          box.top + S(g_theme.tabActiveBorderTopWidth)};
             fillRect(accent, g_theme.statusBarBackground);
         } else {
             RECT divider{box.right - 1, box.top + S(8), box.right, box.bottom - S(8)};
@@ -1327,8 +1328,8 @@ void paintHorizontalScrollbar(const Layout &l) {
                                            ? static_cast<int>(travel * offset / scrollable)
                                            : 0);
 
-    RECT thumb{thumbLeft, l.hScroll.top + S(2), thumbLeft + thumbWidth,
-               l.hScroll.bottom - S(2)};
+    RECT thumb{thumbLeft, l.hScroll.top + trackPad, thumbLeft + thumbWidth,
+               l.hScroll.bottom - trackPad};
     fillRound(thumb, g_theme.scrollbarSlider,
               static_cast<float>(g_theme.scrollbarSliderRadius));
 }
@@ -1360,7 +1361,8 @@ void paintSidebarScrollbar(const Layout &l) {
                               ? static_cast<int>(travel * g_listScroll / scrollable)
                               : 0);
 
-    RECT thumb{l.sidebarScroll.left + S(2), thumbTop, l.sidebarScroll.right - S(2),
+    RECT thumb{l.sidebarScroll.left + S(g_theme.scrollbarTrackPadding), thumbTop,
+               l.sidebarScroll.right - S(g_theme.scrollbarTrackPadding),
                thumbTop + thumbHeight};
     fillRound(thumb, g_theme.scrollbarSlider,
               static_cast<float>(g_theme.scrollbarSliderRadius));
@@ -1394,7 +1396,7 @@ void paintScrollbar(const Layout &l) {
                                         ? static_cast<int>(travel * first / scrollable)
                                         : 0);
 
-    RECT thumb{l.scrollbar.left + S(3), thumbTop, l.scrollbar.right - S(3),
+    RECT thumb{l.scrollbar.left + trackPad, thumbTop, l.scrollbar.right - trackPad,
                thumbTop + thumbHeight};
     fillRound(thumb, g_theme.scrollbarSlider, static_cast<float>(g_theme.scrollbarSliderRadius));
 }
