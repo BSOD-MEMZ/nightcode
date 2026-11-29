@@ -269,6 +269,9 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   replacement backreferences are Scintilla's `\1` syntax.
 - Formatting: **Format Document only** (`Shift+Alt+F`), through clangd, C/C++ only. There is
   no Format Selection / range formatting and no formatter for other languages.
+- Languages: **C/C++ is the only lexer** (`.c/.cc/.cpp/.cxx/.h/.hpp/.hxx/.hh`). Every other
+  extension opens as plain text; Seti icons may still show a type icon, but there is no
+  syntax highlighting or language server for it.
 - AI/Copilot: not implemented. Copilot Chat is MIT but TypeScript + the proprietary Copilot
   service; the inline-completion extension and model backend are closed.
 - Animation is not implemented. The renderer is immediate-mode D2D into a window DC: no

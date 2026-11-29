@@ -2406,15 +2406,17 @@ void openFile(const std::wstring &path) {
     g_fileName = title;
 
     // Below the threshold the doc is tokenised; above it the tab runs without a
-    // lexer so the style array is never allocated.
+    // lexer so the style array is never allocated. Only C/C++ has a lexer here —
+    // applying the cpp lexer to Python/JSON produced plausible-looking but wrong
+    // colours, so other files open as plain text until their lexer is wired up.
     constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
     const bool largeFile = length > kStylingLimit;
-    if (largeFile) {
+    if (largeFile || (!path.empty() && !isCppPath(path))) {
         Scintilla::ILexer5 *nullLexer = ::CreateLexer("null");
         if (nullLexer) {
             SendMessageW(g_editor, SCI_SETILEXER, 0, reinterpret_cast<LPARAM>(nullLexer));
         }
-        SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
+        if (largeFile) SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
     } else {
         Scintilla::ILexer5 *cppLexer = ::CreateLexer("cpp");
         if (cppLexer) {

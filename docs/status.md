@@ -11,7 +11,7 @@ terminal actually usable.
 | Area | State | How it is verified |
 |---|---|---|
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
-| Scintilla editor, Lexilla C/C++ highlighting | ✅ | `--diag` style dump |
+| Scintilla editor, Lexilla C/C++ highlighting (other files plain text) | ✅ | `--diag` style dump, `lexer=null` for README.md |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
 | Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 65 metrics / 54 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |

@@ -20,6 +20,7 @@ primary development machine has 4 GB of RAM.
 | Multi-cursor: `Ctrl+D` add-next-occurrence, built on Scintilla selections | ✅ |
 | Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, all-match highlighting, `1 of N` counts, replace one/all, wrap-around | ✅ |
 | Find in files (`Ctrl+Shift+F`): 8-thread engine, mmap, 3 hits in 1 ms on the sample | ✅ |
+| Languages: C/C++ lexer + clangd (diagnostics, completion, definition, formatting); other files open as plain text | ✅ |
 | Format Document (`Shift+Alt+F`) through clangd's `textDocument/formatting`, one undo step | ✅ |
 | New / Open / Save / Save As, dirty tracking, save points | ✅ |
 | Undo / redo, cut/copy/paste, select-all (Scintilla native bindings) | ✅ |
