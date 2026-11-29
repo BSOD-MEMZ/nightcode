@@ -87,6 +87,11 @@ constexpr Entry kStrings[] = {
     {L"No problems have been detected in the workspace so far.",
      L"到目前为止，未检测到工作区中的问题。"},                            // NoProblems
     {L"%d of %d", L"%d / %d"},                                          // FindMatchCount
+    {L"Format Document", L"格式化文档"},                                 // FormatDocument
+    {L"Formatting...", L"正在格式化..."},                                // Formatting
+    {L"Formatted document", L"已格式化文档"},                            // Formatted
+    {L"No formatting changes", L"没有需要格式化的内容"},                  // NoFormatChanges
+    {L"No formatter available for this file", L"此文件没有可用的格式化程序"},  // NoFormatter
 };
 
 bool g_chinese = false;

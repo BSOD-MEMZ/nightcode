@@ -34,6 +34,16 @@ struct LspCompletionItem {
     int kind = 0;
 };
 
+// One `TextEdit` from textDocument/formatting. Columns are UTF-16 code units
+// (LSP), the same unit `utf16ToByteOffset` expects.
+struct LspTextEdit {
+    int startLine = 0;
+    int startChar = 0;
+    int endLine = 0;
+    int endChar = 0;
+    std::string newText;
+};
+
 struct LspEvents {
     // Diagnostics keyed by the file URI the server reported.
     std::vector<std::pair<std::wstring, std::vector<LspDiagnostic>>> diagnostics;
@@ -42,6 +52,9 @@ struct LspEvents {
     std::wstring definitionPath;
     int definitionLine = 0;
     int definitionCharacter = 0;
+    bool hasFormatting = false;
+    std::wstring formattingPath;
+    std::vector<LspTextEdit> formatting;
     bool serverReady = false;
     bool serverExited = false;
 };
@@ -64,6 +77,8 @@ public:
 
     void requestCompletion(const std::wstring &path, int line, int character);
     void requestDefinition(const std::wstring &path, int line, int character);
+    // `options` mirror LSP FormattingOptions; clangd still prefers .clang-format.
+    void requestFormatting(const std::wstring &path, int tabSize, bool insertSpaces);
 
     // Moves whatever arrived on the wire into `events` (call from the UI thread).
     LspEvents pump();
@@ -98,6 +113,8 @@ private:
     std::vector<std::string> queue_;  // complete JSON messages
     int pendingCompletion_ = -1;
     int pendingDefinition_ = -1;
+    int pendingFormatting_ = -1;
+    std::wstring pendingFormattingPath_;
 };
 
 }  // namespace nc

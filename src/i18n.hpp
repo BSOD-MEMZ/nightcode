@@ -49,6 +49,11 @@ enum class Str {
     DragViewHere,
     NoProblems,
     FindMatchCount,
+    FormatDocument,
+    Formatting,
+    Formatted,
+    NoFormatChanges,
+    NoFormatter,
     Count
 };
 

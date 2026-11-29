@@ -338,6 +338,26 @@ void LspClient::requestDefinition(const std::wstring &path, int line, int charac
     send(frame(request.dump()));
 }
 
+void LspClient::requestFormatting(const std::wstring &path, int tabSize, bool insertSpaces) {
+    Json options = Json::makeObject();
+    options.set("tabSize", Json::makeNumber(tabSize));
+    options.set("insertSpaces", Json::makeBool(insertSpaces));
+
+    Json params = Json::makeObject();
+    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(toUri(path))));
+    params.set("options", options);
+
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/formatting"));
+    request.set("params", params);
+    pendingFormatting_ = id;
+    pendingFormattingPath_ = path;
+    send(frame(request.dump()));
+}
+
 void LspClient::readerLoop() {
     char buffer[8192];
     while (running_.load()) {
@@ -466,6 +486,33 @@ LspEvents LspClient::pump() {
                 events.definitionLine = static_cast<int>(line->numberValue);
             if (const Json *character = start->find("character"))
                 events.definitionCharacter = static_cast<int>(character->numberValue);
+        } else if (responseId == pendingFormatting_ && pendingFormatting_ != -1) {
+            pendingFormatting_ = -1;
+            events.hasFormatting = true;
+            events.formattingPath = pendingFormattingPath_;
+            pendingFormattingPath_.clear();
+            const Json *result = message.find("result");
+            if (!result || !result->isArray()) continue;
+            for (const Json &item : result->arrayValue) {
+                const Json *range = item.find("range");
+                const Json *newText = item.find("newText");
+                if (!range || !newText) continue;
+                LspTextEdit edit;
+                edit.newText = newText->stringValue;
+                if (const Json *start = range->find("start")) {
+                    if (const Json *line = start->find("line"))
+                        edit.startLine = static_cast<int>(line->numberValue);
+                    if (const Json *character = start->find("character"))
+                        edit.startChar = static_cast<int>(character->numberValue);
+                }
+                if (const Json *end = range->find("end")) {
+                    if (const Json *line = end->find("line"))
+                        edit.endLine = static_cast<int>(line->numberValue);
+                    if (const Json *character = end->find("character"))
+                        edit.endChar = static_cast<int>(character->numberValue);
+                }
+                events.formatting.push_back(std::move(edit));
+            }
         } else if (responseId == 1) {
             // Response to `initialize`: announce that we are ready.
             sendNotification("initialized", Json::makeObject());

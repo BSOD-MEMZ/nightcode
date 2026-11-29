@@ -102,6 +102,7 @@ nc::FindBar g_findBar;
 nc::TerminalPanel g_terminal;
 nc::LspClient g_lsp;
 bool g_lspStarted = false;
+bool g_lspReady = false;
 std::wstring g_lspServer;
 std::wstring g_lspLastUri;
 int g_diagnosticErrors = 0;
@@ -125,6 +126,7 @@ void toggleTerminal();
 void executeCommand(int command);
 void layoutChildren();
 void showFind(nc::FindBar::Mode mode);
+void formatDocument();
 
 struct Tab {
     HWND editor = nullptr;
@@ -280,8 +282,9 @@ enum Command {
     CmdToggleMaximizedPanel = 46,
     CmdKillTerminal = 47,
     CmdClearTerminal = 48,
-    CmdToggleLanguage = 51,
+    CmdFormat = 49,
     CmdAbout = 50,
+    CmdToggleLanguage = 51,
 };
 
 struct MenuEntry {
@@ -307,6 +310,8 @@ const MenuEntry kEditMenu[] = {
     {CmdSelectAll, nc::Str::SelectAll, L"Ctrl+A"},
     {CmdFind, nc::Str::Find, L"Ctrl+F"},
     {CmdReplace, nc::Str::Replace, L"Ctrl+H"},
+    {0, nc::Str::FormatDocument, L""},
+    {CmdFormat, nc::Str::FormatDocument, L"Shift+Alt+F"},
 };
 const MenuEntry kSelectionMenu[] = {
     {CmdAddNext, nc::Str::AddNextOccurrence, L"Ctrl+D"},
@@ -571,6 +576,7 @@ struct IconRef {
 
 std::map<std::string, std::string> g_setiByExtension;  // ext -> definition id
 std::map<std::string, std::string> g_setiByFileName;   // exact name -> definition id
+std::map<std::string, std::string> g_setiByLanguage;   // VS Code language id -> definition
 std::string g_setiFileDefinition = "file";
 std::string g_setiFolderDefinition = "folder";
 
@@ -612,6 +618,16 @@ bool loadSetiTheme(const std::wstring &path) {
             }
         }
     }
+    // VS Code resolves an extension to a language id and then to the icon, which
+    // is why .cpp is blue: the theme only lists `"cpp"` under languageIds.
+    const nc::Json *languages = root.find("languageIds");
+    if (languages && languages->isObject()) {
+        for (const auto &entry : languages->objectValue) {
+            if (entry.second.isString()) {
+                g_setiByLanguage[entry.first] = entry.second.stringValue;
+            }
+        }
+    }
     const nc::Json *file = root.find("file");
     if (file && file->isString()) g_setiFileDefinition = file->stringValue;
     const nc::Json *folder = root.find("folder");
@@ -633,13 +649,36 @@ std::string setiDefinitionFor(const std::wstring &name) {
                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         auto it = g_setiByExtension.find(ext);
         if (it != g_setiByExtension.end()) return it->second;
+
+        // Extension -> language id, matching VS Code's built-in associations for
+        // the languages this editor actually highlights.
+        static const std::map<std::string, std::string> kLanguageByExtension = {
+            {"c", "c"},         {"h", "c"},          {"cpp", "cpp"},
+            {"cc", "cpp"},      {"cxx", "cpp"},      {"hpp", "cpp"},
+            {"hh", "cpp"},      {"hxx", "cpp"},      {"js", "javascript"},
+            {"jsx", "javascriptreact"}, {"ts", "typescript"}, {"tsx", "typescriptreact"},
+            {"py", "python"},   {"json", "json"},    {"md", "markdown"},
+            {"html", "html"},   {"css", "css"},      {"xml", "xml"},
+            {"sh", "shellscript"}, {"ps1", "powershell"}, {"yml", "yaml"},
+            {"yaml", "yaml"},   {"rs", "rust"},      {"go", "go"},
+            {"java", "java"},   {"cs", "csharp"},    {"vb", "vb"},
+            {"sql", "sql"},     {"php", "php"},      {"rb", "ruby"},
+        };
+        auto language = kLanguageByExtension.find(ext);
+        if (language != kLanguageByExtension.end()) {
+            auto icon = g_setiByLanguage.find(language->second);
+            if (icon != g_setiByLanguage.end()) return icon->second;
+        }
     }
     return g_setiFileDefinition;
 }
 
-ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active) {
+ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
     const std::wstring wide = widen(name);
-    const std::wstring key = wide + (active ? L"-a" : L"-n");
+    // Pick the smallest asset that is not upscaled: 24 px activity-bar icons need
+    // the 32 px PNG, otherwise the 16 px one is stretched and looks blurry/small.
+    const int pref = (sizeDip >= 24 || g_dpi >= 144) ? 32 : 16;
+    const std::wstring key = wide + (active ? L"-a-" : L"-n-") + std::to_wstring(pref);
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
 
@@ -649,7 +688,6 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active) {
         if (!g_wic) return nullptr;
     }
 
-    const int pref = g_dpi >= 144 ? 32 : 16;
     const std::wstring variants[] = {
         g_assetDir + L"\\icons\\" + wide + (active ? L"-active-" : L"-normal-") +
             std::to_wstring(pref) + L".png",
@@ -687,7 +725,7 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active) {
 // `sizeDip` is the rendered box; VS Code uses 24 px for activity bar actions
 // and 16 px for file icons, both straight from its CSS.
 void drawIconBitmap(const std::string &name, const RECT &box, bool active, int sizeDip = 16) {
-    ID2D1Bitmap *bitmap = loadIconBitmap(name, active);
+    ID2D1Bitmap *bitmap = loadIconBitmap(name, active, sizeDip);
     if (!bitmap) return;
     const D2D1_SIZE_F size = bitmap->GetSize();
     const float cx = static_cast<float>(box.left + box.right) * 0.5f;
@@ -1423,9 +1461,13 @@ void paintSidebar(const Layout &l) {
             }
             RECT icon{item.left + indent + twisty, y, item.left + indent + twisty + iconSize,
                       y + row};
-            const std::string definition =
-                node.isDirectory ? g_setiFolderDefinition : setiDefinitionFor(node.name);
-            drawIconBitmap("seti-" + definition, icon, false);
+            // The bundled Seti theme carries no folder definition (VS Code falls
+            // back to its own folder icon), so use the codicon folder glyph.
+            if (node.isDirectory) {
+                drawIconBitmap(node.expanded ? "folder-opened" : "folder", icon, false);
+            } else {
+                drawIconBitmap("seti-" + setiDefinitionFor(node.name), icon, false);
+            }
 
             const int labelLeft = indent + twisty + iconSize + gap;
             drawText(node.name, g_fmtUi, nc::Rgba{204, 204, 204, 255},
@@ -2009,6 +2051,7 @@ bool findClangd(std::wstring &out) {
 void ensureLsp() {
     if (g_lspStarted) return;
     g_lspStarted = true;
+    g_lspReady = false;
     std::wstring server;
     if (!findClangd(server)) {
         g_statusMessage = nc::isChinese() ? L"未找到 clangd，LSP 不可用" : L"clangd not found";
@@ -2123,9 +2166,94 @@ std::string lineUtf8(int line) {
     return text;
 }
 
+// Applies the TextEdits from clangd in one undo group. Edits are sorted by
+// descending start so every earlier position stays valid while replacing.
+void applyFormatting(const nc::LspEvents &events) {
+    if (!g_editor) return;
+    if (!events.formattingPath.empty() && events.formattingPath != g_filePath) return;
+
+    const RECT statusRect = computeLayout(g_main).statusBar;
+    if (events.formatting.empty()) {
+        g_statusMessage = nc::T(nc::Str::NoFormatChanges);
+        InvalidateRect(g_main, &statusRect, FALSE);
+        return;
+    }
+
+    struct Edit {
+        Sci_Position start = 0;
+        Sci_Position end = 0;
+        std::string text;
+    };
+    std::vector<Edit> edits;
+    edits.reserve(events.formatting.size());
+    for (const nc::LspTextEdit &edit : events.formatting) {
+        const Sci_Position startLine = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE,
+                         static_cast<WPARAM>(edit.startLine), 0));
+        const Sci_Position endLine = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(edit.endLine), 0));
+        if (startLine < 0 || endLine < 0) continue;
+        const int startByte = nc::LspClient::utf16ToByteOffset(lineUtf8(edit.startLine),
+                                                               edit.startChar);
+        const int endByte =
+            nc::LspClient::utf16ToByteOffset(lineUtf8(edit.endLine), edit.endChar);
+        Edit range{startLine + startByte, endLine + endByte, edit.newText};
+        if (range.end < range.start) std::swap(range.start, range.end);
+        edits.push_back(std::move(range));
+    }
+    if (edits.empty()) {
+        g_statusMessage = nc::T(nc::Str::NoFormatChanges);
+        InvalidateRect(g_main, &statusRect, FALSE);
+        return;
+    }
+
+    std::sort(edits.begin(), edits.end(),
+              [](const Edit &a, const Edit &b) { return a.start > b.start; });
+    const Sci_Position caret = edits.back().start;
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    for (const Edit &edit : edits) {
+        SendMessageW(g_editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(edit.start),
+                     static_cast<LPARAM>(edit.end));
+        SendMessageW(g_editor, SCI_REPLACETARGET, static_cast<WPARAM>(edit.text.size()),
+                     reinterpret_cast<LPARAM>(edit.text.c_str()));
+    }
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+    SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(caret), 0);
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    g_statusMessage = nc::T(nc::Str::Formatted);
+    InvalidateRect(g_main, &statusRect, FALSE);
+    InvalidateRect(g_editor, nullptr, FALSE);
+    // Keep clangd's copy in sync so diagnostics reflect the formatted text.
+    g_lsp.didChange(g_filePath, documentText());
+}
+
+void formatDocument() {
+    const RECT statusRect = computeLayout(g_main).statusBar;
+    if (!g_editor || g_filePath.empty() || !isCppPath(g_filePath)) {
+        g_statusMessage = nc::T(nc::Str::NoFormatter);
+        InvalidateRect(g_main, &statusRect, FALSE);
+        return;
+    }
+    ensureLsp();
+    if (!g_lsp.running() || !g_lspReady) {
+        g_statusMessage = nc::T(nc::Str::NoFormatter);
+        InvalidateRect(g_main, &statusRect, FALSE);
+        return;
+    }
+    // clangd formats the document it knows about, so push unsaved edits first.
+    g_lsp.didChange(g_filePath, documentText());
+    const int tabSize = static_cast<int>(SendMessageW(g_editor, SCI_GETTABWIDTH, 0, 0));
+    const bool insertSpaces = SendMessageW(g_editor, SCI_GETUSETABS, 0, 0) == 0;
+    g_lsp.requestFormatting(g_filePath, tabSize > 0 ? tabSize : 4, insertSpaces);
+    g_statusMessage = nc::T(nc::Str::Formatting);
+    InvalidateRect(g_main, &statusRect, FALSE);
+}
+
 void lspPump() {
     if (!g_lsp.running()) return;
     const nc::LspEvents events = g_lsp.pump();
+    if (events.serverReady) g_lspReady = true;
+    if (events.hasFormatting) applyFormatting(events);
     if (!events.diagnostics.empty()) applyDiagnostics(events);
     if (events.hasDefinition) {
         openFile(events.definitionPath);
@@ -2599,11 +2727,14 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 return 0;
             }
+            if (shift && wParam == 'F') {
+                formatDocument();
+                return 0;
+            }
         }
         if (ctrl) {
             switch (wParam) {
-                case 'D': addNextOccurrence(); return 0;
-                case 'B':
+                case 'D': addNextOccurrence(); return 0;                case 'B':
                     g_sidebarVisible = !g_sidebarVisible;
                     layoutChildren();
                     InvalidateRect(g_main, nullptr, TRUE);
@@ -2822,6 +2953,7 @@ void executeCommand(int command) {
         case CmdSelectAll: SendMessageW(g_editor, SCI_SELECTALL, 0, 0); break;
         case CmdFind: showFind(nc::FindBar::Mode::Find); break;
         case CmdReplace: showFind(nc::FindBar::Mode::Replace); break;
+        case CmdFormat: formatDocument(); break;
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;

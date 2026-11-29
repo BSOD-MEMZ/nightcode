@@ -26,6 +26,8 @@ SIZES = (16, 32)
 # UI chrome icons, with the codepoints VS Code's codicon.css assigns.
 CODICONS = {
     "files": 0xEAF0,
+    "folder": 0xEA83,
+    "folder-opened": 0xEAF7,
     "search": 0xEA6D,
     "scm": 0xEA68,
     "run": 0xEB2C,
@@ -83,19 +85,40 @@ def hex_to_rgb(value, fallback=(204, 204, 204)):
     return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
 
 
-def render(font_path, codepoint, size, rgb):
-    """Renders one glyph centred in a square bitmap, the way VS Code lays it out."""
-    font = ImageFont.truetype(font_path, size)
-    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    text = chr(codepoint)
-    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-    width = right - left
-    height = bottom - top
-    x = (size - width) / 2 - left
-    y = (size - height) / 2 - top
-    draw.text((x, y), text, font=font, fill=rgb + (255,))
-    return image
+def render(font_path, codepoint, size, rgb, fit=False):
+    """Renders one glyph centred in a square bitmap.
+
+    Rendering happens at 4x and is downsampled with LANCZOS: the old direct
+    16 px draw clipped glyphs whose ink is wider than the em box (replace,
+    replace-all) and left 1 px staircase edges. Seti glyphs are designed much
+    smaller than their em box, so `fit=True` scales the ink to the 16 px row
+    the way VS Code's file icons fill theirs; codicon ink is kept at its
+    designed size, only centred and clamped so nothing is cropped.
+    """
+    supersample = 4
+    work = size * supersample
+    font = ImageFont.truetype(font_path, work)
+    canvas = Image.new("RGBA", (work * 2, work * 2), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((work, work), chr(codepoint), font=font, fill=rgb + (255,))
+    alpha = canvas.getchannel("A")
+    bbox = alpha.getbbox()
+    if not bbox:
+        return Image.new("RGBA", (size, size), (0, 0, 0, 0))
+
+    ink = canvas.crop(bbox)
+    limit = (size - 2) * supersample
+    if fit:
+        ratio = min(limit / ink.width, limit / ink.height)
+    else:
+        ratio = min(1.0, limit / ink.width, limit / ink.height)
+    if ratio != 1.0:
+        ink = ink.resize((max(1, round(ink.width * ratio)), max(1, round(ink.height * ratio))),
+                         Image.LANCZOS)
+
+    image = Image.new("RGBA", (work, work), (0, 0, 0, 0))
+    image.alpha_composite(ink, ((work - ink.width) // 2, (work - ink.height) // 2))
+    return image.resize((size, size), Image.LANCZOS)
 
 
 def main():
@@ -128,7 +151,7 @@ def main():
     definitions = theme.get("iconDefinitions", {})
     wanted = set()
 
-    for mapping in ("fileExtensions", "fileNames"):
+    for mapping in ("fileExtensions", "fileNames", "languageIds"):
         for definition_id in theme.get(mapping, {}).values():
             wanted.add(definition_id)
     wanted.update({"file", "folder", "folderExpanded", "_default"})
@@ -143,7 +166,7 @@ def main():
         codepoint = int(character.lstrip("\\/"), 16)
         rgb = hex_to_rgb(definition.get("fontColor"))
         for size in SIZES:
-            image = render(seti_font, codepoint, size, rgb)
+            image = render(seti_font, codepoint, size, rgb, fit=True)
             image.save(os.path.join(OUT, f"seti-{definition_id}-normal-{size}.png"))
             written += 1
 

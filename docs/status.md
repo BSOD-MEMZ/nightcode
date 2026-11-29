@@ -20,6 +20,7 @@ terminal actually usable.
 | Split view, two groups, per-group tab strips (Ctrl+\\) | ✅ | two children visible; collapse verified |
 | Find / replace / goto overlay (all-match highlight, `1 of N`, replace one/all, Ctrl+F/H/G) | ✅ | `--demo-find`, end-to-end replace → `gamma beta gamma` |
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
+| Format Document (Shift+Alt+F via clangd, one undo step) | ✅ | `int main(){...}` → clangd-formatted, clipboard proof |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
 | Menu bar (VS Code 1.104 order + 35 px row + `文件(F)` mnemonics + command centre) | ✅ | screenshot, `NC_MenuPopup` PrintWindow |
 | **Bottom panel: 问题 / 输出 / 调试控制台 / 终端 / 端口** | ✅ | screenshot, `--demo-terminal` |
@@ -53,6 +54,33 @@ terminal actually usable.
   (`文件(F)`); the command centre is a 22 px rounded search box with the current file name and
   opens the palette. The Terminal menu is real (toggle/new/next/previous/kill/clear/maximise).
   The Run menu is intentionally absent (no debugger/task runner).
+
+## Formatting and icons (2026-11-29)
+
+- **Shift+Alt+F / Edit → Format Document** sends `textDocument/formatting` to the
+  already-running clangd (no second formatter binary, no formatter process on startup), then
+  applies the returned `TextEdit[]` in one `SCI_BEGINUNDOACTION`/`SCI_ENDUNDOACTION` group,
+  sorted by descending start so offsets stay valid. `didChange` is pushed first so clangd
+  formats the current unsaved text, and again afterwards to refresh diagnostics. C/C++ only;
+  other file types report "no formatter available".
+- **Icons** are re-rasterised at 4x and LANCZOS-downsampled. Rendering the codicon font
+  directly at 16 px was hinting glyphs down to 9–10 px (the "small icons" complaint) and
+  clipped replace/replace-all, whose ink is wider than the em box. Ink is now centred with
+  a 1 px guard and clamped instead of clipped. Seti glyphs are scaled to fill the 16 px row
+  (`fit=True`), and the Seti theme's `languageIds` are loaded so `.cpp` gets the blue C++
+  icon instead of `_default`: extension → language id → icon, exactly VS Code's resolution
+  order. Folders use the codicon folder / folder-opened glyphs because this Seti theme has
+  no folder definition.
+
+## AI / Copilot status
+
+Not implemented. The GitHub Copilot Chat extension was open-sourced under MIT in June 2025
+([announcement](https://code.visualstudio.com/blogs/2025/06/30/openSourceAIEditorFirstMilestone)),
+but it is a TypeScript VS Code extension that depends on the VS Code extension host and on
+GitHub's proprietary Copilot service; the inline-completion extension and the model backend
+remain closed. There is nothing reusable in a native Win32 C++ editor without a separate
+model endpoint, so no AI feature was added (per the "ignore if closed" instruction). An
+optional OpenAI-compatible adapter would be a separate project.
 
 ## Why the terminal used to be unusable (fixed)
 

@@ -40,7 +40,8 @@ src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY
 src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
                       Console / Terminal / Ports), session list, GDI terminal grid,
                       terminal find widget, mouse selection
-src/lsp.*             LSP client: JSON-RPC framing, clangd process, diagnostics/completion
+src/lsp.*             LSP client: JSON-RPC framing, clangd process, diagnostics/completion/
+                      definition/formatting
 tests/                Standalone checks, built and run by tests/run.ps1
 themes/               dark_plus.json and tokens.json (design tokens)
 docs/                 Design notes; see "Where to look first"
@@ -121,6 +122,17 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   localised and English label (`TEnglish`), so an ASCII query still finds 保存.
 - **Never draw an icon by hand.** Chrome glyphs come from codicon.ttf, file types from Seti +
   `vs-seti-icon-theme.json`, rasterised by `tools/make-icons.py`.
+- **Rasterise at 4x and downsample; never draw a codicon at 16 px directly.** FreeType
+  hinting at 16 px shrank glyphs to 9–10 px (small close/plus/Aa) and clipped replace and
+  replace-all, whose ink is wider than the em box. The generator now centres the 4x ink with
+  a 1 px guard and clamps oversized glyphs. Seti ink is scaled to fill the row (`fit=True`).
+- **Seti resolution is extension → language id → icon.** `cpp` is only listed under the
+  theme's `languageIds`; reading just `fileExtensions` gave every `.cpp` the `_default`
+  icon. Folders have no Seti definition in this theme; they use codicon `folder` /
+  `folder-opened`.
+- **`loadIconBitmap` must pick the asset by requested size, not DPI.** 24 px activity-bar
+  icons were loading the 16 px PNG and stretching it (`pref` was DPI-only), which is why they
+  looked soft and small. It now uses 32 px for `sizeDip >= 24` and caches by size.
 
 **Scintilla**
 - **`SCI_SETTEXT` requires NUL termination.** A `MapViewOfFile` view is not terminated: use
@@ -255,6 +267,10 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   one/all and Scintilla-backed search. `Ctrl+F` always opens/focuses (it does not close the
   widget); Escape or the close button hide it. Regex uses Scintilla's C++11 engine, so
   replacement backreferences are Scintilla's `\1` syntax.
+- Formatting: **Format Document only** (`Shift+Alt+F`), through clangd, C/C++ only. There is
+  no Format Selection / range formatting and no formatter for other languages.
+- AI/Copilot: not implemented. Copilot Chat is MIT but TypeScript + the proprietary Copilot
+  service; the inline-completion extension and model backend are closed.
 - Animation is not implemented. The renderer is immediate-mode D2D into a window DC: no
   back buffer, no vsync, no dirty-rect tracking. Any animation work should start with a frame
   clock + offscreen chrome bitmap + dirty rects, not with per-frame full repaints (see
