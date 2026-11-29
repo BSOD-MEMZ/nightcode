@@ -41,6 +41,7 @@
 #include "ILexer.h"
 #include "Lexilla.h"
 #include "findbar.hpp"
+#include "palette.hpp"
 #include "i18n.hpp"
 #include "json.hpp"
 #include "menupopup.hpp"
@@ -85,8 +86,16 @@ bool g_dirty = false;
 bool g_demoFind = false;
 bool g_demoSearch = false;
 bool g_demoWrap = false;
+bool g_demoPalette = false;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
+
+// Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the drawing
+// and key handling stay here so they can reuse the chrome helpers.
+nc::PaletteModel g_palette;
+bool g_paletteOpen = false;
+void openPalette();
+void closePalette(bool restoreFocus);
 
 struct Tab {
     HWND editor = nullptr;
@@ -306,6 +315,10 @@ struct Layout {
     RECT sidebarScroll;  // explorer / results list scrollbar
     RECT statusBar;
 };
+
+struct Layout;
+void paintPalette(const Layout &layout);
+RECT paletteBounds(const Layout &layout);
 
 constexpr int kMenuBarHeight = 30;
 
@@ -1474,6 +1487,14 @@ void paint() {
     HRGN clip = CreateRectRgnIndirect(&client);
     if (editorOnScreen) {
         HRGN editorRegion = CreateRectRgnIndirect(&layout.editor);
+        if (g_paletteOpen) {
+            // The palette is drawn by the shell, inside the editor rect: punch
+            // it out of the exclusion or it would be clipped away.
+            const RECT palette = paletteBounds(layout);
+            HRGN paletteRegion = CreateRectRgnIndirect(&palette);
+            CombineRgn(editorRegion, editorRegion, paletteRegion, RGN_DIFF);
+            DeleteObject(paletteRegion);
+        }
         CombineRgn(clip, clip, editorRegion, RGN_DIFF);
         DeleteObject(editorRegion);
     }
@@ -1510,6 +1531,7 @@ void paint() {
     paintHorizontalScrollbar(l);
     paintSidebarScrollbar(l);
     paintStatusBar(l);
+    paintPalette(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
@@ -1975,6 +1997,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             runFindInFiles();
             return 0;
         }
+        if (ctrl && wParam == 'P' && shift) {
+            openPalette();
+            return 0;
+        }
         if (ctrl && wParam == 'E') {
             g_showingResults = false;
             g_selectedTreeRow = 0;
@@ -2082,6 +2108,140 @@ void openFolderDialog() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+void executeCommand(int command);
+void openPalette();
+void closePalette(bool restoreFocus);
+
+// ---------------------------------------------------------------- palette
+
+// Every command in the menu bar, flattened. Categories are the menu names, so the
+// palette reads "文件: 新建文件" exactly like VS Code's "File: New File".
+void buildPalette() {
+    std::vector<nc::PaletteItem> items;
+    for (const MenuDef &menu : kMenus) {
+        for (int i = 0; i < menu.count; ++i) {
+            const MenuEntry &entry = menu.entries[i];
+            if (entry.command == 0) continue;  // separator
+            nc::PaletteItem item;
+            item.command = entry.command;
+            item.label = entry.label;
+            item.category = menu.label;
+            item.shortcut = entry.shortcut;
+            items.push_back(item);
+        }
+    }
+    g_palette.setItems(std::move(items));
+}
+
+void openPalette() {
+    if (!g_paletteOpen) {
+        g_paletteOpen = true;
+        g_palette.setQuery(L"");
+        g_palette.setSelection(0);
+    }
+    // The query is typed into the shell, so the editor gives up focus while the
+    // palette is open; it is restored on close.
+    SetFocus(g_main);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void closePalette(bool restoreFocus) {
+    if (!g_paletteOpen) return;
+    g_paletteOpen = false;
+    if (restoreFocus && g_editor) SetFocus(g_editor);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void acceptPaletteSelection() {
+    const nc::PaletteItem *item = g_palette.selected();
+    const int command = item ? item->command : 0;
+    closePalette(true);
+    if (command != 0) executeCommand(command);
+}
+
+// Bounds of the palette widget. Shared by the painter and by the clip region in
+// paint(), which otherwise excludes this area along with the rest of the editor.
+RECT paletteBounds(const Layout &l) {
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int width = std::min<int>(S(g_theme.quickInputWidth),
+                                    l.editor.right - l.editor.left - S(24));
+    const int left = l.editor.left + ((l.editor.right - l.editor.left) - width) / 2;
+    const int top = l.editor.top + S(g_theme.quickInputTop);
+    const int inputHeight = S(g_theme.quickInputInputHeight);
+    const int rows = std::min<int>(static_cast<int>(g_palette.results().size()),
+                                   S(g_theme.quickInputMaxVisibleRows));
+    const int listHeight = rows > 0 ? rows * rowHeight + S(1) : rowHeight;
+    return RECT{left, top, left + width, top + inputHeight + listHeight};
+}
+
+void paintPalette(const Layout &l) {
+    if (!g_paletteOpen) return;
+
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int width = std::min<int>(S(g_theme.quickInputWidth),
+                                    l.editor.right - l.editor.left - S(24));
+    const int left = l.editor.left + ((l.editor.right - l.editor.left) - width) / 2;
+    const int top = l.editor.top + S(g_theme.quickInputTop);
+
+    const int inputHeight = S(g_theme.quickInputInputHeight);
+    RECT box{left, top, left + width, top + inputHeight};
+    fillRect(box, g_theme.widgetBackground);
+    RECT border{box.left, box.top, box.right, box.top + S(1)};
+    fillRect(border, g_theme.widgetBorder);
+
+    // Query line, with a caret drawn after the text.
+    const std::wstring prefix = L"> ";
+    const float textLeft = static_cast<float>(box.left + S(g_theme.quickInputPadding));
+    drawText(prefix + g_palette.query(), g_fmtUi, g_theme.editorForeground, textLeft,
+             static_cast<float>(box.top), static_cast<float>(width - 2 * S(g_theme.quickInputPadding)),
+             static_cast<float>(inputHeight));
+    const float caretX = textLeft + measureText(g_fmtUi, prefix + g_palette.query()) + D(1);
+    RECT caret{static_cast<int>(caretX), box.top + S(4), static_cast<int>(caretX) + S(1),
+               box.bottom - S(4)};
+    fillRect(caret, g_theme.editorForeground);
+
+    const auto &results = g_palette.results();
+    const int maxRows = S(g_theme.quickInputMaxVisibleRows);
+    const int rows = std::min<int>(static_cast<int>(results.size()), maxRows);
+    const int listTop = box.bottom + S(1);
+    if (rows > 0) {
+        RECT list{left, listTop, left + width, listTop + rows * rowHeight};
+        fillRect(list, g_theme.widgetBackground);
+    }
+
+    for (int i = 0; i < rows; ++i) {
+        const int y = listTop + i * rowHeight;
+        RECT row{left, y, left + width, y + rowHeight};
+        if (i == g_palette.selection()) {
+            fillRect(row, g_theme.listActiveSelectionBackground);
+        }
+        const nc::PaletteItem *item = results[static_cast<size_t>(i)];
+        std::wstring text = nc::T(item->category);
+        text += L": ";
+        text += nc::T(item->label);
+        drawText(text, g_fmtUi,
+                 i == g_palette.selection() ? g_theme.listActiveSelectionForeground
+                                            : g_theme.editorForeground,
+                 static_cast<float>(row.left + S(g_theme.quickInputPadding)),
+                 static_cast<float>(row.top),
+                 static_cast<float>(width - 2 * S(g_theme.quickInputPadding)), static_cast<float>(rowHeight));
+        if (item->shortcut && item->shortcut[0]) {
+            const float shortcutWidth = measureText(g_fmtUi, item->shortcut);
+            drawText(item->shortcut, g_fmtUi, g_theme.descriptionForeground,
+                     static_cast<float>(row.right - S(g_theme.quickInputPadding)) - shortcutWidth,
+                     static_cast<float>(row.top), shortcutWidth, static_cast<float>(rowHeight));
+        }
+    }
+
+    if (results.empty()) {
+        drawText(nc::T(nc::Str::NoMatchingCommands), g_fmtUi, g_theme.descriptionForeground,
+                 static_cast<float>(left + S(g_theme.quickInputPadding)),
+                 static_cast<float>(listTop),
+                 static_cast<float>(width - 2 * S(g_theme.quickInputPadding)),
+                 static_cast<float>(rowHeight));
+    }
+}
+
 void executeCommand(int command) {
     switch (command) {
         case CmdNew: newDocument(); break;
@@ -2158,7 +2318,65 @@ int hitMenuBar(int x) {
     }
     return -1;
 }
+// Returns true when the palette consumed the key. Called from the shell's message
+// loop while the palette owns the keyboard.
+bool paletteKeyDown(WPARAM key) {
+    switch (key) {
+        case VK_ESCAPE:
+            closePalette(true);
+            return true;
+        case VK_RETURN:
+            acceptPaletteSelection();
+            return true;
+        case VK_UP:
+            g_palette.moveSelection(-1);
+            InvalidateRect(g_main, nullptr, FALSE);
+            return true;
+        case VK_DOWN:
+            g_palette.moveSelection(1);
+            InvalidateRect(g_main, nullptr, FALSE);
+            return true;
+        case VK_PRIOR:
+            g_palette.moveSelection(-g_theme.quickInputMaxVisibleRows);
+            InvalidateRect(g_main, nullptr, FALSE);
+            return true;
+        case VK_NEXT:
+            g_palette.moveSelection(g_theme.quickInputMaxVisibleRows);
+            InvalidateRect(g_main, nullptr, FALSE);
+            return true;
+        case VK_BACK: {
+            std::wstring query = g_palette.query();
+            if (!query.empty()) {
+                query.pop_back();
+                g_palette.setQuery(query);
+                InvalidateRect(g_main, nullptr, FALSE);
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool paletteChar(WPARAM code) {
+    const wchar_t ch = static_cast<wchar_t>(code);
+    if (ch < 0x20 || ch == 0x7F) return true;  // control keys handled elsewhere
+    std::wstring query = g_palette.query();
+    query.push_back(ch);
+    g_palette.setQuery(query);
+    InvalidateRect(g_main, nullptr, FALSE);
+    return true;
+}
+
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // The palette owns the keyboard while open: it is drawn by the shell, so the
+    // query is typed into the shell rather than into Scintilla.
+    if (g_paletteOpen && msg == WM_KEYDOWN) {
+        if (paletteKeyDown(wParam)) return 0;
+    }
+    if (g_paletteOpen && msg == WM_CHAR) {
+        if (paletteChar(wParam)) return 0;
+    }
     switch (msg) {
         case WM_CREATE: {
             SetWindowSubclass(g_editor, editorSubclass, 1, 0);
@@ -2225,6 +2443,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 2);
                 g_findBar.show(nc::FindBar::Mode::Replace);
                 g_findBar.setQuery(L"add");
+            }
+            if (wParam == 6) {
+                KillTimer(hwnd, 6);
+                openPalette();
+                g_palette.setQuery(L"save");
+                InvalidateRect(hwnd, nullptr, TRUE);
             }
             if (wParam == 5) {
                 KillTimer(hwnd, 5);
@@ -2631,6 +2855,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoFind = true;
                 } else if (arg == L"--demo-search") {
                     g_demoSearch = true;
+                } else if (arg == L"--demo-palette") {
+                    g_demoPalette = true;
                 } else if (arg == L"--demo-wrap") {
                     g_demoWrap = true;
                 } else if (arg == L"--diag") {
@@ -2679,6 +2905,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // document is open. Opening a folder alone keeps it visible.
     g_showWelcome = g_filePath.empty();
 
+    buildPalette();
     layoutChildren();
 
     ShowWindow(g_main, SW_SHOW);
@@ -2712,6 +2939,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_demoWrap) {
         SetTimer(g_main, 5, 500, nullptr);
+    }
+    if (g_demoPalette) {
+        SetTimer(g_main, 6, 500, nullptr);
     }
     if (g_demoSearch) {
         SetTimer(g_main, 3, 400, nullptr);

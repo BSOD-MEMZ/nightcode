@@ -56,6 +56,7 @@ constexpr Entry kStrings[] = {
     {L"No results", L"无结果"},                                        // NoResults
     {L"%d matches", L"%d 个匹配"},                                     // Matches
     {L"%d replaced", L"已替换 %d 处"},                                 // Replaced
+    {L"No matching commands", L"没有匹配的命令"},                        // NoMatchingCommands
     {L"Wrapped", L"已回绕"},                                           // Wrapped
     {L"Out of range", L"超出范围"},                                    // OutOfRange
     {L"NightCode\n\n25\u6642\u3001Nightcode\u3067\u3002\n\n"
@@ -70,6 +71,12 @@ bool g_chinese = false;
 
 }  // namespace
 
+// The table is positional, so a missing row silently shifts every later string.
+// This assert caught exactly that after NoMatchingCommands was inserted in the
+// wrong place.
+static_assert(std::size(kStrings) == static_cast<size_t>(Str::Count),
+              "kStrings must have exactly one row per Str value");
+
 void setLanguage(bool chinese) { g_chinese = chinese; }
 
 bool isChinese() { return g_chinese; }
@@ -78,6 +85,12 @@ const wchar_t *T(Str id) {
     const size_t index = static_cast<size_t>(id);
     if (index >= std::size(kStrings)) return L"";
     return g_chinese ? kStrings[index].zh : kStrings[index].en;
+}
+
+const wchar_t *TEnglish(Str id) {
+    const size_t index = static_cast<size_t>(id);
+    if (index >= std::size(kStrings)) return L"";
+    return kStrings[index].en;
 }
 
 }  // namespace nc

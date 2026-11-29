@@ -28,6 +28,9 @@ foreach ($test in $tests) {
     # <area>_test.cpp links src\<area>.cpp when it exists.
     $impl = Join-Path $root ("src\" + ($test.BaseName -replace '_test$', '') + '.cpp')
     if (Test-Path $impl) { $sources += $impl }
+    # Every module may call T(Str), so the string table is always linked.
+    $i18n = Join-Path $root 'src\i18n.cpp'
+    if ((Test-Path $i18n) -and ($sources -notcontains $i18n)) { $sources += $i18n }
 
     & $cxx '-std=c++20' '-O1' '-DNOMINMAX' '-DWIN32_LEAN_AND_MEAN' '-DUNICODE' '-D_UNICODE' `
         "-I$root\src" @sources '-static' '-o' $exe

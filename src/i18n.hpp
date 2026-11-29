@@ -24,6 +24,7 @@ enum class Str {
     Slogan, WelcomeStart, WelcomeOpenFolder,
     // Explorer / status
     Untitled, NoFolder, EmptyFolder, LnCol, NoResults, Matches, Replaced,
+    NoMatchingCommands,
     Wrapped, OutOfRange, AboutBody,
     // Search panel
     SearchPlaceholder,
@@ -37,5 +38,9 @@ bool isChinese();
 
 // Returns the string for the current language.
 const wchar_t *T(Str id);
+
+// Returns the English string regardless of the current language. The command
+// palette matches queries against both, so typing "save" finds 保存.
+const wchar_t *TEnglish(Str id);
 
 }  // namespace nc

@@ -178,6 +178,7 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
     if (const Json *n = root.find("name"); n && n->isString()) name = n->stringValue;
 
     if (const Json *colors = root.find("colors"); colors && colors->isObject()) {
+        applyColor(*colors, "descriptionForeground", &descriptionForeground);
         applyColor(*colors, "editor.background", &editorBackground);
         applyColor(*colors, "editor.foreground", &editorForeground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);
@@ -363,6 +364,11 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("activityBarIndicatorWidth", &activityBarIndicatorWidth);
     metric("activityBarIndicatorInset", &activityBarIndicatorInset);
     metric("menuBarPadding", &menuBarPadding);
+    metric("quickInputWidth", &quickInputWidth);
+    metric("quickInputTop", &quickInputTop);
+    metric("quickInputInputHeight", &quickInputInputHeight);
+    metric("quickInputMaxVisibleRows", &quickInputMaxVisibleRows);
+    metric("quickInputPadding", &quickInputPadding);
     metric("menuBarTitleReserve", &menuBarTitleReserve);
 
     if (const Json *entry = metrics->find("lineHeightRatio");
@@ -375,6 +381,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
 
     const Json *colors = root.find("colors");
     if (colors && colors->isObject()) {
+        applyColor(*colors, "descriptionForeground", &descriptionForeground);
         applyColor(*colors, "editor.background", &editorBackground);
         applyColor(*colors, "editor.foreground", &editorForeground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);

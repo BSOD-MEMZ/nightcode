@@ -79,6 +79,7 @@ struct Theme {
     Rgba indentGuide{64, 64, 64, 255};
     Rgba widgetBackground{37, 37, 38, 255};
     Rgba widgetBorder{69, 69, 69, 255};
+    Rgba descriptionForeground{156, 156, 156, 255};  // VS Code: descriptionForeground
     Rgba scrollbarSlider{121, 121, 121, 102};
     Rgba badgeBackground{0, 122, 204, 255};
 
@@ -126,6 +127,11 @@ struct Theme {
     int scrollbarTrackPadding = 2;   // thumb inset inside the track
     int activityBarIndicatorWidth = 2;
     int activityBarIndicatorInset = 10;
+    int quickInputWidth = 600;
+    int quickInputTop = 8;
+    int quickInputInputHeight = 26;
+    int quickInputMaxVisibleRows = 12;
+    int quickInputPadding = 8;
     int menuBarPadding = 4;
     int menuBarTitleReserve = 120;
 
