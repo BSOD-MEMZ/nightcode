@@ -28,6 +28,8 @@ primary development machine has 4 GB of RAM.
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025) and loaded from themes/tokens.json | ✅ |
+| Shell-drawn editor scrollbar (14 px, theme slider, no arrows) | ✅ |
 | Command palette, LSP, terminal, split view, session restore | ❌ next |
 
 ## Keyboard

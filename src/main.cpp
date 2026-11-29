@@ -1217,28 +1217,38 @@ void paintScrollbar(const Layout &l) {
 void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
 
-    std::wstring left = L"  \u2726  " + g_fileName;
+    const float height = static_cast<float>(l.statusBar.bottom - l.statusBar.top);
+
+    // Left group: the active file, the way VS Code shows the workspace/branch.
+    std::wstring left = g_fileName;
     drawText(left, g_fmtUi, g_theme.statusBarForeground,
-             static_cast<float>(l.statusBar.left + S(4)),
-             static_cast<float>(l.statusBar.top),
-             static_cast<float>(l.statusBar.right - l.statusBar.left),
-             static_cast<float>(l.statusBar.bottom - l.statusBar.top));
+             static_cast<float>(l.statusBar.left + S(10)), static_cast<float>(l.statusBar.top),
+             static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.4f, height);
 
-    wchar_t buffer[200];
     if (!g_statusMessage.empty()) {
-        swprintf_s(buffer, L"%s", g_statusMessage.c_str());
-    } else {
-        wchar_t position[96];
-        swprintf_s(position, nc::T(nc::Str::LnCol), g_statusLine, g_statusColumn);
-        swprintf_s(buffer, L"%s    UTF-8    C++    ", position);
+        drawText(g_statusMessage, g_fmtUi, g_theme.statusBarForeground,
+                 static_cast<float>(l.statusBar.left + S(220)),
+                 static_cast<float>(l.statusBar.top), D(S(360)), height);
+        return;
     }
-    float width = D(S(240));
-    drawText(buffer, g_fmtUi, g_theme.statusBarForeground,
-             static_cast<float>(l.statusBar.right) - width,
-             static_cast<float>(l.statusBar.top), width,
-             static_cast<float>(l.statusBar.bottom - l.statusBar.top));
-}
 
+    // Right group, in VS Code's order: position, indent, encoding, EOL, language.
+    wchar_t position[96];
+    swprintf_s(position, nc::T(nc::Str::LnCol), g_statusLine, g_statusColumn);
+
+    const std::wstring items[] = {position, L"Spaces: 4", L"UTF-8", L"LF", L"C++"};
+    float x = static_cast<float>(l.statusBar.right) - S(8);
+    for (int i = static_cast<int>(std::size(items)) - 1; i >= 0; --i) {
+        const std::wstring &text = items[i];
+        // 7 px per character is accurate enough for the ASCII items and avoids a
+        // measure round-trip per frame.
+        const float width = D(static_cast<int>(text.size()) * S(7));
+        x -= width;
+        drawText(text, g_fmtUi, g_theme.statusBarForeground, x,
+                 static_cast<float>(l.statusBar.top), width, height);
+        x -= D(S(16));  // item padding
+    }
+}
 void paint() {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(g_main, &ps);

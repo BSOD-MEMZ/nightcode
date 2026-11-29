@@ -87,6 +87,9 @@ look wrong — it answers "is this a theme bug or a lexer bug" immediately.
   never re-point a document with `SCI_SETDOCPOINTER` (that is what crashed the first attempt).
 - **`syncEditorVisibility()` enumerates real child windows** rather than a bookkeeping list,
   because an orphaned editor silently sits on top of the active document.
+- **Geometry comes from `themes/tokens.json`**, which is measured from VS Code **1.104.0**
+  (`f220831`, 2025-09-09) and carries a `file:line` for every value. Do not add layout
+  constants to C++: add the metric to tokens.json and read it through `Theme`.
 - **Do not copy Notepad4's SCFIND_* values.** Its patched Scintilla renumbers the flags
   (`WORDSTART/REGEXP/POSIX/CXX11REGEX` = `0x10/0x20/0x40/0x80`) while upstream uses
   `0x00100000+`. NightCode must always use the upstream values from `third_party/`.
