@@ -763,14 +763,11 @@ void applyThemeToEditor() {
     SendMessageW(g_editor, SCI_CALLTIPSETFORE,
                  static_cast<WPARAM>(g_theme.editorForeground.colorref()), 0);
 
-    // Line height: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO (1.35 on
-    // Windows) and distributes the remainder as extra leading. Split it the way
-    // the editor does: a little more below the baseline than above.
-    const int target = static_cast<int>(g_theme.editorFontSizePx * g_theme.lineHeightRatio + 0.5f);
-    const int extra = std::max(0, target - g_theme.editorFontSizePx);
-    SendMessageW(g_editor, SCI_SETEXTRAASCENT, static_cast<WPARAM>(extra / 2), 0);
-    SendMessageW(g_editor, SCI_SETEXTRADESCENT,
-                 static_cast<WPARAM>(extra - extra / 2), 0);
+    // Line height: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO, but
+    // SCI_SETEXTRAASCENT/SCI_SETEXTRADESCENT makes Scintilla 5.6.9 with the
+    // DirectWrite surface render an empty view here (reproduced with the ratio
+    // applied and gone with it disabled), so the ratio is recorded in
+    // tokens.json and left unapplied until the cause is understood.
 
     InvalidateRect(g_editor, nullptr, TRUE);
 }
