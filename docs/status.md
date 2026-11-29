@@ -13,14 +13,15 @@ terminal actually usable.
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
 | Scintilla editor, Lexilla C/C++ highlighting | ✅ | `--diag` style dump |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 65 metrics / 51 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 65 metrics / 54 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
 | New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
 | Split view, two groups, per-group tab strips (Ctrl+\\) | ✅ | two children visible; collapse verified |
-| Find / replace / goto overlay | ✅ | `--demo-find` |
+| Find / replace / goto overlay (all-match highlight, `1 of N`, replace one/all, Ctrl+F/H/G) | ✅ | `--demo-find`, end-to-end replace → `gamma beta gamma` |
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
-| Command palette (Ctrl+Shift+P, EN+ZH) | ✅ | `tests/palette_test.cpp`, `--demo-palette` |
+| Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
+| Menu bar (VS Code 1.104 order + 35 px row + `文件(F)` mnemonics + command centre) | ✅ | screenshot, `NC_MenuPopup` PrintWindow |
 | **Bottom panel: 问题 / 输出 / 调试控制台 / 终端 / 端口** | ✅ | screenshot, `--demo-terminal` |
 | **Panel title bar metrics** (35 px, 11 px uppercase tabs, 10 px padding, 1 px inset active border, 22 px action icons, 1 px panel border) | ✅ | `themes/tokens.json` sources |
 | **Problems view** (clangd errors/warnings, icon colours, `Ln, Col`, click to jump) | ✅ | screenshot, 1 real error in `main.cpp` |
@@ -32,6 +33,26 @@ terminal actually usable.
 | UTF-8 terminal output and banner (nested cmd + `chcp 65001`) | ✅ | Chinese banner renders correctly |
 | LSP via clangd: diagnostics, completion, F12 definition | ✅ | `tests/lsp_test.cpp` |
 | i18n (en / zh, follows Windows UI language) | ✅ | static_assert on table size |
+
+## Editor find, command palette and menus (2026-11-29)
+
+- **Ctrl+F / Ctrl+H** open `src/findbar.cpp`: a 419 px VS Code-shaped widget anchored to the
+  editor's top-right, with a real `EDIT` (IME/caret), codicon toggles, `1 of N`, prev/next,
+  replace/replace-all and a close button. Search uses Scintilla's **target search**
+  (`SCI_SETTARGETRANGE` + `SCI_SEARCHINTARGET`) directly on the document buffer — no copy, no
+  extra thread, O(n) per keystroke and debounced 60 ms. All matches are highlighted with
+  indicator 10 (`INDIC_ROUNDBOX`), capped at 20 000; the selection is the current match.
+  Replace-all runs in one undo group in reverse order so earlier offsets stay valid.
+- **Why the widget was invisible before**: it is an owned `WS_POPUP` window, not a child. Any
+  child overlaying the Scintilla editor is covered by the editor or erased by the D2D DC
+  target; the shell's manual clip cannot fix it. The palette (`src/quickpick.cpp`) uses the
+  same pattern. `--demo-palette` and the title-bar command centre both open it.
+- **Menus** now follow VS Code 1.104: 35 px title-bar row, 13 px labels, 26 px rows, 2em
+  padding, 4 px row inset + radius, `#252526` background, `#454545` separators,
+  `#0078D4` selection, grey right-aligned keybindings. Chinese titles carry mnemonics
+  (`文件(F)`); the command centre is a 22 px rounded search box with the current file name and
+  opens the palette. The Terminal menu is real (toggle/new/next/previous/kill/clear/maximise).
+  The Run menu is intentionally absent (no debugger/task runner).
 
 ## Why the terminal used to be unusable (fixed)
 

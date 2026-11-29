@@ -31,8 +31,10 @@ src/syntax.hpp        Lexilla style id -> TokenRole mapping
 src/i18n.*            String table (en/zh), follows the Windows UI language
 src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* helpers)
 src/search.*          Multithreaded "find in files" engine
-src/findbar.*         Find / replace / goto overlay (top-level popup window)
+src/findbar.*         Find / replace / goto overlay (owned popup window over the editor)
+src/quickpick.*       Command palette overlay (owned popup + real EDIT field)
 src/menupopup.*       Themed popup menu (replaces TrackPopupMenu)
+src/icons.*           Asset PNG alpha-blitting for GDI windows (shared icon cache)
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
 src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY process
 src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
@@ -52,7 +54,7 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 65 metrics + 51 colours, each
+2. **Every geometry value comes from `themes/tokens.json`.** 65 metrics + 54 colours, each
    with a `file:line` from VS Code **1.104.0** (`f220831`, 2025-09-09). Infered values are
    marked `inferred` in their `source` field — keep that honesty. Read them through `Theme`;
    never add a layout constant to C++. The only allowed literals are inside `paintWelcome`,
@@ -140,12 +142,19 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   HWND render target (that presents a swap chain over the Scintilla child and flickers).
 - **`BindDC` resets the DC clip**, so a full-client `fillRect` still paints over the editor.
   Therefore `paint()` has **no full-client fill**: each chrome region fills only its own rect,
-  and the clip region subtracts the editor. Shell overlays drawn *inside* the editor rect
-  (command palette) must be punched back out of that clip via `paletteBounds()`.
+  and the clip region subtracts the editor.
 - **`InvalidateRect` must be narrow.** A full-window invalidate on every `SCN_UPDATEUI`
   repainted everything on every scroll line; status bar + scrollbar only now.
 - **Resizing a Scintilla child does not always repaint it** — invalidate it after
   `SetWindowPos` in `layoutChildren()`, or the area comes back black.
+- **Overlays over the editor must be owned popup windows, not children painted by the
+  shell.** The palette used to be drawn by `paint()` inside the editor rect; the Scintilla
+  child sits above the parent's surface and the D2D DC target resets the GDI clip, so the
+  widget was invisible even after punching a hole in the exclusion region. `FindBar` and
+  `CommandPalette` are `WS_POPUP` windows owned by the main window: they take the foreground
+  (so their EDIT fields receive keys), and `hide()` re-activates the owner. A child overlay
+  (the terminal panel) only works because it is a sibling of Scintilla in a region the shell
+  never paints.
 
 **Tab and editor model**
 - **One Scintilla window per tab.** Never re-point a document with `SCI_SETDOCPOINTER`
@@ -238,6 +247,14 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   are tracked for the reported file, not per tab.
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
 - No session restore, no quick-open (Ctrl+P).
+- Menus: the **Run menu is omitted** (there is no debugger/task runner to back it), so the
+  title bar shows 文件/编辑/选择/视图/转到/终端/帮助 rather than VS Code's eight menus. The
+  command centre is a static search box plus the current file name, not the full command
+  centre.
+- Find: `Ctrl+F` / `Ctrl+H` are real overlays with all-match highlighting, `1 of N`, replace
+  one/all and Scintilla-backed search. `Ctrl+F` always opens/focuses (it does not close the
+  widget); Escape or the close button hide it. Regex uses Scintilla's C++11 engine, so
+  replacement backreferences are Scintilla's `\1` syntax.
 - Animation is not implemented. The renderer is immediate-mode D2D into a window DC: no
   back buffer, no vsync, no dirty-rect tracking. Any animation work should start with a frame
   clock + offscreen chrome bitmap + dirty rects, not with per-frame full repaints (see

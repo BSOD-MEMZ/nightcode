@@ -103,6 +103,9 @@ struct Theme {
     Rgba inputPlaceholderForeground{166, 166, 166, 255};
     Rgba toolbarHoverBackground{90, 93, 94, 80};        // toolbar.hoverBackground
     Rgba disabledForeground{204, 204, 204, 128};
+    Rgba menuSelectionBackground{0, 120, 212, 255};     // menu.selectionBackground
+    Rgba menuSelectionForeground{255, 255, 255, 255};   // menu.selectionForeground
+    Rgba menuSeparatorBackground{69, 69, 69, 255};      // menu.separatorBackground
 
     // Typography
     std::string uiFont = "Segoe UI";

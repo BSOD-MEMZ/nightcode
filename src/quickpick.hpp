@@ -1,0 +1,85 @@
+// NightCode - command palette window (VS Code quick input).
+//
+// The palette used to be painted by the shell inside the editor rect, which
+// cannot work: the Scintilla child is above the parent's surface, so the widget
+// was clipped away no matter what region the painter punched out. It is now a
+// child overlay of the main window, above the editor, with a real EDIT field so
+// IME and caret handling come for free.
+#pragma once
+
+#include <windows.h>
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "palette.hpp"
+#include "theme.hpp"
+
+namespace nc {
+
+class CommandPalette {
+public:
+    CommandPalette() = default;
+    ~CommandPalette();
+
+    bool create(HWND owner, const Theme &theme);
+    void setTheme(const Theme &theme);
+    void setItems(std::vector<PaletteItem> items);
+
+    // Called with the command id when the user accepts an entry.
+    void setAcceptHandler(std::function<void(int)> handler);
+    // Called when the palette closes without running a command (Escape/click
+    // outside); the shell restores editor focus.
+    void setCloseHandler(std::function<void()> handler);
+
+    void show();
+    void hide();
+    bool visible() const;
+    bool created() const { return window_ != nullptr; }
+    HWND hwnd() const { return window_; }
+    void setQuery(const std::wstring &query);
+
+    // Re-anchors the palette inside the editor area (client coordinates of the
+    // main window).
+    void reposition(const RECT &editorRect);
+
+private:
+    static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM);
+    LRESULT handle(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    int px(int logical) const;
+    void ensureFonts();
+    void destroyFonts();
+    void relayout();
+    void ensureSelectionVisible();
+    void paint(HDC dc);
+    void accept();
+    int visibleRows() const;
+    int rowAt(int y) const;
+
+    HWND window_ = nullptr;
+    HWND owner_ = nullptr;
+    HWND edit_ = nullptr;
+    WNDPROC oldEditProc_ = nullptr;
+    Theme theme_{};
+    PaletteModel model_;
+    std::function<void(int)> acceptHandler_;
+    std::function<void()> closeHandler_;
+
+    int dpi_ = 96;
+    int scroll_ = 0;
+    int hover_ = -1;
+    HFONT uiFont_ = nullptr;
+    HFONT smallFont_ = nullptr;
+    HBRUSH editBrush_ = nullptr;
+    HDC memDC_ = nullptr;
+    HBITMAP memBitmap_ = nullptr;
+    HGDIOBJ memOld_ = nullptr;
+    int memWidth_ = 0;
+    int memHeight_ = 0;
+    RECT editorRect_{};
+};
+
+}  // namespace nc

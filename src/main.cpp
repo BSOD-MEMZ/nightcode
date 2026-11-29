@@ -42,6 +42,7 @@
 #include "Lexilla.h"
 #include "findbar.hpp"
 #include "palette.hpp"
+#include "quickpick.hpp"
 #include "terminalpanel.hpp"
 #include "lsp.hpp"
 #include "i18n.hpp"
@@ -114,13 +115,16 @@ bool g_terminalSashHover = false;
 int g_terminalDragStartY = 0;
 int g_terminalDragStartHeight = 0;
 
-nc::PaletteModel g_palette;
-bool g_paletteOpen = false;
+// Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the widget
+// is an owned popup above the editor (quickpick.hpp). A child overlay is not an
+// option: the Scintilla child covers the parent's surface and the D2D DC target
+// resets the GDI clip, so the palette would never be visible.
+nc::CommandPalette g_palette;
 void openPalette();
-void closePalette(bool restoreFocus);
 void toggleTerminal();
 void executeCommand(int command);
 void layoutChildren();
+void showFind(nc::FindBar::Mode mode);
 
 struct Tab {
     HWND editor = nullptr;
@@ -274,6 +278,8 @@ enum Command {
     CmdNextTerminal = 44,
     CmdPreviousTerminal = 45,
     CmdToggleMaximizedPanel = 46,
+    CmdKillTerminal = 47,
+    CmdClearTerminal = 48,
     CmdToggleLanguage = 51,
     CmdAbout = 50,
 };
@@ -310,9 +316,6 @@ const MenuEntry kViewMenu[] = {
     {CmdToggleExplorer, nc::Str::Explorer, L"Ctrl+E"},
     {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
     {CmdToggleWrap, nc::Str::WordWrap, L"Alt+Z"},
-    {CmdToggleTerminal, nc::Str::Terminal, L"Ctrl+`"},
-    {CmdNewTerminal, nc::Str::NewTerminal, L"Ctrl+Shift+`"},
-    {CmdToggleMaximizedPanel, nc::Str::MaximizePanel, L""},
     {CmdSplitEditor, nc::Str::SplitEditor, L"Ctrl+\\"},
     {CmdZoomIn, nc::Str::ZoomIn, L"Ctrl++"},
     {CmdZoomOut, nc::Str::ZoomOut, L"Ctrl+-"},
@@ -321,6 +324,17 @@ const MenuEntry kViewMenu[] = {
 const MenuEntry kGoMenu[] = {
     {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
     {CmdFindInFiles, nc::Str::SearchInFiles, L"Ctrl+Shift+F"},
+};
+// VS Code puts terminal commands in their own menu, which is why they are not
+// in View above.
+const MenuEntry kTerminalMenu[] = {
+    {CmdToggleTerminal, nc::Str::Terminal, L"Ctrl+`"},
+    {CmdNewTerminal, nc::Str::NewTerminal, L"Ctrl+Shift+`"},
+    {CmdNextTerminal, nc::Str::NextTerminal, L"Ctrl+PageDown"},
+    {CmdPreviousTerminal, nc::Str::PreviousTerminal, L"Ctrl+PageUp"},
+    {CmdKillTerminal, nc::Str::KillTerminal, L""},
+    {CmdClearTerminal, nc::Str::ClearTerminal, L""},
+    {CmdToggleMaximizedPanel, nc::Str::MaximizePanel, L""},
 };
 const MenuEntry kHelpMenu[] = {
     {CmdToggleLanguage, nc::Str::SwitchLanguage, L""},
@@ -339,6 +353,7 @@ const MenuDef kMenus[] = {
     {nc::Str::MenuSelection, kSelectionMenu, static_cast<int>(std::size(kSelectionMenu))},
     {nc::Str::MenuView, kViewMenu, static_cast<int>(std::size(kViewMenu))},
     {nc::Str::MenuGo, kGoMenu, static_cast<int>(std::size(kGoMenu))},
+    {nc::Str::Terminal, kTerminalMenu, static_cast<int>(std::size(kTerminalMenu))},
     {nc::Str::MenuHelp, kHelpMenu, static_cast<int>(std::size(kHelpMenu))},
 };
 
@@ -362,10 +377,8 @@ struct Layout {
 };
 
 struct Layout;
-void paintPalette(const Layout &layout);
-RECT paletteBounds(const Layout &layout);
 
-constexpr int kMenuBarHeight = 30;
+constexpr int kMenuBarHeight = 35;
 
 Layout computeLayout(HWND hwnd) {
     RECT rc;
@@ -1192,33 +1205,113 @@ void paintActivityBar(const Layout &l) {
     }
 }
 
+// VS Code shows Chinese menu titles with their mnemonic, e.g. 文件(F). The
+// English UI leaves them out; the same labels feed the command palette, so the
+// decoration is applied only while painting/hit-testing the bar.
+std::wstring menuDisplayLabel(int index) {    std::wstring label = nc::T(kMenus[index].label);
+    static const wchar_t *kMnemonics[] = {L"(F)", L"(E)", L"(S)", L"(V)",
+                                          L"(G)", L"(T)", L"(H)"};
+    if (nc::isChinese() && index >= 0 && index < static_cast<int>(std::size(kMnemonics))) {
+        label += kMnemonics[index];
+    }
+    return label;
+}
+
+// The command centre: 38 vw wide, max 600, 22 px tall, radius 6, centred in the
+// space that is left after the menu titles (VS Code lays the menubar, centre and
+// window controls out as flex children; drawing it over the menus is wrong).
+int menuLabelWidth(int index);
+RECT commandCenterBounds(const Layout &l) {
+    int menuEnd = S(g_theme.menuBarPadding);
+    for (int i = 0; i < static_cast<int>(std::size(kMenus)); ++i) {
+        menuEnd += menuLabelWidth(i);
+    }
+    const int left = menuEnd + S(8);
+    const int right = l.menuBar.right - S(8);
+    if (right - left < S(160)) return RECT{};
+    const int barWidth = l.menuBar.right - l.menuBar.left;
+    const int desired = std::min<int>(S(600), barWidth * 38 / 100);
+    const int width = std::min(desired, right - left);
+    const int height = S(22);
+    const int cx = left + (right - left) / 2;
+    const int cy = (l.menuBar.top + l.menuBar.bottom) / 2;
+    return RECT{cx - width / 2, cy - height / 2, cx + width / 2, cy + height / 2};
+}
+
+int g_hoverMenu = -1;
+int g_openMenu = -1;
+
+nc::Rgba blendColor(nc::Rgba foreground, nc::Rgba background) {
+    const int alpha = foreground.a;
+    if (alpha >= 255) return foreground;
+    auto mix = [alpha](uint8_t f, uint8_t b) {
+        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
+    };
+    return nc::Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
+                    mix(foreground.b, background.b), 255};
+}
+
 // Measured label width including the item padding. Shared by the painter and the
 // hit test so the two can never disagree.
 int menuLabelWidth(int index) {
-    const std::wstring label = nc::T(kMenus[index].label);
-    return static_cast<int>(measureText(g_fmtUi, label)) +
+    return static_cast<int>(measureText(g_fmtUi, menuDisplayLabel(index))) +
            2 * S(g_theme.menuBarItemPadding);
 }
 
 void paintMenuBar(const Layout &l) {
     fillRect(l.menuBar, g_theme.titleBarBackground);
 
+    const float itemHeight = static_cast<float>(S(24));
+    const float itemTop = static_cast<float>(l.menuBar.top) +
+                          (static_cast<float>(l.menuBar.bottom - l.menuBar.top) - itemHeight) / 2.0f;
+    const nc::Rgba hover = blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground);
+
     float x = D(S(g_theme.menuBarPadding));
     for (const MenuDef &menu : kMenus) {
-        const std::wstring label = nc::T(menu.label);
-        const float width = D(menuLabelWidth(static_cast<int>(&menu - kMenus)));
-        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x, 0.0f, width,
-                 static_cast<float>(D(S(kMenuBarHeight))));
+        const int index = static_cast<int>(&menu - kMenus);
+        const std::wstring label = menuDisplayLabel(index);
+        const float width = D(menuLabelWidth(index));
+        const bool highlighted = index == g_openMenu || index == g_hoverMenu;
+        if (highlighted) {
+            RECT box{static_cast<int>(x), static_cast<int>(itemTop),
+                     static_cast<int>(x + width), static_cast<int>(itemTop + itemHeight)};
+            fillRound(box, hover, 5.0f);
+        }
+        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x, itemTop, width, itemHeight);
         x += width;
     }
 
-    RECT title{l.menuBar.right - S(g_theme.menuBarTitleReserve), l.menuBar.top,
-               l.menuBar.right - S(g_theme.menuBarPadding),
-               l.menuBar.bottom};
-    drawText(L"NightCode", g_fmtUi, nc::Rgba{120, 120, 120, 255},
-             static_cast<float>(title.left), static_cast<float>(title.top),
-             static_cast<float>(title.right - title.left),
-             static_cast<float>(title.bottom - title.top));
+    // Command centre (the search box VS Code puts in the middle of the title
+    // bar). It is a real command palette affordance, not decoration.
+    const RECT centre = commandCenterBounds(l);
+    if (centre.right > centre.left && centre.bottom > centre.top) {
+        const nc::Rgba centreBackground =
+            blendColor(nc::Rgba{255, 255, 255, 13}, g_theme.titleBarBackground);
+        const nc::Rgba centreBorder =
+            blendColor(nc::Rgba{231, 231, 231, 51}, g_theme.titleBarBackground);
+        fillRound(centre, centreBackground, 6.0f);
+        RECT border = centre;
+        // 1 px border drawn as four thin rects: D2D has no cheap rounded stroke
+        // here and a square border would clash with the radius.
+        fillRect(RECT{border.left + S(4), border.top, border.right - S(4), border.top + S(1)},
+                 centreBorder);
+        fillRect(RECT{border.left + S(4), border.bottom - S(1), border.right - S(4),
+                      border.bottom},
+                 centreBorder);
+        fillRect(RECT{border.left, border.top + S(4), border.left + S(1), border.bottom - S(4)},
+                 centreBorder);
+        fillRect(RECT{border.right - S(1), border.top + S(4), border.right, border.bottom - S(4)},
+                 centreBorder);
+
+        RECT icon{centre.left + S(7), centre.top, centre.left + S(7) + S(16), centre.bottom};
+        drawIconBitmap("search", icon, false, 16);
+        std::wstring title = g_fileName.empty() ? std::wstring(nc::T(nc::Str::AppName))
+                                                : g_fileName;
+        drawText(title, g_fmtUi, nc::Rgba{204, 204, 204, 255},
+                 static_cast<float>(centre.left + S(28)), static_cast<float>(centre.top),
+                 static_cast<float>(centre.right - centre.left - S(36)),
+                 static_cast<float>(centre.bottom - centre.top));
+    }
 }
 
 void paintWelcome(const Layout &l) {
@@ -1605,14 +1698,6 @@ void paint() {
     HRGN clip = CreateRectRgnIndirect(&client);
     if (editorOnScreen) {
         HRGN editorRegion = CreateRectRgnIndirect(&layout.editor);
-        if (g_paletteOpen) {
-            // The palette is drawn by the shell, inside the editor rect: punch
-            // it out of the exclusion or it would be clipped away.
-            const RECT palette = paletteBounds(layout);
-            HRGN paletteRegion = CreateRectRgnIndirect(&palette);
-            CombineRgn(editorRegion, editorRegion, paletteRegion, RGN_DIFF);
-            DeleteObject(paletteRegion);
-        }
         CombineRgn(clip, clip, editorRegion, RGN_DIFF);
         DeleteObject(editorRegion);
     }
@@ -1657,10 +1742,16 @@ void paint() {
         }
     }
     paintStatusBar(l);
-    paintPalette(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
+
+    // The D2D DC target resets the GDI clip, so a shell frame can cover the
+    // child overlays that sit over the editor (find widget, command palette).
+    // Repaint them after every shell frame; they are siblings, so this cannot
+    // recurse back into the shell painter.
+    if (g_findBar.visible()) InvalidateRect(g_findBar.hwnd(), nullptr, FALSE);
+    if (g_palette.visible()) InvalidateRect(g_palette.hwnd(), nullptr, FALSE);
 
     EndPaint(g_main, &ps);
 }
@@ -1697,9 +1788,11 @@ void layoutChildren() {
     syncEditorVisibility();
 
     // Keep the find widget anchored to the editor's top-right corner.
+    g_findBar.setEditor(g_editor);
     RECT editorScreen{};
     GetWindowRect(g_editor, &editorScreen);
     g_findBar.reposition(editorScreen);
+    if (g_palette.visible()) g_palette.reposition(l.editor);
 }
 
 void updateStatusFromCaret() {
@@ -2525,9 +2618,9 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     }
                     return 0;
                 }
-                case 'F': g_findBar.toggle(nc::FindBar::Mode::Find); return 0;
-                case 'H': g_findBar.toggle(nc::FindBar::Mode::Replace); return 0;
-                case 'G': g_findBar.show(nc::FindBar::Mode::Goto); return 0;
+                case 'F': showFind(nc::FindBar::Mode::Find); return 0;
+                case 'H': showFind(nc::FindBar::Mode::Replace); return 0;
+                case 'G': showFind(nc::FindBar::Mode::Goto); return 0;
                 case 'S': saveDocument(shift); return 0;
                 case 'O': openDocumentDialog(); return 0;
                 case 'N': newDocument(); return 0;
@@ -2539,10 +2632,15 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (wParam == VK_ESCAPE) {
-            g_findBar.hide();
+            if (g_findBar.visible()) {
+                g_findBar.hide();
+                return 0;
+            }
         }
     }
     if (msg == WM_SETFOCUS) {
+        // Clicking into the editor dismisses the command palette, like VS Code.
+        if (g_palette.visible()) g_palette.hide();
         // Clicking or tabbing into a group's editor makes that group active.
         for (size_t i = 0; i < g_tabs.size(); ++i) {
             if (g_tabs[i].editor == hwnd && g_tabs[i].group != g_activeGroup) {
@@ -2612,9 +2710,13 @@ void openFolderDialog() {
 
 void executeCommand(int command);
 void openPalette();
-void closePalette(bool restoreFocus);
 void toggleTerminal();
 void layoutChildren();
+void showFind(nc::FindBar::Mode mode) {
+    if (!g_editor) return;
+    g_findBar.setEditor(g_editor);
+    g_findBar.show(mode);
+}
 
 // ---------------------------------------------------------------- palette
 
@@ -2692,112 +2794,15 @@ void toggleTerminal() {
 }
 
 void openPalette() {
-    if (!g_paletteOpen) {
-        g_paletteOpen = true;
-        g_palette.setQuery(L"");
-        g_palette.setSelection(0);
+    if (!g_palette.created()) {
+        if (!g_palette.create(g_main, g_theme)) return;
+        g_palette.setAcceptHandler([](int command) { executeCommand(command); });
+        g_palette.setCloseHandler([] {
+            if (g_editor) SetFocus(g_editor);
+        });
     }
-    // The query is typed into the shell, so the editor gives up focus while the
-    // palette is open; it is restored on close.
-    SetFocus(g_main);
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-void closePalette(bool restoreFocus) {
-    if (!g_paletteOpen) return;
-    g_paletteOpen = false;
-    if (restoreFocus && g_editor) SetFocus(g_editor);
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-void acceptPaletteSelection() {
-    const nc::PaletteItem *item = g_palette.selected();
-    const int command = item ? item->command : 0;
-    closePalette(true);
-    if (command != 0) executeCommand(command);
-}
-
-// Bounds of the palette widget. Shared by the painter and by the clip region in
-// paint(), which otherwise excludes this area along with the rest of the editor.
-RECT paletteBounds(const Layout &l) {
-    const int rowHeight = S(g_theme.listRowHeight);
-    const int width = std::min<int>(S(g_theme.quickInputWidth),
-                                    l.editor.right - l.editor.left - S(24));
-    const int left = l.editor.left + ((l.editor.right - l.editor.left) - width) / 2;
-    const int top = l.editor.top + S(g_theme.quickInputTop);
-    const int inputHeight = S(g_theme.quickInputInputHeight);
-    const int rows = std::min<int>(static_cast<int>(g_palette.results().size()),
-                                   S(g_theme.quickInputMaxVisibleRows));
-    const int listHeight = rows > 0 ? rows * rowHeight + S(1) : rowHeight;
-    return RECT{left, top, left + width, top + inputHeight + listHeight};
-}
-
-void paintPalette(const Layout &l) {
-    if (!g_paletteOpen) return;
-
-    const int rowHeight = S(g_theme.listRowHeight);
-    const int width = std::min<int>(S(g_theme.quickInputWidth),
-                                    l.editor.right - l.editor.left - S(24));
-    const int left = l.editor.left + ((l.editor.right - l.editor.left) - width) / 2;
-    const int top = l.editor.top + S(g_theme.quickInputTop);
-
-    const int inputHeight = S(g_theme.quickInputInputHeight);
-    RECT box{left, top, left + width, top + inputHeight};
-    fillRect(box, g_theme.widgetBackground);
-    RECT border{box.left, box.top, box.right, box.top + S(1)};
-    fillRect(border, g_theme.widgetBorder);
-
-    // Query line, with a caret drawn after the text.
-    const std::wstring prefix = L"> ";
-    const float textLeft = static_cast<float>(box.left + S(g_theme.quickInputPadding));
-    drawText(prefix + g_palette.query(), g_fmtUi, g_theme.editorForeground, textLeft,
-             static_cast<float>(box.top), static_cast<float>(width - 2 * S(g_theme.quickInputPadding)),
-             static_cast<float>(inputHeight));
-    const float caretX = textLeft + measureText(g_fmtUi, prefix + g_palette.query()) + D(1);
-    RECT caret{static_cast<int>(caretX), box.top + S(4), static_cast<int>(caretX) + S(1),
-               box.bottom - S(4)};
-    fillRect(caret, g_theme.editorForeground);
-
-    const auto &results = g_palette.results();
-    const int maxRows = S(g_theme.quickInputMaxVisibleRows);
-    const int rows = std::min<int>(static_cast<int>(results.size()), maxRows);
-    const int listTop = box.bottom + S(1);
-    if (rows > 0) {
-        RECT list{left, listTop, left + width, listTop + rows * rowHeight};
-        fillRect(list, g_theme.widgetBackground);
-    }
-
-    for (int i = 0; i < rows; ++i) {
-        const int y = listTop + i * rowHeight;
-        RECT row{left, y, left + width, y + rowHeight};
-        if (i == g_palette.selection()) {
-            fillRect(row, g_theme.listActiveSelectionBackground);
-        }
-        const nc::PaletteItem *item = results[static_cast<size_t>(i)];
-        std::wstring text = nc::T(item->category);
-        text += L": ";
-        text += nc::T(item->label);
-        drawText(text, g_fmtUi,
-                 i == g_palette.selection() ? g_theme.listActiveSelectionForeground
-                                            : g_theme.editorForeground,
-                 static_cast<float>(row.left + S(g_theme.quickInputPadding)),
-                 static_cast<float>(row.top),
-                 static_cast<float>(width - 2 * S(g_theme.quickInputPadding)), static_cast<float>(rowHeight));
-        if (item->shortcut && item->shortcut[0]) {
-            const float shortcutWidth = measureText(g_fmtUi, item->shortcut);
-            drawText(item->shortcut, g_fmtUi, g_theme.descriptionForeground,
-                     static_cast<float>(row.right - S(g_theme.quickInputPadding)) - shortcutWidth,
-                     static_cast<float>(row.top), shortcutWidth, static_cast<float>(rowHeight));
-        }
-    }
-
-    if (results.empty()) {
-        drawText(nc::T(nc::Str::NoMatchingCommands), g_fmtUi, g_theme.descriptionForeground,
-                 static_cast<float>(left + S(g_theme.quickInputPadding)),
-                 static_cast<float>(listTop),
-                 static_cast<float>(width - 2 * S(g_theme.quickInputPadding)),
-                 static_cast<float>(rowHeight));
-    }
+    g_palette.reposition(computeLayout(g_main).editor);
+    g_palette.show();
 }
 
 void executeCommand(int command) {
@@ -2815,8 +2820,8 @@ void executeCommand(int command) {
         case CmdCopy: SendMessageW(g_editor, WM_COPY, 0, 0); break;
         case CmdPaste: SendMessageW(g_editor, WM_PASTE, 0, 0); break;
         case CmdSelectAll: SendMessageW(g_editor, SCI_SELECTALL, 0, 0); break;
-        case CmdFind: g_findBar.show(nc::FindBar::Mode::Find); break;
-        case CmdReplace: g_findBar.show(nc::FindBar::Mode::Replace); break;
+        case CmdFind: showFind(nc::FindBar::Mode::Find); break;
+        case CmdReplace: showFind(nc::FindBar::Mode::Replace); break;
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;
@@ -2854,8 +2859,17 @@ void executeCommand(int command) {
             }
             break;
         case CmdToggleMaximizedPanel: toggleMaximizedPanel(!g_terminalMaximized); break;
+        case CmdKillTerminal:
+            if (g_terminalVisible) {
+                g_terminal.killActiveSession();
+                layoutChildren();
+            }
+            break;
+        case CmdClearTerminal:
+            if (g_terminalVisible) g_terminal.clearActiveSession();
+            break;
         case CmdSplitEditor: toggleSplit(); break;
-        case CmdGotoLine: g_findBar.show(nc::FindBar::Mode::Goto); break;
+        case CmdGotoLine: showFind(nc::FindBar::Mode::Goto); break;
 
         case CmdToggleLanguage:
             nc::setLanguage(!nc::isChinese());
@@ -2884,9 +2898,19 @@ void showMenuAt(int menuIndex, POINT screenPoint) {
         items.push_back({entry.command, nc::T(entry.label), entry.shortcut});
     }
 
+    // Paint the open menu title highlighted before the modal popup loop starts;
+    // otherwise the bar looks untouched while the menu is open.
+    g_openMenu = menuIndex;
+    g_hoverMenu = -1;
+    const RECT bar = computeLayout(g_main).menuBar;
+    InvalidateRect(g_main, &bar, FALSE);
+    UpdateWindow(g_main);
+
     const int chosen =
         nc::showMenuPopup(g_main, screenPoint.x, screenPoint.y, items.data(),
                           static_cast<int>(items.size()), g_theme);
+    g_openMenu = -1;
+    InvalidateRect(g_main, &bar, FALSE);
     if (chosen) executeCommand(chosen);
 }
 
@@ -2900,65 +2924,7 @@ int hitMenuBar(int x) {
     }
     return -1;
 }
-// Returns true when the palette consumed the key. Called from the shell's message
-// loop while the palette owns the keyboard.
-bool paletteKeyDown(WPARAM key) {
-    switch (key) {
-        case VK_ESCAPE:
-            closePalette(true);
-            return true;
-        case VK_RETURN:
-            acceptPaletteSelection();
-            return true;
-        case VK_UP:
-            g_palette.moveSelection(-1);
-            InvalidateRect(g_main, nullptr, FALSE);
-            return true;
-        case VK_DOWN:
-            g_palette.moveSelection(1);
-            InvalidateRect(g_main, nullptr, FALSE);
-            return true;
-        case VK_PRIOR:
-            g_palette.moveSelection(-g_theme.quickInputMaxVisibleRows);
-            InvalidateRect(g_main, nullptr, FALSE);
-            return true;
-        case VK_NEXT:
-            g_palette.moveSelection(g_theme.quickInputMaxVisibleRows);
-            InvalidateRect(g_main, nullptr, FALSE);
-            return true;
-        case VK_BACK: {
-            std::wstring query = g_palette.query();
-            if (!query.empty()) {
-                query.pop_back();
-                g_palette.setQuery(query);
-                InvalidateRect(g_main, nullptr, FALSE);
-            }
-            return true;
-        }
-        default:
-            return false;
-    }
-}
-
-bool paletteChar(WPARAM code) {
-    const wchar_t ch = static_cast<wchar_t>(code);
-    if (ch < 0x20 || ch == 0x7F) return true;  // control keys handled elsewhere
-    std::wstring query = g_palette.query();
-    query.push_back(ch);
-    g_palette.setQuery(query);
-    InvalidateRect(g_main, nullptr, FALSE);
-    return true;
-}
-
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    // The palette owns the keyboard while open: it is drawn by the shell, so the
-    // query is typed into the shell rather than into Scintilla.
-    if (g_paletteOpen && msg == WM_KEYDOWN) {
-        if (paletteKeyDown(wParam)) return 0;
-    }
-    if (g_paletteOpen && msg == WM_CHAR) {
-        if (paletteChar(wParam)) return 0;
-    }
     switch (msg) {
         case WM_CREATE: {
             SetWindowSubclass(g_editor, editorSubclass, 1, 0);
@@ -3009,6 +2975,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (nm->hwndFrom == g_editor) {
                 if (nm->code == SCN_UPDATEUI) {
                     updateStatusFromCaret();
+                    g_findBar.onEditorUpdate();
                 } else if (nm->code == SCN_SAVEPOINTLEFT) {
                     g_dirty = true;
                     updateTitle();
@@ -3063,7 +3030,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == 2) {
                 KillTimer(hwnd, 2);
-                g_findBar.show(nc::FindBar::Mode::Replace);
+                showFind(nc::FindBar::Mode::Replace);
                 g_findBar.setQuery(L"add");
             }
             if (wParam == 8) {
@@ -3140,6 +3107,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Row hover in the explorer / results list, like VS Code's list.
             const Layout layout = computeLayout(hwnd);
+            // Menu bar hover (also covers the command centre area, which is not
+            // a menu and simply clears the highlight).
+            const int menuHover = PtInRect(&layout.menuBar, pt) ? hitMenuBar(pt.x) : -1;
+            if (menuHover != g_hoverMenu) {
+                g_hoverMenu = menuHover;
+                InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
             const bool overSash = g_terminalVisible && !g_terminalMaximized &&
                                   PtInRect(&layout.panelSash, pt) != 0;
             if (overSash != g_terminalSashHover) {
@@ -3185,6 +3159,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             Layout layout = computeLayout(hwnd);
+            // Clicking the shell dismisses the quick input (clicks on Scintilla
+            // are handled by the editor focus path).
+            if (g_palette.visible()) g_palette.hide();
 
             // Panel sash: drag to resize the bottom panel, like VS Code's grid.
             if (g_terminalVisible && !g_terminalMaximized && PtInRect(&layout.panelSash, pt) &&
@@ -3244,6 +3221,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     ClientToScreen(hwnd, &screen);
                     screen.y += S(kMenuBarHeight);
                     showMenuAt(index, screen);
+                } else {
+                    const RECT centre = commandCenterBounds(layout);
+                    if (PtInRect(&centre, pt)) openPalette();
                 }
                 return 0;
             }

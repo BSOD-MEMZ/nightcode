@@ -86,6 +86,7 @@ constexpr Entry kStrings[] = {
     {L"Drag a view here to display.", L"将视图拖放到此处以显示。"},      // DragViewHere
     {L"No problems have been detected in the workspace so far.",
      L"到目前为止，未检测到工作区中的问题。"},                            // NoProblems
+    {L"%d of %d", L"%d / %d"},                                          // FindMatchCount
 };
 
 bool g_chinese = false;

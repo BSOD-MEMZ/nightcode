@@ -1,0 +1,492 @@
+#include "quickpick.hpp"
+
+#include <commctrl.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cstring>
+#include <iterator>
+
+#include "i18n.hpp"
+
+namespace nc {
+namespace {
+
+constexpr wchar_t kClassName[] = L"NC_CommandPalette";
+constexpr int kEditId = 1;
+
+// VS Code quick input metrics (quickInputWidget CSS / quickInput.ts defaults).
+constexpr int kWidthDip = 600;
+constexpr int kTopDip = 8;
+constexpr int kInputHeightDip = 28;
+constexpr int kRowHeightDip = 22;
+constexpr int kMaxRows = 12;
+
+COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
+
+Rgba blendOver(Rgba foreground, Rgba background) {
+    const int alpha = foreground.a;
+    if (alpha >= 255) return foreground;
+    auto mix = [alpha](uint8_t f, uint8_t b) {
+        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
+    };
+    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
+                mix(foreground.b, background.b), 255};
+}
+
+}  // namespace
+
+CommandPalette::~CommandPalette() {
+    destroyFonts();
+    if (editBrush_) DeleteObject(editBrush_);
+    if (memDC_) {
+        if (memOld_) SelectObject(memDC_, memOld_);
+        DeleteDC(memDC_);
+    }
+    if (memBitmap_) DeleteObject(memBitmap_);
+    if (window_) DestroyWindow(window_);
+}
+
+int CommandPalette::px(int logical) const { return MulDiv(logical, dpi_ > 0 ? dpi_ : 96, 96); }
+
+void CommandPalette::destroyFonts() {
+    if (uiFont_) DeleteObject(uiFont_);
+    if (smallFont_) DeleteObject(smallFont_);
+    uiFont_ = nullptr;
+    smallFont_ = nullptr;
+}
+
+void CommandPalette::ensureFonts() {
+    destroyFonts();
+    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    uiFont_ = CreateFontW(-px(theme_.uiFontSizePx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);
+    smallFont_ = CreateFontW(-px(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                             DEFAULT_PITCH | FF_DONTCARE, family);
+}
+
+bool CommandPalette::create(HWND owner, const Theme &theme) {
+    if (window_) return true;
+    owner_ = owner;
+    theme_ = theme;
+    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    if (dpi_ <= 0) dpi_ = 96;
+    ensureFonts();
+
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = &CommandPalette::proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = kClassName;
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    window_ = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, L"", WS_POPUP | WS_CLIPSIBLINGS,
+                              0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), this);
+    if (!window_) return false;
+
+    edit_ = CreateWindowExW(0, L"EDIT", L"",
+                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 0, 0,
+                            window_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (edit_) {
+        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        SendMessageW(edit_, EM_SETLIMITTEXT, 256, 0);
+        SetWindowLongPtrW(edit_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        oldEditProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            edit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&CommandPalette::editProc)));
+    }
+    ShowWindow(window_, SW_HIDE);
+    return true;
+}
+
+void CommandPalette::setTheme(const Theme &theme) {
+    theme_ = theme;
+    ensureFonts();
+    if (edit_) SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    if (editBrush_) {
+        DeleteObject(editBrush_);
+        editBrush_ = nullptr;
+    }
+    if (window_) InvalidateRect(window_, nullptr, TRUE);
+}
+
+void CommandPalette::setItems(std::vector<PaletteItem> items) {
+    model_.setItems(std::move(items));
+    if (window_) {
+        relayout();
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void CommandPalette::setAcceptHandler(std::function<void(int)> handler) {
+    acceptHandler_ = std::move(handler);
+}
+
+void CommandPalette::setCloseHandler(std::function<void()> handler) {
+    closeHandler_ = std::move(handler);
+}
+
+bool CommandPalette::visible() const { return window_ && IsWindowVisible(window_); }
+
+void CommandPalette::show() {
+    if (!window_) return;
+    model_.setQuery(L"");
+    scroll_ = 0;
+    if (edit_) SetWindowTextW(edit_, L"");
+    relayout();
+    SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    ShowWindow(window_, SW_SHOW);
+    SetForegroundWindow(window_);
+    if (edit_) {
+        SetFocus(edit_);
+        SendMessageW(edit_, EM_SETSEL, 0, -1);
+    }
+    InvalidateRect(window_, nullptr, TRUE);
+    // Same reason as the find widget: a freshly shown child overlay needs its
+    // first paint synchronously or the shell's next frame can leave it blank.
+    RedrawWindow(window_, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+}
+
+void CommandPalette::hide() {
+    if (!window_) return;
+    ShowWindow(window_, SW_HIDE);
+    if (owner_) SetForegroundWindow(owner_);
+}
+
+void CommandPalette::setQuery(const std::wstring &query) {
+    if (!edit_) return;
+    SetWindowTextW(edit_, query.c_str());
+    SendMessageW(edit_, EM_SETSEL, 0, -1);
+}
+
+void CommandPalette::reposition(const RECT &editorRect) {
+    if (!window_ || !owner_) return;
+    // The caller passes client coordinates of the main window; this is a popup,
+    // so everything is positioned in screen coordinates.
+    editorRect_ = editorRect;
+    MapWindowPoints(owner_, HWND_DESKTOP, reinterpret_cast<POINT *>(&editorRect_), 2);
+    relayout();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+int CommandPalette::visibleRows() const {
+    const int count = static_cast<int>(model_.results().size());
+    return std::max(1, std::min(kMaxRows, count));
+}
+
+void CommandPalette::relayout() {
+    if (!window_) return;
+    const int editorWidth = static_cast<int>(editorRect_.right - editorRect_.left);
+    const int width = std::max(px(320), std::min(px(kWidthDip), editorWidth - px(24)));
+    const int height = px(2) + px(kInputHeightDip) + visibleRows() * px(kRowHeightDip);
+    const int left = editorRect_.left + ((editorRect_.right - editorRect_.left) - width) / 2;
+    const int top = editorRect_.top + px(kTopDip);
+    SetWindowPos(window_, HWND_TOP, left, top, width, height, SWP_NOACTIVATE);
+
+    // Keep the selection inside the visible window.
+    ensureSelectionVisible();
+
+    if (edit_) {
+        SetWindowPos(edit_, nullptr, px(24), px(3), width - px(24) - px(10),
+                     px(kInputHeightDip) - px(4), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // Rounded 4 px corners, like the quick-input widget.
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(8), px(8));
+    SetWindowRgn(window_, region, TRUE);  // the window owns the region now
+}
+
+void CommandPalette::ensureSelectionVisible() {
+    const int count = static_cast<int>(model_.results().size());
+    if (count == 0) {
+        scroll_ = 0;
+        return;
+    }
+    const int rows = kMaxRows;
+    if (model_.selection() < scroll_) scroll_ = model_.selection();
+    if (model_.selection() >= scroll_ + rows) scroll_ = model_.selection() - rows + 1;
+    scroll_ = std::max(0, std::min(scroll_, std::max(0, count - 1)));
+}
+
+void CommandPalette::accept() {
+    const PaletteItem *item = model_.selected();
+    const int command = item ? item->command : 0;
+    hide();
+    if (command != 0 && acceptHandler_) acceptHandler_(command);
+}
+
+// ---------------------------------------------------------------- painting
+
+void CommandPalette::paint(HDC dc) {
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int width = client.right;
+    const int height = client.bottom;
+    if (width <= 0 || height <= 0) return;
+
+    HDC target = dc;
+    if (!memDC_ || memWidth_ != width || memHeight_ != height) {
+        if (memDC_) {
+            if (memOld_) SelectObject(memDC_, memOld_);
+            DeleteDC(memDC_);
+            memDC_ = nullptr;
+        }
+        if (memBitmap_) {
+            DeleteObject(memBitmap_);
+            memBitmap_ = nullptr;
+        }
+        memDC_ = CreateCompatibleDC(dc);
+        if (memDC_) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            void *bits = nullptr;
+            memBitmap_ = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (memBitmap_) {
+                memOld_ = SelectObject(memDC_, memBitmap_);
+                memWidth_ = width;
+                memHeight_ = height;
+                target = memDC_;
+            }
+        }
+    } else {
+        target = memDC_;
+    }
+
+    HBRUSH background = CreateSolidBrush(toColor(theme_.widgetBackground));
+    FillRect(target, &client, background);
+    DeleteObject(background);
+
+    const int inputHeight = px(kInputHeightDip);
+    RECT input{px(1), px(1), width - px(1), px(1) + inputHeight - px(2)};
+    HBRUSH inputBrush = CreateSolidBrush(toColor(theme_.inputBackground));
+    FillRect(target, &input, inputBrush);
+    DeleteObject(inputBrush);
+
+    HPEN borderPen = CreatePen(PS_SOLID, 1, toColor(theme_.widgetBorder));
+    HGDIOBJ oldPen = SelectObject(target, borderPen);
+    HGDIOBJ oldBrush = SelectObject(target, GetStockObject(NULL_BRUSH));
+    RoundRect(target, 0, 0, width, height, px(8), px(8));
+    SelectObject(target, oldBrush);
+    SelectObject(target, oldPen);
+    DeleteObject(borderPen);
+
+    SetBkMode(target, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(target, uiFont_);
+    SetTextColor(target, toColor(theme_.descriptionForeground));
+    RECT prefix{px(10), px(1), px(22), px(1) + inputHeight};
+    DrawTextW(target, L">", -1, &prefix, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    const auto &results = model_.results();
+    const int rows = visibleRows();
+    const int rowHeight = px(kRowHeightDip);
+    const int listTop = px(1) + inputHeight;
+
+    if (results.empty()) {
+        RECT row{px(12), listTop, width - px(12), listTop + rowHeight};
+        SetTextColor(target, toColor(theme_.descriptionForeground));
+        DrawTextW(target, T(Str::NoMatchingCommands), -1, &row,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else {
+        const int first = std::min(scroll_, std::max(0, static_cast<int>(results.size()) - 1));
+        for (int i = 0; i < rows; ++i) {
+            const int index = first + i;
+            if (index >= static_cast<int>(results.size())) break;
+            const PaletteItem &item = *results[static_cast<size_t>(index)];
+            RECT row{px(4), listTop + i * rowHeight, width - px(4),
+                     listTop + (i + 1) * rowHeight};
+            const bool selected = index == model_.selection();
+            if (selected) {
+                HBRUSH brush = CreateSolidBrush(toColor(theme_.listActiveSelectionBackground));
+                HGDIOBJ old = SelectObject(target, brush);
+                HGDIOBJ pen = SelectObject(target, GetStockObject(NULL_PEN));
+                RoundRect(target, row.left, row.top, row.right, row.bottom, px(4), px(4));
+                SelectObject(target, pen);
+                SelectObject(target, old);
+                DeleteObject(brush);
+            } else if (index == hover_) {
+                HBRUSH brush = CreateSolidBrush(toColor(theme_.listHoverBackground));
+                FillRect(target, &row, brush);
+                DeleteObject(brush);
+            }
+
+            const COLORREF foreground =
+                toColor(selected ? theme_.listActiveSelectionForeground : theme_.editorForeground);
+            SetTextColor(target, foreground);
+            RECT label{row.left + px(10), row.top, row.right - px(110), row.bottom};
+            DrawTextW(target, T(item.label), -1, &label,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            if (item.shortcut && item.shortcut[0]) {
+                SetTextColor(target, toColor(theme_.descriptionForeground));
+                RECT shortcut{row.left, row.top, row.right - px(10), row.bottom};
+                DrawTextW(target, item.shortcut, -1, &shortcut,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+    }
+    SelectObject(target, oldFont);
+
+    if (target != dc) BitBlt(dc, 0, 0, width, height, target, 0, 0, SRCCOPY);
+}
+
+// ---------------------------------------------------------------- messages
+
+int CommandPalette::rowAt(int y) const {
+    const int listTop = px(1) + px(kInputHeightDip);
+    if (y < listTop) return -1;
+    const int index = (y - listTop) / std::max(1, px(kRowHeightDip));
+    if (index < 0 || index >= visibleRows()) return -1;
+    const int absolute = scroll_ + index;
+    if (absolute >= static_cast<int>(model_.results().size())) return -1;
+    return absolute;
+}
+
+LRESULT CALLBACK CommandPalette::proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_NCCREATE) {
+        auto *self = reinterpret_cast<CommandPalette *>(
+            reinterpret_cast<CREATESTRUCTW *>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->window_ = hwnd;
+        return TRUE;
+    }
+    auto *self = reinterpret_cast<CommandPalette *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    return self->handle(msg, wParam, lParam);
+}
+
+LRESULT CALLBACK CommandPalette::editProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto *self = reinterpret_cast<CommandPalette *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg == WM_KEYDOWN) {
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        switch (wParam) {
+            case VK_DOWN:
+                self->model_.moveSelection(1);
+                self->ensureSelectionVisible();
+                InvalidateRect(self->window_, nullptr, FALSE);
+                return 0;
+            case VK_UP:
+                self->model_.moveSelection(-1);
+                self->ensureSelectionVisible();
+                InvalidateRect(self->window_, nullptr, FALSE);
+                return 0;
+            case VK_NEXT:
+                self->model_.moveSelection(kMaxRows);
+                self->ensureSelectionVisible();
+                InvalidateRect(self->window_, nullptr, FALSE);
+                return 0;
+            case VK_PRIOR:
+                self->model_.moveSelection(-kMaxRows);
+                self->ensureSelectionVisible();
+                InvalidateRect(self->window_, nullptr, FALSE);
+                return 0;
+            case VK_RETURN:
+                self->accept();
+                return 0;
+            case VK_ESCAPE:
+                self->hide();
+                if (self->closeHandler_) self->closeHandler_();
+                return 0;
+            case VK_F1:
+                return 0;
+            default:
+                (void)shift;
+                break;
+        }
+    }
+    return CallWindowProcW(self->oldEditProc_ ? self->oldEditProc_ : DefWindowProcW, hwnd, msg,
+                           wParam, lParam);
+}
+
+LRESULT CommandPalette::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(window_, &ps);
+            paint(dc);
+            EndPaint(window_, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SIZE:
+            relayout();
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        case WM_MOUSEMOVE: {
+            const int y = GET_Y_LPARAM(lParam);
+            const int row = rowAt(y);
+            if (row != hover_) {
+                hover_ = row;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (hover_ != -1) {
+                hover_ = -1;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            const int row = rowAt(GET_Y_LPARAM(lParam));
+            if (row >= 0) {
+                model_.setSelection(row);
+                accept();
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (delta == 0) return 0;
+            model_.moveSelection(delta > 0 ? -3 : 3);
+            ensureSelectionVisible();
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (reinterpret_cast<HWND>(lParam) == edit_ && HIWORD(wParam) == EN_CHANGE) {
+                wchar_t buffer[512]{};
+                const int length = GetWindowTextW(edit_, buffer, static_cast<int>(std::size(buffer)));
+                model_.setQuery(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
+                                           : std::wstring());
+                scroll_ = 0;
+                relayout();
+                InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        case WM_CTLCOLOREDIT:
+            if (reinterpret_cast<HWND>(lParam) == edit_) {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, toColor(theme_.editorForeground));
+                SetBkColor(dc, toColor(theme_.inputBackground));
+                if (!editBrush_) {
+                    editBrush_ = CreateSolidBrush(toColor(theme_.inputBackground));
+                }
+                return reinterpret_cast<LRESULT>(editBrush_);
+            }
+            break;
+        default:
+            break;
+    }
+    return DefWindowProcW(window_, msg, wParam, lParam);
+}
+
+}  // namespace nc

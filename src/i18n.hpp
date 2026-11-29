@@ -48,6 +48,7 @@ enum class Str {
     ProcessExited,
     DragViewHere,
     NoProblems,
+    FindMatchCount,
     Count
 };
 

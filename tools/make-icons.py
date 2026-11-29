@@ -51,6 +51,8 @@ CODICONS = {
     "case-sensitive": 0xEAB1,
     "whole-word": 0xEB7E,
     "regex": 0xEB38,
+    "replace": 0xEB3D,
+    "replace-all": 0xEB3C,
     "arrow-up": 0xEAA1,
     "arrow-down": 0xEA9A,
     "terminal-cmd": 0xEBC4,

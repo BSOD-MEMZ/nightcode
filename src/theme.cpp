@@ -228,6 +228,9 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "input.placeholderForeground", &inputPlaceholderForeground);
         applyColor(*colors, "toolbar.hoverBackground", &toolbarHoverBackground);
         applyColor(*colors, "disabledForeground", &disabledForeground);
+        applyColor(*colors, "menu.selectionBackground", &menuSelectionBackground);
+        applyColor(*colors, "menu.selectionForeground", &menuSelectionForeground);
+        applyColor(*colors, "menu.separatorBackground", &menuSeparatorBackground);
     }
 
     if (const Json *tokenColors = root.find("tokenColors");

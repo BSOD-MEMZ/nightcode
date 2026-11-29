@@ -18,18 +18,18 @@ primary development machine has 4 GB of RAM.
 | Syntax highlighting driven by real VS Code theme JSON (`colors` + `tokenColors`) | ✅ |
 | Autocomplete (`SCI_AUTOCSHOW`) with document words + keywords, themed popup | ✅ |
 | Multi-cursor: `Ctrl+D` add-next-occurrence, built on Scintilla selections | ✅ |
-| Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, match counts, wrap-around | ✅ |
+| Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, all-match highlighting, `1 of N` counts, replace one/all, wrap-around | ✅ |
 | Find in files (`Ctrl+Shift+F`): 8-thread engine, mmap, 3 hits in 1 ms on the sample | ✅ |
 | New / Open / Save / Save As, dirty tracking, save points | ✅ |
 | Undo / redo, cut/copy/paste, select-all (Scintilla native bindings) | ✅ |
 | Open Folder + explorable file tree (chevrons, MDL2 icons, click to open) | ✅ |
-| Menu bar: File / Edit / Selection / View / Go / Help with working commands | ✅ |
+| Menu bar: VS Code 1.104 order (File / Edit / Selection / View / Go / Terminal / Help), Chinese mnemonics `文件(F)`, 35 px title-bar row, command centre | ✅ |
 | Welcome page with the "25時、Nightcodeで。" slogan | ✅ |
 | Large files (>20 MB): document created with `SC_DOCUMENTOPTION_STYLES_NONE`, no style array | ✅ |
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
-| Design tokens pinned to VS Code 1.104.0 (Sept 2025), read from themes/tokens.json | ✅ 65 metrics / 51 colours |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025), read from themes/tokens.json | ✅ 65 metrics / 54 colours |
 | Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0), panel title (35, tabs 11px/pad 10/indicator inset 10, actions 22/16/gap 4), terminal tabs (120/22), terminal find (419, 20px buttons, 73px count) | ✅ |
 | Still hardcoded: the welcome page only — it is NightCode's own screen, not VS Code CSS | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
@@ -105,7 +105,10 @@ shared with system DLLs plus Scintilla/Lexilla/DirectWrite.
 
 ```
 src/main.cpp        Win32 shell, Direct2D chrome, Scintilla setup, commands
-src/findbar.*       Find / Replace / Go-to-line overlay
+src/findbar.*       Find / Replace / Go-to-line overlay (owned popup)
+src/quickpick.*     Command palette overlay (owned popup + EDIT)
+src/menupopup.*     Themed popup menu
+src/icons.*         PNG icon blitting for GDI windows
 src/search.*        Multithreaded find-in-files engine
 src/terminal.*      VT interpreter (scrollback, OSC titles) + ConPTY process
 src/terminalpanel.* Bottom panel: title bar, sessions, terminal grid, find widget

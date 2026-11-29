@@ -1,163 +1,371 @@
 #include "findbar.hpp"
 
 #include <commctrl.h>
+#include <shlwapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cwchar>
+#include <iterator>
 
 #include "ILexer.h"
 #include "Scintilla.h"
+#include "i18n.hpp"
+#include "icons.hpp"
 
 namespace nc {
 namespace {
 
+constexpr wchar_t kClassName[] = L"NC_FindBar";
 constexpr int kIdQuery = 1001;
 constexpr int kIdReplace = 1002;
 constexpr int kIdDebounce = 1;
-constexpr int kIdReplaceButton = 2;
-constexpr int kIdReplaceAllButton = 3;
 
-constexpr UINT kMsgChanged = WM_APP + 10;
-constexpr UINT kMsgEnter = WM_APP + 11;
-constexpr UINT kMsgEscape = WM_APP + 12;
+// VS Code editor find widget geometry (simpleFindWidget.css / findWidget.ts).
+constexpr int kWidthDip = 419;
+constexpr int kPaddingDip = 4;
+constexpr int kInputHeightDip = 25;
+constexpr int kButtonDip = 20;
+constexpr int kCountWidthDip = 64;
+constexpr int kIndicator = 10;  // 8/9 are diagnostics
 
-// Enter / Shift+Enter / Escape inside the query box. A plain EDIT does not
-// forward those keys, so the control is subclassed.
-LRESULT CALLBACK editSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                              UINT_PTR id, DWORD_PTR ref) {
-    auto *self = reinterpret_cast<void *>(ref);
-    (void)id;
-    if (msg == WM_KEYDOWN) {
-        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (wParam == VK_RETURN) {
-            SendMessageW(GetParent(hwnd), kMsgEnter, shift ? 1 : 0, 0);
-            (void)self;
-            return 0;
-        }
-        if (wParam == VK_ESCAPE) {
-            SendMessageW(GetParent(hwnd), kMsgEscape, 0, 0);
-            return 0;
-        }
-    }
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
+enum ButtonId { kCase = 0, kWord = 1, kRegex = 2, kPrev = 3, kNext = 4, kClose = 5,
+                kReplaceOne = 6, kReplaceAll = 7 };
+
+COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
+
+Rgba blendOver(Rgba foreground, Rgba background) {
+    const int alpha = foreground.a;
+    if (alpha >= 255) return foreground;
+    auto mix = [alpha](uint8_t f, uint8_t b) {
+        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
+    };
+    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
+                mix(foreground.b, background.b), 255};
 }
 
-constexpr int kBarWidthDip = 470;
-constexpr int kRowHeightDip = 30;
-constexpr int kPaddingDip = 6;
-constexpr int kButtonDip = 22;
+void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    HBRUSH brush = CreateSolidBrush(colour);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+}
 
+void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
+    HPEN pen = CreatePen(PS_SOLID, 1, colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
 
-int dpiOf(HWND hwnd) {
-    HDC dc = GetDC(hwnd);
-    int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
-    if (dc) ReleaseDC(hwnd, dc);
-    return dpi <= 0 ? 96 : dpi;
+std::wstring selectionText(HWND editor) {
+    const long long start = SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0);
+    const long long end = SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0);
+    if (end <= start || end - start > 256) return {};
+    std::string utf8(static_cast<size_t>(end - start) + 1, '\0');
+    Sci_TextRange range{};
+    range.chrg.cpMin = static_cast<Sci_PositionCR>(start);
+    range.chrg.cpMax = static_cast<Sci_PositionCR>(end);
+    range.lpstrText = utf8.data();
+    SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    utf8.resize(std::char_traits<char>::length(utf8.c_str()));
+    if (utf8.find('\n') != std::string::npos || utf8.find('\r') != std::string::npos) return {};
+    const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
+                                           static_cast<int>(utf8.size()), nullptr, 0);
+    std::wstring result(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), result.data(),
+                        length);
+    return result;
 }
 
 }  // namespace
 
 FindBar::~FindBar() {
+    destroyFonts();
+    if (editBrush_) DeleteObject(editBrush_);
+    if (memDC_) {
+        if (memOld_) SelectObject(memDC_, memOld_);
+        DeleteDC(memDC_);
+    }
+    if (memBitmap_) DeleteObject(memBitmap_);
     if (window_) DestroyWindow(window_);
 }
 
+void FindBar::destroyFonts() {
+    for (HFONT *font : {&uiFont_, &smallFont_, &monoFont_}) {
+        if (*font) {
+            DeleteObject(*font);
+            *font = nullptr;
+        }
+    }
+}
+
+void FindBar::ensureFonts() {
+    destroyFonts();
+    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    auto make = [this](int sizePx, int weight, const wchar_t *fontFamily) {
+        return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fontFamily);
+    };
+    uiFont_ = make(theme_.uiFontSizePx, FW_NORMAL, family);
+    smallFont_ = make(11, FW_NORMAL, family);
+    monoFont_ = make(theme_.editorFontSizePx, FW_NORMAL, L"Consolas");
+}
+
 bool FindBar::create(HWND owner, HWND editor) {
+    if (window_) return true;
     owner_ = owner;
     editor_ = editor;
+    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    if (dpi_ <= 0) dpi_ = 96;
 
     static bool registered = false;
     if (!registered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = windowProc;
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = &FindBar::windowProc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"NC_FindBar";
+        wc.lpszClassName = kClassName;
         RegisterClassExW(&wc);
         registered = true;
     }
 
-    window_ = CreateWindowExW(WS_EX_TOOLWINDOW, L"NC_FindBar", L"",
-                              WS_POPUP, 0, 0, 10, 10, owner, nullptr,
-                              GetModuleHandleW(nullptr), this);
+    window_ = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, L"", WS_POPUP | WS_CLIPSIBLINGS,
+                              0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), this);
     if (!window_) return false;
+    ensureFonts();
 
-    createChildren();
-    return true;
-}
-
-void FindBar::createChildren() {
-    const int dpi = dpiOf(window_);
     auto makeEdit = [&](int id) {
         HWND edit = CreateWindowExW(0, L"EDIT", L"",
-                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10,
-                                    window_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                    WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, window_,
+                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                                     GetModuleHandleW(nullptr), nullptr);
         if (edit) {
-            SendMessageW(edit, WM_SETFONT,
-                         reinterpret_cast<WPARAM>(CreateFontW(
-                             -MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Consolas")),
-                         TRUE);
+            SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
+            SendMessageW(edit, EM_SETLIMITTEXT, 512, 0);
+            SetWindowLongPtrW(edit, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         }
         return edit;
     };
     queryEdit_ = makeEdit(kIdQuery);
     replaceEdit_ = makeEdit(kIdReplace);
-    ShowWindow(replaceEdit_, SW_HIDE);
-
     if (queryEdit_) {
-        SetWindowSubclass(queryEdit_, editSubclass, 1, reinterpret_cast<DWORD_PTR>(this));
+        oldQueryProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            queryEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&FindBar::editProc)));
     }
     if (replaceEdit_) {
-        SetWindowSubclass(replaceEdit_, editSubclass, 2, reinterpret_cast<DWORD_PTR>(this));
+        oldReplaceProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            replaceEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&FindBar::editProc)));
+        ShowWindow(replaceEdit_, SW_HIDE);
     }
+    setupIndicator();
+    ShowWindow(window_, SW_HIDE);
+    return true;
+}
+
+void FindBar::setEditor(HWND editor) {
+    if (editor == editor_) return;
+    if (visible()) {
+        ShowWindow(window_, SW_HIDE);
+        clearHighlights();
+    }
+    editor_ = editor;
+    setupIndicator();
 }
 
 void FindBar::setTheme(const Theme &theme) {
     theme_ = theme;
+    ensureFonts();
+    if (queryEdit_) SendMessageW(queryEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
+    if (replaceEdit_)
+        SendMessageW(replaceEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
+    if (editBrush_) {
+        DeleteObject(editBrush_);
+        editBrush_ = nullptr;
+    }
+    setupIndicator();
     if (window_) InvalidateRect(window_, nullptr, TRUE);
+}
+
+void FindBar::setupIndicator() {
+    if (!editor_) return;
+    SendMessageW(editor_, SCI_INDICSETSTYLE, kIndicator, INDIC_ROUNDBOX);
+    SendMessageW(editor_, SCI_INDICSETFORE, kIndicator, theme_.findMatchHighlight.colorref());
+    SendMessageW(editor_, SCI_INDICSETALPHA, kIndicator, 80);
+    SendMessageW(editor_, SCI_INDICSETOUTLINEALPHA, kIndicator, 120);
+}
+
+FindBar::Geometry FindBar::geometry() const {
+    Geometry g{};
+    RECT client{};
+    GetClientRect(window_, &client);
+
+    auto S = [this](int value) { return MulDiv(value, dpi_, 96); };
+    const int padding = S(kPaddingDip);
+    const int inputHeight = S(kInputHeightDip);
+    const int button = S(kButtonDip);
+
+    const int top = padding;
+    int right = client.right - padding;
+    g.close = {right - button, top, right, top + button};
+    right -= button + S(2);
+    g.next = {right - button, top, right, top + button};
+    right -= button + S(2);
+    g.prev = {right - button, top, right, top + button};
+    right -= button + S(4);
+    g.count = {right - S(kCountWidthDip), top, right, top + button};
+    const int inputRight = g.count.left - S(4);
+
+    // Toggles sit inside the query input's right edge, like VS Code.
+    int toggle = inputRight - S(2) - button;
+    g.regex = {toggle, top + S(2), toggle + button, top + S(2) + button};
+    toggle -= button + S(2);
+    g.word = {toggle, top + S(2), toggle + button, top + S(2) + button};
+    toggle -= button + S(2);
+    g.caseSensitive = {toggle, top + S(2), toggle + button, top + S(2) + button};
+
+    g.query = {padding, top, inputRight, top + inputHeight};
+
+    if (mode_ == Mode::Replace) {
+        const int row = top + inputHeight + S(2);
+        right = client.right - padding;
+        g.replaceAll = {right - button, row + S(2), right, row + S(2) + button};
+        right -= button + S(2);
+        g.replaceOne = {right - button, row + S(2), right, row + S(2) + button};
+        right -= button + S(6);
+        g.replace = {padding, row, right, row + inputHeight};
+    }
+    return g;
+}
+
+void FindBar::applyLayout() {
+    if (!window_) return;
+    Geometry g = geometry();
+    const int dpi = dpi_;
+    auto S = [dpi](int value) { return MulDiv(value, dpi, 96); };
+
+    auto place = [&](HWND edit, const RECT &rect, bool visible) {
+        if (!edit) return;
+        SetWindowPos(edit, nullptr, rect.left + 1, rect.top + 1, (rect.right - rect.left) - 2,
+                     (rect.bottom - rect.top) - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+        ShowWindow(edit, visible ? SW_SHOW : SW_HIDE);
+    };
+    // The query EDIT stops before the toggles; they live on the input background.
+    RECT queryEditRect = g.query;
+    queryEditRect.right = g.caseSensitive.left - S(2);
+    place(queryEdit_, queryEditRect, true);
+    place(replaceEdit_, g.replace, mode_ == Mode::Replace);
+
+    RECT client{};
+    GetClientRect(window_, &client);
+    HRGN region = CreateRoundRectRgn(0, 0, client.right + 1, client.bottom + 1, S(8), S(8));
+    SetWindowRgn(window_, region, TRUE);
+}
+
+// ---------------------------------------------------------------- show/hide
+
+bool FindBar::visible() const { return window_ && IsWindowVisible(window_); }
+
+void FindBar::show(Mode mode) {
+    if (!window_ || !editor_) return;
+    const bool wasVisible = visible();
+    mode_ = mode;
+
+    RECT editorRect{};
+    GetWindowRect(editor_, &editorRect);
+    const long long selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
+    const long long selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
+    searchAnchor_ = selStart;
+
+    if (!wasVisible) {
+        if (mode_ == Mode::Goto) {
+            const long long line = SendMessageW(editor_, SCI_LINEFROMPOSITION,
+                                                static_cast<WPARAM>(selStart), 0);
+            wchar_t buffer[32]{};
+            _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, L"%lld", line + 1);
+            SetWindowTextW(queryEdit_, buffer);
+        } else {
+            const std::wstring selected = selectionText(editor_);
+            if (!selected.empty()) SetWindowTextW(queryEdit_, selected.c_str());
+        }
+    }
+
+    applyLayout();
+    reposition(editorRect);
+    ShowWindow(window_, SW_SHOW);
+    SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetForegroundWindow(window_);
+    SetFocus(queryEdit_);
+    SendMessageW(queryEdit_, EM_SETSEL, 0, -1);
+
+    clearHighlights();
+    matches_.clear();
+    current_ = -1;
+    if (mode_ == Mode::Goto) {
+        updateCountText();
+    } else if (!query().empty()) {
+        refreshMatches(true);
+    } else {
+        updateCountText();
+    }
+    InvalidateRect(window_, nullptr, TRUE);
+    // A child overlay shown on top of the Scintilla child is not guaranteed to
+    // receive its first WM_PAINT before the next shell frame; force it or the
+    // widget stays invisible until something else invalidates it.
+    RedrawWindow(window_, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+}
+
+void FindBar::setQuery(const std::wstring &text) {
+    if (!queryEdit_) return;
+    SetWindowTextW(queryEdit_, text.c_str());
+    SendMessageW(queryEdit_, EM_SETSEL, 0, -1);
+    if (visible()) refreshMatches(true);
+}
+
+void FindBar::hide() {
+    if (!window_ || !visible()) return;
+    ShowWindow(window_, SW_HIDE);
+    clearHighlights();
+    KillTimer(window_, kIdDebounce);
+    if (owner_) SetForegroundWindow(owner_);
+    if (editor_) SetFocus(editor_);
 }
 
 void FindBar::toggle(Mode mode) {
     if (visible() && mode_ == mode) {
         hide();
-        return;
+    } else {
+        show(mode);
     }
-    show(mode);
 }
 
-void FindBar::show(Mode mode) {
-    mode_ = mode;
+void FindBar::reposition(const RECT &editorRect) {
     if (!window_) return;
+    const RECT client = editorRect;  // screen coordinates: the widget is a popup now
+    const int dpi = dpi_;
+    auto S = [dpi](int value) { return MulDiv(value, dpi, 96); };
 
-    matchCount_ = -1;
-    currentMatch_ = 0;
-    status_.clear();
-    statusIsError_ = false;
-
-    ShowWindow(replaceEdit_, mode == Mode::Replace ? SW_SHOW : SW_HIDE);
-    SetWindowTextW(window_, mode == Mode::Goto ? L"Go to Line" : L"Find");
-    SetWindowTextW(queryEdit_, L"");
-    SetWindowTextW(replaceEdit_, L"");
-
-    RECT editorRect{};
-    GetWindowRect(editor_, &editorRect);
-    reposition(editorRect);
-
-    ShowWindow(window_, SW_SHOW);
-    SetForegroundWindow(window_);
-    focusInput();
-    InvalidateRect(window_, nullptr, TRUE);
-}
-
-void FindBar::hide() {
-    if (!window_) return;
-    ShowWindow(window_, SW_HIDE);
-    SetFocus(editor_);
+    const int width = std::max<int>(S(300),
+                                    std::min<int>(S(kWidthDip), client.right - client.left - S(24)));
+    const int height = S(kPaddingDip) * 2 + S(kInputHeightDip) +
+                       (mode_ == Mode::Replace ? S(kInputHeightDip) + S(2) : 0);
+    int x = client.right - width - S(24);
+    if (x < client.left + S(8)) x = client.left + S(8);
+    const int y = client.top + S(8);
+    SetWindowPos(window_, HWND_TOP, x, y, width, height, SWP_NOACTIVATE);
+    applyLayout();
 }
 
 void FindBar::focusInput() {
@@ -166,333 +374,267 @@ void FindBar::focusInput() {
     SendMessageW(queryEdit_, EM_SETSEL, 0, -1);
 }
 
-void FindBar::findAgain(bool forward) {
-    if (!queryEdit_ || query().empty()) return;
-    findNext(forward);
-}
-
-void FindBar::setQuery(const std::wstring &text) {
-    if (!queryEdit_) return;
-    SetWindowTextW(queryEdit_, text.c_str());
-    SendMessageW(queryEdit_, EM_SETSEL, 0, -1);
-    updateMatchCount();
-    InvalidateRect(window_, nullptr, TRUE);
-}
-
-void FindBar::reposition(const RECT &editorRect) {
-    if (!window_) return;
-
-    const int dpi = dpiOf(window_);
-    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-
-    const int width = S(kBarWidthDip);
-    // Find/Goto: one 22 px input row. Replace: input + replace input + buttons.
-    const int height = (mode_ == Mode::Replace)
-                           ? S(kPaddingDip) * 2 + S(kRowHeightDip) + S(22) + S(22)
-                           : S(kPaddingDip) * 2 + S(22);
-
-    int x = editorRect.right - width - S(24);
-    int y = editorRect.top + S(8);
-    if (x < editorRect.left + S(8)) x = editorRect.left + S(8);
-
-    SetWindowPos(window_, HWND_TOP, x, y, width, height, SWP_NOACTIVATE);
-    applyLayout();
-}
-
-// Single source of truth for every rectangle in the widget. paint() and the
-// hit test both consume this, so they cannot drift apart.
-FindBar::Geometry FindBar::geometry() const {
-    Geometry g{};
-    RECT client{};
-    GetClientRect(window_, &client);
-
-    const int dpi = dpiOf(window_);
-    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-
-    const int pad = S(kPaddingDip);
-    const int button = S(kButtonDip);
-    const int rowHeight = S(kRowHeightDip);
-    const int gap = S(2);
-
-    // Buttons are laid out right to left: close, prev, next, regex, word, case.
-    int x = client.right - pad - button;
-    const int top = pad + (S(22) - button) / 2;
-
-    g.close = {x, top, x + button, top + button};
-    x -= button + gap;
-    g.prev = {x, top, x + button, top + button};
-    x -= button + gap;
-    g.next = {x, top, x + button, top + button};
-    x -= button + gap;
-    g.regex = {x, top, x + button, top + button};
-    x -= button + gap;
-    g.word = {x, top, x + button, top + button};
-    x -= button + gap;
-    g.caseSensitive = {x, top, x + button, top + button};
-
-    const int statusWidth = S(86);
-    g.status = {g.caseSensitive.left - statusWidth - S(4), top, g.caseSensitive.left - S(4),
-                top + button};
-
-    g.query = {pad, pad, g.status.left - S(8), pad + S(22)};
-
-    if (mode_ == Mode::Replace) {
-        g.replace = {pad, pad + rowHeight, g.status.left - S(8), pad + rowHeight + S(22)};
-        const int rowTop = pad + rowHeight + S(22) + S(4);
-        g.replaceOne = {pad + S(74), rowTop, pad + S(150), rowTop + S(18)};
-        g.replaceAll = {pad + S(158), rowTop, pad + S(240), rowTop + S(18)};
-    }
-    return g;
-}
-
-void FindBar::applyLayout() {
-    if (!window_) return;
-    const int dpi = dpiOf(window_);
-    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-
-    Geometry g = geometry();
-
-
-    HFONT font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
-
-    auto place = [&](HWND edit, const RECT &r) {
-        // Inset by one pixel: paint() draws a 1 px border on the outer rect and
-        // the child window would otherwise cover it.
-        SetWindowPos(edit, nullptr, r.left + 1, r.top + 1, (r.right - r.left) - 2,
-                     (r.bottom - r.top) - 2, SWP_NOZORDER);
-        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    };
-
-    if (queryEdit_) place(queryEdit_, g.query);
-    if (replaceEdit_) place(replaceEdit_, g.replace);
-}
-
-void FindBar::paint(HDC dc) {
-    RECT client{};
-    GetClientRect(window_, &client);
-    const int dpi = dpiOf(window_);
-    auto S = [&](int v) { return MulDiv(v, dpi, 96); };
-    auto asRgb = [](Rgba c) { return RGB(c.r, c.g, c.b); };
-
-    HBRUSH background = CreateSolidBrush(asRgb(theme_.widgetBackground));
-    FillRect(dc, &client, background);
-    DeleteObject(background);
-
-    HPEN border = CreatePen(PS_SOLID, 1, asRgb(theme_.widgetBorder));
-    HGDIOBJ oldPen = SelectObject(dc, border);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, client.left, client.top, client.right, client.bottom);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(border);
-
-    SetBkMode(dc, TRANSPARENT);
-
-    Geometry g = geometry();
-
-
-    auto drawGlyph = [&](const RECT &box, const wchar_t *glyph, bool active) {
-        if (active) {
-            HBRUSH on = CreateSolidBrush(asRgb(theme_.listActiveSelectionBackground));
-            FillRect(dc, &box, on);
-            DeleteObject(on);
-        }
-        SetTextColor(dc, asRgb(active ? theme_.editorForeground : theme_.lineNumberForeground));
-        RECT text = box;
-        DrawTextW(dc, glyph, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    };
-
-    drawGlyph(g.caseSensitive, L"Aa", caseSensitive_);
-    drawGlyph(g.word, L"ab", wholeWord_);
-    drawGlyph(g.regex, L".*", useRegex_);
-    drawGlyph(g.next, L"\u2193", false);
-    drawGlyph(g.prev, L"\u2191", false);
-    drawGlyph(g.close, L"\u2715", false);
-
-    if (!status_.empty()) {
-        RECT text = g.status;
-        SetTextColor(dc, asRgb(statusIsError_ ? Rgba{244, 135, 113, 255}
-                                              : theme_.lineNumberForeground));
-        DrawTextW(dc, status_.c_str(), -1, &text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    if (mode_ == Mode::Replace) {
-        SetTextColor(dc, asRgb(theme_.lineNumberForeground));
-        RECT one = g.replaceOne;
-        RECT all = g.replaceAll;
-        DrawTextW(dc, L"Replace", -1, &one, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextW(dc, L"Replace All", -1, &all, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
-}
 // ---------------------------------------------------------------- search
 
 std::string FindBar::query() const {
+    if (!queryEdit_) return {};
     wchar_t buffer[512]{};
-    GetWindowTextW(queryEdit_, buffer, 512);
-    if (!buffer[0]) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, buffer, -1, nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, buffer, -1, out.data(), n, nullptr, nullptr);
+    const int length = GetWindowTextW(queryEdit_, buffer, static_cast<int>(std::size(buffer)));
+    if (length <= 0) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, buffer, length, nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, buffer, length, out.data(), bytes, nullptr, nullptr);
     return out;
 }
 
-int FindBar::runSearch(long long from, bool forward, long long *matchStart, long long *matchEnd) const {
+std::string FindBar::replacement() const {
+    if (!replaceEdit_) return {};
+    wchar_t buffer[512]{};
+    const int length = GetWindowTextW(replaceEdit_, buffer, static_cast<int>(std::size(buffer)));
+    if (length <= 0) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, buffer, length, nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, buffer, length, out.data(), bytes, nullptr, nullptr);
+    return out;
+}
+
+int FindBar::flags() const {
+    int value = 0;
+    if (caseSensitive_) value |= SCFIND_MATCHCASE;
+    if (wholeWord_) value |= SCFIND_WHOLEWORD;
+    if (useRegex_) value |= SCFIND_REGEXP | SCFIND_CXX11REGEX;
+    return value;
+}
+
+void FindBar::clearHighlights() {
+    if (!editor_ || highlightStart_ < 0) return;
+    SendMessageW(editor_, SCI_SETINDICATORCURRENT, kIndicator, 0);
+    SendMessageW(editor_, SCI_INDICATORCLEARRANGE, static_cast<WPARAM>(highlightStart_),
+                 static_cast<LPARAM>(highlightEnd_ - highlightStart_));
+    highlightStart_ = -1;
+    highlightEnd_ = -1;
+}
+
+void FindBar::refreshMatches(bool selectNearest) {
+    if (!editor_ || searching_) return;
+    searching_ = true;
+    clearHighlights();
+    matches_.clear();
+    current_ = -1;
+
     const std::string needle = query();
-    if (needle.empty()) return -1;
-
-    int flags = 0;
-    if (caseSensitive_) flags |= SCFIND_MATCHCASE;
-    if (wholeWord_) flags |= SCFIND_WHOLEWORD;
-    if (useRegex_) flags |= SCFIND_REGEXP | SCFIND_CXX11REGEX;
-    SendMessageW(editor_, SCI_SETSEARCHFLAGS, static_cast<WPARAM>(flags), 0);
-
-    const long long length = SendMessageW(editor_, SCI_GETLENGTH, 0, 0);
-    long long start = 0, end = length;
-    if (forward) {
-        start = std::max<long long>(0, std::min(from, length));
-        end = length;
-    } else {
-        start = 0;
-        end = std::max<long long>(0, std::min(from, length));
+    if (!needle.empty() && mode_ != Mode::Goto) {
+        SendMessageW(editor_, SCI_SETSEARCHFLAGS, flags(), 0);
+        const long long length = SendMessageW(editor_, SCI_GETLENGTH, 0, 0);
+        documentLengthAtSearch_ = length;
+        long long from = 0;
+        constexpr int kLimit = 20000;
+        SendMessageW(editor_, SCI_SETINDICATORCURRENT, kIndicator, 0);
+        while (static_cast<int>(matches_.size()) < kLimit) {
+            SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(from),
+                         static_cast<LPARAM>(length));
+            const long long hit = SendMessageW(editor_, SCI_SEARCHINTARGET,
+                                               static_cast<WPARAM>(needle.size()),
+                                               reinterpret_cast<LPARAM>(needle.c_str()));
+            if (hit < 0) break;
+            const long long end = SendMessageW(editor_, SCI_GETTARGETEND, 0, 0);
+            if (end <= hit) break;  // zero-length regex match: stop instead of looping
+            matches_.push_back(Match{hit, end});
+            SendMessageW(editor_, SCI_INDICATORFILLRANGE, static_cast<WPARAM>(hit),
+                         static_cast<LPARAM>(end - hit));
+            from = end;
+            if (from >= length) break;
+        }
+        if (!matches_.empty()) {
+            highlightStart_ = matches_.front().start;
+            highlightEnd_ = matches_.back().end;
+        }
     }
 
-    SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(start),
-                 static_cast<LPARAM>(end));
-    long long hit = SendMessageW(editor_, SCI_SEARCHINTARGET,
-                                 static_cast<WPARAM>(needle.size()),
-                                 reinterpret_cast<LPARAM>(needle.c_str()));
-    if (hit < 0) return -1;
+    if (!matches_.empty()) {
+        const long long selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
+        const long long selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
+        int chosen = -1;
+        for (size_t i = 0; i < matches_.size(); ++i) {
+            if (matches_[i].start == selStart && matches_[i].end == selEnd) {
+                chosen = static_cast<int>(i);
+                break;
+            }
+        }
+        if (chosen < 0) {
+            const long long anchor = (searchAnchor_ >= 0) ? searchAnchor_ : selStart;
+            for (size_t i = 0; i < matches_.size(); ++i) {
+                if (matches_[i].start >= anchor) {
+                    chosen = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (chosen < 0) chosen = 0;
+        }
+        if (selectNearest && mode_ != Mode::Goto) {
+            selectMatch(chosen);
+        } else {
+            current_ = chosen;
+        }
+    }
+    searching_ = false;
+    updateCountText();
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
 
-    *matchStart = hit;
-    *matchEnd = static_cast<long long>(SendMessageW(editor_, SCI_GETTARGETEND, 0, 0));
-    return 0;
+void FindBar::selectMatch(int index) {
+    if (index < 0 || index >= static_cast<int>(matches_.size())) return;
+    current_ = index;
+    const Match &match = matches_[static_cast<size_t>(index)];
+    SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(match.start),
+                 static_cast<LPARAM>(match.end));
+    SendMessageW(editor_, SCI_SCROLLCARET, 0, 0);
+    updateCountText();
+}
+
+void FindBar::updateCountText() {
+    countIsError_ = false;
+    if (mode_ == Mode::Goto) {
+        countText_.clear();
+        return;
+    }
+    if (query().empty()) {
+        countText_.clear();
+        return;
+    }
+    if (matches_.empty()) {
+        countText_ = T(Str::NoResults);
+        countIsError_ = true;
+        return;
+    }
+    wchar_t buffer[64]{};
+    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, T(Str::FindMatchCount),
+                 current_ >= 0 ? current_ + 1 : 1, static_cast<int>(matches_.size()));
+    countText_ = buffer;
 }
 
 void FindBar::findNext(bool forward) {
-    if (query().empty()) return;
-
-    const long long caret = SendMessageW(editor_, SCI_GETCURRENTPOS, 0, 0);
-    const long long selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    const long long selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-
-    long long matchStart = 0, matchEnd = 0;
-    long long origin = forward ? selEnd : selStart;
-    if (runSearch(origin, forward, &matchStart, &matchEnd) != 0) {
-        // Wrap around, the way VS Code does.
-        origin = forward ? 0 : SendMessageW(editor_, SCI_GETLENGTH, 0, 0);
-        if (runSearch(origin, forward, &matchStart, &matchEnd) != 0) {
-            status_ = L"No results";
-            statusIsError_ = true;
-            InvalidateRect(window_, nullptr, TRUE);
-            return;
-        }
-        status_ = L"Wrapped";
-        statusIsError_ = false;
-    } else {
-        status_.clear();
-    }
-
-    SendMessageW(editor_, SCI_SETSEL, static_cast<WPARAM>(matchStart),
-                 static_cast<LPARAM>(matchEnd));
-    SendMessageW(editor_, SCI_SCROLLCARET, 0, 0);
-    (void)caret;
-
-    updateMatchCount();
-    InvalidateRect(window_, nullptr, TRUE);
-}
-
-int FindBar::countMatches() const {
-    if (query().empty()) return 0;
+    if (!editor_ || query().empty()) return;
     const long long length = SendMessageW(editor_, SCI_GETLENGTH, 0, 0);
-    long long from = 0;
-    int count = 0;
-    constexpr int kLimit = 20000;
-    while (count < kLimit) {
-        long long start = 0, end = 0;
-        if (runSearch(from, true, &start, &end) != 0) break;
-        ++count;
-        from = (end > from) ? end : from + 1;
-        if (from >= length) break;
+    if (matches_.empty() || documentLengthAtSearch_ != length) {
+        refreshMatches(false);
     }
-    return count;
+    if (matches_.empty()) return;
+    const int count = static_cast<int>(matches_.size());
+    if (current_ < 0) {
+        const long long selection = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
+        current_ = 0;
+        for (int i = 0; i < count; ++i) {
+            if (matches_[static_cast<size_t>(i)].start >= selection) {
+                current_ = i;
+                break;
+            }
+        }
+    } else {
+        current_ = (current_ + (forward ? 1 : count - 1)) % count;
+    }
+    selectMatch(current_);
 }
 
-void FindBar::updateMatchCount() {
-    matchCount_ = countMatches();
-    if (matchCount_ == 0) {
-        status_ = L"No results";
-        statusIsError_ = true;
-    } else if (matchCount_ > 0) {
-        status_ = std::to_wstring(matchCount_) + L" matches";
-        statusIsError_ = false;
+void FindBar::findAgain(bool forward) {
+    if (!visible()) {
+        // Keep the last query but search without showing the widget (F3).
+        if (query().empty()) return;
     }
+    findNext(forward);
+}
+
+void FindBar::onEditorUpdate() {
+    if (!visible() || mode_ == Mode::Goto || query().empty()) return;
+    const long long length = SendMessageW(editor_, SCI_GETLENGTH, 0, 0);
+    if (length == documentLengthAtSearch_) return;
+    // The document changed under the widget: refresh highlights and the count,
+    // but do not move the selection.
+    refreshMatches(false);
 }
 
 // ---------------------------------------------------------------- replace
 
 void FindBar::replaceOne() {
-    if (query().empty()) return;
-
-    const long long selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
-    const long long selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
-    if (selStart == selEnd) {
+    if (!editor_ || query().empty()) return;
+    long long start = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
+    long long end = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
+    if (start == end) {
         findNext(true);
         return;
     }
 
-    wchar_t buffer[512]{};
-    GetWindowTextW(replaceEdit_, buffer, 512);
-    int n = WideCharToMultiByte(CP_UTF8, 0, buffer, -1, nullptr, 0, nullptr, nullptr);
-    std::string replacement(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, buffer, -1, replacement.data(), n, nullptr, nullptr);
-
-    SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(selStart),
-                 static_cast<LPARAM>(selEnd));
-    SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(replacement.size()),
-                 reinterpret_cast<LPARAM>(replacement.c_str()));
-    findNext(true);
+    const std::string with = replacement();
+    SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(start),
+                 static_cast<LPARAM>(end));
+    if (useRegex_) {
+        SendMessageW(editor_, SCI_REPLACETARGETRE, static_cast<WPARAM>(with.size()),
+                     reinterpret_cast<LPARAM>(with.c_str()));
+    } else {
+        SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(with.size()),
+                     reinterpret_cast<LPARAM>(with.c_str()));
+    }
+    const long long caret = start + static_cast<long long>(with.size());
+    refreshMatches(false);
+    if (matches_.empty()) {
+        updateCountText();
+        return;
+    }
+    int next = 0;
+    for (int i = 0; i < static_cast<int>(matches_.size()); ++i) {
+        if (matches_[static_cast<size_t>(i)].start >= caret) {
+            next = i;
+            break;
+        }
+    }
+    selectMatch(next);
+    InvalidateRect(window_, nullptr, FALSE);
 }
 
 void FindBar::replaceAll() {
-    if (query().empty()) return;
+    if (!editor_ || query().empty()) return;
+    refreshMatches(false);
+    if (matches_.empty()) {
+        updateCountText();
+        return;
+    }
 
-    wchar_t buffer[512]{};
-    GetWindowTextW(replaceEdit_, buffer, 512);
-    int n = WideCharToMultiByte(CP_UTF8, 0, buffer, -1, nullptr, 0, nullptr, nullptr);
-    std::string replacement(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, buffer, -1, replacement.data(), n, nullptr, nullptr);
-
+    const std::string with = replacement();
     SendMessageW(editor_, SCI_BEGINUNDOACTION, 0, 0);
-    long long from = 0;
     int replaced = 0;
-    for (;;) {
-        long long start = 0, end = 0;
-        if (runSearch(from, true, &start, &end) != 0) break;
-        SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(start),
-                     static_cast<LPARAM>(end));
-        SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(replacement.size()),
-                     reinterpret_cast<LPARAM>(replacement.c_str()));
-        from = start + static_cast<long long>(replacement.size());
-        if (++replaced > 100000) break;
+    // Reverse order keeps every earlier match offset valid while replacing.
+    for (int i = static_cast<int>(matches_.size()) - 1; i >= 0; --i) {
+        const Match &match = matches_[static_cast<size_t>(i)];
+        SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(match.start),
+                     static_cast<LPARAM>(match.end));
+        if (useRegex_) {
+            SendMessageW(editor_, SCI_REPLACETARGETRE, static_cast<WPARAM>(with.size()),
+                         reinterpret_cast<LPARAM>(with.c_str()));
+        } else {
+            SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(with.size()),
+                         reinterpret_cast<LPARAM>(with.c_str()));
+        }
+        ++replaced;
     }
     SendMessageW(editor_, SCI_ENDUNDOACTION, 0, 0);
-
-    status_ = std::to_wstring(replaced) + L" replaced";
-    statusIsError_ = false;
-    matchCount_ = -1;
-    InvalidateRect(window_, nullptr, TRUE);
+    clearHighlights();
+    matches_.clear();
+    current_ = -1;
+    wchar_t buffer[64]{};
+    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, T(Str::Replaced), replaced);
+    countText_ = buffer;
+    countIsError_ = false;
+    InvalidateRect(window_, nullptr, FALSE);
 }
 
 void FindBar::gotoLine() {
     wchar_t buffer[64]{};
     GetWindowTextW(queryEdit_, buffer, 64);
-    int line = _wtoi(buffer);
+    const int line = _wtoi(buffer);
     const long long lines = SendMessageW(editor_, SCI_GETLINECOUNT, 0, 0);
     if (line < 1 || line > lines) {
-        status_ = L"Out of range";
-        statusIsError_ = true;
+        countText_ = T(Str::OutOfRange);
+        countIsError_ = true;
         InvalidateRect(window_, nullptr, TRUE);
         return;
     }
@@ -501,11 +643,141 @@ void FindBar::gotoLine() {
     hide();
 }
 
+void FindBar::toggleCaseSensitive() {
+    caseSensitive_ = !caseSensitive_;
+    refreshMatches(true);
+}
+
+void FindBar::toggleWholeWord() {
+    wholeWord_ = !wholeWord_;
+    refreshMatches(true);
+}
+
+void FindBar::toggleRegex() {
+    useRegex_ = !useRegex_;
+    refreshMatches(true);
+}
+
+// ---------------------------------------------------------------- painting
+
+void FindBar::paint(HDC dc) {
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int width = client.right;
+    const int height = client.bottom;
+    if (width <= 0 || height <= 0) return;
+
+    HDC target = dc;
+    if (!memDC_ || memWidth_ != width || memHeight_ != height) {
+        if (memDC_) {
+            if (memOld_) SelectObject(memDC_, memOld_);
+            DeleteDC(memDC_);
+            memDC_ = nullptr;
+        }
+        if (memBitmap_) {
+            DeleteObject(memBitmap_);
+            memBitmap_ = nullptr;
+        }
+        memDC_ = CreateCompatibleDC(dc);
+        if (memDC_) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            void *bits = nullptr;
+            memBitmap_ = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (memBitmap_) {
+                memOld_ = SelectObject(memDC_, memBitmap_);
+                memWidth_ = width;
+                memHeight_ = height;
+                target = memDC_;
+            }
+        }
+    } else {
+        target = memDC_;
+    }
+
+    HBRUSH background = CreateSolidBrush(toColor(theme_.widgetBackground));
+    FillRect(target, &client, background);
+    DeleteObject(background);
+    frameRect(target, client, toColor(theme_.widgetBorder));
+
+    const Geometry g = geometry();
+    auto S = [this](int value) { return MulDiv(value, dpi_, 96); };
+
+    // Input backgrounds and borders. The EDIT children cover the interior.
+    HBRUSH input = CreateSolidBrush(toColor(theme_.inputBackground));
+    FillRect(target, &g.query, input);
+    if (mode_ == Mode::Replace) FillRect(target, &g.replace, input);
+    DeleteObject(input);
+
+    const bool queryFocused = GetFocus() == queryEdit_;
+    frameRect(target, g.query, toColor(queryFocused ? theme_.focusBorder : theme_.widgetBorder));
+    if (mode_ == Mode::Replace) {
+        const bool replaceFocused = GetFocus() == replaceEdit_;
+        frameRect(target, g.replace,
+                  toColor(replaceFocused ? theme_.focusBorder : theme_.widgetBorder));
+    }
+
+    // Hover backgrounds for the icon buttons.
+    const RECT *buttons[] = {&g.caseSensitive, &g.word,  &g.regex,     &g.prev,
+                             &g.next,           &g.close, &g.replaceOne, &g.replaceAll};
+    const int buttonIds[] = {kCase, kWord, kRegex, kPrev, kNext, kClose, kReplaceOne, kReplaceAll};
+    for (int i = 0; i < 8; ++i) {
+        if (mode_ != Mode::Replace && i >= 6) continue;
+        if (hoverButton_ == buttonIds[i]) {
+            fillRounded(target, *buttons[i],
+                        toColor(blendOver(theme_.toolbarHoverBackground, theme_.widgetBackground)),
+                        S(4));
+        }
+    }
+
+    const std::wstring iconsDir = [&] {
+        wchar_t path[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        PathRemoveFileSpecW(path);
+        return std::wstring(path) + L"\\assets";
+    }();
+
+    // Active toggles get the VS Code inputOption background: a translucent blue.
+    auto drawToggle = [&](const RECT &box, const char *name, bool active) {
+        if (active) {
+            fillRounded(target, box, toColor(theme_.focusBorder), S(4));
+        }
+        drawAssetIcon(target, iconsDir, name, active ? "active" : "muted", box, 16, dpi_);
+    };
+    drawToggle(g.caseSensitive, "case-sensitive", caseSensitive_);
+    drawToggle(g.word, "whole-word", wholeWord_);
+    drawToggle(g.regex, "regex", useRegex_);
+    drawAssetIcon(target, iconsDir, "arrow-up", "muted", g.prev, 16, dpi_);
+    drawAssetIcon(target, iconsDir, "arrow-down", "muted", g.next, 16, dpi_);
+    drawAssetIcon(target, iconsDir, "close", "muted", g.close, 16, dpi_);
+    if (mode_ == Mode::Replace) {
+        drawAssetIcon(target, iconsDir, "replace", "muted", g.replaceOne, 16, dpi_);
+        drawAssetIcon(target, iconsDir, "replace-all", "muted", g.replaceAll, 16, dpi_);
+    }
+
+    SetBkMode(target, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(target, smallFont_);
+    SetTextColor(target, toColor(countIsError_ ? theme_.editorErrorForeground
+                                               : theme_.descriptionForeground));
+    RECT count = g.count;
+    count.left += S(4);
+    DrawTextW(target, countText_.c_str(), static_cast<int>(countText_.size()), &count,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(target, oldFont);
+
+    if (target != dc) BitBlt(dc, 0, 0, width, height, target, 0, 0, SRCCOPY);
+}
+
 // ---------------------------------------------------------------- messages
 
 LRESULT CALLBACK FindBar::windowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
-        auto *self = static_cast<FindBar *>(
+        auto *self = reinterpret_cast<FindBar *>(
             reinterpret_cast<CREATESTRUCTW *>(lParam)->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         self->window_ = hwnd;
@@ -516,97 +788,144 @@ LRESULT CALLBACK FindBar::windowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     return self->handle(msg, wParam, lParam);
 }
 
+LRESULT CALLBACK FindBar::editProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto *self = reinterpret_cast<FindBar *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg == WM_KEYDOWN) {
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (wParam == VK_RETURN) {
+            if (self->mode_ == Mode::Goto) {
+                self->gotoLine();
+            } else if (hwnd == self->replaceEdit_) {
+                self->replaceOne();
+            } else {
+                self->findNext(!shift);
+            }
+            return 0;
+        }
+        if (wParam == VK_ESCAPE) {
+            self->hide();
+            return 0;
+        }
+        if (wParam == VK_F3) {
+            self->findNext(!shift);
+            return 0;
+        }
+        if (alt && wParam == 'C') {
+            self->toggleCaseSensitive();
+            return 0;
+        }
+        if (alt && wParam == 'W') {
+            self->toggleWholeWord();
+            return 0;
+        }
+        if (alt && wParam == 'R') {
+            self->toggleRegex();
+            return 0;
+        }
+    }
+    WNDPROC original = (hwnd == self->replaceEdit_) ? self->oldReplaceProc_ : self->oldQueryProc_;
+    return CallWindowProcW(original ? original : DefWindowProcW, hwnd, msg, wParam, lParam);
+}
+
 LRESULT FindBar::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_PAINT: {
-            PAINTSTRUCT ps;
+            PAINTSTRUCT ps{};
             HDC dc = BeginPaint(window_, &ps);
             paint(dc);
             EndPaint(window_, &ps);
             return 0;
         }
-        case WM_CTLCOLOREDIT: {
-            HDC dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, RGB(theme_.editorForeground.r, theme_.editorForeground.g,
-                                 theme_.editorForeground.b));
-            SetBkColor(dc, RGB(theme_.widgetBackground.r, theme_.widgetBackground.g,
-                               theme_.widgetBackground.b));
-            static HBRUSH editBrush = nullptr;
-            if (editBrush) DeleteObject(editBrush);
-            editBrush = CreateSolidBrush(RGB(theme_.widgetBackground.r, theme_.widgetBackground.g,
-                                             theme_.widgetBackground.b));
-            return reinterpret_cast<LRESULT>(editBrush);
-        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SIZE:
+            applyLayout();
+            InvalidateRect(window_, nullptr, FALSE);
+            return 0;
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
             const int code = HIWORD(wParam);
             if (id == kIdQuery && code == EN_CHANGE) {
-                // Debounce: counting matches on every keystroke is wasteful on
-                // large documents.
-                SetTimer(window_, kIdDebounce, 120, nullptr);
+                SetTimer(window_, kIdDebounce, 60, nullptr);
                 return 0;
-            }
-            if (id == 1 && code == BN_CLICKED) {
-                // Enter in the query box.
             }
             return 0;
         }
-        case kMsgEnter:
-            if (mode_ == Mode::Goto) {
-                gotoLine();
-            } else {
-                findNext(wParam == 0);
-            }
-            return 0;
-        case kMsgEscape:
-            hide();
-            return 0;
         case WM_TIMER:
             if (wParam == kIdDebounce) {
                 KillTimer(window_, kIdDebounce);
-                if (mode_ != Mode::Goto) updateMatchCount();
-                InvalidateRect(window_, nullptr, TRUE);
+                refreshMatches(true);
             }
             return 0;
+        case WM_MOUSEMOVE: {
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const Geometry g = geometry();
+            const RECT *buttons[] = {&g.caseSensitive, &g.word,   &g.regex,     &g.prev,
+                                     &g.next,           &g.close,  &g.replaceOne, &g.replaceAll};
+            const int ids[] = {kCase, kWord, kRegex, kPrev, kNext, kClose, kReplaceOne, kReplaceAll};
+            int hover = -1;
+            for (int i = 0; i < 8; ++i) {
+                if (mode_ != Mode::Replace && i >= 6) continue;
+                const RECT &rect = *buttons[i];
+                if (point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
+                    point.y < rect.bottom) {
+                    hover = ids[i];
+                    break;
+                }
+            }
+            if (hover != hoverButton_) {
+                hoverButton_ = hover;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (hoverButton_ != -1) {
+                hoverButton_ = -1;
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const Geometry g = geometry();
+            auto hit = [&point](const RECT &rect) {
+                return point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
+                       point.y < rect.bottom;
+            };
+            if (hit(g.caseSensitive)) toggleCaseSensitive();
+            else if (hit(g.word)) toggleWholeWord();
+            else if (hit(g.regex)) toggleRegex();
+            else if (hit(g.prev)) findNext(false);
+            else if (hit(g.next)) findNext(true);
+            else if (hit(g.close)) hide();
+            else if (mode_ == Mode::Replace && hit(g.replaceOne)) replaceOne();
+            else if (mode_ == Mode::Replace && hit(g.replaceAll)) replaceAll();
+            return 0;
+        }
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
                 hide();
                 return 0;
             }
             return 0;
-        case WM_LBUTTONDOWN: {
-            const Geometry g = geometry();
-            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            auto hit = [&](const RECT &r) {
-                return pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom;
-            };
-
-            if (hit(g.close)) { hide(); return 0; }
-            if (hit(g.prev)) { findNext(false); return 0; }
-            if (hit(g.next)) { findNext(true); return 0; }
-            if (hit(g.regex)) { useRegex_ = !useRegex_; updateMatchCount(); InvalidateRect(window_, nullptr, TRUE); return 0; }
-            if (hit(g.word)) { wholeWord_ = !wholeWord_; updateMatchCount(); InvalidateRect(window_, nullptr, TRUE); return 0; }
-            if (hit(g.caseSensitive)) { caseSensitive_ = !caseSensitive_; updateMatchCount(); InvalidateRect(window_, nullptr, TRUE); return 0; }
-            if (mode_ == Mode::Replace) {
-                if (hit(g.replaceOne)) { replaceOne(); return 0; }
-                if (hit(g.replaceAll)) { replaceAll(); return 0; }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, toColor(theme_.editorForeground));
+            SetBkColor(dc, toColor(theme_.inputBackground));
+            if (!editBrush_) {
+                editBrush_ = CreateSolidBrush(toColor(theme_.inputBackground));
             }
-            // Clicking the empty area of the bar keeps it open but drops focus
-            // back to the query box.
-            focusInput();
-            return 0;
+            return reinterpret_cast<LRESULT>(editBrush_);
         }
-        case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE) {
-                // Clicking outside closes the widget, like VS Code, but moving
-                // focus to our own edit control must not.
-                HWND active = GetActiveWindow();
-                if (active != window_ && !IsChild(window_, active)) hide();
-            }
-            return 0;
         case WM_DESTROY:
             window_ = nullptr;
             return 0;
+        default:
+            break;
     }
     return DefWindowProcW(window_, msg, wParam, lParam);
 }
