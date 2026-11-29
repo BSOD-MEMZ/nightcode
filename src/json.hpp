@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <string>
@@ -48,7 +49,121 @@ public:
         return v;
     }
 
+    // Serialises the value back to JSON. Object keys come out in map order, which
+    // is fine for protocol messages (order is not significant to the receiver).
+    std::string dump() const {
+        std::string out;
+        writeTo(out);
+        return out;
+    }
+
+    static Json makeObject() {
+        Json v;
+        v.type = Type::Object;
+        return v;
+    }
+    static Json makeArray() {
+        Json v;
+        v.type = Type::Array;
+        return v;
+    }
+    static Json makeString(const std::string &text) {
+        Json v;
+        v.type = Type::String;
+        v.stringValue = text;
+        return v;
+    }
+    static Json makeNumber(double number) {
+        Json v;
+        v.type = Type::Number;
+        v.numberValue = number;
+        return v;
+    }
+    static Json makeBool(bool value) {
+        Json v;
+        v.type = Type::Bool;
+        v.boolValue = value;
+        return v;
+    }
+    Json &set(const std::string &key, Json value) {
+        type = Type::Object;
+        objectValue[key] = std::move(value);
+        return *this;
+    }
+    Json &push(Json value) {
+        type = Type::Array;
+        arrayValue.push_back(std::move(value));
+        return *this;
+    }
+
 private:
+    static void escapeTo(const std::string &text, std::string &out) {
+        out.push_back('"');
+        for (unsigned char c : text) {
+            switch (c) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                default:
+                    if (c < 0x20) {
+                        char buffer[8];
+                        std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+                        out += buffer;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+            }
+        }
+        out.push_back('"');
+    }
+
+    void writeTo(std::string &out) const {
+        switch (type) {
+            case Type::Null: out += "null"; break;
+            case Type::Bool: out += boolValue ? "true" : "false"; break;
+            case Type::Number: {
+                char buffer[32];
+                if (numberValue == static_cast<double>(static_cast<long long>(numberValue))) {
+                    std::snprintf(buffer, sizeof(buffer), "%lld",
+                                  static_cast<long long>(numberValue));
+                } else {
+                    std::snprintf(buffer, sizeof(buffer), "%.6f", numberValue);
+                }
+                out += buffer;
+                break;
+            }
+            case Type::String: escapeTo(stringValue, out); break;
+            case Type::Array: {
+                out.push_back('[');
+                bool first = true;
+                for (const Json &item : arrayValue) {
+                    if (!first) out.push_back(',');
+                    first = false;
+                    item.writeTo(out);
+                }
+                out.push_back(']');
+                break;
+            }
+            case Type::Object: {
+                out.push_back('{');
+                bool first = true;
+                for (const auto &entry : objectValue) {
+                    if (!first) out.push_back(',');
+                    first = false;
+                    escapeTo(entry.first, out);
+                    out.push_back(':');
+                    entry.second.writeTo(out);
+                }
+                out.push_back('}');
+                break;
+            }
+        }
+    }
+
     struct Parser {
         const std::string &s;
         size_t i = 0;

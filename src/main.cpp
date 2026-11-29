@@ -43,6 +43,7 @@
 #include "findbar.hpp"
 #include "palette.hpp"
 #include "terminalpanel.hpp"
+#include "lsp.hpp"
 #include "i18n.hpp"
 #include "json.hpp"
 #include "menupopup.hpp"
@@ -95,6 +96,12 @@ nc::FindBar g_findBar;
 // Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the drawing
 // and key handling stay here so they can reuse the chrome helpers.
 nc::TerminalPanel g_terminal;
+nc::LspClient g_lsp;
+bool g_lspStarted = false;
+std::wstring g_lspServer;
+std::wstring g_lspLastUri;
+int g_diagnosticErrors = 0;
+int g_diagnosticWarnings = 0;
 bool g_terminalVisible = false;
 
 nc::PaletteModel g_palette;
@@ -840,6 +847,13 @@ void applyThemeToEditor() {
     setElement(SC_ELEMENT_LIST_SELECTED, g_theme.listActiveSelectionForeground);
     setElement(SC_ELEMENT_LIST_SELECTED_BACK, g_theme.listActiveSelectionBackground);
 
+    // Diagnostic squiggles: 8 = error, 9 = warning. Scintilla stores one colour
+    // per indicator, so severities need separate identifiers.
+    SendMessageW(g_editor, SCI_INDICSETSTYLE, 8, INDIC_SQUIGGLE);
+    SendMessageW(g_editor, SCI_INDICSETFORE, 8, g_theme.editorErrorForeground.colorref());
+    SendMessageW(g_editor, SCI_INDICSETSTYLE, 9, INDIC_SQUIGGLE);
+    SendMessageW(g_editor, SCI_INDICSETFORE, 9, g_theme.editorWarningForeground.colorref());
+
     // Calltip uses widget colours.
     SendMessageW(g_editor, SCI_CALLTIPSETBACK,
                  static_cast<WPARAM>(g_theme.widgetBackground.colorref()), 0);
@@ -1462,14 +1476,27 @@ void paintStatusBar(const Layout &l) {
         return;
     }
 
-    // Right group, in VS Code's order: position, indent, encoding, EOL, language.
+    // Right group, in VS Code's order: problems, position, indent, encoding, EOL,
+    // language. The problem counts only appear when there is something to report.
     wchar_t position[96];
     swprintf_s(position, nc::T(nc::Str::LnCol), g_statusLine, g_statusColumn);
 
-    const std::wstring items[] = {position, L"Spaces: 4", L"UTF-8", L"LF", L"C++"};
+    std::vector<std::wstring> items;
+    if (g_diagnosticErrors > 0) {
+        items.push_back(L"\u2716 " + std::to_wstring(g_diagnosticErrors));
+    }
+    if (g_diagnosticWarnings > 0) {
+        items.push_back(L"\u26A0 " + std::to_wstring(g_diagnosticWarnings));
+    }
+    items.push_back(position);
+    items.push_back(L"Spaces: 4");
+    items.push_back(L"UTF-8");
+    items.push_back(L"LF");
+    items.push_back(L"C++");
+
     const float pad = D(S(g_theme.statusBarItemPadding));
     float x = static_cast<float>(l.statusBar.right) - pad;
-    for (int i = static_cast<int>(std::size(items)) - 1; i >= 0; --i) {
+    for (int i = static_cast<int>(items.size()) - 1; i >= 0; --i) {
         const std::wstring &text = items[i];
         // Measured, not estimated: "Spaces: 4" and "行 1, 列 1" have very
         // different advances and the text is cached after the first frame.
@@ -1714,6 +1741,183 @@ void closeTab(int index) {
         InvalidateRect(g_main, nullptr, FALSE);
     }
 }
+// ---------------------------------------------------------------- LSP
+
+std::string lineUtf8(int line);
+void openFile(const std::wstring &path);
+int byteToUtf16(const std::string &utf8, int byteOffset);
+
+bool isCppPath(const std::wstring &path) {
+    const wchar_t *extension = PathFindExtensionW(path.c_str());
+    if (!extension) return false;
+    return _wcsicmp(extension, L".c") == 0 || _wcsicmp(extension, L".cc") == 0 ||
+           _wcsicmp(extension, L".cpp") == 0 || _wcsicmp(extension, L".cxx") == 0 ||
+           _wcsicmp(extension, L".h") == 0 || _wcsicmp(extension, L".hpp") == 0 ||
+           _wcsicmp(extension, L".hxx") == 0 || _wcsicmp(extension, L".hh") == 0;
+}
+
+bool findClangd(std::wstring &out) {
+    wchar_t buffer[MAX_PATH]{};
+    if (SearchPathW(nullptr, L"clangd.exe", nullptr, MAX_PATH, buffer, nullptr) > 0) {
+        out = buffer;
+        return true;
+    }
+    return false;
+}
+
+void ensureLsp() {
+    if (g_lspStarted) return;
+    g_lspStarted = true;
+    std::wstring server;
+    if (!findClangd(server)) {
+        g_statusMessage = nc::isChinese() ? L"未找到 clangd，LSP 不可用" : L"clangd not found";
+        return;
+    }
+    std::wstring root = g_rootDir;
+    if (root.empty() && !g_filePath.empty()) {
+        wchar_t directory[MAX_PATH]{};
+        wcscpy_s(directory, g_filePath.c_str());
+        PathRemoveFileSpecW(directory);
+        root = directory;
+    }
+    g_lspServer = server;
+    if (!g_lsp.start(root, server)) {
+        g_statusMessage = nc::isChinese() ? L"无法启动 clangd" : L"Failed to start clangd";
+        return;
+    }
+    SetTimer(g_main, 9, 40, nullptr);
+}
+
+// Paints clangd's diagnostics as squiggles through a Scintilla indicator, and
+// keeps the status bar counters in sync for the active file.
+void applyDiagnostics(const nc::LspEvents &events) {
+    if (!g_editor || events.diagnostics.empty()) return;
+
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, 8, 0);
+    SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+
+    int errors = 0;
+    int warnings = 0;
+    for (const auto &entry : events.diagnostics) {
+        const bool active = _wcsicmp(entry.first.c_str(), g_filePath.c_str()) == 0;
+        for (const nc::LspDiagnostic &diagnostic : entry.second) {
+            if (diagnostic.severity == 1) ++errors;
+            if (diagnostic.severity == 2) ++warnings;
+            if (!active) continue;
+
+            const Sci_Position lineStart = static_cast<Sci_Position>(
+                SendMessageW(g_editor, SCI_POSITIONFROMLINE,
+                             static_cast<WPARAM>(diagnostic.line), 0));
+            const Sci_Position lineEnd = static_cast<Sci_Position>(
+                SendMessageW(g_editor, SCI_GETLINEENDPOSITION,
+                             static_cast<WPARAM>(diagnostic.line), 0));
+            if (lineStart < 0 || lineEnd < lineStart) continue;
+
+            const std::string lineText = lineUtf8(diagnostic.line);
+            const int startByte = nc::LspClient::utf16ToByteOffset(lineText, diagnostic.startChar);
+            int endByte = nc::LspClient::utf16ToByteOffset(lineText, diagnostic.endChar);
+            if (endByte <= startByte) endByte = startByte + 1;
+
+            const Sci_Position start = lineStart + startByte;
+            const Sci_Position end = std::min<Sci_Position>(lineStart + endByte, lineEnd);
+            if (end > start) {
+                SendMessageW(g_editor, SCI_INDICATORFILLRANGE,
+                             static_cast<WPARAM>(start),
+                             static_cast<LPARAM>(end - start));
+            }
+        }
+    }
+    g_diagnosticErrors = errors;
+    g_diagnosticWarnings = warnings;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Inverse of LspClient::utf16ToByteOffset: how many UTF-16 units precede a byte.
+int byteToUtf16(const std::string &utf8, int byteOffset) {
+    int units = 0;
+    int bytes = 0;
+    while (bytes < byteOffset && bytes < static_cast<int>(utf8.size())) {
+        const unsigned char lead = static_cast<unsigned char>(utf8[bytes]);
+        int length = 1;
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        }
+        units += (length == 4) ? 2 : 1;
+        bytes += length;
+    }
+    return units;
+}
+
+// Returns the UTF-8 text of a line, used to map LSP character offsets to bytes.
+std::string lineUtf8(int line) {
+    const Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    const Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+    if (start < 0 || end < start) return {};
+    std::string text(static_cast<size_t>(end - start) + 1, '\0');
+    Sci_TextRange range{};
+    range.chrg.cpMin = static_cast<Sci_PositionCR>(start);
+    range.chrg.cpMax = static_cast<Sci_PositionCR>(end);
+    range.lpstrText = text.data();
+    SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    text.resize(static_cast<size_t>(end - start));
+    return text;
+}
+
+void lspPump() {
+    if (!g_lsp.running()) return;
+    const nc::LspEvents events = g_lsp.pump();
+    if (!events.diagnostics.empty()) applyDiagnostics(events);
+    if (events.hasDefinition) {
+        openFile(events.definitionPath);
+        if (g_editor) {
+            const Sci_Position lineStart = static_cast<Sci_Position>(
+                SendMessageW(g_editor, SCI_POSITIONFROMLINE,
+                             static_cast<WPARAM>(events.definitionLine), 0));
+            const std::string lineText = lineUtf8(events.definitionLine);
+            const int byte =
+                nc::LspClient::utf16ToByteOffset(lineText, events.definitionCharacter);
+            SendMessageW(g_editor, SCI_GOTOPOS,
+                         static_cast<WPARAM>(lineStart + byte), 0);
+            SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+            SetFocus(g_editor);
+        }
+    }
+    if (!events.completion.empty()) {
+        std::string list;
+        for (const nc::LspCompletionItem &item : events.completion) {
+            if (!list.empty()) list.push_back(' ');
+            list += item.label;
+        }
+        if (!list.empty()) {
+            SendMessageW(g_editor, SCI_AUTOCSHOW, 0,
+                         reinterpret_cast<LPARAM>(list.c_str()));
+        }
+    }
+}
+
+void requestDefinition() {
+    if (!g_editor || !isCppPath(g_filePath)) return;
+    ensureLsp();
+    if (!g_lsp.running()) return;
+    const Sci_Position position = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position line = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    const std::string lineText = lineUtf8(static_cast<int>(line));
+    g_lsp.requestDefinition(g_filePath, static_cast<int>(line),
+                            static_cast<int>(position - lineStart));
+    (void)lineText;
+}
+
 void openFile(const std::wstring &path) {
     // Already open: just raise its tab.
     for (size_t i = 0; i < g_tabs.size(); ++i) {
@@ -1818,6 +2022,18 @@ void openFile(const std::wstring &path) {
 
     g_dirty = false;
     g_showWelcome = false;
+
+    // Hand the file to clangd once the document is loaded. Only C/C++ for now:
+    // that is what clangd speaks, and starting a server per language is a future
+    // step rather than something to fake here.
+    if (isCppPath(path)) {
+        ensureLsp();
+        if (g_lsp.running()) {
+            const std::string text(view + offset, length - offset);
+            g_lsp.didOpen(path, "cpp", text);
+        }
+    }
+
     layoutChildren();
     updateTitle();
     InvalidateRect(g_main, nullptr, FALSE);
@@ -2018,6 +2234,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (ctrl && wParam == 'F' && shift) {
             runFindInFiles();
+            return 0;
+        }
+        if (wParam == VK_F12) {
+            requestDefinition();
             return 0;
         }
         if (ctrl && wParam == VK_OEM_3) {
@@ -2495,6 +2715,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 8);
                 toggleTerminal();
             }
+            if (wParam == 9) { lspPump(); }
+            if (wParam == 11) { KillTimer(hwnd, 11); { wchar_t dp[MAX_PATH]{}; GetModuleFileNameW(nullptr, dp, MAX_PATH); PathRemoveFileSpecW(dp); writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt"); } }
             if (wParam == 7) {
                 static int pumpTicks = 0;
                 if (++pumpTicks == 60 && g_diag) {
@@ -2792,6 +3014,10 @@ void writeDiagnostics(const std::wstring &path) {
                      return buf;
                  }());
 
+    std::fprintf(f, "lsp started=%d running=%d errors=%d warnings=%d server=%ls root=%ls\n",
+                 g_lspStarted ? 1 : 0, g_lsp.running() ? 1 : 0, g_diagnosticErrors,
+                 g_diagnosticWarnings, g_lspServer.c_str(), g_rootDir.c_str());
+    std::fprintf(f, "lsp uri=%ls file=%ls\n", g_lspLastUri.c_str(), g_filePath.c_str());
     std::fprintf(f, "terminal_bytes=%zu panel=%d\n", g_terminal.receivedBytes(),
                  g_terminalVisible ? 1 : 0);
     {
@@ -3032,6 +3258,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_terminalVisible) {
         SetTimer(g_main, 7, 30, nullptr);
     }
+    if (g_diag) { SetTimer(g_main, 11, 4000, nullptr); }
     if (g_demoTerminal) {
         SetTimer(g_main, 8, 400, nullptr);
     }

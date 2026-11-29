@@ -179,6 +179,9 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
 
     if (const Json *colors = root.find("colors"); colors && colors->isObject()) {
         applyColor(*colors, "descriptionForeground", &descriptionForeground);
+        applyColor(*colors, "editorErrorForeground", &editorErrorForeground);
+        applyColor(*colors, "editorWarningForeground", &editorWarningForeground);
+        applyColor(*colors, "editorInfoForeground", &editorInfoForeground);
         applyColor(*colors, "editor.background", &editorBackground);
         applyColor(*colors, "editor.foreground", &editorForeground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);
@@ -383,6 +386,9 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     const Json *colors = root.find("colors");
     if (colors && colors->isObject()) {
         applyColor(*colors, "descriptionForeground", &descriptionForeground);
+        applyColor(*colors, "editorErrorForeground", &editorErrorForeground);
+        applyColor(*colors, "editorWarningForeground", &editorWarningForeground);
+        applyColor(*colors, "editorInfoForeground", &editorInfoForeground);
         applyColor(*colors, "editor.background", &editorBackground);
         applyColor(*colors, "editor.foreground", &editorForeground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);

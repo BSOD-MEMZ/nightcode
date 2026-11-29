@@ -80,6 +80,9 @@ struct Theme {
     Rgba widgetBackground{37, 37, 38, 255};
     Rgba widgetBorder{69, 69, 69, 255};
     Rgba descriptionForeground{156, 156, 156, 255};  // VS Code: descriptionForeground
+    Rgba editorErrorForeground{241, 76, 76, 255};      // VS Code: editorError.foreground
+    Rgba editorWarningForeground{204, 167, 0, 255};    // VS Code: editorWarning.foreground
+    Rgba editorInfoForeground{55, 148, 255, 255};      // VS Code: editorInfo.foreground
     Rgba scrollbarSlider{121, 121, 121, 102};
     Rgba badgeBackground{0, 122, 204, 255};
 

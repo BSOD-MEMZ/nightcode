@@ -1,0 +1,480 @@
+#include "lsp.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+#include "json.hpp"
+
+namespace nc {
+namespace {
+
+std::wstring widenAscii(const std::string &text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (char c : text) out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    return out;
+}
+
+std::string narrowAscii(const std::wstring &text) {
+    std::string out;
+    out.reserve(text.size());
+    for (wchar_t c : text) out.push_back(static_cast<char>(c));
+    return out;
+}
+
+// Percent-encodes the characters that cannot appear raw in a URI path.
+std::string encodePath(const std::string &path) {
+    std::string out;
+    for (unsigned char c : path) {
+        const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '/' || c == ':' || c == '.' ||
+                          c == '-' || c == '_' || c == '~';
+        if (safe) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            char buffer[8];
+            std::snprintf(buffer, sizeof(buffer), "%%%02X", c);
+            out += buffer;
+        }
+    }
+    return out;
+}
+
+int hexValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+}  // namespace
+
+std::string LspClient::frame(const std::string &body) {
+    char header[64];
+    std::snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", body.size());
+    return std::string(header) + body;
+}
+
+bool LspClient::parseFrames(std::string &buffer, std::vector<std::string> &messages) {
+    bool ok = true;
+    for (;;) {
+        const size_t headerEnd = buffer.find("\r\n\r\n");
+        if (headerEnd == std::string::npos) break;
+
+        const size_t contentLengthPos = buffer.find("Content-Length:");
+        if (contentLengthPos == std::string::npos || contentLengthPos > headerEnd) {
+            // No usable header: the stream cannot be resynchronised, so drop it
+            // rather than reinterpret the body as a header later.
+            buffer.clear();
+            return false;
+        }
+        const size_t valueStart = contentLengthPos + std::strlen("Content-Length:");
+        size_t valueEnd = valueStart;
+        while (valueEnd < headerEnd &&
+               (buffer[valueEnd] == ' ' || buffer[valueEnd] == '\t')) {
+            ++valueEnd;
+        }
+        size_t digits = valueEnd;
+        long long length = 0;
+        while (digits < headerEnd && buffer[digits] >= '0' && buffer[digits] <= '9') {
+            length = length * 10 + (buffer[digits] - '0');
+            ++digits;
+        }
+        if (digits == valueEnd || length < 0 || length > 64 * 1024 * 1024) {
+            buffer.clear();
+            return false;
+        }
+
+        const size_t bodyStart = headerEnd + 4;
+        if (buffer.size() < bodyStart + static_cast<size_t>(length)) break;  // wait for more
+
+        messages.push_back(buffer.substr(bodyStart, static_cast<size_t>(length)));
+        buffer.erase(0, bodyStart + static_cast<size_t>(length));
+    }
+    return ok;
+}
+
+std::string LspClient::toUri(const std::wstring &path) {
+    std::string narrow = narrowAscii(path);
+    std::replace(narrow.begin(), narrow.end(), '\\', '/');
+    if (narrow.size() >= 2 && narrow[1] == ':') {
+        return "file:///" + encodePath(narrow);
+    }
+    return "file:///" + encodePath(narrow);
+}
+
+std::wstring LspClient::fromUri(const std::string &uri) {
+    std::string path = uri;
+    const std::string prefix = "file:///";
+    if (path.rfind(prefix, 0) == 0) path = path.substr(prefix.size());
+
+    std::string decoded;
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (path[i] == '%' && i + 2 < path.size()) {
+            const int high = hexValue(path[i + 1]);
+            const int low = hexValue(path[i + 2]);
+            if (high >= 0 && low >= 0) {
+                decoded.push_back(static_cast<char>(high * 16 + low));
+                i += 2;
+                continue;
+            }
+        }
+        decoded.push_back(path[i]);
+    }
+    std::wstring wide = widenAscii(decoded);
+    std::replace(wide.begin(), wide.end(), L'/', L'\\');
+    return wide;
+}
+
+int LspClient::utf16ToByteOffset(const std::string &utf8Line, int utf16Column) {
+    int units = 0;
+    int bytes = 0;
+    while (bytes < static_cast<int>(utf8Line.size())) {
+        if (units >= utf16Column) return bytes;
+        const unsigned char lead = static_cast<unsigned char>(utf8Line[bytes]);
+        int length = 1;
+        int codepoint = lead;
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        }
+        (void)codepoint;
+        units += (length == 4) ? 2 : 1;  // astral planes take two UTF-16 units
+        bytes += length;
+    }
+    return bytes;
+}
+
+bool LspClient::start(const std::wstring &root, const std::wstring &server) {
+    if (running_.load()) return false;
+
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.bInheritHandle = TRUE;
+
+    HANDLE childStdinRead = nullptr, childStdinWrite = nullptr;
+    HANDLE childStdoutRead = nullptr, childStdoutWrite = nullptr;
+    if (!CreatePipe(&childStdinRead, &childStdinWrite, &attributes, 0)) return false;
+    if (!CreatePipe(&childStdoutRead, &childStdoutWrite, &attributes, 0)) {
+        CloseHandle(childStdinRead);
+        CloseHandle(childStdinWrite);
+        return false;
+    }
+    SetHandleInformation(childStdinWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(childStdoutRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = childStdinRead;
+    startup.hStdOutput = childStdoutWrite;
+    startup.hStdError = childStdoutWrite;
+
+    // No arguments: clangd speaks LSP over stdin/stdout by default. Passing
+    // "--stdio" is rejected as an unknown argument by the LLVM-MinGW build.
+    std::wstring commandLine = L"\"" + server + L"\"";
+    std::vector<wchar_t> writable(commandLine.begin(), commandLine.end());
+    writable.push_back(L'\0');
+
+    PROCESS_INFORMATION process{};
+    const BOOL created =
+        CreateProcessW(nullptr, writable.data(), nullptr, nullptr, TRUE,
+                       CREATE_NO_WINDOW, nullptr,
+                       root.empty() ? nullptr : root.c_str(), &startup, &process);
+    CloseHandle(childStdinRead);
+    CloseHandle(childStdoutWrite);
+
+    if (!created) {
+        CloseHandle(childStdinWrite);
+        CloseHandle(childStdoutRead);
+        return false;
+    }
+
+    process_ = process.hProcess;
+    thread_ = process.hThread;
+    inputWrite_ = childStdinWrite;
+    outputRead_ = childStdoutRead;
+    running_.store(true);
+    reader_ = std::thread([this] { readerLoop(); });
+
+    // initialize -> initialized, the handshake every LSP server expects.
+    Json clientCapabilities = Json::makeObject();
+    Json completion = Json::makeObject();
+    completion.set("snippetSupport", Json::makeBool(false));
+    clientCapabilities.set("textDocument", Json::makeObject().set("completion", completion));
+
+    Json params = Json::makeObject();
+    params.set("processId", Json::makeNumber(static_cast<double>(GetCurrentProcessId())));
+    params.set("rootUri", Json::makeString(toUri(root)));
+    params.set("capabilities", clientCapabilities);
+
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    request.set("id", Json::makeNumber(nextId()));
+    request.set("method", Json::makeString("initialize"));
+    request.set("params", params);
+    send(frame(request.dump()));
+    return true;
+}
+
+void LspClient::stop() {
+    if (!running_.exchange(false)) return;
+    if (inputWrite_) {
+        CloseHandle(inputWrite_);
+        inputWrite_ = nullptr;
+    }
+    if (outputRead_) {
+        CancelIoEx(outputRead_, nullptr);
+    }
+    if (reader_.joinable()) reader_.join();
+    if (outputRead_) {
+        CloseHandle(outputRead_);
+        outputRead_ = nullptr;
+    }
+    if (process_) {
+        TerminateProcess(process_, 0);
+        CloseHandle(process_);
+        process_ = nullptr;
+    }
+    if (thread_) {
+        CloseHandle(thread_);
+        thread_ = nullptr;
+    }
+}
+
+void LspClient::send(const std::string &message) {
+    if (!inputWrite_) return;
+    DWORD written = 0;
+    WriteFile(inputWrite_, message.data(), static_cast<DWORD>(message.size()), &written,
+              nullptr);
+}
+
+void LspClient::sendNotification(const std::string &method, Json params) {
+    Json notification = Json::makeObject();
+    notification.set("jsonrpc", Json::makeString("2.0"));
+    notification.set("method", Json::makeString(method));
+    notification.set("params", std::move(params));
+    send(frame(notification.dump()));
+}
+
+namespace {
+
+Json textDocumentItem(const std::wstring &path, const std::string &languageId,
+                      const std::string &text) {
+    Json document = Json::makeObject();
+    document.set("uri", Json::makeString(LspClient::toUri(path)));
+    document.set("languageId", Json::makeString(languageId));
+    document.set("version", Json::makeNumber(1));
+    document.set("text", Json::makeString(text));
+    return document;
+}
+
+Json positionParams(const std::wstring &path, int line, int character) {
+    Json position = Json::makeObject();
+    position.set("line", Json::makeNumber(line));
+    position.set("character", Json::makeNumber(character));
+    Json params = Json::makeObject();
+    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(LspClient::toUri(path))));
+    params.set("position", position);
+    return params;
+}
+
+}  // namespace
+
+void LspClient::didOpen(const std::wstring &path, const std::string &languageId,
+                        const std::string &text) {
+    Json params = Json::makeObject();
+    params.set("textDocument", textDocumentItem(path, languageId, text));
+    sendNotification("textDocument/didOpen", params);
+}
+
+void LspClient::didChange(const std::wstring &path, const std::string &text) {
+    Json change = Json::makeObject();
+    change.set("text", Json::makeString(text));
+    Json array = Json::makeArray().push(change);
+    Json params = Json::makeObject();
+    params.set("textDocument", Json::makeObject()
+                                   .set("uri", Json::makeString(toUri(path)))
+                                   .set("version", Json::makeNumber(2)));
+    params.set("contentChanges", array);
+    sendNotification("textDocument/didChange", params);
+}
+
+void LspClient::didSave(const std::wstring &path) {
+    Json params = Json::makeObject();
+    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(toUri(path))));
+    sendNotification("textDocument/didSave", params);
+}
+
+void LspClient::didClose(const std::wstring &path) {
+    Json params = Json::makeObject();
+    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(toUri(path))));
+    sendNotification("textDocument/didClose", params);
+}
+
+void LspClient::requestCompletion(const std::wstring &path, int line, int character) {
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/completion"));
+    request.set("params", positionParams(path, line, character));
+    pendingCompletion_ = id;
+    send(frame(request.dump()));
+}
+
+void LspClient::requestDefinition(const std::wstring &path, int line, int character) {
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/definition"));
+    request.set("params", positionParams(path, line, character));
+    pendingDefinition_ = id;
+    send(frame(request.dump()));
+}
+
+void LspClient::readerLoop() {
+    char buffer[8192];
+    while (running_.load()) {
+        DWORD read = 0;
+        if (!ReadFile(outputRead_, buffer, sizeof(buffer), &read, nullptr) || read == 0) {
+            break;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        inbox_.append(buffer, read);
+        parseFrames(inbox_, queue_);
+    }
+    running_.store(false);
+}
+
+LspEvents LspClient::pump() {
+    LspEvents events;
+    std::vector<std::string> messages;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        messages.swap(queue_);
+    }
+
+    for (const std::string &raw : messages) {
+        std::string error;
+        const Json message = Json::parse(raw, &error);
+        if (!message.isObject()) continue;
+
+        const Json *method = message.find("method");
+        if (method && method->isString()) {
+            const std::string name = method->stringValue;
+            if (name == "textDocument/publishDiagnostics") {
+                if (std::getenv("NIGHTCODE_LSP_TRACE")) {
+                    FILE *trace = nullptr;
+                    fopen_s(&trace, "D:\\\\Dev\\\\nightcode\\\\build\\\\lsp-trace.txt", "a");
+                    if (trace) {
+                        std::fprintf(trace, "PUB %s\n", raw.c_str());
+                        std::fclose(trace);
+                    }
+                }
+                const Json *params = message.find("params");
+                if (!params) continue;
+                const Json *uri = params->find("uri");
+                const Json *items = params->find("diagnostics");
+                if (!uri || !items || !items->isArray()) continue;
+
+                std::vector<LspDiagnostic> list;
+                for (const Json &item : items->arrayValue) {
+                    LspDiagnostic diagnostic;
+                    if (const Json *range = item.find("range")) {
+                        if (const Json *start = range->find("start")) {
+                            if (const Json *line = start->find("line"))
+                                diagnostic.line = static_cast<int>(line->numberValue);
+                            if (const Json *character = start->find("character"))
+                                diagnostic.startChar = static_cast<int>(character->numberValue);
+                        }
+                        if (const Json *end = range->find("end")) {
+                            if (const Json *character = end->find("character"))
+                                diagnostic.endChar = static_cast<int>(character->numberValue);
+                        }
+                    }
+                    if (const Json *severity = item.find("severity"))
+                        diagnostic.severity = static_cast<int>(severity->numberValue);
+                    if (const Json *text = item.find("message"))
+                        diagnostic.message = text->stringValue;
+                    list.push_back(std::move(diagnostic));
+                }
+                events.diagnostics.emplace_back(fromUri(uri->stringValue), std::move(list));
+                continue;
+            }
+            // Server -> client requests we must answer to keep the session alive.
+            if (const Json *id = message.find("id")) {
+                Json response = Json::makeObject();
+                response.set("jsonrpc", Json::makeString("2.0"));
+                response.set("id", *id);
+                response.set("result", Json::makeObject());
+                send(frame(response.dump()));
+            }
+            continue;
+        }
+
+        const Json *id = message.find("id");
+        if (!id) continue;
+        const int responseId = static_cast<int>(id->numberValue);
+
+        if (responseId == pendingCompletion_ && pendingCompletion_ != -1) {
+            pendingCompletion_ = -1;
+            const Json *result = message.find("result");
+            if (!result) continue;
+            const Json *items = result;
+            if (result->isObject()) {
+                if (const Json *nested = result->find("items")) items = nested;
+            }
+            if (!items || !items->isArray()) continue;
+            for (const Json &item : items->arrayValue) {
+                LspCompletionItem completion;
+                if (const Json *label = item.find("label")) completion.label = label->stringValue;
+                if (const Json *detail = item.find("detail")) completion.detail = detail->stringValue;
+                if (const Json *insert = item.find("insertText"))
+                    completion.insertText = insert->stringValue;
+                else
+                    completion.insertText = completion.label;
+                if (const Json *kind = item.find("kind"))
+                    completion.kind = static_cast<int>(kind->numberValue);
+                if (!completion.label.empty()) {
+                    events.completion.push_back(std::move(completion));
+                }
+            }
+        } else if (responseId == pendingDefinition_ && pendingDefinition_ != -1) {
+            pendingDefinition_ = -1;
+            const Json *result = message.find("result");
+            if (!result) continue;
+            const Json *location = result;
+            if (result->isArray()) {
+                if (result->arrayValue.empty()) continue;
+                location = &result->arrayValue.front();
+            }
+            if (!location->isObject()) continue;
+            const Json *uri = location->find("uri");
+            const Json *range = location->find("range");
+            if (!uri || !range) continue;
+            const Json *start = range->find("start");
+            if (!start) continue;
+            events.hasDefinition = true;
+            events.definitionPath = fromUri(uri->stringValue);
+            if (const Json *line = start->find("line"))
+                events.definitionLine = static_cast<int>(line->numberValue);
+            if (const Json *character = start->find("character"))
+                events.definitionCharacter = static_cast<int>(character->numberValue);
+        } else if (responseId == 1) {
+            // Response to `initialize`: announce that we are ready.
+            sendNotification("initialized", Json::makeObject());
+            events.serverReady = true;
+        }
+    }
+    return events;
+}
+
+LspClient::~LspClient() { stop(); }
+
+}  // namespace nc
