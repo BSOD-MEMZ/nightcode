@@ -1,0 +1,269 @@
+// NightCode - KanadeAI native agent backend.
+//
+// This is a C++ re-implementation of the parts of DeepSeek Harness that make
+// KanadeAI useful, not a port of its Electron/Cordis plugin tree:
+//
+//   * one OpenAI-compatible streaming request (SSE) per model step;
+//   * a tool loop: model -> tool calls -> results -> model, until it stops;
+//   * a small workspace tool set (read/list/grep/edit/write/run/diagnostics);
+//   * host-side approval before a tool changes files or runs a command;
+//   * context pruning so long sessions stay inside the model window.
+//
+// ChatPanel and InlineChat only depend on AiSession, so the UI keeps working
+// with the demo conversation when no credentials are configured.
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace nc {
+
+// ---------------------------------------------------------------- config
+
+enum class AiWire { Chat, Responses, Anthropic };
+
+// How much the agent may change without asking.
+enum class AiPermission {
+    ViewOnly,       // read/list/grep/diagnostics only
+    WorkspaceWrite, // edits and commands require a host confirmation
+    FullAccess,     // no confirmations
+};
+
+struct AiModelPreset {
+    std::string id;
+    std::string label;
+    std::vector<std::string> efforts;
+    std::string defaultEffort;
+};
+
+// A provider template shown in the model dialog. `baseUrl` is the API root; the
+// transport appends the protocol path.
+struct AiProviderPreset {
+    std::string id;
+    std::string label;
+    std::string kind;  // deepseek / openai / anthropic / glm / kimi / custom
+    AiWire wire = AiWire::Chat;
+    std::string baseUrl;
+    std::string keyEnv;
+    std::vector<AiModelPreset> models;
+};
+
+struct AiConfig {
+    std::string providerId = "deepseek";
+    std::string providerLabel = "DeepSeek";
+    std::string kind = "deepseek";
+    AiWire wire = AiWire::Chat;
+    std::string apiKey;
+    std::string baseUrl = "https://api.deepseek.com";
+    std::string model = "deepseek-v4-pro";
+    std::string effort = "high";
+    int maxTokens = 8192;
+    int maxSteps = 24;
+    bool valid() const { return !apiKey.empty(); }
+};
+
+// The persisted provider list. Stored in %APPDATA%\NightCode\models.json.
+struct AiProviderStore {
+    std::string active;
+    std::vector<AiConfig> providers;
+};
+
+const std::vector<AiProviderPreset> &aiProviderPresets();
+const AiProviderPreset *aiFindProviderPreset(const std::string &id);
+AiConfig aiConfigForPreset(const std::string &presetId);
+
+std::string aiWireName(AiWire wire);
+AiWire aiWireFromName(const std::string &name);
+
+AiProviderStore loadAiProviderStore();
+bool saveAiProviderStore(const AiProviderStore &store);
+
+// Reads, in order: the active provider in models.json, KANADEAI_* environment
+// overrides, the legacy ai.json, then the DeepSeek key that DeepSeek Harness
+// already stores in $DSH_HOME/.credentials.yaml.
+AiConfig loadAiConfig();
+
+// ---------------------------------------------------------------- text
+
+std::wstring widenUtf8(const std::string &text);
+std::string narrowUtf8(const std::wstring &text);
+
+// Local time with the UTC offset, e.g. "2026-11-29 22:44 周日 (UTC+08:00)".
+std::wstring aiCurrentTimeLabel();
+
+// ---------------------------------------------------------------- SSE
+
+// An incremental text/event-stream parser. Feed() can receive arbitrary byte
+// splits; Next() returns one complete event payload at a time. This is kept
+// free of Win32 so tests/ai_test.cpp can exercise it.
+class SseParser {
+public:
+    void feed(const char *data, size_t size);
+    void feed(const std::string &text) { feed(text.data(), text.size()); }
+    bool next(std::string &event);
+    void finish();
+    void reset();
+
+private:
+    void line(const std::string &text);
+    std::string buffer_;
+    std::string data_;
+    std::deque<std::string> events_;
+    bool hasData_ = false;
+};
+
+// ---------------------------------------------------------------- protocol
+
+struct AiToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
+struct AiUsage {
+    int promptTokens = 0;
+    int completionTokens = 0;
+    int totalTokens = 0;
+    long long cachedTokens = 0;
+};
+
+enum class AiEventKind {
+    Text,       // streamed assistant text
+    Reasoning,  // provider reasoning stream (deepseek-reasoner)
+    ToolStart,  // text = tool name, detail = one-line summary
+    ToolEnd,    // text = tool name, detail = short result, ok = success
+    Status,     // text = transient status line
+    Done,       // turn finished; ok = success, usage filled
+    Error,      // text = human-readable error
+};
+
+struct AiEvent {
+    AiEventKind kind = AiEventKind::Text;
+    std::string text;
+    std::string detail;
+    bool ok = true;
+    AiUsage usage;
+};
+
+// ---------------------------------------------------------------- host
+
+// Implemented by the editor shell. Methods marked "worker" are called from the
+// agent thread and must marshal to the UI thread themselves (SendMessage is the
+// intended mechanism); the others are called from the UI thread only.
+class AiHost {
+public:
+    virtual ~AiHost() = default;
+
+    virtual std::wstring workspaceRoot() const = 0;   // UI thread
+    virtual std::wstring activeFile() const = 0;      // UI thread
+    virtual std::string activeSelection() const = 0;  // UI thread, UTF-8
+    virtual std::vector<std::wstring> workspaceFiles() const { return {}; }
+    virtual bool readWorkspaceFile(const std::wstring &relative, std::string &text) const {
+        return false;
+    }
+
+    virtual bool readOpenDocument(const std::wstring &path, std::string &text) const = 0;
+    virtual bool replaceOpenDocument(const std::wstring &path, const std::string &text) = 0;
+    virtual std::string diagnostics() const = 0;
+    virtual bool confirm(const std::wstring &title, const std::wstring &detail) = 0;
+    virtual bool applySelectionEdit(const std::string &text) = 0;
+};
+
+// Cross-thread requests. The agent thread fills one of these on its stack and
+// SendMessageW()s it to the main window, which handles the message.
+constexpr UINT kAiEventMessage = WM_APP + 0x311;
+constexpr UINT kAiConfirmMessage = WM_APP + 0x312;
+constexpr UINT kAiReadDocMessage = WM_APP + 0x313;
+constexpr UINT kAiWriteDocMessage = WM_APP + 0x314;
+constexpr UINT kAiDiagMessage = WM_APP + 0x315;
+
+struct AiDocRequest {
+    std::wstring path;
+    std::string text;
+    bool ok = false;
+};
+
+struct AiConfirmRequest {
+    std::wstring title;
+    std::wstring detail;
+    bool ok = false;
+};
+
+struct AiDiagRequest {
+    std::string text;
+};
+
+// ---------------------------------------------------------------- session
+
+class AiSession {
+public:
+    AiSession();
+    ~AiSession();
+    AiSession(const AiSession &) = delete;
+    AiSession &operator=(const AiSession &) = delete;
+
+    void configure(AiConfig config);
+    const AiConfig &config() const;
+    void setModel(const std::string &model);
+
+    void setHost(AiHost *host);
+    void setWorkspace(std::wstring workspace);
+    void setToolsEnabled(bool enabled);
+    void setPermission(AiPermission permission);
+    void setSystemPrompt(std::string prompt);  // empty restores the default
+    void setNotify(HWND window, UINT message);
+
+    // Starts one user turn. Returns false when a turn is already running.
+    bool prompt(std::string text);
+    void cancel();
+    bool busy() const;
+    void reset();
+
+    // Called on the UI thread after kAiEventMessage; false when drained.
+    bool poll(AiEvent &event);
+
+    size_t messageCount() const;
+    std::string lastError() const;
+
+    // Persist/restore the model conversation (system prompt excluded; it is
+    // rebuilt from the workspace on the next turn).
+    std::string exportHistoryJson() const;
+    void importHistoryJson(const std::string &json);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------------------------------------------------------------- helpers
+
+// Exact string replacement with CRLF tolerance: if the file uses CRLF and the
+// model wrote LF in old/new, the CRLF form is tried as well. Returns the new
+// content; on failure returns the original content and fills `error`.
+std::string applyStringReplacement(const std::string &content, const std::string &oldText,
+                                   const std::string &newText, bool replaceAll,
+                                   std::string &error);
+
+// Inline-chat answers are often a single fenced block. Accept inherits this:
+// the fence is stripped, prose around it is ignored.
+std::string extractEditText(const std::string &response);
+
+std::string buildSystemPrompt(const std::string &workspace, bool toolsEnabled);
+
+// One-line argument summary used by the chat tool rows and by tests.
+std::string toolArgSummary(const std::string &name, const std::string &arguments);
+
+// Test seam: runs one tool against `workspace` without starting a model turn.
+// A null host means "no editor integration and no approvals".
+std::string aiExecuteToolForTest(const std::wstring &workspace, const std::string &name,
+                                 const std::string &arguments, AiHost *host = nullptr);
+
+}  // namespace nc

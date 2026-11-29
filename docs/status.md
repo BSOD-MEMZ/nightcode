@@ -2,9 +2,12 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-Last updated after the bottom-panel rewrite: VS Code-style panel title bar, multi-session
-terminal, terminal find, scrollback, mouse selection, and the ConPTY fixes that made the
-terminal actually usable.
+Last updated after wiring KanadeAI to a real native DeepSeek agent (streaming, tool loop,
+workspace edits, approvals), rebuilding the chat frontend against VS Code 1.104.0/1.148.0's
+chat.css, adding Markdown Preview / Markdown Editor modes (images, tasks, tables, HTML
+subset, basic math, links, scroll sync), NightCode-branded VS Code file-type icons, per-user
+file associations, a custom titlebar, dirty-tab save prompts, working keyboard shortcuts and
+DPI handling.
 
 ## What works
 
@@ -13,7 +16,7 @@ terminal actually usable.
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
 | Scintilla editor, Lexilla C/C++ highlighting (other files plain text) | ✅ | `--diag` style dump, `lexer=null` for README.md |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 (`themes/tokens.json`) | ✅ 69 metrics / 55 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 + 1.148.0 chat/welcome overrides (`themes/tokens.json`) | ✅ 120 metrics / 81 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
 | New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
@@ -22,7 +25,22 @@ terminal actually usable.
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
 | Format Document (Shift+Alt+F via clangd, one undo step) | ✅ | `int main(){...}` → clangd-formatted, clipboard proof |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
-| Copilot frontend shell: right chat sidebar, Ctrl+I inline chat, caret ghost text | ✅ mock | `--demo-chat`, `--demo-inline`, `--demo-ghost` |
+| KanadeAI chat sidebar: view title, welcome, bubbles, markdown + code blocks, hover actions, live streaming + tool rows | ✅ real backend | `--ai-chat`, `--demo-chat`, diag `chat ... ai_history/last_len/last_tools` |
+| KanadeAI inline chat (`Ctrl+I`) zone: composer, attach/model, scrollable response, Accept applies edit | ✅ real backend | `--ai-inline`, diag `inline ... response=` |
+| KanadeAI ghost text at the caret | ✅ mock | `--demo-ghost` |
+| KanadeAI providers/models: DeepSeek V4 Pro/Flash, Claude Opus/Sonnet/Fable, GPT-6.2/6 Sol, GLM-5, Kimi K3, custom; per-model effort | ✅ | `--models-dialog`, `--models-check` |
+| KanadeAI sessions: JSON per turn, newest restored on launch, history menu | ✅ | `--ai-chat` → restart → `--diag` |
+| KanadeAI `@` workspace file picker + attachments | ✅ | `--mention-check`, `--mention-insert-check` |
+| Explorer↔editor and editor↔chat sashes (drag, hover line, double-click reset) | ✅ | `--sash-check` |
+| KanadeAI agent loop + tools (SSE, approvals, workspace edit) | ✅ | `--ai-check`, `--ai-check-tools`, `--ai-edit`, `tests/ai_test.cpp` |
+| Chat markdown parser/layout | ✅ unit tested | `tests/chatmarkdown_test.cpp` |
+| Markdown Preview / Markdown Editor (custom-editor modes, live split) | ✅ native | `--preview-md`, `--markdown-editor-md`, screenshots |
+| Embedded `icon.ico`, NightCode-branded VS Code file-type `.ico`, window icon follows active file | ✅ | `assets/fileicons/nightcode`, WM_GETICON |
+| Per-user file associations (`OpenWithProgids` + ProgIDs, 47 extensions) | ✅ code | File menu / `--register-associations` (sandbox denies registry writes) |
+| Custom titlebar: menu bar + command centre + window controls, native caption removed | ✅ | screenshot, hit-test / drag / min / max |
+| Dirty tab dot (hover → X), save prompt on close and on window close | ✅ | typed edit → dot, close → `Unsaved Changes` dialog |
+| Keyboard shortcuts from menu hints (global, not only when editor has focus) | ✅ | Ctrl+Shift+P / Ctrl+N posted-key tests |
+| High-DPI: per-monitor manifest, `WM_DPICHANGED`, chat/preview/ghost font re-creation | ✅ | synthetic 144 DPI `WM_DPICHANGED` |
 | Menu bar (VS Code 1.104 order + 35 px row + `文件(F)` mnemonics + command centre) | ✅ | screenshot, `NC_MenuPopup` PrintWindow |
 | **Bottom panel: 问题 / 输出 / 调试控制台 / 终端 / 端口** | ✅ | screenshot, `--demo-terminal` |
 | **Panel title bar metrics** (35 px, 11 px uppercase tabs, 10 px padding, 1 px inset active border, 22 px action icons, 1 px panel border) | ✅ | `themes/tokens.json` sources |
@@ -80,33 +98,160 @@ terminal actually usable.
   order. Folders use the codicon folder / folder-opened glyphs because this Seti theme has
   no folder definition.
 
-## Copilot frontend shell (parked, 2026-11-29)
-
-> **Parked by request.** The shell is intentionally left in the tree as a half-finished
-> feature; do not extend it or wire a backend unless asked. Its mock replies are not a
-> model.
+## KanadeAI frontend, rebuilt against VS Code 1.104.0/1.148.0 (2026-11-29)
 
 The MIT `microsoft/vscode-copilot-chat` repository cannot supply a reusable frontend: it is
-a TypeScript extension (`"main": "./dist/extension"`, `engines.vscode ^1.115`) and the chat
-view itself lives in VS Code core's DOM. There are no chat HTML/CSS assets in the repo (the
-only webview is the old completions suggestions panel), and NightCode bans WebView2. So the
-shell is native:
+a TypeScript extension for the VS Code host, and the chat view itself lives in VS Code core's
+DOM. NightCode bans WebView2, so the shell is native GDI. This round replaces the original
+placeholder with a component-by-component port of the 1.104 chat view.
 
-- **`ChatPanel`** — 300 px right sidebar docked under the menu bar, header (Copilot icon,
-  new chat, close), message list with user bubbles and assistant rows, context chip for the
-  current file, multiline composer with placeholder and send button. Enter sends; Shift+Enter
-  newlines. Replies are `ChatMockReply` after a 450 ms timer.
-- **`InlineChat`** — owned 460×190 popup at the caret (Ctrl+I), input on top and response
-  below, Close/Esc restores the editor. Reply is `InlineChatMockReply`.
-- **`GhostText`** — a click-through layered popup at the caret draws dim text without touching
-  the document or undo. Tab inserts, any other key/Esc/scroll dismisses. Mock suggestions:
-  `std::` → `vector<int>`, `ret` → `urn 0;`, `for`/`if` → statement openings.
-- Tokens: `chatWidth=300`, `chatHeaderHeight=35`, `chatInputHeight=110`, `chatPadding=12`
-  (all marked inferred; VS Code's chat CSS is not in the sparse checkout).
+**Sources used** (downloaded to `build/vscode-ref/`, not committed): 1.104.0 `chat.css`,
+`chatViewWelcome.css`, `codeBlockPart.css`, `chatInputPart.ts`, `chatLayoutService.ts`,
+`chatWidget.ts`, `chatListRenderer.ts`, `chatColors.ts`, `inlineChat.css`,
+`inlineChatWidget.ts`, `inlineChatZoneWidget.ts`, `codiconsLibrary.ts`; 1.148.0
+`widget/media/chat.css`, `widget/media/chatViewWelcome.css`, `widget/chatContentParts/media/codeBlockPart.css`,
+`widget/input/chatInputPart.ts` and `baseSizes.ts`.
 
-The backend hook is deliberately absent: no HTTP, auth, streaming or model picker. The UI is
-ready for an OpenAI-compatible `POST /v1/chat/completions` implementation; that is a separate
-change with its own key handling.
+**`ChatPanel`** (`src/chatpanel.cpp`)
+
+- 35 px view title ("CHAT" uppercase, 11 px, `sideBarTitle.foreground`), 22 px actions
+  (new chat, history, more). History is in-memory; "more" hides the panel.
+- Empty state follows 1.148.0 `chatViewWelcome.css`: 40 px icon, 24 px icon margin,
+  13 px semibold title, 12 px `descriptionForeground` message at max 280 px.
+- Requests use the latest right-aligned bubble: `chat.requestBubbleBackground`
+  (selection @ 30%), 6 px radius, 8×12 padding, max 90%, fit-content width; rows use
+  6 px vertical padding (first request 20 px).
+- Responses have no avatar/name (1.104 hides the default "GitHub Copilot" identity), start
+  8 px below the row top, and use `chatmarkdown.cpp`: headings (20/16/14), paragraphs
+  (13 px, 20 px line height, 16 px gap), bullets/numbers (24/28 px indent), inline code,
+  links, blockquotes and fenced code blocks with C-like syntax colours and a floating
+  language/copy toolbar at `top:-15px` that appears on hover.
+- Hover footer (also visible on the newest response): copy, thumbs up, thumbs down,
+  regenerate; selected votes use the `inputOption.active*` colours. Actions operate on the
+  message/clipboard; regenerate re-streams the preceding request.
+- Composer follows 1.148.0 `chatInputPart.ts`: 24 px side margins, 4 px top/12 px bottom
+  part padding, 8 px input radius, 6 px container padding, 12 px editor padding, context chip
+  (18 px, 11 px label, Seti icon, close), attach + mode ("Ask/Edit/Agent") + model
+  ("deepseek-chat" / "deepseek-reasoner") pickers, and a circular primary send button
+  (`arrow-up`, `stop-circle` while streaming). Enter sends, Shift+Enter inserts a newline,
+  Esc hides the panel. The composer grows with the text and caps at 220 px.
+- List scrolling: wheel, 10 px overlay scrollbar with draggable thumb, and the 27 px
+  "scroll down" button when not at the bottom. New output sticks to the bottom unless the
+  user scrolled up.
+- Replies stream from `AiSession` (`src/ai.cpp`) through `kAiEventMessage`; tool calls appear
+  as compact `read_file · path` rows above the Markdown answer, with a `Working...`/tool status
+  line until the turn finishes. Stop cancels the HTTP request and marks the partial answer.
+
+**`InlineChat`** (`src/inlinechat.cpp`)
+
+- A `WS_POPUP` zone below the caret, spanning the editor text area (line-number margins
+  excluded), max 42% of the editor height, 8 px radius, 1 px `chat.requestBorder` and a
+  drop shadow. This replaces the old fixed 460×190 popup.
+- Composer on top (input container, attach, model, send, close); request line in muted
+  13 px; Markdown response below with its own scrollbar when it overflows; status row with
+  `Working...` and `Accept`/`Discard` text buttons (18 px, secondary button colours).
+- `--demo-inline` seeds a request + response; the widget is created lazily and re-bound to
+  the active editor in `layoutChildren()`.
+
+**`GhostText`** is unchanged: a click-through layered popup at the caret, mock completion,
+Tab inserts, any other key dismisses.
+
+## KanadeAI backend, native C++ (2026-11-29)
+
+`docs/kanadeai.md` is the full reference; this is the state summary.
+
+- **Real model**: `AiSession` (`src/ai.cpp`) streams over WinHTTP and parses SSE itself
+  (`SseParser`, byte-split safe, unit tested). Three wires: OpenAI Chat Completions,
+  OpenAI Responses, Anthropic Messages. Current DeepSeek ids are `deepseek-v4-pro` /
+  `deepseek-flash`; the old `deepseek-chat` / `deepseek-reasoner` are retired and mapped on
+  load.
+- **Providers**: `models.json` plus the model dialog — DeepSeek, Claude, OpenAI, GLM, Kimi
+  and a custom OpenAI-compatible entry. Each stores base URL, key, model and reasoning effort;
+  the dialog writes the file and reloads the picker. `deepseek-v4-pro` and
+  `deepseek-flash` were live-tested; the Responses/Anthropic transports were live-tested
+  through DeepSeek's compatibility endpoints.
+- **Agent loop**: model → `tool_calls` → execute → append `role: tool` results → next model
+  step, up to `maxSteps` (24). This is a C++ rewrite of the DSH loop shape, not a port of its
+  Cordis packages.
+- **Tools**: `read_file`, `list_dir`, `grep`, `edit_file`, `write_file`, `run_command`,
+  `get_diagnostics`. Paths are constrained to `weakly_canonical(workspace)`; `edit_file`
+  requires a unique match and tolerates CRLF-vs-LF; `run_command` uses a job object with
+  timeout/cancel kill; all output is truncated to 60 KB.
+- **Editor integration**: reads prefer the open Scintilla buffer; edits write the file and
+  replace the open buffer through `kAiWriteDocMessage` (undo preserved, caret/scroll restored,
+  save point cleared). The agent thread never calls `SCI_*`.
+- **Permissions**: View Only refuses edits/commands; Workspace Edit calls `AiHost::confirm`
+  (modal `MessageBox`) per action; Full Access skips it.
+- **Sessions**: every finished/stopped turn writes a JSON under
+  `%APPDATA%\NightCode\sessions\` (fallback `<exe>\sessions`); launch restores the newest;
+  the history menu loads files. The model history is replayed, tool rows are restored too.
+- **@ files**: typing `@` in the composer opens a non-activating workspace picker; Enter/Tab
+  inserts `@path` (quoted when needed); sending attaches the file text as `<attachments>`.
+- **Persona / environment / anti-AI**: `prompts/kanade.md` is loaded at runtime and also
+  carries the NightCode environment notes and “不要有 AI 味” rules; every chat/inline turn
+  prepends `<context>Current time: ...` (plus active file/selection), so time injection does
+  not churn the system prefix.
+- **UI events**: `kAiEventMessage` drains a queue; the panel appends streamed text and one
+  tool row per call. Stop aborts the request.
+- **Verification**: `--ai-check`, `--ai-check-tools`, `--ai-chat`, `--ai-inline`,
+  `--ai-inline-apply`, `--ai-edit`, `--models-check`, `--sash-check`, `--mention-check`,
+  `--mention-insert-check`. `tests/ai_test.cpp` covers SSE, edit semantics, path escape and
+  every filesystem tool; `tests/chatmarkdown_test.cpp` covers table cells.
+- **Not implemented**: ACP or any `dsh` subprocess, parallel tool calls, diff
+  preview/checkpoints, image input, request retry, UTF-8 → ACP
+  conversion for legacy source files.
+
+
+**Markdown Preview / Markdown Editor**
+
+VS Code 1.148.0 ships two custom editors for Markdown (`vscode.markdown.preview.editor` and
+`vscode.markdown.editor`). NightCode exposes the same three choices from **View → Text
+Editor / Markdown Preview / Markdown Editor** and the command palette (`Ctrl+Shift+V` opens
+preview):
+
+- **Text Editor** is the existing Scintilla document.
+- **Markdown Preview** (`src/markdownpreview.cpp`) is a read-only GDI window over the editor
+  area, using the same Markdown model with preview typography: 14 px/22 px body, 26 px side
+  padding, 1em top padding, 28/21/18 px headings, h1/h2 rules, syntax-coloured code blocks,
+  nested lists, task checkboxes, pipe tables (with column alignment), local images (WIC),
+  blockquotes, clickable links, a small HTML subset, basic inline math and a scrollbar.
+- **Markdown Editor** is a native approximation: source Scintilla on the left and the live
+  preview on the right. Edits schedule a 120 ms preview refresh. It is **not** the 1.148.0
+  contenteditable WYSIWYG editor (that implementation is a webview package and cannot be
+  reused under the no-WebView2 rule).
+
+The file mode is per tab and survives tab switches. `--preview-md` and `--markdown-editor-md`
+open a file directly in either mode for testing.
+
+**File icons and associations**
+
+- `icon.ico` is embedded as resource 1 and used for the window class/taskbar.
+- The shipped Windows file-type icons are generated into `assets/fileicons/nightcode/`
+  from the exact VS Code `resources/win32/*.ico` set (`assets/fileicons/vscode/`, retained as
+  the source). `tools/replace-vscode-logo.py` keeps frames below 64 px untouched, replaces the
+  blue VS Code badge at 64/96/128/256 with the supplied `16.png`/`32.png`/`48.png` logo, and
+  rewrites the ICO with correct bottom-up DIB frames plus a PNG 256 px frame. The window icon
+  and `DefaultIcon` use the branded set.
+- **File → Register File Associations...** (or `NightCode.exe --register-associations`)
+  writes per-user `HKCU\Software\Classes` entries: `OpenWithProgids`, `Applications\NightCode.exe`
+  and a `NightCode.<ext>` ProgID with `DefaultIcon` + `shell\open\command`, for the extension
+  list in `src/fileassociation.cpp`. It does **not** silently replace an existing default
+  handler; use Windows' "Open with" to make NightCode the default if desired.
+- The registry writer is denied in the agent sandbox (all C++ `RegCreateKeyEx` calls return
+  ERROR_ACCESS_DENIED there), so the registration path could not be exercised end-to-end from
+  this session. The generated registry layout was verified with `reg.exe` separately.
+
+**Tokens added** to `themes/tokens.json` and `Theme` (all with a `file:line` or an explicit
+`inferred` source): chat/inline-chat/welcome metrics refreshed against 1.148.0, four Markdown
+preview metrics, and the chat/button/link colours kept from the 1.104 palette. `chatWidth`
+stays 300 px (secondary sidebar default). `loadTokens()` now reads every chat metric even
+though the binary still uses the `Theme` defaults.
+
+**Still mock**: no HTTP/auth/model. The model picker is a static four-item menu
+(Auto/GPT-4.1/Claude Sonnet 4/Gemini 2.5 Pro), the mode picker only changes the welcome copy,
+and Accept/Discard just close the inline widget. Tool cards, attachments (file picker),
+tables, images and checkpoints have no renderer yet. See `docs/plugin-architecture.md` for
+the backend/plugin plan.
 
 ## Why the terminal used to be unusable (fixed)
 
@@ -158,8 +303,21 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
 | Session restore / quick open | Not implemented |
-| Copilot backend | Shell only: mock replies, no network/auth/streaming/model picker |
-| Copilot rendering | Plain-text messages; no markdown, code-block highlighting or tool cards |
+| KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. **No ACP/DSH subprocess, no parallel tool calls, no retry, no diff preview/checkpoints, no image input.** UTF-8 files are assumed. |
+| KanadeAI approvals | **View Only** refuses writes; **Workspace Edit** opens a modal `MessageBox` for every edit/write/command; **Full Access** does not ask. No "always allow in this workspace", no command allow-list. |
+| KanadeAI model picker | Provider list from `models.json`; the dialog presets DeepSeek/Claude/OpenAI/GLM/Kimi/custom, base URL, key, model and reasoning effort. Non-DeepSeek providers are implemented from their docs but were only live-tested through DeepSeek's Responses/Anthropic compatibility endpoints. |
+| KanadeAI mode picker | 仅查看 / 工作区修改 / 完全权限; the last one skips confirmations. |
+| KanadeAI history | Persisted as `%APPDATA%\NightCode\sessions\*.json` (or `<exe>\sessions` fallback); newest is restored on launch, history menu loads files. No cross-device sync, no DSH log replay. |
+| KanadeAI rendering | Markdown subset: headings, paragraphs, lists, tables, blockquotes, bold/italic, links, inline code, fenced code, plus one tool row per call. Table cells now run the inline parser (bold/italic/code/links), so `**bold**` no longer shows asterisks. No images, collapsible tool cards, checkpoints. Links are coloured but not clickable. |
+| KanadeAI code blocks | Long lines clip at the block edge (no horizontal scroll); syntax colours come from a small C-like lexer, not Lexilla. |
+| KanadeAI selection | Messages are painted text, so there is no drag-selection in the transcript; the footer Copy action copies the whole response and code blocks have their own copy button. |
+| KanadeAI input | Native multiline `EDIT`, so its internal line spacing is tighter than VS Code's 20 px editor; the composer height itself targets the 20 px grid. The hint is painted by the EDIT and is not text. |
+| KanadeAI inline actions | Accept applies the first fenced block (or the whole answer) to the current selection via `SCI_REPLACESEL`; Discard and close do not edit. No diff view, no per-hunk apply. |
+| KanadeAI inline placement | The zone is an owned overlay below the caret; it covers the following editor lines instead of pushing them down as VS Code's real zone widget does. |
+| KanadeAI inline composer | Attach and model controls are drawn but not wired; inline chat always runs the default model with tools disabled. |
+| Markdown preview | Renders headings/paragraphs/lists/task lists/tables/images/blockquotes/inline code/code/links/h1-h2 rules, a small HTML subset and basic inline math. No full KaTeX (fractions/environments), remote images, or HTML tables/scripts. |
+| Markdown Editor | Native split source + live preview, not the 1.148.0 contenteditable WYSIWYG custom editor. The split is fixed at 50%; source and preview scroll positions are synchronised proportionally. |
+| File associations | Per-user `OpenWithProgids`/ProgID only; it does not silently take over the default handler. Registration could not be run end-to-end in the agent sandbox (registry writes are denied there). |
 | Ghost suggestions | Deterministic mock (`std::`, `ret`, `for`, `if`); not model output |
 | Animation | Not implemented; renderer is immediate-mode D2D into a window DC |
 
@@ -186,6 +344,15 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | VT parser + scrollback + title + ConPTY | `src/terminal.cpp` |
 | Command palette model | `src/palette.cpp` |
 | LSP client | `src/lsp.cpp` |
+| KanadeAI agent backend (providers, SSE, tools, sessions) | `src/ai.cpp` |
+| KanadeAI provider/model dialog | `src/modeldialog.cpp` |
+| KanadeAI @ file picker | `src/mentionpopup.cpp` |
+| KanadeAI chat sidebar + composer | `src/chatpanel.cpp` |
+| Chat markdown layout/paint | `src/chatmarkdown.cpp` |
+| Inline chat zone | `src/inlinechat.cpp` |
+| Plugin/DLL plan | `docs/plugin-architecture.md` |
+| DSH backend assessment | `docs/dsh-backend-assessment.md` |
+| KanadeAI backend reference | `docs/kanadeai.md` |
 | Theme + token loading | `src/theme.cpp`, `themes/tokens.json` |
 | Strings | `src/i18n.cpp` (positional table, static_assert) |
 | Icon rasteriser | `tools/make-icons.py` (codicon + seti, 6 colour variants) |
@@ -213,3 +380,14 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 4. Output channel + Debug Console wiring, so those panel tabs stop being placeholders.
 5. Drag the editor split sash (ratio state in `Layout`, clamp 20–80%).
 6. `Ctrl+P` quick open over the workspace file list (palette model already scores).
+7. KanadeAI follow-ups: live-verify Claude/OpenAI/GLM/Kimi with real keys, add a "test
+   connection" button in the model dialog, and replay OpenAI Responses reasoning items
+   (native Anthropic thinking signatures are already stored/replayed). Editor session
+   restore is still separate from chat-session restore.
+8. Chat components still missing from 1.104: collapsible tool cards, diff/checkpoints and
+   image input. The `@` file picker, sessions and per-provider model dialog now exist.
+9. Optional expert backend: connect an installed DSH over ACP (`dsh --profile acp`) as a
+   separate `AiSession` transport; keep the native path as the default. Do not put Node inside
+   the EXE.
+10. Plugin host: follow `docs/plugin-architecture.md` (C ABI, manifest, signature, safe mode);
+    `AiHost` is now the seam a plugin-facing backend could implement.

@@ -1,34 +1,186 @@
 #include "chatpanel.hpp"
 
 #include <windowsx.h>
+#include <shlwapi.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <cwchar>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 #include "i18n.hpp"
 #include "icons.hpp"
+#include "json.hpp"
+#include "menupopup.hpp"
 
 namespace nc {
 namespace {
 
+namespace fs = std::filesystem;
+
+std::wstring envString(const wchar_t *name) {
+    DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
+    if (length == 0) return {};
+    std::wstring value(length, L'\0');
+    GetEnvironmentVariableW(name, value.data(), length);
+    value.resize(length - 1);
+    return value;
+}
+
+fs::path executableDirectory() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    return fs::path(module);
+}
+
+// AppData is the right home in a normal install, but the agent sandbox in this
+// repository denies writes outside the workspace. Pick the first writable
+// candidate so persistence still works in both cases.
+fs::path sessionsDirectory() {
+    static fs::path resolved;
+    if (!resolved.empty()) return resolved;
+    std::vector<fs::path> candidates;
+    const std::wstring appData = envString(L"APPDATA");
+    const std::wstring localAppData = envString(L"LOCALAPPDATA");
+    const std::wstring profile = envString(L"USERPROFILE");
+    if (!appData.empty()) candidates.push_back(fs::path(appData) / L"NightCode" / L"sessions");
+    if (!localAppData.empty()) {
+        candidates.push_back(fs::path(localAppData) / L"NightCode" / L"sessions");
+    }
+    if (!profile.empty()) candidates.push_back(fs::path(profile) / L".nightcode" / L"sessions");
+    candidates.push_back(executableDirectory() / L"sessions");
+    for (const fs::path &candidate : candidates) {
+        std::error_code ec;
+        fs::create_directories(candidate, ec);
+        const fs::path probe = candidate / L".write-probe";
+        HANDLE handle = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) continue;
+        CloseHandle(handle);
+        DeleteFileW(probe.c_str());
+        resolved = candidate;
+        return resolved;
+    }
+    resolved = candidates.back();
+    return resolved;
+}
+
+bool readSessionText(const fs::path &path, std::string &text) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 8 * 1024 * 1024) {
+        CloseHandle(file);
+        return false;
+    }
+    text.resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    const bool ok = ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr);
+    CloseHandle(file);
+    if (!ok) return false;
+    text.resize(read);
+    return true;
+}
+
+bool writeSessionText(const fs::path &path, const std::string &text) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written,
+                              nullptr) &&
+                    written == text.size();
+    CloseHandle(file);
+    return ok;
+}
+
+long long fileTimeNow() {
+    FILETIME fileTime{};
+    GetSystemTimeAsFileTime(&fileTime);
+    ULARGE_INTEGER value{};
+    value.LowPart = fileTime.dwLowDateTime;
+    value.HighPart = fileTime.dwHighDateTime;
+    return static_cast<long long>(value.QuadPart);
+}
+
+int jsonIntValue(const Json &value, const char *key, int fallback) {
+    const Json *found = value.find(key);
+    if (!found || found->type != Json::Type::Number) return fallback;
+    return static_cast<int>(found->numberValue);
+}
+
+long long jsonLongValue(const Json &value, const char *key, long long fallback) {
+    const Json *found = value.find(key);
+    if (!found || found->type != Json::Type::Number) return fallback;
+    return static_cast<long long>(found->numberValue);
+}
+
+bool jsonBoolValue(const Json &value, const char *key, bool fallback) {
+    const Json *found = value.find(key);
+    if (!found || found->type != Json::Type::Bool) return fallback;
+    return found->boolValue;
+}
+
+std::string jsonStringValue(const Json &value, const char *key,
+                            const std::string &fallback = {}) {
+    const Json *found = value.find(key);
+    return found ? found->asString(fallback) : fallback;
+}
+
 constexpr wchar_t kClassName[] = L"NC_ChatPanel";
 constexpr int kIdInput = 2001;
-constexpr int kIdReply = 1;
-constexpr int kEmSetCueBanner = 0x1501;
+
+constexpr int kHoverNewChat = 1;
+constexpr int kHoverHistory = 2;
+constexpr int kHoverMore = 3;
+constexpr int kHoverSend = 4;
+constexpr int kHoverAttach = 5;
+constexpr int kHoverMode = 6;
+constexpr int kHoverModel = 7;
+constexpr int kHoverChipClose = 8;
+constexpr int kHoverScrollDown = 9;
+constexpr int kHoverScrollbar = 10;
+
+constexpr int kMenuModeAsk = 101;
+constexpr int kMenuModeEdit = 102;
+constexpr int kMenuModeAgent = 103;
+constexpr int kMenuModelBase = 200;
+constexpr int kMenuManageModels = 299;
+constexpr int kMenuHistoryBase = 400;
+constexpr int kMenuHideChat = 900;
+constexpr int kMenuNoHistory = 901;
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
-Rgba blendOver(Rgba foreground, Rgba background) {
-    const int alpha = foreground.a;
-    if (alpha >= 255) return foreground;
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
+COLORREF blend(const Rgba &foreground, const Rgba &background) {
+    if (foreground.a >= 255) return toColor(foreground);
+    if (foreground.a <= 0) return toColor(background);
+    const int a = foreground.a;
+    auto mix = [a](uint8_t f, uint8_t b) {
+        return static_cast<uint8_t>((f * a + b * (255 - a) + 127) / 255);
     };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
+    Rgba out{mix(foreground.r, background.r), mix(foreground.g, background.g),
+             mix(foreground.b, background.b), 255};
+    return toColor(out);
 }
 
 void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    if (radius <= 0) {
+        HBRUSH brush = CreateSolidBrush(colour);
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+        return;
+    }
     HBRUSH brush = CreateSolidBrush(colour);
     HGDIOBJ oldBrush = SelectObject(dc, brush);
     HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -38,15 +190,76 @@ void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
     DeleteObject(brush);
 }
 
-void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
+void frameRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
     HPEN pen = CreatePen(PS_SOLID, 1, colour);
     HGDIOBJ oldPen = SelectObject(dc, pen);
     HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+    if (radius <= 0) {
+        Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+    } else {
+        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    }
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
     DeleteObject(pen);
 }
+
+RECT offsetRect(const RECT &rect, int dx, int dy) {
+    RECT out = rect;
+    OffsetRect(&out, dx, dy);
+    return out;
+}
+
+std::wstring trimCopy(const std::wstring &text) {
+    size_t first = 0;
+    while (first < text.size() && iswspace(text[first])) ++first;
+    size_t last = text.size();
+    while (last > first && iswspace(text[last - 1])) --last;
+    return text.substr(first, last - first);
+}
+
+std::wstring upperCase(std::wstring text) {
+    if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
+std::wstring lowerCase(std::wstring text) {
+    if (!text.empty()) CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
+
+const char *fileIconFor(const std::wstring &name) {
+    const size_t dot = name.find_last_of(L'.');
+    std::wstring extension = dot == std::wstring::npos ? L"" : name.substr(dot + 1);
+    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+    if (extension == L"c") return "seti-_c";
+    if (extension == L"cc" || extension == L"cpp" || extension == L"cxx" || extension == L"h" ||
+        extension == L"hpp" || extension == L"hxx" || extension == L"hh") {
+        return "seti-_cpp";
+    }
+    if (extension == L"ts" || extension == L"tsx") return "seti-_typescript";
+    if (extension == L"js" || extension == L"jsx") return "seti-_javascript";
+    if (extension == L"json") return "seti-_json";
+    if (extension == L"md") return "seti-_markdown";
+    if (extension == L"css") return "seti-_css";
+    if (extension == L"html" || extension == L"htm") return "seti-_html";
+    if (extension == L"py") return "seti-_python";
+    if (extension == L"rs") return "seti-_rust";
+    if (extension == L"go") return "seti-_go";
+    if (extension == L"java") return "seti-_java";
+    return "seti-_default";
+}
+
+const wchar_t *modeLabel(int mode) {
+    switch (mode) {
+        case 1: return T(Str::ChatModeEdit);
+        case 2: return T(Str::ChatModeAgent);
+        default: return T(Str::ChatModeAsk);
+    }
+}
+
+constexpr int kToolLineGap = 6;
 
 }  // namespace
 
@@ -82,22 +295,92 @@ bool ChatPanel::create(HWND owner, const std::wstring &assetDir) {
                              GetModuleHandleW(nullptr), nullptr);
     if (input_) {
         SendMessageW(input_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
-        SendMessageW(input_, EM_SETLIMITTEXT, 8192, 0);
+        SendMessageW(input_, EM_SETLIMITTEXT, 16384, 0);
         SendMessageW(input_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                      MAKELPARAM(S(6), S(6)));
-        SendMessageW(input_, kEmSetCueBanner, TRUE,
-                     reinterpret_cast<LPARAM>(T(Str::AskCopilot)));
         SetWindowLongPtrW(input_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         oldEditProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
             input_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&ChatPanel::editProc)));
         showPlaceholder();
     }
     ShowWindow(window_, SW_HIDE);
+    if (mention_.create(owner_, theme_)) {
+        mention_.setAcceptHandler([this](const std::wstring &path) { insertMention(path); });
+    }
+
+    // The native agent backend is configured here so the demo conversation keeps
+    // working when no credentials exist; send() reports the missing key instead of
+    // silently pretending to answer.
+    ai_.configure(loadAiConfig());
+    ai_.setNotify(window_, kAiEventMessage);
+    ai_.setToolsEnabled(true);
+    reloadModels();
+    refreshSessionList();
     return true;
 }
 
+void ChatPanel::reloadModels() {
+    AiProviderStore store = loadAiProviderStore();
+    models_ = store.providers;
+    if (models_.empty()) models_.push_back(aiConfigForPreset("deepseek"));
+    modelIndex_ = 0;
+    bool found = false;
+    for (int i = 0; i < static_cast<int>(models_.size()); ++i) {
+        if (models_[i].providerId == store.active) {
+            modelIndex_ = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        for (int i = 0; i < static_cast<int>(models_.size()); ++i) {
+            if (models_[i].providerId == ai_.config().providerId) {
+                modelIndex_ = i;
+                break;
+            }
+        }
+    }
+    modelIndex_ = std::clamp(modelIndex_, 0, static_cast<int>(models_.size()) - 1);
+    ai_.configure(models_[modelIndex_]);
+    updateModelLabel();
+}
+
+void ChatPanel::typeForTest(const std::wstring &text) {
+    if (!input_) return;
+    SetWindowTextW(input_, text.c_str());
+    const int length = GetWindowTextLengthW(input_);
+    SendMessageW(input_, EM_SETSEL, static_cast<WPARAM>(length), static_cast<LPARAM>(length));
+    placeholder_ = false;
+    updateMention();
+}
+
+std::wstring ChatPanel::mentionDiagnostics() const {
+    wchar_t buffer[256]{};
+    swprintf_s(buffer, L"mention_visible=%d mention_items=%d mention_cache=%zu",
+               mention_.visible() ? 1 : 0, mention_.itemCount(), mentionCache_.size());
+    return buffer;
+}
+
+std::wstring ChatPanel::acceptMentionForTest() {
+    mention_.acceptSelected();
+    return inputText();
+}
+
+std::string ChatPanel::promptForTest() const { return composePrompt(inputText()); }
+
+void ChatPanel::updateModelLabel() {
+    if (models_.empty()) {
+        modelLabel_ = L"no model";
+        return;
+    }
+    const int index = std::clamp(modelIndex_, 0, static_cast<int>(models_.size()) - 1);
+    modelLabel_ = widenUtf8(models_[index].model);
+}
+
 void ChatPanel::destroyFonts() {
-    for (HFONT *font : {&uiFont_, &smallFont_}) {
+    for (HFONT *font : {&uiFont_, &boldFont_, &italicFont_, &boldItalicFont_, &h1Font_, &h2Font_,
+                        &h3Font_, &codeFont_, &smallFont_, &titleFont_, &welcomeTitleFont_,
+                        &welcomeMessageFont_}) {
         if (*font) {
             DeleteObject(*font);
             *font = nullptr;
@@ -108,18 +391,76 @@ void ChatPanel::destroyFonts() {
 void ChatPanel::ensureFonts() {
     destroyFonts();
     const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
-    auto make = [this, family](int sizePx, int weight) {
-        return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
-                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);
+    auto make = [this, family](int sizePx, int weight, bool italic, const wchar_t *face) {
+        return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, italic ? TRUE : FALSE,
+                           FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_DONTCARE, face ? face : family);
     };
-    uiFont_ = make(13, FW_NORMAL);
-    smallFont_ = make(11, FW_NORMAL);
+    uiFont_ = make(theme_.chatBodyFontSize, FW_NORMAL, false, nullptr);
+    boldFont_ = make(theme_.chatBodyFontSize, FW_SEMIBOLD, false, nullptr);
+    italicFont_ = make(theme_.chatBodyFontSize, FW_NORMAL, true, nullptr);
+    boldItalicFont_ = make(theme_.chatBodyFontSize, FW_SEMIBOLD, true, nullptr);
+    h1Font_ = make(theme_.chatHeading1Size, FW_SEMIBOLD, false, nullptr);
+    h2Font_ = make(theme_.chatHeading2Size, FW_SEMIBOLD, false, nullptr);
+    h3Font_ = make(theme_.chatHeading3Size, FW_SEMIBOLD, false, nullptr);
+    codeFont_ = make(theme_.chatCodeFontSize, FW_NORMAL, false, L"Consolas");
+    smallFont_ = make(theme_.chatSmallFontSize, FW_NORMAL, false, nullptr);
+    titleFont_ = make(theme_.sectionFontSizePx, FW_NORMAL, false, nullptr);
+    welcomeTitleFont_ = make(theme_.chatWelcomeTitleSize, FW_SEMIBOLD, false, nullptr);
+    welcomeMessageFont_ = make(theme_.chatWelcomeMessageSize, FW_NORMAL, false, nullptr);
+}
+
+ChatFontSet ChatPanel::fonts() const {
+    ChatFontSet set;
+    set.body = uiFont_;
+    set.bold = boldFont_;
+    set.italic = italicFont_;
+    set.boldItalic = boldItalicFont_;
+    set.h1 = h1Font_;
+    set.h2 = h2Font_;
+    set.h3 = h3Font_;
+    set.code = codeFont_;
+    set.small = smallFont_;
+    set.bodyLine = S(theme_.chatBodyLineHeight);
+    set.codeLine = S(theme_.chatCodeFontSize + 6);
+    set.bodySize = S(theme_.chatBodyFontSize);
+    set.smallSize = S(theme_.chatSmallFontSize);
+    set.h1Size = S(theme_.chatHeading1Size);
+    set.h2Size = S(theme_.chatHeading2Size);
+    set.h3Size = S(theme_.chatHeading3Size);
+    set.spaceWidth = S(4);
+    return set;
+}
+
+ChatMarkdownStyle ChatPanel::markdownStyle() const {
+    ChatMarkdownStyle style;
+    style.text = toColor(theme_.foreground);
+    style.muted = toColor(theme_.descriptionForeground);
+    style.link = toColor(theme_.textLinkForeground);
+    style.codeText = toColor(theme_.textPreformatForeground);
+    style.codeBackground = toColor(theme_.editorBackground);
+    style.codeBorder = blend(theme_.chatRequestBorder, theme_.editorBackground);
+    style.blockBorder = toColor(theme_.widgetBorder);
+    style.quoteBackground = toColor(theme_.widgetBackground);
+    style.quoteBorder = toColor(theme_.widgetBorder);
+    style.toolbarBackground = toColor(theme_.editorBackground);
+    style.toolbarForeground = toColor(theme_.iconForeground);
+    style.toolbarBorder = blend(theme_.chatRequestBorder, theme_.editorBackground);
+    for (int role = 0; role < static_cast<int>(TokenRole::Count); ++role) {
+        style.token[role] = toColor(theme_.token(static_cast<TokenRole>(role)).foreground);
+    }
+    style.codeBlockRadius = S(theme_.chatCodeBlockRadius);
+    style.codeBlockPadding = S(theme_.chatCodeBlockPadding);
+    style.codeBlockToolbarHeight = S(theme_.chatCodeBlockToolbarHeight);
+    style.codeBlockToolbarTop = S(theme_.chatCodeBlockToolbarTop);
+    return style;
 }
 
 void ChatPanel::setTheme(const Theme &theme) {
     theme_ = theme;
     ensureFonts();
+    mention_.setTheme(theme_);
     if (input_) SendMessageW(input_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
     if (inputBrush_) {
         DeleteObject(inputBrush_);
@@ -131,33 +472,75 @@ void ChatPanel::setTheme(const Theme &theme) {
     }
 }
 
+void ChatPanel::setDpi(int dpi) {
+    if (dpi <= 0 || dpi == dpi_) return;
+    dpi_ = dpi;
+    mention_.setDpi(dpi);
+    ensureFonts();
+    if (input_) SendMessageW(input_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    if (window_) {
+        layout();
+        InvalidateRect(window_, nullptr, TRUE);
+    }
+}
+
 void ChatPanel::setEditorContext(const std::wstring &fileName) {
     if (editorContext_ == fileName) return;
     editorContext_ = fileName;
-    if (window_ && visible()) InvalidateRect(window_, nullptr, FALSE);
+    if (window_ && visible()) {
+        layoutComposer();
+        list_.bottom = composer_.top;
+        clampScroll();
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void ChatPanel::setAiHost(AiHost *host) {
+    host_ = host;
+    ai_.setHost(host);
+    if (host) ai_.setWorkspace(host->workspaceRoot());
+}
+
+void ChatPanel::ask(const std::wstring &prompt) {
+    if (!window_ || !input_ || prompt.empty()) return;
+    SetWindowTextW(input_, prompt.c_str());
+    placeholder_ = false;
+    send();
+}
+
+void ChatPanel::setMode(int mode) {
+    mode_ = static_cast<Mode>(std::clamp(mode, 0, 2));
+    layoutComposer();
+    InvalidateRect(window_, nullptr, FALSE);
 }
 
 bool ChatPanel::visible() const { return window_ && IsWindowVisible(window_); }
 
 void ChatPanel::show() {
     if (!window_) return;
-    if (messages_.empty()) addMessage(false, T(Str::ChatWelcome));
     ShowWindow(window_, SW_SHOW);
     layout();
-    scrollToBottom();
+    if (stickToBottom_) scrollToBottom();
     if (input_) SetFocus(input_);
     InvalidateRect(window_, nullptr, TRUE);
 }
 
 void ChatPanel::hide() {
     if (!window_) return;
+    mention_.hide();
+    saveSession();
     ShowWindow(window_, SW_HIDE);
     if (owner_) SetFocus(owner_);
 }
 
+void ChatPanel::hideAndNotify() {
+    hide();
+    if (closeHandler_) closeHandler_();
+}
+
 void ChatPanel::toggle() {
     if (visible()) {
-        hide();
+        hideAndNotify();
     } else {
         show();
     }
@@ -170,130 +553,813 @@ void ChatPanel::reposition(const RECT &rect) {
     layout();
 }
 
+// ---------------------------------------------------------------- geometry
+
+int ChatPanel::chipHeight() const {
+    return (contextAttached_ && !editorContext_.empty())
+               ? S(theme_.chatAttachmentHeight) + S(theme_.chatInputPadding)
+               : 0;
+}
+
+int ChatPanel::inputLineCount(int textWidth) const {
+    if (!input_) return 1;
+    const int length = GetWindowTextLengthW(input_);
+    if (length <= 0) return 1;
+    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+    GetWindowTextW(input_, text.data(), length + 1);
+    text.resize(static_cast<size_t>(length));
+    HDC dc = GetDC(input_);
+    HGDIOBJ old = SelectObject(dc, uiFont_);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    RECT rect{0, 0, std::max<int>(1, textWidth), 0};
+    DrawTextW(dc, text.c_str(), -1, &rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(input_, dc);
+    return std::max<int>(1, (rect.bottom + metrics.tmHeight - 1) / std::max<int>(1, metrics.tmHeight));
+}
+
+int ChatPanel::editorHeightFor(int width) const {
+    const int containerWidth = std::max<int>(1, width - 2 * S(theme_.chatInputMarginX));
+    const int textWidth = containerWidth - 2 * (S(theme_.chatInputPadding) + S(1)) -
+                          2 * S(theme_.chatInputPadding);
+    const int lines = inputLineCount(textWidth);
+    int height = std::max<int>(S(theme_.chatInputLineHeight) + 2 * S(theme_.chatInputEditorPadY),
+                               lines * S(theme_.chatInputLineHeight) +
+                                   2 * S(theme_.chatInputEditorPadY));
+    const int fixed = chipHeight() + S(4) + S(theme_.chatActionSize) +
+                      S(theme_.chatInputPadding) + S(theme_.chatInputPaddingTop) +
+                      S(theme_.chatInputPaddingBottom);
+    const int minEditor = S(theme_.chatInputLineHeight + 2 * theme_.chatInputEditorPadY);
+    const int maxEditor = std::max<int>(minEditor, S(theme_.chatInputMaxHeight) - fixed);
+    return std::min(height, maxEditor);
+}
+
+int ChatPanel::composerHeightFor(int width) const {
+    const int editor = editorHeightFor(width);
+    const int fixed = chipHeight() + S(4) + S(theme_.chatActionSize) +
+                      S(theme_.chatInputPadding) + S(theme_.chatInputPaddingTop) +
+                      S(theme_.chatInputPaddingBottom);
+    return std::max<int>(S(theme_.chatInputMinHeight), fixed + editor);
+}
+
+void ChatPanel::layoutComposer() {
+    if (!window_) return;
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int width = client.right;
+    const int height = client.bottom;
+    const int composerHeight = composerHeightFor(width);
+    composer_ = {0, height - composerHeight, width, height};
+
+    const int left = S(theme_.chatInputMarginX);
+    const int right = width - S(theme_.chatInputMarginX);
+    inputPart_ = {left, composer_.top + S(theme_.chatInputPaddingTop), right,
+                  height - S(theme_.chatInputPaddingBottom)};
+    inputContainer_ = inputPart_;
+
+    const int pad = S(theme_.chatInputPadding);
+    const int padY = S(theme_.chatInputEditorPadY);
+    int y = inputContainer_.top;
+    if (contextAttached_ && !editorContext_.empty()) {
+        y += S(theme_.chatInputPadding);
+        chipRect_ = {inputContainer_.left + pad + S(1), y,
+                     inputContainer_.right - pad - S(1),
+                     y + S(theme_.chatAttachmentHeight)};
+        chipClose_ = {chipRect_.right - S(theme_.chatActionSize - 2), chipRect_.top + S(2),
+                      chipRect_.right - S(1), chipRect_.bottom - S(2)};
+        y = chipRect_.bottom + S(theme_.chatInputPadding);
+    } else {
+        chipRect_ = RECT{};
+        chipClose_ = RECT{};
+        y += padY;
+    }
+
+    const int border = S(1);
+    const int textHeight = editorHeightFor(width) - 2 * padY;
+    editRect_ = {inputContainer_.left + pad + border, y, inputContainer_.right - pad - border,
+                 y + textHeight};
+    y = editRect_.bottom + padY + S(theme_.spacingUnit);
+    attachRect_ = {inputContainer_.left + pad, y, inputContainer_.left + pad + S(theme_.chatActionSize),
+                   y + S(theme_.chatActionSize)};
+    const int modeWidth =
+        S(28) + [&] {
+            HDC dc = GetDC(window_);
+            HGDIOBJ old = SelectObject(dc, smallFont_);
+            SIZE size{};
+            GetTextExtentPoint32W(dc, modeLabel(static_cast<int>(mode_)),
+                                  static_cast<int>(wcslen(modeLabel(static_cast<int>(mode_)))),
+                                  &size);
+            SelectObject(dc, old);
+            ReleaseDC(window_, dc);
+            return size.cx;
+        }();
+    modeRect_ = {attachRect_.right + S(2), y, attachRect_.right + S(2) + modeWidth,
+                 y + S(theme_.chatActionSize)};
+    sendRect_ = {inputContainer_.right - pad - S(theme_.chatActionSize), y,
+                 inputContainer_.right - pad, y + S(theme_.chatActionSize)};
+    HDC measureDc = GetDC(window_);
+    HGDIOBJ measureFont = SelectObject(measureDc, smallFont_);
+    SIZE modelSize{};
+    GetTextExtentPoint32W(measureDc, modelLabel_.c_str(),
+                          static_cast<int>(modelLabel_.size()), &modelSize);
+    SelectObject(measureDc, measureFont);
+    ReleaseDC(window_, measureDc);
+    const int modelWidth =
+        std::min<int>(modelSize.cx + S(24), std::max<int>(S(44), sendRect_.left - modeRect_.right - S(10)));
+    modelRect_ = {modeRect_.right + S(4), y, modeRect_.right + S(4) + modelWidth,
+                  y + S(theme_.chatActionSize)};
+
+    if (input_) {
+        SetWindowPos(input_, nullptr, editRect_.left, editRect_.top,
+                     std::max<int>(1, editRect_.right - editRect_.left),
+                     std::max<int>(1, editRect_.bottom - editRect_.top),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 void ChatPanel::layout() {
     if (!window_) return;
     RECT client{};
     GetClientRect(window_, &client);
     const int width = client.right;
     const int height = client.bottom;
-    const int header = S(theme_.chatHeaderHeight);
-    const int composer = S(theme_.chatInputHeight);
-    const int padding = S(theme_.chatPadding);
-    const int button = S(20);
-
-    header_ = {0, 0, width, header};
-    composer_ = {0, height - composer, width, height};
-    list_ = {0, header, width, composer_.top};
-
-    closeRect_ = {width - padding - button, (header - button) / 2, width - padding,
-                  (header - button) / 2 + button};
-    newRect_ = {closeRect_.left - S(4) - button, closeRect_.top,
-                closeRect_.left - S(4), closeRect_.bottom};
-    chipRect_ = {padding, composer_.top + S(8), width - padding, composer_.top + S(8) + S(18)};
-    editRect_ = {padding, composer_.top + S(30), width - padding - S(30), composer_.bottom - S(8)};
-    sendRect_ = {width - padding - S(24), composer_.bottom - S(30), width - padding,
-                 composer_.bottom - S(6)};
-
-    if (input_) {
-        SetWindowPos(input_, nullptr, editRect_.left + 1, editRect_.top + 1,
-                     (editRect_.right - editRect_.left) - 2,
-                     (editRect_.bottom - editRect_.top) - 2,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+    if (width <= 0 || height <= 0) return;
+    header_ = {0, 0, width, S(theme_.chatHeaderHeight)};
+    layoutComposer();
+    list_ = {0, header_.bottom, width, composer_.top};
+    const int padding = S(theme_.chatMessagePaddingX);
+    const int gap = S(theme_.spacingUnit / 2);
+    const int action = S(theme_.chatActionSize);
+    const int rightPad = S(theme_.spacingUnit * 2);
+    moreRect_ = {width - rightPad - action, (header_.bottom - action) / 2,
+                 width - rightPad, (header_.bottom - action) / 2 + action};
+    historyRect_ = {moreRect_.left - gap - action, moreRect_.top, moreRect_.left - gap,
+                    moreRect_.bottom};
+    newChatRect_ = {historyRect_.left - gap - action, moreRect_.top, historyRect_.left - gap,
+                    historyRect_.bottom};
+    relayoutMessages();
+    clampScroll();
+    if (stickToBottom_) scroll_ = maxScroll();
+    scrollDownRect_ = RECT{};
+    (void)padding;
+    InvalidateRect(window_, nullptr, FALSE);
 }
 
-int ChatPanel::textHeight(HDC dc, HFONT font, const std::wstring &text, int width) const {
-    if (text.empty()) return 0;
-    HGDIOBJ old = SelectObject(dc, font);
-    RECT rect{0, 0, std::max<int>(1, width), 0};
-    DrawTextW(dc, text.c_str(), -1, &rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    SelectObject(dc, old);
-    return rect.bottom;
-}
+void ChatPanel::relayoutMessages() {
+    layouts_.clear();
+    if (!window_) return;
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int width = client.right;
+    const int padding = S(theme_.chatMessagePaddingX);
+    const int contentWidth = std::max(1, width - 2 * padding);
+    const int bubblePadX = S(theme_.chatBubblePaddingX);
+    const int bubblePadY = S(theme_.chatBubblePaddingY);
+    const int maxBubble = contentWidth * theme_.chatBubbleMaxPercent / 100;
+    const int bodyLine = S(theme_.chatBodyLineHeight);
 
-int ChatPanel::contentHeight(HDC dc, int width) const {
-    const int padding = S(theme_.chatPadding);
-    const int gap = S(12);
-    const int available = std::max<int>(1, width - padding * 2);
-    int total = padding;
-    for (const Message &message : messages_) {
-        if (message.user) {
-            const int textWidth = std::min<int>(available - S(16),
-                                                static_cast<int>(available * 0.82));
-            total += textHeight(dc, uiFont_, message.text, textWidth) + S(16) + gap;
+    HDC dc = GetDC(window_);
+    int y = 0;
+    for (size_t index = 0; index < messages_.size(); ++index) {
+        const Message &message = messages_[index];
+        MessageLayout layout;
+        layout.top = y;
+        const int topPad = index == 0 ? (message.role == Role::User
+                                            ? S(theme_.chatFirstItemPaddingTop)
+                                            : S(theme_.spacingUnit * 2))
+                                     : S(theme_.chatMessagePaddingY);
+        y += topPad;
+
+        if (message.role == Role::User) {
+            ChatMarkdownResult wide =
+                layoutChatMarkdown(dc, message.text, 10000, fonts(), markdownStyle(), dpi_, false,
+                                   0, 0);
+            int natural = wide.naturalWidth;
+            if (!wide.codeBlocks.empty()) natural = std::max(natural, S(theme_.chatCodeBubbleMinWidth));
+            const int bubbleWidth =
+                std::min(maxBubble, std::max(S(theme_.chatBubbleMinWidth), natural + 2 * bubblePadX));
+            const int innerWidth = std::max(1, bubbleWidth - 2 * bubblePadX);
+            ChatMarkdownResult measured = layoutChatMarkdown(
+                dc, message.text, innerWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
+            const int bubbleHeight = measured.height + 2 * bubblePadY;
+            layout.bubble = {padding + contentWidth - bubbleWidth, y,
+                             padding + contentWidth, y + bubbleHeight};
+            layout.content = {layout.bubble.left + bubblePadX, layout.bubble.top + bubblePadY,
+                              layout.bubble.right - bubblePadX,
+                              layout.bubble.bottom - bubblePadY};
+            layout.code = std::move(measured.codeBlocks);
+            y += bubbleHeight + S(theme_.chatMessagePaddingY);
         } else {
-            total += S(18) + textHeight(dc, uiFont_, message.text, available) + gap;
+            const int detailGap = S(theme_.spacingUnit * 2);
+            const int detailHeight = S(theme_.chatSmallFontSize + 5);
+            const int detail = message.complete ? 0 : detailHeight + detailGap;
+            const int toolLine =
+                message.tools.empty() ? 0 : S(theme_.chatSmallFontSize + kToolLineGap);
+            const int toolsHeight = static_cast<int>(message.tools.size()) * toolLine;
+            layout.toolsTop = y + S(theme_.spacingUnit * 2) + detail;
+            layout.toolsHeight = toolsHeight;
+            const int contentTop = layout.toolsTop + toolsHeight;
+            layout.content = {padding, contentTop, width - padding, contentTop};
+            ChatMarkdownResult measured = layoutChatMarkdown(
+                dc, message.text, contentWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
+            layout.code = measured.codeBlocks;
+            const int markdownHeight = measured.height;
+            layout.content.bottom = layout.content.top + markdownHeight;
+            layout.showFooter = message.complete;
+            if (message.complete) {
+                layout.footer = {padding,
+                                 layout.content.bottom + S(theme_.chatFooterPaddingTop),
+                                 width - padding,
+                                 layout.content.bottom + S(theme_.chatFooterPaddingTop) +
+                                     S(theme_.chatFooterHeight)};
+                const int action = S(theme_.chatActionSize);
+                const int gap = S(4);
+                int x = layout.footer.left;
+                for (int actionIndex = 0; actionIndex < 4; ++actionIndex) {
+                    layout.actions[actionIndex] = {x, layout.footer.top, x + action,
+                                                   layout.footer.top + action};
+                    x += action + gap;
+                }
+                y += S(theme_.spacingUnit * 2) + detail + toolsHeight + markdownHeight +
+                     S(theme_.chatFooterPaddingTop) + S(theme_.chatFooterHeight) +
+                     S(theme_.chatMessagePaddingY);
+            } else {
+                y += S(theme_.spacingUnit * 2) + detail + toolsHeight + markdownHeight +
+                     S(theme_.chatMessagePaddingY);
+            }
         }
+        layout.height = y - layout.top;
+        layouts_.push_back(std::move(layout));
     }
-    return total + padding;
+    ReleaseDC(window_, dc);
+    (void)bodyLine;
+}
+
+int ChatPanel::contentHeight() const {
+    if (layouts_.empty()) return 0;
+    return layouts_.back().top + layouts_.back().height + S(theme_.spacingUnit * 2);
 }
 
 int ChatPanel::maxScroll() const {
-    if (!window_) return 0;
-    HDC dc = GetDC(window_);
-    const int content = contentHeight(dc, list_.right - list_.left);
-    ReleaseDC(window_, dc);
-    return std::max<int>(0, content - (list_.bottom - list_.top));
+    const int view = list_.bottom - list_.top;
+    return std::max<int>(0, contentHeight() - view);
 }
 
 void ChatPanel::scrollToBottom() {
     scroll_ = maxScroll();
+    stickToBottom_ = true;
     if (window_) InvalidateRect(window_, &list_, FALSE);
 }
 
-void ChatPanel::addMessage(bool user, std::wstring text) {
-    messages_.push_back(Message{user, std::move(text)});
-    scrollToBottom();
-    if (window_) InvalidateRect(window_, nullptr, FALSE);
+void ChatPanel::clampScroll() {
+    scroll_ = std::max(0, std::min(scroll_, maxScroll()));
+    if (scroll_ >= maxScroll() - 1) stickToBottom_ = true;
 }
 
-void ChatPanel::showPlaceholder() {
-    if (!input_ || GetWindowTextLengthW(input_) > 0) return;
-    placeholder_ = true;
-    SetWindowTextW(input_, T(Str::AskCopilot));
-    SendMessageW(input_, EM_SETSEL, 0, 0);
-    InvalidateRect(window_, &composer_, FALSE);
+// ---------------------------------------------------------------- messages
+
+void ChatPanel::addMessage(Role role, std::wstring text, bool complete) {
+    Message message;
+    message.role = role;
+    message.text = std::move(text);
+    message.complete = complete;
+    messages_.push_back(std::move(message));
 }
 
-void ChatPanel::clearPlaceholder() {
-    if (!placeholder_) return;
+std::string ChatPanel::composePrompt(const std::wstring &text) const {
+    std::wstring attachments;
+    if (host_) {
+        int attached = 0;
+        for (size_t i = 0; i < text.size() && attached < 5; ++i) {
+            if (text[i] != L'@') continue;
+            if (i > 0 && !iswspace(text[i - 1])) continue;
+            size_t cursor = i + 1;
+            std::wstring path;
+            if (cursor < text.size() && text[cursor] == L'"') {
+                const size_t close = text.find(L'"', cursor + 1);
+                if (close == std::wstring::npos) continue;
+                path = text.substr(cursor + 1, close - cursor - 1);
+                i = close;
+            } else {
+                while (cursor < text.size() && !iswspace(text[cursor]) &&
+                       text[cursor] != L'@') {
+                    path.push_back(text[cursor++]);
+                }
+                i = cursor - 1;
+            }
+            if (path.empty()) continue;
+            std::string content;
+            if (!host_->readWorkspaceFile(path, content)) continue;
+            if (content.size() > 24 * 1024) content = content.substr(0, 24 * 1024) + "\n...";
+            attachments += L"<file path=\"" + path + L"\">\n" + widenUtf8(content) +
+                           L"\n</file>\n";
+            ++attached;
+        }
+    }
+
+    std::wstring prompt;
+    if (!attachments.empty()) {
+        prompt += L"<attachments>\n" + attachments + L"</attachments>\n\n";
+    }
+    prompt += L"<context>\nCurrent time: " + aiCurrentTimeLabel() + L"\n";
+    if (host_ && contextAttached_) {
+        const std::wstring file = host_->activeFile();
+        const std::string selection = host_->activeSelection();
+        if (!file.empty()) prompt += L"Active file: " + file + L"\n";
+        if (!selection.empty()) {
+            std::wstring wide = widenUtf8(selection);
+            if (wide.size() > 8000) wide = wide.substr(0, 8000) + L"\n...";
+            prompt += L"Selected text:\n```\n" + wide + L"\n```\n";
+        }
+    }
+    prompt += L"</context>\n\n";
+    prompt += text;
+    return narrowUtf8(prompt);
+}
+
+const std::vector<std::wstring> &ChatPanel::mentionFiles() {
+    const ULONGLONG now = GetTickCount64();
+    if (mentionCache_.empty() || mentionCacheAt_ == 0 || now - mentionCacheAt_ > 5000) {
+        mentionCache_ = host_ ? host_->workspaceFiles() : std::vector<std::wstring>();
+        mentionCacheAt_ = now;
+    }
+    return mentionCache_;
+}
+
+void ChatPanel::updateMention() {
+    if (!input_ || !host_) {
+        mention_.hide();
+        return;
+    }
+    const std::wstring text = inputText();
+    DWORD start = 0;
+    DWORD end = 0;
+    SendMessageW(input_, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                 reinterpret_cast<LPARAM>(&end));
+    const size_t caret = std::min<size_t>(start, text.size());
+    size_t at = std::wstring::npos;
+    for (size_t i = caret; i > 0; --i) {
+        const wchar_t c = text[i - 1];
+        if (c == L'\n') break;
+        if (c == L'@') {
+            if (i == 1 || iswspace(text[i - 2])) {
+                at = i - 1;
+                break;
+            }
+        }
+    }
+    if (at == std::wstring::npos) {
+        mention_.hide();
+        return;
+    }
+    std::wstring query = text.substr(at + 1, caret - at - 1);
+    if (query.size() > 80 || query.find(L'"') != std::wstring::npos ||
+        query.find(L'\n') != std::wstring::npos) {
+        mention_.hide();
+        return;
+    }
+    const std::wstring lowered = lowerCase(query);
+    std::vector<std::wstring> matches;
+    for (const std::wstring &file : mentionFiles()) {
+        if (lowered.empty() || lowerCase(file).find(lowered) != std::wstring::npos) {
+            matches.push_back(file);
+            if (matches.size() >= 50) break;
+        }
+    }
+    if (matches.empty()) {
+        mention_.hide();
+        return;
+    }
+    mentionStart_ = at;
+    LRESULT position = SendMessageW(input_, EM_POSFROMCHAR, static_cast<WPARAM>(caret), 0);
+    POINT point{0, editRect_.bottom - editRect_.top};
+    if (position != -1) {
+        point.x = GET_X_LPARAM(position);
+        point.y = GET_Y_LPARAM(position);
+    }
+    ClientToScreen(input_, &point);
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int width = std::max<int>(S(220), client.right - 2 * S(theme_.chatInputMarginX));
+    if (mention_.visible()) {
+        mention_.updateItems(std::move(matches));
+    } else {
+        mention_.show(std::move(matches), point.x, point.y + S(22), width);
+    }
+}
+
+void ChatPanel::insertMention(const std::wstring &path) {
+    if (!input_) return;
+    DWORD start = 0;
+    DWORD end = 0;
+    SendMessageW(input_, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                 reinterpret_cast<LPARAM>(&end));
+    const size_t caret = start;
+    const size_t from = std::min(mentionStart_, caret);
+    std::wstring token = path.find(L' ') == std::wstring::npos ? L"@" + path + L" "
+                                                               : L"@\"" + path + L"\" ";
+    SendMessageW(input_, EM_SETSEL, static_cast<WPARAM>(from), static_cast<LPARAM>(caret));
+    SendMessageW(input_, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(token.c_str()));
+    mention_.hide();
     placeholder_ = false;
-    SetWindowTextW(input_, L"");
-    InvalidateRect(window_, &composer_, FALSE);
-}
-
-bool ChatPanel::hasInput() const {
-    return input_ && !placeholder_ && GetWindowTextLengthW(input_) > 0;
+    SetFocus(input_);
 }
 
 void ChatPanel::send() {
-    if (!input_ || placeholder_) return;
-    wchar_t buffer[4096]{};
-    const int length = GetWindowTextW(input_, buffer, static_cast<int>(std::size(buffer)));
-    std::wstring text(buffer, static_cast<size_t>(std::max(0, length)));
-    const size_t first = text.find_first_not_of(L" \t\r\n");
-    if (first == std::wstring::npos) return;
-    const size_t last = text.find_last_not_of(L" \t\r\n");
-    text = text.substr(first, last - first + 1);
-    addMessage(true, text);
-    placeholder_ = false;
+    const std::wstring text = trimCopy(inputText());
+    if (text.empty() || streaming_) return;
+    mention_.hide();
+    const std::string prompt = composePrompt(text);
+    addMessage(Role::User, text);
     SetWindowTextW(input_, L"");
-    ++pendingReplies_;
-    SetTimer(window_, kIdReply, 450, nullptr);
-    SetFocus(input_);
+    addMessage(Role::Assistant, L"", false);
+    relayoutMessages();
+    stickToBottom_ = true;
+    layoutComposer();
+    list_.bottom = composer_.top;
+    scrollToBottom();
+    InvalidateRect(window_, nullptr, FALSE);
     showPlaceholder();
+    if (input_) SetFocus(input_);
+
+    if (host_) ai_.setWorkspace(host_->workspaceRoot());
+    ai_.setPermission(mode_ == Mode::Ask
+                          ? AiPermission::ViewOnly
+                          : (mode_ == Mode::Edit ? AiPermission::WorkspaceWrite
+                                                 : AiPermission::FullAccess));
+    if (!ai_.config().valid()) ai_.configure(loadAiConfig());
+    if (!ai_.config().valid()) {
+        activity_.clear();
+        messages_.back().text = T(Str::ChatNoApiKey);
+        messages_.back().complete = true;
+        relayoutMessages();
+        InvalidateRect(window_, nullptr, FALSE);
+        return;
+    }
+    if (!ai_.prompt(prompt)) {
+        activity_.clear();
+        messages_.back().text = T(Str::ChatError);
+        messages_.back().complete = true;
+        relayoutMessages();
+        InvalidateRect(window_, nullptr, FALSE);
+        return;
+    }
+    streaming_ = true;
+    activity_ = T(Str::ChatThinking);
+    relayoutMessages();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void ChatPanel::drainAi() {
+    if (!window_) return;
+    AiEvent event;
+    bool changed = false;
+    while (ai_.poll(event)) {
+        handleAiEvent(event);
+        changed = true;
+    }
+    if (!changed) return;
+    relayoutMessages();
+    if (stickToBottom_) scroll_ = maxScroll();
+    InvalidateRect(window_, &list_, FALSE);
+    InvalidateRect(window_, &header_, FALSE);
+}
+
+void ChatPanel::handleAiEvent(const AiEvent &event) {
+    switch (event.kind) {
+        case AiEventKind::Text: {
+            if (messages_.empty() || messages_.back().role != Role::Assistant ||
+                messages_.back().complete) {
+                addMessage(Role::Assistant, L"", false);
+            }
+            messages_.back().text += widenUtf8(event.text);
+            messages_.back().complete = false;
+            activity_.clear();
+            streaming_ = true;
+            break;
+        }
+        case AiEventKind::Reasoning:
+            activity_ = T(Str::ChatThinking);
+            break;
+        case AiEventKind::ToolStart: {
+            if (messages_.empty() || messages_.back().role != Role::Assistant) {
+                addMessage(Role::Assistant, L"", false);
+            }
+            Message &message = messages_.back();
+            ToolNote note;
+            note.name = widenUtf8(event.text);
+            note.detail = widenUtf8(event.detail);
+            note.running = true;
+            message.tools.push_back(std::move(note));
+            message.complete = false;
+            activity_ = message.tools.back().detail;
+            break;
+        }
+        case AiEventKind::ToolEnd: {
+            const std::wstring name = widenUtf8(event.text);
+            if (!messages_.empty() && messages_.back().role == Role::Assistant) {
+                auto &tools = messages_.back().tools;
+                for (auto it = tools.rbegin(); it != tools.rend(); ++it) {
+                    if (it->running && it->name == name) {
+                        it->running = false;
+                        it->ok = event.ok;
+                        break;
+                    }
+                }
+            }
+            activity_.clear();
+            break;
+        }
+        case AiEventKind::Status:
+            activity_ = widenUtf8(event.text);
+            break;
+        case AiEventKind::Error: {
+            std::wstring label = T(Str::ChatError);
+            if (!event.text.empty()) label += L"\n\n" + widenUtf8(event.text);
+            if (messages_.empty() || messages_.back().role != Role::Assistant) {
+                addMessage(Role::Assistant, label, true);
+            } else {
+                Message &message = messages_.back();
+                if (!message.text.empty()) message.text += L"\n\n";
+                message.text += label;
+                message.complete = true;
+            }
+            streaming_ = false;
+            activity_.clear();
+            break;
+        }
+        case AiEventKind::Done:
+            finishStream();
+            saveSession();
+            if (doneHandler_) {
+                auto handler = doneHandler_;
+                handler();
+            }
+            break;
+    }
+}
+
+void ChatPanel::finishStream() {
+    streaming_ = false;
+    activity_.clear();
+    if (!messages_.empty() && messages_.back().role == Role::Assistant) {
+        messages_.back().complete = true;
+    }
+    relayoutMessages();
+    clampScroll();
+    if (stickToBottom_) scroll_ = maxScroll();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void ChatPanel::stopStream() {
+    if (!streaming_) return;
+    ai_.cancel();
+    streaming_ = false;
+    activity_ = T(Str::ChatStopped);
+    if (!messages_.empty() && messages_.back().role == Role::Assistant) {
+        if (messages_.back().text.empty() && messages_.back().tools.empty()) {
+            messages_.back().text = T(Str::ChatStopped);
+        }
+        messages_.back().complete = true;
+    }
+    relayoutMessages();
+    InvalidateRect(window_, nullptr, FALSE);
+    saveSession();
 }
 
 void ChatPanel::clear() {
+    if (streaming_) stopStream();
+    saveSession();
+    ai_.reset();
     messages_.clear();
+    layouts_.clear();
+    sessionId_.clear();
     scroll_ = 0;
-    pendingReplies_ = 0;
-    KillTimer(window_, kIdReply);
-    addMessage(false, T(Str::ChatWelcome));
-    scroll_ = 0;
-    if (input_ && GetWindowTextLengthW(input_) == 0) showPlaceholder();
+    stickToBottom_ = true;
+    if (input_) {
+        placeholder_ = false;
+        SetWindowTextW(input_, L"");
+        showPlaceholder();
+    }
+    refreshSessionList();
+    layout();
     InvalidateRect(window_, nullptr, TRUE);
 }
+
+void ChatPanel::startNewSession() {
+    if (streaming_) stopStream();
+    saveSession();
+    ai_.reset();
+    messages_.clear();
+    layouts_.clear();
+    sessionId_.clear();
+    scroll_ = 0;
+    stickToBottom_ = true;
+    relayoutMessages();
+    layout();
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void ChatPanel::archiveCurrentSession() { saveSession(); }
+
+void ChatPanel::saveSession() {
+    if (messages_.empty() || !window_) return;
+    if (sessionId_.empty()) {
+        sessionId_ = L"session-" + std::to_wstring(fileTimeNow());
+    }
+    std::wstring title;
+    for (const Message &message : messages_) {
+        if (message.role == Role::User) {
+            title = trimCopy(message.text);
+            break;
+        }
+    }
+    if (title.empty()) title = T(Str::ChatTitle);
+    for (wchar_t &c : title) {
+        if (c == L'\n' || c == L'\r') c = L' ';
+    }
+    if (title.size() > 60) title = title.substr(0, 59) + L"\u2026";
+
+    Json root = Json::makeObject();
+    root.set("version", Json::makeNumber(1));
+    root.set("id", Json::makeString(narrowUtf8(sessionId_)));
+    root.set("title", Json::makeString(narrowUtf8(title)));
+    root.set("updated", Json::makeNumber(static_cast<double>(fileTimeNow())));
+    root.set("mode", Json::makeNumber(static_cast<int>(mode_)));
+    const AiConfig &config = ai_.config();
+    root.set("providerId", Json::makeString(config.providerId));
+    root.set("model", Json::makeString(config.model));
+    root.set("effort", Json::makeString(config.effort));
+
+    Json messages = Json::makeArray();
+    for (const Message &message : messages_) {
+        Json entry = Json::makeObject();
+        entry.set("role", Json::makeString(message.role == Role::User ? "user" : "assistant"));
+        entry.set("text", Json::makeString(narrowUtf8(message.text)));
+        if (!message.tools.empty()) {
+            Json tools = Json::makeArray();
+            for (const ToolNote &tool : message.tools) {
+                Json note = Json::makeObject();
+                note.set("name", Json::makeString(narrowUtf8(tool.name)));
+                note.set("detail", Json::makeString(narrowUtf8(tool.detail)));
+                note.set("running", Json::makeBool(tool.running));
+                note.set("ok", Json::makeBool(tool.ok));
+                tools.push(std::move(note));
+            }
+            entry.set("tools", std::move(tools));
+        }
+        messages.push(std::move(entry));
+    }
+    root.set("messages", std::move(messages));
+
+    const Json history = Json::parse(ai_.exportHistoryJson());
+    if (history.isArray()) root.set("history", history);
+
+    const fs::path path = sessionsDirectory() / (sessionId_ + L".json");
+    if (!writeSessionText(path, root.dump())) return;
+    refreshSessionList();
+}
+
+void ChatPanel::refreshSessionList() {
+    history_.clear();
+    std::error_code ec;
+    const fs::path directory = sessionsDirectory();
+    if (!fs::is_directory(directory, ec)) return;
+    for (fs::directory_iterator it(directory, ec), end; it != end && !ec; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        if (it->path().extension() != L".json") continue;
+        std::string text;
+        if (!readSessionText(it->path(), text)) continue;
+        const Json json = Json::parse(text);
+        if (!json.isObject()) continue;
+        Session session;
+        session.path = it->path().wstring();
+        session.title = widenUtf8(jsonStringValue(json, "title", "Chat"));
+        session.updated = jsonLongValue(json, "updated", 0);
+        session.mode = static_cast<Mode>(std::clamp(jsonIntValue(json, "mode", 0), 0, 2));
+        history_.push_back(std::move(session));
+    }
+    std::sort(history_.begin(), history_.end(),
+              [](const Session &a, const Session &b) { return a.updated > b.updated; });
+    if (history_.size() > 50) history_.resize(50);
+}
+
+void ChatPanel::loadSessionFile(const std::wstring &path) {
+    std::string text;
+    if (!readSessionText(fs::path(path), text)) return;
+    const Json root = Json::parse(text);
+    if (!root.isObject()) return;
+    if (streaming_) stopStream();
+    ai_.reset();
+    messages_.clear();
+    sessionId_ = widenUtf8(jsonStringValue(root, "id"));
+    mode_ = static_cast<Mode>(std::clamp(jsonIntValue(root, "mode", 0), 0, 2));
+
+    if (const Json *messages = root.find("messages"); messages && messages->isArray()) {
+        for (const Json &entry : messages->arrayValue) {
+            if (!entry.isObject()) continue;
+            Message message;
+            message.role = jsonStringValue(entry, "role") == "user" ? Role::User : Role::Assistant;
+            message.text = widenUtf8(jsonStringValue(entry, "text"));
+            message.complete = true;
+            if (const Json *tools = entry.find("tools"); tools && tools->isArray()) {
+                for (const Json &note : tools->arrayValue) {
+                    ToolNote tool;
+                    tool.name = widenUtf8(jsonStringValue(note, "name"));
+                    tool.detail = widenUtf8(jsonStringValue(note, "detail"));
+                    tool.running = jsonBoolValue(note, "running", false);
+                    tool.ok = jsonBoolValue(note, "ok", true);
+                    message.tools.push_back(std::move(tool));
+                }
+            }
+            messages_.push_back(std::move(message));
+        }
+    }
+    if (const Json *history = root.find("history"); history && history->isArray()) {
+        ai_.importHistoryJson(history->dump());
+    }
+
+    const std::string providerId = jsonStringValue(root, "providerId");
+    const std::string model = jsonStringValue(root, "model");
+    const std::string effort = jsonStringValue(root, "effort");
+    if (!providerId.empty()) {
+        for (int i = 0; i < static_cast<int>(models_.size()); ++i) {
+            if (models_[i].providerId != providerId) continue;
+            AiConfig config = models_[i];
+            if (!model.empty()) config.model = model;
+            if (!effort.empty()) config.effort = effort;
+            ai_.configure(config);
+            modelIndex_ = i;
+            updateModelLabel();
+            break;
+        }
+    }
+
+    scroll_ = 0;
+    stickToBottom_ = true;
+    layout();
+    scrollToBottom();
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void ChatPanel::restoreLastSession() {
+    refreshSessionList();
+    if (!history_.empty()) loadSessionFile(history_.front().path);
+}
+
+void ChatPanel::showDemoConversation() {
+    if (!window_) return;
+    if (streaming_) stopStream();
+    ai_.reset();
+    messages_.clear();
+    mode_ = Mode::Ask;
+    addMessage(Role::User, T(Str::ChatDemoQuestion));
+    addMessage(Role::Assistant, T(Str::ChatDemoAnswer));
+    relayoutMessages();
+    stickToBottom_ = true;
+    scroll_ = 0;
+    layout();
+    scrollToBottom();
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+std::wstring ChatPanel::diagnostics() const {
+    int codeTop = 0;
+    int codeLeft = 0;
+    int codeBottom = 0;
+    int codeRight = 0;
+    if (hoverCodeMessage_ >= 0 && hoverCodeMessage_ < static_cast<int>(layouts_.size())) {
+        const MessageLayout &layout = layouts_[hoverCodeMessage_];
+        if (hoverCodeIndex_ >= 0 && hoverCodeIndex_ < static_cast<int>(layout.code.size())) {
+            const RECT &rect = layout.code[hoverCodeIndex_].block;
+            codeLeft = layout.content.left + rect.left;
+            codeTop = layout.content.top + rect.top;
+            codeRight = layout.content.left + rect.right;
+            codeBottom = layout.content.top + rect.bottom;
+        }
+    }
+    wchar_t buffer[1200]{};
+    swprintf_s(buffer,
+               L"messages=%zu layouts=%zu streaming=%d complete_last=%d mode=%d "
+               L"scroll=%d/%d list=%d,%d,%d,%d composer=%d header=%d hwnd=%p "
+               L"hoverComposer=%d hoverMessage=%d hoverFooter=%d hoverCode=%d/%d "
+               L"code=%d,%d,%d,%d ai_ready=%d ai_busy=%d ai_history=%zu last_len=%zu "
+               L"last_tools=%zu",
+               messages_.size(), layouts_.size(), streaming_ ? 1 : 0,
+               messages_.empty() ? 0 : (messages_.back().complete ? 1 : 0),
+               static_cast<int>(mode_), scroll_, maxScroll(), list_.left, list_.top,
+               list_.right, list_.bottom, composer_.bottom - composer_.top,
+               header_.bottom - header_.top, static_cast<void *>(window_), hover_,
+               hoverMessage_, hoverFooterAction_, hoverCodeMessage_, hoverCodeIndex_,
+               codeLeft, codeTop, codeRight, codeBottom, ai_.config().valid() ? 1 : 0,
+               ai_.busy() ? 1 : 0, ai_.messageCount(),
+               messages_.empty() ? 0 : messages_.back().text.size(),
+               messages_.empty() ? 0 : messages_.back().tools.size());
+    return buffer;
+}
+
+// ---------------------------------------------------------------- painting
 
 void ChatPanel::paint(HDC dc) {
     RECT client{};
@@ -336,120 +1402,594 @@ void ChatPanel::paint(HDC dc) {
     }
 
     fillRounded(target, client, toColor(theme_.sideBarBackground), 0);
-    HBRUSH background = CreateSolidBrush(toColor(theme_.sideBarBackground));
-    FillRect(target, &client, background);
-    DeleteObject(background);
+    paintHeader(target);
 
-    // Header.
-    RECT header = header_;
-    HBRUSH headerBrush = CreateSolidBrush(toColor(theme_.sideBarBackground));
-    FillRect(target, &header, headerBrush);
-    DeleteObject(headerBrush);
-    RECT headerLine{0, header.bottom - 1, width, header.bottom};
-    HBRUSH lineBrush = CreateSolidBrush(toColor(theme_.widgetBorder));
-    FillRect(target, &headerLine, lineBrush);
-    DeleteObject(lineBrush);
-
-    RECT icon{header.left + S(12), header.top, header.left + S(12) + S(16), header.bottom};
-    drawAssetIcon(target, assetDir_, "copilot", "muted", icon, 16, dpi_);
-    SetBkMode(target, TRANSPARENT);
-    HGDIOBJ oldFont = SelectObject(target, uiFont_);
-    SetTextColor(target, toColor(theme_.editorForeground));
-    RECT title{icon.right + S(6), header.top, header.right, header.bottom};
-    DrawTextW(target, T(Str::CopilotChat), -1, &title,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    if (hover_ == 0) {
-        fillRounded(target, newRect_,
-                    toColor(blendOver(theme_.toolbarHoverBackground, theme_.sideBarBackground)),
-                    S(4));
-    }
-    if (hover_ == 1) {
-        fillRounded(target, closeRect_,
-                    toColor(blendOver(theme_.toolbarHoverBackground, theme_.sideBarBackground)),
-                    S(4));
-    }
-    drawAssetIcon(target, assetDir_, "plus", "muted", newRect_, 16, dpi_);
-    drawAssetIcon(target, assetDir_, "close", "muted", closeRect_, 16, dpi_);
-
-    // Message list (clipped so scrolled rows never paint over the composer).
     SaveDC(target);
     IntersectClipRect(target, list_.left, list_.top, list_.right, list_.bottom);
-    const int padding = S(theme_.chatPadding);
-    const int gap = S(12);
-    const int available = std::max<int>(1, width - padding * 2);
-    int y = list_.top + padding - scroll_;
-    for (const Message &message : messages_) {
-        if (message.user) {
-            const int textWidth = std::min<int>(
-                available - S(16), static_cast<int>(available * 0.82));
-            const int th = textHeight(target, uiFont_, message.text, textWidth);
-            RECT bubble{width - padding - textWidth - S(16), y, width - padding,
-                        y + th + S(16)};
-            fillRounded(target, bubble, toColor(theme_.inputBackground), S(4));
-            SetTextColor(target, toColor(theme_.editorForeground));
-            RECT text{bubble.left + S(8), bubble.top + S(8), bubble.right - S(8),
-                      bubble.bottom - S(8)};
-            DrawTextW(target, message.text.c_str(), -1, &text,
-                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            y = bubble.bottom + gap;
-        } else {
-            RECT avatar{list_.left + padding, y, list_.left + padding + S(16), y + S(16)};
-            drawAssetIcon(target, assetDir_, "copilot", "muted", avatar, 16, dpi_);
-            SetTextColor(target, toColor(theme_.descriptionForeground));
-            HGDIOBJ previous = SelectObject(target, smallFont_);
-            RECT label{avatar.right + S(4), y, list_.right - padding, y + S(16)};
-            DrawTextW(target, T(Str::Copilot), -1, &label,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(target, previous);
-            SetTextColor(target, toColor(theme_.editorForeground));
-            const int th = textHeight(target, uiFont_, message.text, available);
-            RECT text{list_.left + padding, y + S(18), list_.right - padding,
-                      y + S(18) + th};
-            DrawTextW(target, message.text.c_str(), -1, &text,
-                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            y = text.bottom + gap;
+    if (messages_.empty()) {
+        paintWelcome(target, list_);
+    } else {
+        for (size_t index = 0; index < layouts_.size() && index < messages_.size(); ++index) {
+            paintMessage(target, static_cast<int>(index), layouts_[index]);
         }
     }
     RestoreDC(target, -1);
 
-    // Composer: top border, context chip, input frame, send button.
-    RECT composerLine{0, composer_.top, width, composer_.top + 1};
-    HBRUSH composerBrush = CreateSolidBrush(toColor(theme_.widgetBorder));
-    FillRect(target, &composerLine, composerBrush);
-    DeleteObject(composerBrush);
-
-    std::wstring context = editorContext_.empty() ? std::wstring(T(Str::ChatContext))
-                                                  : editorContext_;
-    HGDIOBJ previous = SelectObject(target, smallFont_);
-    SetTextColor(target, toColor(theme_.descriptionForeground));
-    SIZE extent{};
-    GetTextExtentPoint32W(target, context.c_str(), static_cast<int>(context.size()), &extent);
-    RECT chip{padding, chipRect_.top, padding + extent.cx + S(16), chipRect_.bottom};
-    fillRounded(target, chip, toColor(theme_.inputBackground), S(9));
-    RECT chipText{chip.left + S(8), chip.top, chip.right - S(8), chip.bottom};
-    DrawTextW(target, context.c_str(), -1, &chipText,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SelectObject(target, previous);
-
-    const bool focused = GetFocus() == input_;
-    frameRect(target, editRect_, toColor(focused ? theme_.focusBorder : theme_.widgetBorder));
-
-    const bool hasText = hasInput();
-    RECT send = sendRect_;
-    if (hasText) {
-        fillRounded(target, send, toColor(theme_.focusBorder), S(4));
-    } else if (hover_ == 2) {
-        fillRounded(target, send,
-                    toColor(blendOver(theme_.toolbarHoverBackground, theme_.sideBarBackground)),
-                    S(4));
+    paintComposer(target);
+    paintScrollbar(target);
+    if (!messages_.empty() && !atBottom()) {
+        const int size = S(theme_.chatScrollDownSize);
+        scrollDownRect_ = {list_.right - S(12) - size, list_.bottom - S(7) - size,
+                           list_.right - S(12), list_.bottom - S(7)};
+        fillRounded(target, scrollDownRect_,
+                    toColor(theme_.buttonSecondaryBackground), S(14));
+        drawAssetIcon(target, assetDir_, "chevron-down", "muted", scrollDownRect_, 16, dpi_);
+    } else {
+        scrollDownRect_ = RECT{};
     }
-    drawAssetIcon(target, assetDir_, "send", hasText ? "active" : "muted", send, 16,
-                  dpi_);
-    SelectObject(target, oldFont);
 
     if (target != dc) BitBlt(dc, 0, 0, width, height, target, 0, 0, SRCCOPY);
 }
+
+void ChatPanel::paintHeader(HDC dc) {
+    RECT header = header_;
+    HBRUSH brush = CreateSolidBrush(toColor(theme_.sideBarBackground));
+    FillRect(dc, &header, brush);
+    DeleteObject(brush);
+    RECT line{0, header.bottom - 1, header.right, header.bottom};
+    HBRUSH lineBrush = CreateSolidBrush(toColor(theme_.panelBorder));
+    FillRect(dc, &line, lineBrush);
+    DeleteObject(lineBrush);
+
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, titleFont_);
+    SetTextColor(dc, toColor(theme_.sideBarTitleForeground));
+    RECT title{S(12), 0, newChatRect_.left - S(4), header.bottom};
+    std::wstring label = upperCase(T(Str::ChatTitle));
+    DrawTextW(dc, label.c_str(), -1, &title,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    auto action = [&](const RECT &rect, const char *icon, int id) {
+        if (hover_ == id) {
+            fillRounded(dc, rect, blend(theme_.toolbarHoverBackground, theme_.sideBarBackground),
+                        S(4));
+        }
+        drawAssetIcon(dc, assetDir_, icon, hover_ == id ? "active" : "muted", rect, 16, dpi_);
+    };
+    action(newChatRect_, "plus", kHoverNewChat);
+    action(historyRect_, "history", kHoverHistory);
+    action(moreRect_, "more", kHoverMore);
+    SelectObject(dc, oldFont);
+}
+
+void ChatPanel::paintWelcome(HDC dc, const RECT &area) {
+    const wchar_t *title = T(Str::ChatWelcomeTitle);
+    std::wstring message = T(Str::ChatDisclaimer);
+    if (mode_ == Mode::Edit) {
+        title = T(Str::ChatWelcomeEditTitle);
+        message = std::wstring(T(Str::ChatWelcomeEditMessage)) + L"\n\n" + T(Str::ChatDisclaimer);
+    } else if (mode_ == Mode::Agent) {
+        title = T(Str::ChatWelcomeAgentTitle);
+        message = std::wstring(T(Str::ChatWelcomeAgentMessage)) + L"\n\n" + T(Str::ChatDisclaimer);
+    }
+
+    const int maxMessage =
+        std::min(S(theme_.chatWelcomeMessageWidth), static_cast<int>(area.right) - S(40));
+    HGDIOBJ oldFont = SelectObject(dc, welcomeMessageFont_);
+    RECT measure{0, 0, std::max<int>(1, maxMessage), 0};
+    DrawTextW(dc, message.c_str(), -1, &measure, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    const int messageHeight = measure.bottom;
+
+    SelectObject(dc, welcomeTitleFont_);
+    RECT titleMeasure{0, 0, area.right, 0};
+    DrawTextW(dc, title, -1, &titleMeasure,
+              DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    const int titleHeight = titleMeasure.bottom;
+
+    const int iconSize = S(theme_.chatWelcomeIconSize);
+    const int iconMargin = S(theme_.chatWelcomeIconMargin);
+    const int titleGap = S(5);
+    const int messageGap = S(8);
+    const int total = iconSize + iconMargin + titleGap + titleHeight + messageGap + messageHeight;
+    int top = area.top + (area.bottom - area.top - total) / 2;
+    top = std::max<int>(top, area.top + S(theme_.spacingUnit * 4));
+
+    RECT icon{area.left + (area.right - area.left - iconSize) / 2, top,
+              area.left + (area.right - area.left - iconSize) / 2 + iconSize,
+              top + iconSize};
+    drawAssetIcon(dc, assetDir_, "chat-sparkle", "normal", icon, theme_.chatWelcomeIconSize,
+                  dpi_);
+
+    SetTextColor(dc, toColor(theme_.foreground));
+    SelectObject(dc, welcomeTitleFont_);
+    RECT titleRect{area.left + S(8), icon.bottom + iconMargin + titleGap, area.right - S(8),
+                   icon.bottom + iconMargin + titleGap + titleHeight};
+    DrawTextW(dc, title, -1, &titleRect,
+              DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+    SetTextColor(dc, toColor(theme_.descriptionForeground));
+    SelectObject(dc, welcomeMessageFont_);
+    RECT messageRect{area.left + (area.right - area.left - maxMessage) / 2,
+                     titleRect.bottom + messageGap,
+                     area.left + (area.right - area.left - maxMessage) / 2 + maxMessage,
+                     titleRect.bottom + messageGap + messageHeight};
+    DrawTextW(dc, message.c_str(), -1, &messageRect,
+              DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
+void ChatPanel::paintComposer(HDC dc) {
+    // Header-like background behind the input part.
+    RECT part = composer_;
+    HBRUSH background = CreateSolidBrush(toColor(theme_.sideBarBackground));
+    FillRect(dc, &part, background);
+    DeleteObject(background);
+
+    const int radius = S(theme_.chatInputRadius);
+    fillRounded(dc, inputContainer_, toColor(theme_.inputBackground), radius);
+    const bool focused = GetFocus() == input_;
+    frameRounded(dc, inputContainer_,
+                 toColor(focused ? theme_.focusBorder : theme_.inputBorder), radius);
+
+    SetBkMode(dc, TRANSPARENT);
+
+    // Context chip: a real file icon, 11 px label and a close button. The chip
+    // sits inside the input container, like chat.css .chat-attached-context.
+    if (contextAttached_ && !editorContext_.empty() && chipRect_.right > chipRect_.left) {
+        frameRounded(dc, chipRect_, blend(theme_.chatRequestBorder, theme_.inputBackground),
+                     S(4));
+        RECT icon{chipRect_.left + S(4), chipRect_.top + S(2), chipRect_.left + S(18),
+                  chipRect_.bottom - S(2)};
+        drawAssetIcon(dc, assetDir_, fileIconFor(editorContext_), "normal", icon, 14, dpi_);
+        HGDIOBJ old = SelectObject(dc, smallFont_);
+        SetTextColor(dc, toColor(theme_.descriptionForeground));
+        RECT text{icon.right + S(4), chipRect_.top, chipClose_.left - S(2), chipRect_.bottom};
+        DrawTextW(dc, editorContext_.c_str(), -1, &text,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS |
+                      DT_PATH_ELLIPSIS);
+        SelectObject(dc, old);
+        if (hover_ == kHoverChipClose) {
+            fillRounded(dc, chipClose_, blend(theme_.toolbarHoverBackground, theme_.inputBackground),
+                        S(3));
+        }
+        drawAssetIcon(dc, assetDir_, "close", "normal", chipClose_, 12, dpi_);
+    }
+
+    auto buttonHover = [&](const RECT &rect, int id) {
+        if (hover_ == id) {
+            fillRounded(dc, rect, blend(theme_.toolbarHoverBackground, theme_.inputBackground),
+                        S(4));
+        }
+    };
+
+    buttonHover(attachRect_, kHoverAttach);
+    drawAssetIcon(dc, assetDir_, "attach", "muted", attachRect_, 16, dpi_);
+
+    buttonHover(modeRect_, kHoverMode);
+    HGDIOBJ oldFont = SelectObject(dc, smallFont_);
+    SetTextColor(dc, toColor(theme_.inputForeground));
+    RECT modeText{modeRect_.left + S(6), modeRect_.top, modeRect_.right - S(12),
+                  modeRect_.bottom};
+    DrawTextW(dc, modeLabel(static_cast<int>(mode_)), -1, &modeText,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT modeChevron{modeRect_.right - S(14), modeRect_.top, modeRect_.right - S(2),
+                     modeRect_.bottom};
+    drawAssetIcon(dc, assetDir_, "chevron-down", "muted", modeChevron, 12, dpi_);
+
+    buttonHover(modelRect_, kHoverModel);
+    SetTextColor(dc, toColor(theme_.inputForeground));
+    RECT modelText{modelRect_.left + S(6), modelRect_.top, modelRect_.right - S(14),
+                   modelRect_.bottom};
+    DrawTextW(dc, modelLabel_.c_str(), static_cast<int>(modelLabel_.size()), &modelText,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    RECT modelChevron{modelRect_.right - S(14), modelRect_.top, modelRect_.right - S(2),
+                      modelRect_.bottom};
+    drawAssetIcon(dc, assetDir_, "chevron-down", "muted", modelChevron, 12, dpi_);
+    SelectObject(dc, oldFont);
+
+    const bool enabled = streaming_ || hasInput();
+    buttonHover(sendRect_, kHoverSend);
+    if (streaming_) {
+        fillRounded(dc, sendRect_, toColor(theme_.buttonBackground),
+                    (sendRect_.right - sendRect_.left) / 2);
+        drawAssetIcon(dc, assetDir_, "stop-circle", "active", sendRect_, 14, dpi_);
+    } else if (enabled) {
+        fillRounded(dc, sendRect_, toColor(theme_.buttonBackground),
+                    (sendRect_.right - sendRect_.left) / 2);
+        drawAssetIcon(dc, assetDir_, "arrow-up", "active", sendRect_, 14, dpi_);
+    } else {
+        drawAssetIcon(dc, assetDir_, "arrow-up", "normal", sendRect_, 14, dpi_);
+    }
+}
+
+void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
+    const Message &message = messages_[index];
+    const int top = list_.top + layout.top - scroll_;
+    if (message.role == Role::User) {
+        RECT bubble = offsetRect(layout.bubble, 0, list_.top - scroll_);
+        if (bubble.bottom < list_.top || bubble.top > list_.bottom) return;
+        fillRounded(dc, bubble,
+                    blend(theme_.chatRequestBubbleBackground, theme_.sideBarBackground),
+                    S(theme_.chatBubbleRadius));
+        RECT content = offsetRect(layout.content, 0, list_.top - scroll_);
+        layoutChatMarkdown(dc, message.text, content.right - content.left, fonts(),
+                           markdownStyle(), dpi_, true, content.left, content.top, -1);
+        return;
+    }
+
+    if (!message.complete) {
+        HGDIOBJ old = SelectObject(dc, smallFont_);
+        SetTextColor(dc, toColor(theme_.descriptionForeground));
+        std::wstring label = activity_;
+        if (label.empty()) {
+            label = T(Str::ChatWorking);
+            const int dots = static_cast<int>((GetTickCount64() / 250) % 4);
+            label.append(static_cast<size_t>(dots), L'.');
+        }
+        RECT detail{S(theme_.chatMessagePaddingX), top + S(theme_.spacingUnit * 2),
+                    list_.right - S(theme_.chatMessagePaddingX),
+                    top + S(theme_.spacingUnit * 2) + S(theme_.chatSmallFontSize + 5)};
+        DrawTextW(dc, label.c_str(), -1, &detail,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, old);
+    }
+
+    if (!message.tools.empty()) {
+        HGDIOBJ old = SelectObject(dc, smallFont_);
+        const int lineHeight = S(theme_.chatSmallFontSize + kToolLineGap);
+        int y = list_.top + layout.toolsTop - scroll_;
+        for (const ToolNote &tool : message.tools) {
+            if (y + lineHeight > list_.top && y < list_.bottom) {
+                std::wstring label = tool.detail.empty() ? tool.name : tool.detail;
+                if (tool.running) {
+                    label += L" ...";
+                } else if (!tool.ok) {
+                    label += L" (failed)";
+                }
+                SetTextColor(dc, toColor(tool.running || tool.ok ? theme_.descriptionForeground
+                                                                 : theme_.editorErrorForeground));
+                RECT row{S(theme_.chatMessagePaddingX), y,
+                         list_.right - S(theme_.chatMessagePaddingX) - S(2),
+                         y + lineHeight};
+                DrawTextW(dc, label.c_str(), -1, &row,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            }
+            y += lineHeight;
+        }
+        SelectObject(dc, old);
+    }
+
+    RECT content = offsetRect(layout.content, 0, list_.top - scroll_);
+    const int hoverCode = hoverCodeMessage_ == index ? hoverCodeIndex_ : -1;
+    ChatMarkdownResult result = layoutChatMarkdown(
+        dc, message.text, content.right - content.left, fonts(), markdownStyle(), dpi_, true,
+        content.left, content.top, hoverCode);
+    if (hoverCode >= 0 && hoverCode < static_cast<int>(result.codeBlocks.size())) {
+        drawAssetIcon(dc, assetDir_, "copy", "muted", result.codeBlocks[hoverCode].copy, 16,
+                      dpi_);
+    }
+
+    const bool last = index == static_cast<int>(messages_.size()) - 1;
+    if (message.complete && (last || hoverMessage_ == index)) {
+        paintFooter(dc, index, layout);
+    }
+}
+
+void ChatPanel::paintFooter(HDC dc, int index, const MessageLayout &layout) {
+    const Message &message = messages_[index];
+    if (layout.footer.right <= layout.footer.left) return;
+    const int dy = list_.top - scroll_;
+    const char *icons[4] = {"copy", "thumbsup", "thumbsdown", "refresh"};
+    for (int action = 0; action < 4; ++action) {
+        RECT rect = offsetRect(layout.actions[action], 0, dy);
+        if (rect.bottom < list_.top || rect.top > list_.bottom) continue;
+        const bool selected =
+            (action == 1 && message.thumbs > 0) || (action == 2 && message.thumbs < 0);
+        if (selected) {
+            fillRounded(dc, rect, blend(theme_.inputOptionActiveBackground, theme_.sideBarBackground),
+                        S(4));
+            frameRounded(dc, rect, toColor(theme_.inputOptionActiveBorder), S(4));
+        } else if (hoverMessage_ == index && hoverFooterAction_ == action) {
+            fillRounded(dc, rect, blend(theme_.toolbarHoverBackground, theme_.sideBarBackground),
+                        S(4));
+        }
+        drawAssetIcon(dc, assetDir_, icons[action], selected ? "active" : "muted", rect, 16, dpi_);
+    }
+}
+
+void ChatPanel::paintScrollbar(HDC dc) {
+    const int content = contentHeight();
+    const int view = list_.bottom - list_.top;
+    if (content <= view || view <= 0) return;
+    const RECT thumb = scrollThumb();
+    if (thumb.bottom <= thumb.top) return;
+    const Rgba colour = (hover_ == kHoverScrollbar || draggingThumb_)
+                            ? theme_.scrollbarSliderHover
+                            : theme_.scrollbarSlider;
+    fillRounded(dc, thumb, blend(colour, theme_.sideBarBackground), S(2));
+}
+
+RECT ChatPanel::scrollTrack() const {
+    const int width = S(theme_.chatScrollbarWidth);
+    return RECT{list_.right - width - S(2), list_.top + S(2), list_.right - S(2),
+                list_.bottom - S(2)};
+}
+
+RECT ChatPanel::scrollThumb() const {
+    const RECT track = scrollTrack();
+    const int progress = maxScroll();
+    if (progress <= 0) return RECT{};
+    const int trackHeight = track.bottom - track.top;
+    const int view = list_.bottom - list_.top;
+    const int content = contentHeight();
+    int height = view > 0 ? trackHeight * view / std::max(1, content) : trackHeight;
+    height = std::max<int>(S(theme_.scrollbarMinSliderSize), std::min(height, trackHeight));
+    const int top = track.top + (trackHeight - height) * scroll_ / progress;
+    return RECT{track.left, top, track.right, top + height};
+}
+
+// ---------------------------------------------------------------- input
+
+void ChatPanel::showPlaceholder() {
+    if (!input_ || GetWindowTextLengthW(input_) > 0) {
+        placeholder_ = false;
+        if (input_) InvalidateRect(input_, nullptr, TRUE);
+        return;
+    }
+    placeholder_ = true;
+    if (input_) InvalidateRect(input_, nullptr, TRUE);
+}
+
+void ChatPanel::clearPlaceholder() {
+    if (!placeholder_) return;
+    placeholder_ = false;
+    if (input_) InvalidateRect(input_, nullptr, TRUE);
+}
+
+void ChatPanel::paintPlaceholder(HWND edit) {
+    if (!placeholder_ || !edit || GetWindowTextLengthW(edit) > 0) return;
+    HDC dc = GetDC(edit);
+    if (!dc) return;
+    RECT rc{};
+    GetClientRect(edit, &rc);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, toColor(theme_.inputPlaceholderForeground));
+    HGDIOBJ old = SelectObject(dc, uiFont_);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    RECT text = rc;
+    text.left += S(6);
+    text.right -= S(6);
+    text.top += std::max<int>(0, (S(theme_.chatInputLineHeight) - metrics.tmHeight) / 2);
+    DrawTextW(dc, T(Str::AskCopilot), -1, &text,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, old);
+    ReleaseDC(edit, dc);
+}
+
+bool ChatPanel::hasInput() const {
+    return input_ && GetWindowTextLengthW(input_) > 0;
+}
+
+std::wstring ChatPanel::inputText() const {
+    if (!input_) return L"";
+    const int length = GetWindowTextLengthW(input_);
+    if (length <= 0) return L"";
+    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+    GetWindowTextW(input_, text.data(), length + 1);
+    text.resize(static_cast<size_t>(length));
+    return text;
+}
+
+// ---------------------------------------------------------------- clipboard / menus
+
+void ChatPanel::copyText(const std::wstring &text) const {
+    if (!window_ || text.empty()) return;
+    if (!OpenClipboard(window_)) return;
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (memory) {
+        void *target = GlobalLock(memory);
+        if (target) {
+            memcpy(target, text.c_str(), bytes);
+            GlobalUnlock(memory);
+            SetClipboardData(CF_UNICODETEXT, memory);
+        } else {
+            GlobalFree(memory);
+        }
+    }
+    CloseClipboard();
+}
+
+void ChatPanel::copyCode(int messageIndex, int codeIndex) {
+    if (messageIndex < 0 || messageIndex >= static_cast<int>(layouts_.size())) return;
+    const MessageLayout &layout = layouts_[messageIndex];
+    if (codeIndex < 0 || codeIndex >= static_cast<int>(layout.code.size())) return;
+    copyText(layout.code[codeIndex].code);
+}
+
+void ChatPanel::showModeMenu() {
+    std::vector<MenuItem> items{
+        {kMenuModeAsk, T(Str::ChatModeAsk), nullptr},
+        {kMenuModeEdit, T(Str::ChatModeEdit), nullptr},
+        {kMenuModeAgent, T(Str::ChatModeAgent), nullptr},
+    };
+    POINT point{modeRect_.left, modeRect_.bottom};
+    ClientToScreen(window_, &point);
+    const int command = showMenuPopup(window_, point.x, point.y, items.data(),
+                                      static_cast<int>(items.size()), theme_);
+    if (command == kMenuModeAsk) mode_ = Mode::Ask;
+    if (command == kMenuModeEdit) mode_ = Mode::Edit;
+    if (command == kMenuModeAgent) mode_ = Mode::Agent;
+    layoutComposer();
+    InvalidateRect(window_, nullptr, TRUE);
+    if (input_) SetFocus(input_);
+}
+
+void ChatPanel::showModelMenu() {
+    std::vector<MenuItem> items;
+    std::vector<std::wstring> labels;
+    labels.reserve(models_.size());
+    for (const AiConfig &model : models_) {
+        labels.push_back(widenUtf8(model.providerLabel + " · " + model.model));
+    }
+    for (size_t i = 0; i < labels.size(); ++i) {
+        items.push_back(MenuItem{kMenuModelBase + static_cast<int>(i), labels[i].c_str(), nullptr});
+    }
+    std::wstring manage = T(Str::ManageModels);
+    items.push_back(MenuItem{kMenuManageModels, manage.c_str(), nullptr});
+    POINT point{modelRect_.left, modelRect_.bottom};
+    ClientToScreen(window_, &point);
+    const int command = showMenuPopup(window_, point.x, point.y, items.data(),
+                                      static_cast<int>(items.size()), theme_);
+    if (command == kMenuManageModels) {
+        if (modelDialogHandler_) modelDialogHandler_();
+    } else if (command >= kMenuModelBase &&
+               command < kMenuModelBase + static_cast<int>(models_.size())) {
+        modelIndex_ = command - kMenuModelBase;
+        ai_.configure(models_[static_cast<size_t>(modelIndex_)]);
+        AiProviderStore store = loadAiProviderStore();
+        store.active = models_[static_cast<size_t>(modelIndex_)].providerId;
+        saveAiProviderStore(store);
+        updateModelLabel();
+        layoutComposer();
+    }
+    InvalidateRect(window_, nullptr, FALSE);
+    if (input_) SetFocus(input_);
+}
+
+void ChatPanel::showMoreMenu() {
+    MenuItem item{kMenuHideChat, T(Str::ChatHide), nullptr};
+    POINT point{moreRect_.left, moreRect_.bottom};
+    ClientToScreen(window_, &point);
+    const int command = showMenuPopup(window_, point.x, point.y, &item, 1, theme_);
+    if (command == kMenuHideChat) {
+        hideAndNotify();
+        return;
+    }
+    if (input_) SetFocus(input_);
+}
+
+void ChatPanel::showHistoryMenu() {
+    refreshSessionList();
+    std::vector<std::wstring> labels;
+    labels.reserve(history_.size());
+    std::vector<MenuItem> items;
+    items.reserve(std::max<size_t>(1, history_.size()));
+    if (history_.empty()) {
+        items.push_back(MenuItem{kMenuNoHistory, T(Str::ChatNoHistory), nullptr});
+    } else {
+        for (const Session &session : history_) labels.push_back(session.title);
+        for (size_t i = 0; i < labels.size(); ++i) {
+            items.push_back(MenuItem{kMenuHistoryBase + static_cast<int>(i), labels[i].c_str(),
+                                     nullptr});
+        }
+    }
+    POINT point{historyRect_.left, historyRect_.bottom};
+    ClientToScreen(window_, &point);
+    const int command = showMenuPopup(window_, point.x, point.y, items.data(),
+                                      static_cast<int>(items.size()), theme_);
+    if (command >= kMenuHistoryBase &&
+        command < kMenuHistoryBase + static_cast<int>(history_.size())) {
+        const size_t index = static_cast<size_t>(command - kMenuHistoryBase);
+        if (index >= history_.size()) return;
+        if (history_[index].path.empty()) return;
+        saveSession();
+        loadSessionFile(history_[index].path);
+    }
+    if (input_) SetFocus(input_);
+}
+
+// ---------------------------------------------------------------- hit testing
+
+void ChatPanel::hitTest(POINT point) {
+    const int oldHover = hover_;
+    const int oldMessage = hoverMessage_;
+    const int oldAction = hoverFooterAction_;
+    const int oldCodeMessage = hoverCodeMessage_;
+    const int oldCodeIndex = hoverCodeIndex_;
+    hover_ = 0;
+    hoverMessage_ = -1;
+    hoverFooterAction_ = -1;
+    hoverCodeMessage_ = -1;
+    hoverCodeIndex_ = -1;
+
+    auto hit = [&point](const RECT &rect) {
+        return point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
+               point.y < rect.bottom;
+    };
+    if (hit(newChatRect_)) hover_ = kHoverNewChat;
+    else if (hit(historyRect_)) hover_ = kHoverHistory;
+    else if (hit(moreRect_)) hover_ = kHoverMore;
+    else if (hit(sendRect_)) hover_ = kHoverSend;
+    else if (hit(attachRect_)) hover_ = kHoverAttach;
+    else if (hit(modeRect_)) hover_ = kHoverMode;
+    else if (hit(modelRect_)) hover_ = kHoverModel;
+    else if (!chipClose_.right ? false : hit(chipClose_)) hover_ = kHoverChipClose;
+    else if (scrollDownRect_.right && hit(scrollDownRect_)) hover_ = kHoverScrollDown;
+    else if (contentHeight() > list_.bottom - list_.top &&
+             point.x >= scrollTrack().left - S(4) && point.x < list_.right &&
+             point.y >= list_.top && point.y < list_.bottom) {
+        hover_ = kHoverScrollbar;
+    } else if (point.y >= list_.top && point.y < list_.bottom) {
+        for (int index = static_cast<int>(layouts_.size()) - 1; index >= 0; --index) {
+            const MessageLayout &layout = layouts_[index];
+            const int top = list_.top + layout.top - scroll_;
+            const int bottom = top + layout.height;
+            if (point.y < top || point.y >= bottom) continue;
+            hoverMessage_ = index;
+            if (messages_[index].role == Role::Assistant) {
+                for (int c = 0; c < static_cast<int>(layout.code.size()); ++c) {
+                    const RECT &block = layout.code[c].block;
+                    RECT check{list_.left + layout.content.left + block.left,
+                               list_.top + layout.content.top - scroll_ + block.top,
+                               list_.left + layout.content.left + block.right,
+                               list_.top + layout.content.top - scroll_ + block.bottom};
+                    if (point.x >= check.left && point.x < check.right && point.y >= check.top &&
+                        point.y < check.bottom) {
+                        hoverCodeMessage_ = index;
+                        hoverCodeIndex_ = c;
+                        break;
+                    }
+                }
+                if (messages_[index].complete &&
+                    (index == static_cast<int>(messages_.size()) - 1 ||
+                     hoverMessage_ == index)) {
+                    for (int action = 0; action < 4; ++action) {
+                        if (hit(offsetRect(layout.actions[action], 0, list_.top - scroll_))) {
+                            hoverFooterAction_ = action;
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    if (oldHover != hover_ || oldMessage != hoverMessage_ || oldAction != hoverFooterAction_ ||
+        oldCodeMessage != hoverCodeMessage_ || oldCodeIndex != hoverCodeIndex_) {
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void ChatPanel::updateScrollThumb() {
+    if (!draggingThumb_) return;
+    POINT point{};
+    GetCursorPos(&point);
+    ScreenToClient(window_, &point);
+    const RECT track = scrollTrack();
+    const int thumbHeight = scrollThumb().bottom - scrollThumb().top;
+    const int span = (track.bottom - track.top) - thumbHeight;
+    if (span <= 0) return;
+    const int top = std::clamp<int>(point.y - dragOffset_, track.top, track.top + span);
+    scroll_ = (top - track.top) * maxScroll() / span;
+    stickToBottom_ = false;
+    InvalidateRect(window_, &list_, FALSE);
+}
+
+// ---------------------------------------------------------------- window proc
 
 LRESULT CALLBACK ChatPanel::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCCREATE) {
@@ -468,16 +2008,37 @@ LRESULT CALLBACK ChatPanel::editProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     auto *self = reinterpret_cast<ChatPanel *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
     if (msg == WM_KEYDOWN) {
+        if (self->mention_.visible()) {
+            if (wParam == VK_UP) {
+                self->mention_.moveSelection(-1);
+                return 0;
+            }
+            if (wParam == VK_DOWN) {
+                self->mention_.moveSelection(1);
+                return 0;
+            }
+            if (wParam == VK_RETURN || wParam == VK_TAB) {
+                self->mention_.acceptSelected();
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                self->mention_.hide();
+                return 0;
+            }
+        }
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (wParam == VK_RETURN && !shift) {
-            if (!self->placeholder_) self->send();
+            self->send();
             return 0;
         }
         if (wParam == VK_ESCAPE) {
-            self->hide();
-            if (self->closeHandler_) self->closeHandler_();
+            self->hideAndNotify();
             return 0;
         }
+    }
+    if (msg == WM_MOUSEWHEEL) {
+        SendMessageW(self->window_, WM_MOUSEWHEEL, wParam, lParam);
+        return 0;
     }
     if (msg == WM_CHAR && self->placeholder_) {
         if (wParam == VK_BACK) {
@@ -491,14 +2052,15 @@ LRESULT CALLBACK ChatPanel::editProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         self->clearPlaceholder();
         return 0;
     }
-    if (msg == WM_SETFOCUS && self->placeholder_) {
-        SendMessageW(hwnd, EM_SETSEL, 0, 0);
-    }
     if (msg == WM_KILLFOCUS && GetWindowTextLengthW(hwnd) == 0) {
         self->showPlaceholder();
     }
     WNDPROC original = self->oldEditProc_ ? self->oldEditProc_ : DefWindowProcW;
-    return CallWindowProcW(original, hwnd, msg, wParam, lParam);
+    LRESULT result = CallWindowProcW(original, hwnd, msg, wParam, lParam);
+    if (msg == WM_PAINT) {
+        self->paintPlaceholder(hwnd);
+    }
+    return result;
 }
 
 LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -516,65 +2078,172 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             layout();
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
-        case WM_TIMER:
-            if (wParam == kIdReply) {
-                KillTimer(window_, kIdReply);
-                if (pendingReplies_ > 0) {
-                    --pendingReplies_;
-                    addMessage(false, T(Str::ChatMockReply));
-                    if (pendingReplies_ > 0) SetTimer(window_, kIdReply, 450, nullptr);
-                }
-            }
+        case kAiEventMessage:
+            drainAi();
             return 0;
         case WM_MOUSEMOVE: {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            int hover = -1;
-            auto hit = [&point](const RECT &rect) {
-                return point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
-                       point.y < rect.bottom;
-            };
-            if (hit(newRect_)) hover = 0;
-            else if (hit(closeRect_)) hover = 1;
-            else if (hit(sendRect_)) hover = 2;
-            if (hover != hover_) {
-                hover_ = hover;
-                InvalidateRect(window_, nullptr, FALSE);
+            if (draggingThumb_) {
+                updateScrollThumb();
+            } else {
+                hitTest(point);
             }
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
             TrackMouseEvent(&track);
             return 0;
         }
-        case WM_MOUSELEAVE:
-            if (hover_ != -1) {
-                hover_ = -1;
+        case WM_MOUSELEAVE: {
+            if (hover_ != 0 || hoverMessage_ != -1 || hoverFooterAction_ != -1 ||
+                hoverCodeMessage_ != -1) {
+                hover_ = 0;
+                hoverMessage_ = -1;
+                hoverFooterAction_ = -1;
+                hoverCodeMessage_ = -1;
+                hoverCodeIndex_ = -1;
                 InvalidateRect(window_, nullptr, FALSE);
             }
             return 0;
+        }
         case WM_LBUTTONDOWN: {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            hitTest(point);
             auto hit = [&point](const RECT &rect) {
                 return point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
                        point.y < rect.bottom;
             };
-            if (hit(newRect_)) {
+            if (hit(newChatRect_)) {
                 clear();
-            } else if (hit(closeRect_)) {
-                hide();
-                if (closeHandler_) closeHandler_();
-            } else if (hit(sendRect_)) {
-                send();
-            } else if (hit(list_)) {
-                SetFocus(window_);
+                return 0;
             }
+            if (hit(historyRect_)) {
+                showHistoryMenu();
+                return 0;
+            }
+            if (hit(moreRect_)) {
+                showMoreMenu();
+                return 0;
+            }
+            if (hit(sendRect_)) {
+                if (streaming_) {
+                    stopStream();
+                } else {
+                    send();
+                }
+                return 0;
+            }
+            if (hit(attachRect_)) {
+                contextAttached_ = !editorContext_.empty();
+                layoutComposer();
+                InvalidateRect(window_, &composer_, FALSE);
+                return 0;
+            }
+            if (hit(modeRect_)) {
+                showModeMenu();
+                return 0;
+            }
+            if (hit(modelRect_)) {
+                showModelMenu();
+                return 0;
+            }
+            if (chipClose_.right && hit(chipClose_)) {
+                contextAttached_ = false;
+                layoutComposer();
+                InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            if (scrollDownRect_.right && hit(scrollDownRect_)) {
+                scrollToBottom();
+                return 0;
+            }
+            const RECT thumb = scrollThumb();
+            if (thumb.right > thumb.left && hit(thumb)) {
+                draggingThumb_ = true;
+                dragOffset_ = point.y - thumb.top;
+                SetCapture(window_);
+                return 0;
+            }
+            if (contentHeight() > list_.bottom - list_.top && hit(scrollTrack())) {
+                const RECT track = scrollTrack();
+                const int thumbHeight = std::max<int>(S(20), thumb.bottom - thumb.top);
+                const int span = std::max<int>(1, (track.bottom - track.top) - thumbHeight);
+                scroll_ = (point.y - track.top) * maxScroll() / span;
+                clampScroll();
+                stickToBottom_ = false;
+                InvalidateRect(window_, &list_, FALSE);
+                return 0;
+            }
+            if (hoverMessage_ >= 0 && hoverFooterAction_ >= 0) {
+                int action = hoverFooterAction_;
+                Message &message = messages_[hoverMessage_];
+                if (action == 0) {
+                    copyText(message.text);
+                } else if (action == 1) {
+                    message.thumbs = message.thumbs == 1 ? 0 : 1;
+                } else if (action == 2) {
+                    message.thumbs = message.thumbs == -1 ? 0 : -1;
+                } else if (action == 3) {
+                    // Regenerate: drop this response and ask the model again with the same
+                    // request. The backend conversation is reset so the new answer is not
+                    // biased by the discarded one.
+                    int userIndex = hoverMessage_ - 1;
+                    while (userIndex >= 0 && messages_[userIndex].role != Role::User) --userIndex;
+                    if (userIndex >= 0) {
+                        const std::wstring prompt = messages_[userIndex].text;
+                        messages_.erase(messages_.begin() + userIndex + 1, messages_.end());
+                        streaming_ = false;
+                        ai_.reset();
+                        if (host_) ai_.setWorkspace(host_->workspaceRoot());
+                        addMessage(Role::Assistant, L"", false);
+                        if (ai_.config().valid() && ai_.prompt(composePrompt(prompt))) {
+                            streaming_ = true;
+                            activity_ = T(Str::ChatThinking);
+                        } else {
+                            messages_.back().text = T(Str::ChatNoApiKey);
+                            messages_.back().complete = true;
+                        }
+                        relayoutMessages();
+                        stickToBottom_ = true;
+                        scrollToBottom();
+                    }
+                }
+                InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            if (hoverCodeMessage_ >= 0 && hoverCodeIndex_ >= 0) {
+                const MessageLayout &layout = layouts_[hoverCodeMessage_];
+                const ChatCodeBlockHit &code = layout.code[hoverCodeIndex_];
+                RECT copy = offsetRect(code.copy, list_.left + layout.content.left,
+                                       list_.top + layout.content.top - scroll_);
+                if (hit(copy)) copyCode(hoverCodeMessage_, hoverCodeIndex_);
+                return 0;
+            }
+            if (point.y >= list_.top && point.y < list_.bottom) {
+                if (input_) SetFocus(input_);
+                return 0;
+            }
+            if (point.y >= composer_.top) {
+                if (input_) SetFocus(input_);
+                return 0;
+            }
+            if (input_) SetFocus(input_);
             return 0;
         }
+        case WM_LBUTTONUP:
+            if (draggingThumb_) {
+                draggingThumb_ = false;
+                ReleaseCapture();
+            }
+            return 0;
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             scroll_ = std::max(0, scroll_ - (delta / WHEEL_DELTA) * S(48));
             scroll_ = std::min(scroll_, maxScroll());
+            stickToBottom_ = atBottom();
             InvalidateRect(window_, &list_, FALSE);
             return 0;
         }
+        case WM_RBUTTONUP:
+            return 0;
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetTextColor(dc, toColor(placeholder_ ? theme_.inputPlaceholderForeground
@@ -588,14 +2257,35 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
             if (id == kIdInput && HIWORD(wParam) == EN_CHANGE) {
-                InvalidateRect(window_, &composer_, FALSE);
+                placeholder_ = GetWindowTextLengthW(input_) == 0;
+                updateMention();
+                InvalidateRect(input_, nullptr, TRUE);
+                const int previous = composer_.top;
+                layoutComposer();
+                list_.bottom = composer_.top;
+                if (composer_.top != previous) {
+                    clampScroll();
+                    if (stickToBottom_) scroll_ = maxScroll();
+                    InvalidateRect(window_, nullptr, FALSE);
+                } else {
+                    InvalidateRect(window_, &composer_, FALSE);
+                }
             }
             return 0;
         }
         case WM_SETFOCUS:
             if (input_) SetFocus(input_);
             return 0;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                hideAndNotify();
+                return 0;
+            }
+            break;
         case WM_DESTROY:
+            saveSession();
+            ai_.setNotify(nullptr, 0);
+            ai_.cancel();
             window_ = nullptr;
             return 0;
         default:

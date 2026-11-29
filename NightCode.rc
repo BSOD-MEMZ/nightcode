@@ -1,0 +1,4 @@
+// NightCode executable resources.  The small numeric id is also used by
+// LoadIconW(instance, MAKEINTRESOURCEW(1)) for the window/taskbar icon.
+1 ICON "icon.ico"
+1 24 "NightCode.manifest"

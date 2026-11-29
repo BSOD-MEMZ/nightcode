@@ -21,6 +21,7 @@ public:
         editor_ = editor;
     }
     void setTheme(const Theme &theme);
+    void setDpi(int dpi);
     // Positions the preview at the current caret; returns false when there is no
     // selection-free caret or the text is empty.
     bool show(const std::wstring &text);

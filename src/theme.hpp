@@ -58,6 +58,7 @@ struct Theme {
     // UI surfaces
     Rgba editorBackground{30, 30, 30, 255};
     Rgba editorForeground{212, 212, 212, 255};
+    Rgba foreground{204, 204, 204, 255};              // workbench `foreground`
     Rgba sideBarBackground{37, 37, 38, 255};
     Rgba activityBarBackground{51, 51, 51, 255};
     Rgba statusBarBackground{0, 122, 204, 255};
@@ -109,6 +110,33 @@ struct Theme {
     Rgba menuSelectionForeground{255, 255, 255, 255};   // menu.selectionForeground
     Rgba menuSeparatorBackground{69, 69, 69, 255};      // menu.separatorBackground
 
+    // Chat / Copilot (VS Code 1.104.0 chatColors.ts and the default dark theme).
+    Rgba chatRequestBorder{255, 255, 255, 26};           // chat.requestBorder (10%)
+    Rgba chatRequestBackground{30, 30, 30, 158};         // chat.requestBackground = editor.background @ .62
+    Rgba chatRequestBubbleBackground{38, 79, 120, 77};   // chat.requestBubbleBackground = selection @ .3
+    Rgba chatRequestBubbleHover{38, 79, 120, 255};       // chat.requestBubbleHoverBackground
+    Rgba chatRequestCodeBorder{0, 73, 114, 184};         // chat.requestCodeBorder #004972B8
+    Rgba chatAvatarBackground{31, 31, 31, 255};          // chat.avatarBackground
+    Rgba chatAvatarForeground{204, 204, 204, 255};       // chat.avatarForeground = foreground
+    Rgba chatSlashCommandBackground{38, 71, 120, 102};   // chat.slashCommandBackground #26477866
+    Rgba chatSlashCommandForeground{133, 182, 255, 255}; // chat.slashCommandForeground #85B6FF
+    Rgba textLinkForeground{77, 170, 252, 255};          // textLink.foreground (dark default)
+    Rgba textPreformatForeground{215, 186, 125, 255};    // textPreformat.foreground #D7BA7D
+    Rgba textPreformatBackground{0, 0, 0, 0};            // textPreformat.background (transparent)
+    Rgba inputBorder{60, 60, 60, 0};                     // input.border (none until focused)
+    Rgba iconForeground{204, 204, 204, 255};             // icon.foreground
+    Rgba buttonBackground{0, 120, 212, 255};             // button.background
+    Rgba buttonForeground{255, 255, 255, 255};           // button.foreground
+    Rgba buttonHoverBackground{2, 102, 177, 255};        // button.hoverBackground
+    Rgba buttonSecondaryBackground{58, 61, 65, 255};     // button.secondaryBackground
+    Rgba buttonSecondaryForeground{204, 204, 204, 255};  // button.secondaryForeground
+    Rgba buttonSecondaryHoverBackground{69, 73, 78, 255};
+    Rgba widgetShadow{0, 0, 0, 92};                      // widget.shadow dark default
+    Rgba sideBarTitleForeground{187, 187, 187, 255};     // sideBarTitle.foreground
+    Rgba inputOptionActiveBackground{0, 120, 212, 51};   // inputOption.activeBackground
+    Rgba inputOptionActiveBorder{0, 120, 212, 255};      // inputOption.activeBorder
+    Rgba inputOptionActiveForeground{255, 255, 255, 255};// inputOption.activeForeground
+
     // Typography
     std::string uiFont = "Segoe UI";
     std::string editorFont = "Consolas";
@@ -125,10 +153,64 @@ struct Theme {
     int sideBarWidth = 300;
     int radius = 4;
     int spacingUnit = 4;
-    int chatWidth = 300;             // inferred: secondary sidebar default
-    int chatHeaderHeight = 35;       // inferred: matches the panel title
-    int chatInputHeight = 110;       // inferred: context chip + composer
-    int chatPadding = 12;            // inferred: 4 px grid
+    int chatWidth = 300;             // secondary sidebar default
+    int chatHeaderHeight = 35;       // part.css .part > .title
+    int chatInputHeight = 110;       // legacy fallback; the composer is dynamic now
+    int chatPadding = 12;            // legacy fallback
+    // Chat metrics, all read from VS Code 1.104.0's chat CSS / TS.
+    int chatMessagePaddingX = 16;    // chat.css:4497
+    int chatMessagePaddingY = 6;     // chat.css:4497 (spacing.size60)
+    int chatFirstItemPaddingTop = 19;  // chat.css:2368-2370 (kept from 1.104)
+    int chatBubbleRadius = 6;        // 1.148 cornerRadius.medium
+    int chatBubblePaddingX = 12;     // chat.css:4529
+    int chatBubblePaddingY = 8;      // chat.css:4529
+    int chatBubbleMaxPercent = 90;   // chat.css:2194
+    int chatBodyFontSize = 13;       // chatLayoutService.ts _fontSizeDefault
+    int chatBodyLineHeight = 20;     // chat.css:425 line-height 1.5em
+    int chatSmallFontSize = 11;      // body-xs = 11
+    int chatCodeFontSize = 12;       // body-s = 12 (inline code)
+    int chatHeading1Size = 20;       // body-xxl
+    int chatHeading2Size = 16;       // body-xl
+    int chatHeading3Size = 14;       // body-l
+    int chatInputMarginX = 24;       // 1.148 chatInputPart.ts:6265
+    int chatInputPaddingTop = 4;     // chat.css:1342
+    int chatInputPaddingBottom = 12; // chat.css:1342
+    int chatInputRadius = 8;         // 1.148 cornerRadius.large
+    int chatInputPadding = 6;        // chat.css:733
+    int chatInputEditorPadY = 12;    // 1.148 chatInputPart.ts:215
+    int chatInputFontSize = 13;      // chatInputPart.ts:1125
+    int chatInputLineHeight = 20;    // chatInputPart.ts:1126
+    int chatAttachmentHeight = 18;   // chat.css:1362
+    int chatAttachmentFontSize = 11; // chat.css:1358
+    int chatActionSize = 22;         // actionbar.css:48-53
+    int chatActionIconSize = 16;     // actionbar.css:41-46
+    int chatFooterHeight = 22;       // chat.css:208
+    int chatFooterPaddingTop = 6;    // chat.css:207
+    int chatCodeBlockRadius = 6;     // 1.148 codeBlockPart.css:81
+    int chatCodeBlockPadding = 8;    // inferred: Monaco content padding
+    int chatCodeBlockToolbarHeight = 26;  // codeBlockPart.css:20
+    int chatCodeBlockToolbarTop = 15;     // codeBlockPart.css:19 (top: -15px)
+    int chatScrollDownSize = 27;     // chat.css:2114
+    int chatScrollbarWidth = 10;     // workbench list scrollbar
+    int chatWelcomeIconSize = 40;    // chatViewWelcome.css:92
+    int chatWelcomeIconMargin = 24;  // 1.148 chatViewWelcome.css:98
+    int chatWelcomeTitleSize = 13;   // 1.148 chatViewWelcome.css:108
+    int chatWelcomeMessageSize = 12; // 1.148 chatViewWelcome.css:119
+    int chatWelcomeMessageWidth = 280;  // 1.148 chatViewWelcome.css:116
+    int chatInputMinHeight = 80;     // inferred: one-line editor + toolbar
+    int chatInputMaxHeight = 220;    // inferred: composer growth cap
+    int chatBubbleMinWidth = 40;     // inferred: minimum fit-content request bubble
+    int chatCodeBubbleMinWidth = 180;  // inferred: room for a code block inside a request
+    // Inline chat (inlineChat.css / inlineChatZoneWidget.ts).
+    int inlineChatTopPadding = 3;    // inlineChat.css:13
+    int inlineChatHeightPercent = 42;  // inlineChatZoneWidget.ts:173 (editorHeight * 0.42)
+    int inlineChatMaxHeight = 420;   // inferred: practical cap on a tall editor
+    int inlineChatStatusHeight = 26; // inferred: 18 px label + 8 px padding
+    // Markdown preview (extensions/markdown-language-features/media/markdown.css)
+    int markdownPreviewFontSize = 14;   // markdown.css:8
+    int markdownPreviewLineHeight = 22; // markdown.css:10
+    int markdownPreviewPaddingX = 26;   // markdown.css:9
+    int markdownPreviewPaddingTop = 14; // markdown.css:15 (body padding-top: 1em)
     int tabPaddingLeft = 10;   // VS Code: .tab { padding-left: 10px }
     int sectionFontSizePx = 11; // VS Code: .title-label h2 { font-size: 11px }
     int scrollbarWidth = 14;    // VS Code: verticalScrollbarSize

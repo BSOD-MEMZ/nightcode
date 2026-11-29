@@ -62,8 +62,19 @@ CODICONS = {
     # Copilot shell: activity bar, chat header, send button.
     "chat-sparkle": 0xEC4F,
     "copilot": 0xEC1E,
+    "copilot-large": 0xEC3A,
     "send": 0xEC0F,
     "history": 0xEA82,
+    # Chat message actions, composer and code-block toolbar.
+    "copy": 0xEBCC,
+    "attach": 0xEC34,
+    "check": 0xEAB2,
+    "stop-circle": 0xEBA5,
+    "refresh": 0xEB37,
+    "sparkle": 0xEC10,
+    "thumbsup": 0xEB6C,
+    "thumbsdown": 0xEB6B,
+    "edit": 0xEA73,
 }
 
 # VS Code draws chrome icons in the foreground colour; the inactive state uses

@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <set>
 #include <string>
@@ -46,6 +47,9 @@
 #include "terminalpanel.hpp"
 #include "chatpanel.hpp"
 #include "inlinechat.hpp"
+#include "modeldialog.hpp"
+#include "fileassociation.hpp"
+#include "markdownpreview.hpp"
 #include "ghosttext.hpp"
 #include "lsp.hpp"
 #include "i18n.hpp"
@@ -61,6 +65,8 @@
 #pragma comment(lib, "comctl32.lib")
 
 namespace {
+
+namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------- globals
 
@@ -98,14 +104,38 @@ bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
 bool g_demoChat = false;
+bool g_demoChatWelcome = false;
 bool g_demoInline = false;
 bool g_demoGhost = false;
+bool g_aiCheck = false;
+bool g_aiCheckTools = false;
+bool g_aiChat = false;
+bool g_aiInline = false;
+bool g_aiEdit = false;
+bool g_aiHold = false;
+bool g_aiInlineApply = false;
+bool g_modelsDialog = false;
+bool g_modelsCheck = false;
+bool g_sashCheck = false;
+bool g_mentionCheck = false;
+bool g_mentionInsertCheck = false;
+bool g_aiAutoApproveForTest = false;
+std::wstring g_aiCheckPrompt;
+std::wstring g_aiChatPrompt;
+std::wstring g_aiInlinePrompt;
 bool g_largeDocument = false;
 nc::FindBar g_findBar;
 nc::ChatPanel g_chat;
 nc::InlineChat g_inlineChat;
+nc::ModelDialog g_modelDialog;
+nc::MarkdownPreview g_markdownPreview;
+RECT g_markdownPreviewRect{};
+bool g_syncingPreviewScroll = false;
 nc::GhostText g_ghost;
 bool g_chatVisible = false;
+// The KanadeAI host is heap-allocated in wWinMain and intentionally never freed,
+// so it outlives every window and the ChatPanel's worker thread during shutdown.
+nc::AiHost *g_aiHostPtr = nullptr;
 
 // Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the drawing
 // and key handling stay here so they can reuse the chrome helpers.
@@ -123,6 +153,13 @@ bool g_terminalMaximized = false;
 int g_terminalHeight = 0;              // 0 = use the themed default
 bool g_terminalSashDrag = false;
 bool g_terminalSashHover = false;
+int g_sideBarWidth = 0;   // 0 = themed default
+int g_chatWidth = 0;      // 0 = themed default
+int g_sashDrag = 0;       // 0 none, 1 explorer, 2 chat
+int g_sashDragStartX = 0;
+int g_sashDragStartWidth = 0;
+bool g_sideBarSashHover = false;
+bool g_chatSashHover = false;
 int g_terminalDragStartY = 0;
 int g_terminalDragStartHeight = 0;
 
@@ -148,6 +185,7 @@ struct Tab {
     std::wstring title;
     bool dirty = false;
     int group = 0;  // 0 = left editor group, 1 = the split group
+    int mode = 0;   // EditorMode: 0 text, 1 Markdown Preview, 2 Markdown Editor
 };
 
 std::vector<Tab> g_tabs;
@@ -162,9 +200,100 @@ std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
 
 LRESULT CALLBACK editorSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 void updateTitle();
+void updateWindowIcon();
+void updateMarkdownPreview(bool resetScroll);
 void syncEditorVisibility();
 void layoutChildren();
 void newDocument();
+bool confirmCloseTab(int index);
+
+enum EditorMode {
+    EditorText = 0,
+    EditorMarkdownPreview = 1,
+    EditorMarkdownEditor = 2,
+};
+
+std::wstring widen(const std::string &s);
+extern std::wstring g_statusMessage;
+extern std::wstring g_filePath;
+
+bool isMarkdownPath(const std::wstring &path) {
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    std::wstring extension = path.substr(dot + 1);
+    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+    return extension == L"md" || extension == L"markdown" || extension == L"mdown" ||
+           extension == L"mkd" || extension == L"mkdn";
+}
+
+int activeEditorMode() {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return EditorText;
+    const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (!isMarkdownPath(tab.path)) return EditorText;
+    return std::clamp(tab.mode, static_cast<int>(EditorText),
+                      static_cast<int>(EditorMarkdownEditor));
+}
+
+std::wstring activeDocumentText() {
+    if (!g_editor) return L"";
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    if (length <= 0) return L"";
+    std::string utf8(static_cast<size_t>(length) + 1, '\0');
+    SendMessageW(g_editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
+                 reinterpret_cast<LPARAM>(utf8.data()));
+    utf8.resize(static_cast<size_t>(length));
+    return widen(utf8);
+}
+
+void updateMarkdownPreview(bool resetScroll) {
+    if (!g_markdownPreview.hwnd()) return;
+    if (activeEditorMode() == EditorText) {
+        g_markdownPreview.hide();
+        g_markdownPreviewRect = RECT{};
+        return;
+    }
+    wchar_t directory[MAX_PATH]{};
+    wcscpy_s(directory, g_filePath.c_str());
+    PathRemoveFileSpecW(directory);
+    g_markdownPreview.setBasePath(directory);
+    g_markdownPreview.setText(activeDocumentText(), resetScroll);
+}
+
+void scheduleMarkdownPreview() {
+    if (activeEditorMode() == EditorText) return;
+    KillTimer(g_main, 22);
+    SetTimer(g_main, 22, 120, nullptr);
+}
+
+void syncPreviewFromEditor() {
+    if (g_syncingPreviewScroll || !g_editor || !g_markdownPreview.visible() ||
+        activeEditorMode() != EditorMarkdownEditor) {
+        return;
+    }
+    const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+    const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
+    if (lines <= visible) return;
+    const long long first = SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    g_syncingPreviewScroll = true;
+    g_markdownPreview.scrollToFraction(static_cast<double>(first) /
+                                       static_cast<double>(lines - visible));
+    g_syncingPreviewScroll = false;
+}
+
+void setActiveEditorMode(int mode) {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (!isMarkdownPath(tab.path)) {
+        g_statusMessage = nc::T(nc::Str::NotMarkdown);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    tab.mode = std::clamp(mode, static_cast<int>(EditorText),
+                          static_cast<int>(EditorMarkdownEditor));
+    layoutChildren();
+    updateMarkdownPreview(true);
+    InvalidateRect(g_main, nullptr, TRUE);
+}
 
 void writeDiagnostics(const std::wstring &path);
 
@@ -301,6 +430,19 @@ enum Command {
     CmdAbout = 50,
     CmdToggleLanguage = 51,
     CmdToggleChat = 52,
+    CmdRegisterAssociations = 53,
+    CmdReopenText = 54,
+    CmdReopenMarkdownPreview = 55,
+    CmdReopenMarkdownEditor = 56,
+    CmdCloseTab = 57,
+    CmdNextTab = 58,
+    CmdPreviousTab = 59,
+    CmdToggleSidebar = 60,
+    CmdPalette = 61,
+    CmdInlineChat = 62,
+    CmdGoToDefinition = 63,
+    CmdFindNext = 64,
+    CmdFindPrevious = 65,
 };
 
 struct MenuEntry {
@@ -315,6 +457,7 @@ const MenuEntry kFileMenu[] = {
     {CmdOpenFolder, nc::Str::OpenFolder, L""},
     {CmdSave, nc::Str::Save, L"Ctrl+S"},
     {CmdSaveAs, nc::Str::SaveAs, L"Ctrl+Shift+S"},
+    {CmdRegisterAssociations, nc::Str::RegisterAssociations, L""},
     {CmdExit, nc::Str::Exit, L""},
 };
 const MenuEntry kEditMenu[] = {
@@ -342,6 +485,10 @@ const MenuEntry kViewMenu[] = {
     {CmdZoomIn, nc::Str::ZoomIn, L"Ctrl++"},
     {CmdZoomOut, nc::Str::ZoomOut, L"Ctrl+-"},
     {CmdResetZoom, nc::Str::ResetZoom, L"Ctrl+0"},
+    {0, nc::Str::MenuView, L""},
+    {CmdReopenText, nc::Str::TextEditor, L""},
+    {CmdReopenMarkdownPreview, nc::Str::MarkdownPreview, L"Ctrl+Shift+V"},
+    {CmdReopenMarkdownEditor, nc::Str::MarkdownEditor, L""},
 };
 const MenuEntry kGoMenu[] = {
     {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
@@ -392,7 +539,9 @@ struct Layout {
     RECT sidebarScroll;  // explorer / results list scrollbar
     RECT panel;          // terminal panel, when open
     RECT panelSash;      // 4 px drag handle between editor and panel
-    RECT chat;           // Copilot chat sidebar, when open
+    RECT chat;           // KanadeAI chat sidebar, when open
+    RECT sidebarSash;    // drag handle between explorer and editor
+    RECT chatSash;       // drag handle between editor and chat
     RECT tabStrip2;      // split group tab strip
     RECT editor2;        // split group editor area
     RECT splitter;       // draggable divider between the groups
@@ -412,16 +561,27 @@ Layout computeLayout(HWND hwnd) {
     const int bodyTop = menuHeight;
     l.activityBar = {0, bodyTop, S(g_theme.activityBarWidth),
                      rc.bottom - S(g_theme.statusBarHeight)};
-    l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + S(g_theme.sideBarWidth),
-                 rc.bottom - S(g_theme.statusBarHeight)};
-    const int chatWidth = g_chatVisible ? S(g_theme.chatWidth) : 0;
-    const int contentRight = rc.right - chatWidth;
-    if (g_chatVisible) {
-        l.chat = {contentRight, bodyTop, rc.right, rc.bottom - S(g_theme.statusBarHeight)};
-    }
-    l.tabStrip = {l.sidebar.right, bodyTop, contentRight, bodyTop + S(g_theme.tabHeight)};
-    const int scrollWidth = S(g_theme.scrollbarWidth);
     const int statusTop = rc.bottom - S(g_theme.statusBarHeight);
+    const int sashWidth = S(g_theme.splitSashWidth);
+    const int sideWidth =
+        std::clamp(g_sideBarWidth > 0 ? g_sideBarWidth : S(g_theme.sideBarWidth), S(170),
+                   std::max<int>(S(170), rc.right / 3));
+    l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + sideWidth, statusTop};
+    const int editorLeft = l.sidebar.right + sashWidth;
+    l.sidebarSash = {l.sidebar.right, bodyTop, editorLeft, statusTop};
+    const int chatWidth =
+        g_chatVisible
+            ? std::clamp(g_chatWidth > 0 ? g_chatWidth : S(g_theme.chatWidth), S(250),
+                         std::max<int>(S(250), rc.right / 2))
+            : 0;
+    const int contentRight = rc.right - chatWidth;
+    const int editorContentRight = contentRight - (g_chatVisible ? sashWidth : 0);
+    if (g_chatVisible) {
+        l.chat = {contentRight, bodyTop, rc.right, statusTop};
+        l.chatSash = {contentRight - sashWidth, bodyTop, contentRight, statusTop};
+    }
+    l.tabStrip = {editorLeft, bodyTop, editorContentRight, bodyTop + S(g_theme.tabHeight)};
+    const int scrollWidth = S(g_theme.scrollbarWidth);
 
     // The terminal panel docks above the status bar, with VS Code's 4 px grid
     // sash between it and the editor. The panel height is user-resizable and
@@ -437,9 +597,9 @@ Layout computeLayout(HWND hwnd) {
             panelHeight = std::max<int>(S(80), std::min<int>(panelHeight, available - S(40)));
             panelHeight = std::min(panelHeight, std::max<int>(0, available));
         }
-        l.panel = {l.sidebar.right, statusTop - panelHeight, contentRight, statusTop};
+        l.panel = {editorLeft, statusTop - panelHeight, editorContentRight, statusTop};
         if (!g_terminalMaximized && l.panel.top - sashHeight > l.tabStrip.bottom) {
-            l.panelSash = {l.sidebar.right, l.panel.top - sashHeight, contentRight, l.panel.top};
+            l.panelSash = {editorLeft, l.panel.top - sashHeight, editorContentRight, l.panel.top};
             editorAreaBottom = l.panelSash.top;
         } else {
             editorAreaBottom = l.panel.top;
@@ -452,31 +612,32 @@ Layout computeLayout(HWND hwnd) {
     if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL") &&
         editorAreaBottom > l.tabStrip.bottom + S(8)) {
         const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
-        const int viewWidth = (contentRight - scrollWidth) - l.sidebar.right;
+        const int viewWidth = (editorContentRight - scrollWidth) - editorLeft;
         needsHScroll = contentWidth > viewWidth && viewWidth > 0;
     }
     const int hScrollHeight = needsHScroll ? S(g_theme.scrollbarHorizontalSize) : 0;
     const int editorBottom = std::max<int>(l.tabStrip.bottom, editorAreaBottom - hScrollHeight);
 
-    l.hScroll = {l.sidebar.right, editorBottom, contentRight - scrollWidth, editorAreaBottom};
-    l.scrollbar = {contentRight - scrollWidth, l.tabStrip.bottom, contentRight, editorBottom};
-    l.editor = {l.sidebar.right, l.tabStrip.bottom, contentRight - scrollWidth, editorBottom};
+    l.hScroll = {editorLeft, editorBottom, editorContentRight - scrollWidth, editorAreaBottom};
+    l.scrollbar = {editorContentRight - scrollWidth, l.tabStrip.bottom, editorContentRight,
+                   editorBottom};
+    l.editor = {editorLeft, l.tabStrip.bottom, editorContentRight - scrollWidth, editorBottom};
 
     // Split view: the same vertical band is shared by two editor groups with a
     // draggable sash between them. Each group gets its own tab strip.
     if (g_split) {
-        const int available = (contentRight - scrollWidth) - l.sidebar.right;
+        const int available = (editorContentRight - scrollWidth) - editorLeft;
         const int half = available / 2;
         const int sash = S(g_theme.splitSashWidth);
-        l.tabStrip = {l.sidebar.right, bodyTop, l.sidebar.right + half - sash / 2,
+        l.tabStrip = {editorLeft, bodyTop, editorLeft + half - sash / 2,
                       bodyTop + S(g_theme.tabHeight)};
-        l.tabStrip2 = {l.sidebar.right + half + (sash + 1) / 2, bodyTop,
-                       contentRight - scrollWidth, bodyTop + S(g_theme.tabHeight)};
-        l.splitter = {l.sidebar.right + half - sash / 2, bodyTop,
-                      l.sidebar.right + half + (sash + 1) / 2, editorBottom};
-        l.editor2 = {l.splitter.right, l.tabStrip.bottom, contentRight - scrollWidth,
+        l.tabStrip2 = {editorLeft + half + (sash + 1) / 2, bodyTop,
+                       editorContentRight - scrollWidth, bodyTop + S(g_theme.tabHeight)};
+        l.splitter = {editorLeft + half - sash / 2, bodyTop,
+                      editorLeft + half + (sash + 1) / 2, editorBottom};
+        l.editor2 = {l.splitter.right, l.tabStrip.bottom, editorContentRight - scrollWidth,
                      editorBottom};
-        l.editor = {l.sidebar.right, l.tabStrip.bottom, l.splitter.left, editorBottom};
+        l.editor = {editorLeft, l.tabStrip.bottom, l.splitter.left, editorBottom};
     }
 
     // Explorer scrollbar: a narrow strip on the right edge of the sidebar.
@@ -1284,13 +1445,20 @@ std::wstring menuDisplayLabel(int index) {    std::wstring label = nc::T(kMenus[
 // space that is left after the menu titles (VS Code lays the menubar, centre and
 // window controls out as flex children; drawing it over the menus is wrong).
 int menuLabelWidth(int index);
+
+RECT windowControlBounds(const Layout &l, int index) {
+    const int width = S(46);
+    const int right = l.menuBar.right - (2 - index) * width;
+    return RECT{right - width, l.menuBar.top, right, l.menuBar.bottom};
+}
+
 RECT commandCenterBounds(const Layout &l) {
     int menuEnd = S(g_theme.menuBarPadding);
     for (int i = 0; i < static_cast<int>(std::size(kMenus)); ++i) {
         menuEnd += menuLabelWidth(i);
     }
     const int left = menuEnd + S(8);
-    const int right = l.menuBar.right - S(8);
+    const int right = windowControlBounds(l, 0).left - S(8);
     if (right - left < S(160)) return RECT{};
     const int barWidth = l.menuBar.right - l.menuBar.left;
     const int desired = std::min<int>(S(600), barWidth * 38 / 100);
@@ -1306,6 +1474,7 @@ int g_openMenu = -1;
 int g_hoverTab = -1;
 bool g_hoverTabClose = false;
 bool g_hoverCommandCenter = false;
+int g_hoverWindowControl = -1;
 bool g_hoverScrollbar = false;
 
 nc::Rgba blendColor(nc::Rgba foreground, nc::Rgba background) {
@@ -1386,6 +1555,26 @@ void paintMenuBar(const Layout &l) {
                  static_cast<float>(centre.left + S(28)), static_cast<float>(centre.top),
                  static_cast<float>(centre.right - centre.left - S(36)),
                  static_cast<float>(centre.bottom - centre.top));
+    }
+
+    for (int index = 0; index < 3; ++index) {
+        const RECT button = windowControlBounds(l, index);
+        const bool hovered = index == g_hoverWindowControl;
+        if (hovered) {
+            fillRect(button, index == 2 ? nc::Rgba{232, 17, 35, 255}
+                                        : blendColor(g_theme.toolbarHoverBackground,
+                                                     g_theme.titleBarBackground));
+        }
+        const int iconSize = S(10);
+        RECT icon{button.left + (button.right - button.left - iconSize) / 2,
+                  button.top + (button.bottom - button.top - iconSize) / 2,
+                  button.left + (button.right - button.left + iconSize) / 2,
+                  button.top + (button.bottom - button.top + iconSize) / 2};
+        const char *name = index == 0 ? "caption-minimize"
+                            : index == 1
+                                ? (IsZoomed(g_main) ? "caption-restore" : "caption-maximize")
+                                : "caption-close";
+        drawIconBitmap(name, icon, false, 10);
     }
 }
 
@@ -1579,8 +1768,9 @@ void paintTabStripGroup(const RECT &strip, int group) {
                                         : g_theme.tabHoverBackground),
                       3.0f);
         }
-        if (tab.dirty) {
-            // Unsaved tab: a small dot centred exactly where the close glyph is.
+        if (tab.dirty && !(hovered && g_hoverTabClose)) {
+            // Unsaved tab: a small dot centred exactly where the close glyph is;
+            // hovering turns it back into the close affordance, like VS Code.
             g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
             const float cxDot = static_cast<float>((close.left + close.right) / 2);
             const float cyDot = static_cast<float>((box.top + box.bottom) / 2);
@@ -1615,8 +1805,8 @@ void paintTabStrip(const Layout &l) {
 // shell draws the thumb from the document width and the current x offset.
 void paintHorizontalScrollbar(const Layout &l) {
     if (l.hScroll.bottom <= l.hScroll.top) return;
-
     fillRect(l.hScroll, g_theme.editorBackground);
+    if (activeEditorMode() != EditorText) return;
 
     const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
     const int viewWidth = l.editor.right - l.editor.left;
@@ -1682,8 +1872,8 @@ void paintSidebarScrollbar(const Layout &l) {
 
 void paintScrollbar(const Layout &l) {
     if (l.scrollbar.right <= l.scrollbar.left) return;
-
     fillRect(l.scrollbar, g_theme.editorBackground);
+    if (activeEditorMode() != EditorText) return;
 
     const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
     const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
@@ -1796,6 +1986,11 @@ void paint() {
         CombineRgn(clip, clip, chatRegion, RGN_DIFF);
         DeleteObject(chatRegion);
     }
+    if (g_markdownPreview.visible() && g_markdownPreviewRect.right > g_markdownPreviewRect.left) {
+        HRGN previewRegion = CreateRectRgnIndirect(&g_markdownPreviewRect);
+        CombineRgn(clip, clip, previewRegion, RGN_DIFF);
+        DeleteObject(previewRegion);
+    }
     SelectClipRgn(dc, clip);
     DeleteObject(clip);
 
@@ -1836,6 +2031,17 @@ void paint() {
             fillRect(line, g_theme.focusBorder);
         }
     }
+    auto paintSash = [&](const RECT &sash, bool hover) {
+        if (sash.right <= sash.left || sash.bottom <= sash.top) return;
+        fillRect(sash, g_theme.editorBackground);
+        if (hover) {
+            const int middle = (sash.left + sash.right) / 2;
+            RECT line{middle - S(1), sash.top, middle + S(1), sash.bottom};
+            fillRect(line, g_theme.focusBorder);
+        }
+    };
+    paintSash(l.sidebarSash, g_sideBarSashHover || g_sashDrag == 1);
+    paintSash(l.chatSash, g_chatSashHover || g_sashDrag == 2);
     paintStatusBar(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
@@ -1861,7 +2067,17 @@ void layoutChildren() {
     if (g_terminalVisible && g_terminal.hwnd()) {
         g_terminal.layout(l.panel);
     }
-    if (!g_editor) return;
+    // The chat sidebar is a sibling of the editor and must be positioned on the
+    // welcome page too (where no Scintilla window exists yet).
+    if (g_chatVisible) {
+        g_chat.reposition(l.chat);
+        g_chat.setEditorContext(g_fileName);
+    }
+    if (!g_editor) {
+        if (g_markdownPreview.hwnd()) g_markdownPreview.hide();
+        g_markdownPreviewRect = RECT{};
+        return;
+    }
 
     // Each group positions its own active editor; g_editor is simply the one in
     // the focused group.
@@ -1882,18 +2098,55 @@ void layoutChildren() {
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
     syncEditorVisibility();
 
+    const int editorMode = activeEditorMode();
+    const RECT &baseEditorRect =
+        (g_split && g_activeGroup == 1) ? l.editor2 : l.editor;
+    RECT activeEditorRect = baseEditorRect;
+    if (editorMode != EditorText && l.scrollbar.right > activeEditorRect.right) {
+        // The preview owns the shell scrollbar strip too; otherwise that strip is
+        // outside the editor clip and keeps stale pixels after a tab switch.
+        activeEditorRect.right = l.scrollbar.right;
+    }
+    g_markdownPreviewRect = RECT{};
+    if (g_markdownPreview.hwnd() && editorMode == EditorMarkdownPreview) {
+        g_markdownPreview.reposition(activeEditorRect);
+        g_markdownPreviewRect = activeEditorRect;
+        g_markdownPreview.show();
+        SetWindowPos(g_markdownPreview.hwnd(), HWND_TOP, activeEditorRect.left,
+                     activeEditorRect.top, activeEditorRect.right - activeEditorRect.left,
+                     activeEditorRect.bottom - activeEditorRect.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ShowWindow(g_editor, SW_HIDE);
+    } else if (g_markdownPreview.hwnd() && editorMode == EditorMarkdownEditor) {
+        RECT source = baseEditorRect;
+        RECT preview = activeEditorRect;
+        const int middle = source.left + (source.right - source.left) / 2;
+        source.right = middle;
+        preview.left = middle;
+        SetWindowPos(g_editor, nullptr, source.left, source.top, source.right - source.left,
+                     source.bottom - source.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(g_editor, nullptr, TRUE);
+        g_markdownPreview.reposition(preview);
+        g_markdownPreviewRect = preview;
+        g_markdownPreview.show();
+        SetWindowPos(g_markdownPreview.hwnd(), HWND_TOP, preview.left, preview.top,
+                     preview.right - preview.left, preview.bottom - preview.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    } else if (g_markdownPreview.hwnd()) {
+        g_markdownPreview.hide();
+    }
+
     // Keep the find widget anchored to the editor's top-right corner.
     g_findBar.setEditor(g_editor);
     RECT editorScreen{};
     GetWindowRect(g_editor, &editorScreen);
     g_findBar.reposition(editorScreen);
-    if (g_palette.visible()) g_palette.reposition(l.editor);
+    if (g_palette.visible()) {
+        RECT anchor{0, l.menuBar.bottom, l.menuBar.right, l.editor.bottom};
+        g_palette.reposition(anchor);
+    }
     g_inlineChat.setEditor(g_editor);
     g_ghost.setEditor(g_editor);
-    if (g_chatVisible) {
-        g_chat.reposition(l.chat);
-        g_chat.setEditorContext(g_fileName);
-    }
 }
 
 void updateStatusFromCaret() {
@@ -1998,11 +2251,12 @@ void activateTab(int index) {
     g_activeTab = index;
     g_editor = target.editor;
 
-    layoutChildren();
-
     g_filePath = target.path;
     g_fileName = target.title;
     g_dirty = target.dirty;
+
+    layoutChildren();
+    updateMarkdownPreview(true);
 
     updateStatusFromCaret();
     updateTitle();
@@ -2010,8 +2264,9 @@ void activateTab(int index) {
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
-void closeTab(int index) {
-    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+bool closeTab(int index) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return true;
+    if (!confirmCloseTab(index)) return false;
 
     HWND editor = g_tabs[static_cast<size_t>(index)].editor;
     const int group = g_tabs[static_cast<size_t>(index)].group;
@@ -2054,7 +2309,7 @@ void closeTab(int index) {
         g_activeTab = -1;
         g_groupActive[0] = g_groupActive[1] = -1;
         newDocument();
-        return;
+        return true;
     }
 
     if (closingActive) {
@@ -2082,6 +2337,7 @@ void closeTab(int index) {
         if (index < g_activeTab) --g_activeTab;
         InvalidateRect(g_main, nullptr, FALSE);
     }
+    return true;
 }
 // ---------------------------------------------------------------- LSP
 
@@ -2428,6 +2684,7 @@ void openFile(const std::wstring &path) {
         g_dirty = false;
         g_showWelcome = false;
         layoutChildren();
+        updateMarkdownPreview(true);
         updateTitle();
         InvalidateRect(g_main, nullptr, FALSE);
         return;
@@ -2520,6 +2777,7 @@ void openFile(const std::wstring &path) {
     }
 
     layoutChildren();
+    updateMarkdownPreview(true);
     updateTitle();
     InvalidateRect(g_main, nullptr, FALSE);
 
@@ -2635,12 +2893,31 @@ void openSearchResult(size_t index) {
 void updateTitle() {
     std::wstring title = (g_dirty ? L"\u25CF " : L"") + g_fileName + L" \u2014 NightCode";
     SetWindowTextW(g_main, title.c_str());
+    updateWindowIcon();
 }
 
-bool writeDocument(const std::wstring &path) {
-    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+void updateWindowIcon() {
+    if (!g_main) return;
+    static std::wstring currentExtension;
+    const std::wstring extension = nc::fileExtension(g_filePath);
+    if (extension == currentExtension) return;
+    currentExtension = extension;
+
+    const int bigSize = GetSystemMetricsForDpi(SM_CXICON, g_dpi);
+    const int smallSize = GetSystemMetricsForDpi(SM_CXSMICON, g_dpi);
+    HICON big = nc::fileTypeIcon(g_assetDir, extension, bigSize);
+    HICON small = nc::fileTypeIcon(g_assetDir, extension, smallSize);
+    if (!big) big = LoadIconW(g_instance, MAKEINTRESOURCEW(1));
+    if (!small) small = big;
+    SendMessageW(g_main, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+    SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
+}
+
+bool writeDocumentFor(HWND editor, const std::wstring &path) {
+    if (!editor) return false;
+    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
     std::string text(static_cast<size_t>(length) + 1, '\0');
-    SendMessageW(g_editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
+    SendMessageW(editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
                  reinterpret_cast<LPARAM>(text.data()));
     text.resize(static_cast<size_t>(length));
 
@@ -2656,14 +2933,14 @@ bool writeDocument(const std::wstring &path) {
     CloseHandle(file);
     if (!ok || written != text.size()) return false;
 
-    SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
-    g_dirty = false;
-    updateTitle();
+    SendMessageW(editor, SCI_SETSAVEPOINT, 0, 0);
     return true;
 }
 
-void saveDocument(bool saveAs) {
-    std::wstring target = g_filePath;
+bool saveTab(int index, bool saveAs) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return false;
+    Tab &tab = g_tabs[static_cast<size_t>(index)];
+    std::wstring target = tab.path;
     if (saveAs || target.empty()) {
         wchar_t buffer[MAX_PATH]{};
         if (!target.empty()) wcscpy_s(buffer, target.c_str());
@@ -2674,15 +2951,48 @@ void saveDocument(bool saveAs) {
         ofn.lpstrFile = buffer;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-        if (!GetSaveFileNameW(&ofn)) return;
+        if (!GetSaveFileNameW(&ofn)) return false;
         target = buffer;
     }
-    if (writeDocument(target)) {
+    if (!writeDocumentFor(tab.editor, target)) return false;
+
+    tab.path = target;
+    const wchar_t *base = PathFindFileNameW(target.c_str());
+    tab.title = base ? base : L"untitled";
+    tab.dirty = false;
+    if (index == g_activeTab) {
         g_filePath = target;
-        const wchar_t *base = PathFindFileNameW(target.c_str());
-        g_fileName = base ? base : L"untitled";
+        g_fileName = tab.title;
+        g_dirty = false;
         updateTitle();
     }
+    InvalidateRect(g_main, nullptr, FALSE);
+    return true;
+}
+
+bool confirmCloseTab(int index) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return true;
+    Tab &tab = g_tabs[static_cast<size_t>(index)];
+    if (!tab.dirty) return true;
+    if (index != g_activeTab) activateTab(index);
+    wchar_t message[512]{};
+    swprintf_s(message, nc::T(nc::Str::SaveChangesMessage), tab.title.c_str());
+    const int choice = MessageBoxW(g_main, message, nc::T(nc::Str::UnsavedChanges),
+                                   MB_YESNOCANCEL | MB_ICONWARNING);
+    if (choice == IDCANCEL) return false;
+    if (choice == IDYES) return saveTab(index, false);
+    return true;
+}
+
+bool confirmCloseAll() {
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        if (g_tabs[static_cast<size_t>(i)].dirty && !confirmCloseTab(i)) return false;
+    }
+    return true;
+}
+
+void saveDocument(bool saveAs) {
+    saveTab(g_activeTab, saveAs);
 }
 
 void openDocumentDialog() {
@@ -2738,6 +3048,13 @@ void newDocument() {
 
 // ---------------------------------------------------------------- accelerators
 
+int tabIndexForEditor(HWND editor) {
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (g_tabs[i].editor == editor) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
@@ -2758,6 +3075,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (ctrl && wParam == 'F' && shift) {
             runFindInFiles();
+            return 0;
+        }
+        if (ctrl && shift && wParam == 'V') {
+            setActiveEditorMode(EditorMarkdownPreview);
             return 0;
         }
         if (wParam == VK_F12) {
@@ -2974,17 +3295,20 @@ void showInlineChat() {
     const POINT caret = caretScreenPoint();
     RECT editor{};
     GetWindowRect(g_editor, &editor);
-    const int width = S(460);
-    const int height = S(190);
-    int x = caret.x + S(12);
-    int y = caret.y + S(24);
-    x = std::min(x, static_cast<int>(editor.right) - width - S(8));
-    x = std::max(x, static_cast<int>(editor.left) + S(8));
-    if (y + height > static_cast<int>(editor.bottom) - S(8)) {
-        y = caret.y - height - S(8);
+    long long margin = 0;
+    for (int i = 0; i < 3; ++i) {
+        margin += SendMessageW(g_editor, SCI_GETMARGINWIDTHN, static_cast<WPARAM>(i), 0);
     }
-    y = std::max(y, static_cast<int>(editor.top) + S(8));
-    g_inlineChat.showAt(x, y);
+    const long long lineHeight = SendMessageW(g_editor, SCI_TEXTHEIGHT, 0, 0);
+    const int width = static_cast<int>((editor.right - editor.left) - margin -
+                                       S(g_theme.scrollbarWidth) - S(2));
+    const int x = static_cast<int>(editor.left + margin);
+    int y = static_cast<int>(caret.y + std::max<long long>(lineHeight, S(18)) + S(2));
+    if (y + S(220) > editor.bottom) {
+        y = static_cast<int>(caret.y - S(220));
+    }
+    y = std::max<int>(static_cast<int>(editor.top) + S(4), y);
+    g_inlineChat.showAt(x, y, width);
 }
 
 void showMockGhost() {
@@ -3104,7 +3428,11 @@ void openPalette() {
             if (g_editor) SetFocus(g_editor);
         });
     }
-    g_palette.reposition(computeLayout(g_main).editor);
+    const Layout layout = computeLayout(g_main);
+    // The quick input hangs from the title bar, centred under the command
+    // centre, not from the editor tab strip.
+    RECT anchor{0, layout.menuBar.bottom, layout.menuBar.right, layout.editor.bottom};
+    g_palette.reposition(anchor);
     g_palette.show();
 }
 
@@ -3127,6 +3455,9 @@ void executeCommand(int command) {
         case CmdReplace: showFind(nc::FindBar::Mode::Replace); break;
         case CmdFormat: formatDocument(); break;
         case CmdToggleChat: toggleChat(); break;
+        case CmdReopenText: setActiveEditorMode(EditorText); break;
+        case CmdReopenMarkdownPreview: setActiveEditorMode(EditorMarkdownPreview); break;
+        case CmdReopenMarkdownEditor: setActiveEditorMode(EditorMarkdownEditor); break;
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;
@@ -3175,6 +3506,31 @@ void executeCommand(int command) {
             break;
         case CmdSplitEditor: toggleSplit(); break;
         case CmdGotoLine: showFind(nc::FindBar::Mode::Goto); break;
+        case CmdCloseTab:
+            if (g_activeTab >= 0) closeTab(g_activeTab);
+            break;
+        case CmdNextTab:
+            if (g_tabs.size() > 1) {
+                activateTab((g_activeTab + 1) % static_cast<int>(g_tabs.size()));
+            }
+            break;
+        case CmdPreviousTab:
+            if (g_tabs.size() > 1) {
+                const int previous = (g_activeTab - 1 + static_cast<int>(g_tabs.size())) %
+                                     static_cast<int>(g_tabs.size());
+                activateTab(previous);
+            }
+            break;
+        case CmdToggleSidebar:
+            g_sidebarVisible = !g_sidebarVisible;
+            layoutChildren();
+            InvalidateRect(g_main, nullptr, TRUE);
+            break;
+        case CmdPalette: openPalette(); break;
+        case CmdInlineChat: showInlineChat(); break;
+        case CmdGoToDefinition: requestDefinition(); break;
+        case CmdFindNext: g_findBar.findAgain(true); break;
+        case CmdFindPrevious: g_findBar.findAgain(false); break;
 
         case CmdToggleLanguage:
             nc::setLanguage(!nc::isChinese());
@@ -3186,6 +3542,18 @@ void executeCommand(int command) {
             MessageBoxW(g_main, nc::T(nc::Str::AboutBody), nc::T(nc::Str::About),
                         MB_OK | MB_ICONINFORMATION);
             break;
+        case CmdRegisterAssociations: {
+            wchar_t exe[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            std::wstring error;
+            const bool ok = nc::registerFileAssociations(exe, g_assetDir, &error);
+            std::wstring message =
+                ok ? nc::T(nc::Str::AssociationsRegistered) : nc::T(nc::Str::AssociationsFailed);
+            if (!ok && !error.empty()) message += L"\n" + error;
+            MessageBoxW(g_main, message.c_str(), nc::T(nc::Str::RegisterAssociations),
+                        MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+            break;
+        }
         default:
             break;
     }
@@ -3229,6 +3597,320 @@ int hitMenuBar(int x) {
     }
     return -1;
 }
+// ---------------------------------------------------------------- KanadeAI host
+
+// The agent thread never touches Scintilla directly. These helpers are invoked
+// on the UI thread through the kAi*Message messages below, which makes the
+// editor-backed tools safe without a second document model.
+int findTabByPath(const std::wstring &path) {
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (_wcsicmp(g_tabs[i].path.c_str(), path.c_str()) == 0) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+std::string editorTextUtf8(HWND editor) {
+    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
+    if (length <= 0) return {};
+    std::string text(static_cast<size_t>(length) + 1, '\0');
+    SendMessageW(editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
+                 reinterpret_cast<LPARAM>(text.data()));
+    text.resize(static_cast<size_t>(length));
+    return text;
+}
+
+void replaceDocumentText(const std::wstring &path, const std::string &text) {
+    const int index = findTabByPath(path);
+    if (index < 0) return;
+    HWND editor = g_tabs[static_cast<size_t>(index)].editor;
+    const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
+    const long long firstLine = SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    SendMessageW(editor, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+    SendMessageW(editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+    SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+    SendMessageW(editor, SCI_SETSAVEPOINT, 0, 0);
+    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
+    SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(std::min(caret, length)), 0);
+    SendMessageW(editor, SCI_SETFIRSTVISIBLELINE, static_cast<WPARAM>(firstLine), 0);
+    SendMessageW(editor, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(editor, nullptr, TRUE);
+    g_tabs[static_cast<size_t>(index)].dirty = false;
+    if (index == g_activeTab) {
+        g_dirty = false;
+        updateTitle();
+        updateMarkdownPreview(true);
+    }
+    if (!path.empty() && isCppPath(path) && g_lsp.running()) g_lsp.didChange(path, text);
+}
+
+class EditorAiHost : public nc::AiHost {
+public:
+    std::wstring workspaceRoot() const override {
+        if (!g_rootDir.empty()) return g_rootDir;
+        if (!g_filePath.empty()) {
+            wchar_t buffer[MAX_PATH]{};
+            wcscpy_s(buffer, g_filePath.c_str());
+            PathRemoveFileSpecW(buffer);
+            return buffer;
+        }
+        wchar_t cwd[MAX_PATH]{};
+        GetCurrentDirectoryW(MAX_PATH, cwd);
+        return cwd;
+    }
+
+    std::wstring activeFile() const override { return g_filePath; }
+
+    std::vector<std::wstring> workspaceFiles() const override {
+        std::vector<std::wstring> files;
+        std::error_code ec;
+        const fs::path root = fs::path(workspaceRoot());
+        if (!fs::is_directory(root, ec)) return files;
+        for (fs::recursive_directory_iterator
+                 it(root, fs::directory_options::skip_permission_denied, ec),
+             end;
+             it != end && !ec && files.size() < 3000; it.increment(ec)) {
+            if (it->is_directory(ec)) {
+                const std::wstring name = it->path().filename().wstring();
+                if (name == L".git" || name == L"node_modules" || name == L"build" ||
+                    name == L"out" || name == L"dist" || name == L"third_party" ||
+                    name == L".vs" || name == L".idea") {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if (!it->is_regular_file(ec)) continue;
+            std::error_code relError;
+            const fs::path relative = fs::relative(it->path(), root, relError);
+            if (!relError) files.push_back(relative.generic_wstring());
+        }
+        std::sort(files.begin(), files.end());
+        return files;
+    }
+
+    bool readWorkspaceFile(const std::wstring &relative, std::string &text) const override {
+        std::error_code ec;
+        const fs::path root = fs::weakly_canonical(fs::path(workspaceRoot()), ec);
+        if (ec) return false;
+        const fs::path path = fs::weakly_canonical(root / fs::path(relative), ec);
+        if (ec) return false;
+        const std::wstring rootText = root.wstring();
+        const std::wstring pathText = path.wstring();
+        if (pathText.size() < rootText.size() ||
+            _wcsnicmp(pathText.c_str(), rootText.c_str(), rootText.size()) != 0 ||
+            (pathText.size() > rootText.size() && pathText[rootText.size()] != L'\\' &&
+             pathText[rootText.size()] != L'/')) {
+            return false;
+        }
+        const int tab = findTabByPath(path.wstring());
+        if (tab >= 0) {
+            text = editorTextUtf8(g_tabs[static_cast<size_t>(tab)].editor);
+            return true;
+        }
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 256 * 1024) {
+            CloseHandle(file);
+            return false;
+        }
+        text.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        const bool ok = ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr);
+        CloseHandle(file);
+        if (!ok) return false;
+        text.resize(read);
+        return text.find('\0') == std::string::npos;
+    }
+
+    std::string activeSelection() const override {
+        if (!g_editor) return {};
+        const long long begin = SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0);
+        const long long end = SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0);
+        if (end <= begin) return {};
+        std::string text(static_cast<size_t>(end - begin), '\0');
+        Sci_TextRangeFull range{};
+        range.chrg.cpMin = static_cast<Sci_Position>(begin);
+        range.chrg.cpMax = static_cast<Sci_Position>(end);
+        range.lpstrText = text.data();
+        SendMessageW(g_editor, SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range));
+        return text;
+    }
+
+    bool readOpenDocument(const std::wstring &path, std::string &text) const override {
+        if (!g_main) return false;
+        nc::AiDocRequest request;
+        request.path = path;
+        SendMessageW(g_main, nc::kAiReadDocMessage, 0, reinterpret_cast<LPARAM>(&request));
+        if (!request.ok) return false;
+        text = std::move(request.text);
+        return true;
+    }
+
+    bool replaceOpenDocument(const std::wstring &path, const std::string &text) override {
+        if (!g_main) return false;
+        nc::AiDocRequest request;
+        request.path = path;
+        request.text = text;
+        SendMessageW(g_main, nc::kAiWriteDocMessage, 0, reinterpret_cast<LPARAM>(&request));
+        return request.ok;
+    }
+
+    std::string diagnostics() const override {
+        if (!g_main) return {};
+        nc::AiDiagRequest request;
+        SendMessageW(g_main, nc::kAiDiagMessage, 0, reinterpret_cast<LPARAM>(&request));
+        return std::move(request.text);
+    }
+
+    bool confirm(const std::wstring &title, const std::wstring &detail) override {
+        if (!g_main) return false;
+        nc::AiConfirmRequest request;
+        request.title = title;
+        request.detail = detail;
+        SendMessageW(g_main, nc::kAiConfirmMessage, 0, reinterpret_cast<LPARAM>(&request));
+        return request.ok;
+    }
+
+    bool applySelectionEdit(const std::string &text) override {
+        if (!g_editor) return false;
+        SendMessageW(g_editor, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        SetFocus(g_editor);
+        return true;
+    }
+};
+
+// g_aiHostPtr is created in wWinMain; see its declaration for the lifetime rule.
+
+
+
+void handleAiReadDocument(nc::AiDocRequest *request) {
+    const int index = findTabByPath(request->path);
+    if (index < 0) return;
+    request->text = editorTextUtf8(g_tabs[static_cast<size_t>(index)].editor);
+    request->ok = true;
+}
+
+void handleAiWriteDocument(nc::AiDocRequest *request) {
+    if (findTabByPath(request->path) < 0) return;
+    replaceDocumentText(request->path, request->text);
+    request->ok = true;
+}
+
+void handleAiDiagnostics(nc::AiDiagRequest *request) {
+    std::string out;
+    for (const nc::TerminalPanel::Problem &problem : g_problems) {
+        const char *severity = problem.severity == 1 ? "error"
+                               : problem.severity == 2 ? "warning"
+                                                       : "info";
+        out += narrow(problem.file) + ":" + std::to_string(problem.line) + ":" +
+               std::to_string(problem.column) + ": " + severity + ": " +
+               narrow(problem.message) + "\n";
+    }
+    request->text = std::move(out);
+}
+
+void handleAiConfirm(nc::AiConfirmRequest *request) {
+    if (g_aiAutoApproveForTest) {
+        request->ok = true;
+        return;
+    }
+    const UINT flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST;
+    request->ok = MessageBoxW(g_main, request->detail.c_str(), request->title.c_str(), flags) ==
+                  IDYES;
+}
+
+class AutoApproveAiHost : public EditorAiHost {
+public:
+    bool confirm(const std::wstring &, const std::wstring &) override { return true; }
+};
+
+// Shared tail for --ai-chat / --ai-inline / --ai-edit. --ai-hold keeps the window
+// open after the turn so a screenshot or an external probe can inspect it; the
+// timer below then quits.
+void finishAiVerificationRun() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    writeDiagnostics(std::wstring(module) + L"\\nightcode-diag.txt");
+    if (g_aiHold) {
+        SetTimer(g_main, 23, 30000, nullptr);
+        return;
+    }
+    PostQuitMessage(0);
+}
+
+// Headless verification used by --ai-check / --ai-check-tools. It runs the same
+// streaming backend and writes the transcript next to the executable so a build
+// can prove the network path without a foreground window.
+int runAiCheck(const std::wstring &prompt, bool withTools) {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+
+    std::wstring effectivePrompt = prompt;
+    if (withTools && effectivePrompt.empty()) {
+        const std::wstring inputPath = std::wstring(module) + L"\\ai-check-tools-input.txt";
+        if (FILE *input = nullptr; _wfopen_s(&input, inputPath.c_str(), L"wb") == 0 && input) {
+            std::fputs("kanade-check\n", input);
+            std::fclose(input);
+        }
+        effectivePrompt = L"Use the read_file tool to read " + inputPath +
+                          L" and reply with exactly its content.";
+    }
+    if (effectivePrompt.empty()) effectivePrompt = L"Reply with exactly: pong";
+
+    nc::AiSession session;
+    session.configure(nc::loadAiConfig());
+    session.setToolsEnabled(withTools);
+    AutoApproveAiHost autoHost;
+    session.setHost(withTools ? static_cast<nc::AiHost *>(&autoHost) : g_aiHostPtr);
+    session.setWorkspace(g_aiHostPtr ? g_aiHostPtr->workspaceRoot() : std::wstring());
+    session.setNotify(g_main, nc::kAiEventMessage);
+
+    std::string transcript;
+    std::string error;
+    if (!session.config().valid()) {
+        error = "no API key";
+    } else if (!session.prompt(nc::narrowUtf8(effectivePrompt))) {
+        error = "could not start the turn";
+    } else {
+        while (session.busy()) {
+            nc::AiEvent event;
+            while (session.poll(event)) {
+                if (event.kind == nc::AiEventKind::Text) transcript += event.text;
+                if (event.kind == nc::AiEventKind::Error) error += event.text;
+            }
+            MSG message;
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            Sleep(20);
+        }
+        nc::AiEvent event;
+        while (session.poll(event)) {
+            if (event.kind == nc::AiEventKind::Text) transcript += event.text;
+            if (event.kind == nc::AiEventKind::Error) error += event.text;
+        }
+    }
+
+    const std::wstring logPath = std::wstring(module) + (withTools ? L"\\ai-check-tools.txt"
+                                                                  : L"\\ai-check.txt");
+    if (FILE *file = nullptr; _wfopen_s(&file, logPath.c_str(), L"w") == 0 && file) {
+        std::fprintf(file, "model=%s\ntools=%d\nprompt=%s\ntext=%s\nerror=%s\nhistory=%zu\n",
+                     session.config().model.c_str(), withTools ? 1 : 0,
+                     nc::narrowUtf8(effectivePrompt).c_str(), transcript.c_str(), error.c_str(),
+                     session.messageCount());
+        std::fclose(file);
+    }
+    if (!error.empty()) return 1;
+    if (transcript.empty()) return 2;
+    if (withTools && session.messageCount() < 4) return 3;
+    return 0;
+}
+
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
@@ -3236,6 +3918,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             layoutChildren();
             return 0;
         }
+        case nc::kAiReadDocMessage:
+            handleAiReadDocument(reinterpret_cast<nc::AiDocRequest *>(lParam));
+            return 0;
+        case nc::kAiWriteDocMessage:
+            handleAiWriteDocument(reinterpret_cast<nc::AiDocRequest *>(lParam));
+            return 0;
+        case nc::kAiDiagMessage:
+            handleAiDiagnostics(reinterpret_cast<nc::AiDiagRequest *>(lParam));
+            return 0;
+        case nc::kAiConfirmMessage:
+            handleAiConfirm(reinterpret_cast<nc::AiConfirmRequest *>(lParam));
+            return 0;
         case WM_SIZE: {
             layoutChildren();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -3249,6 +3943,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                          SWP_NOZORDER | SWP_NOACTIVATE);
             rebuildTextFormats();
             discardRenderTarget();
+            g_chat.setDpi(g_dpi);
+            g_inlineChat.setDpi(g_dpi);
+            g_modelDialog.setDpi(g_dpi);
+            g_markdownPreview.setDpi(g_dpi);
+            g_ghost.setDpi(g_dpi);
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
                 SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
@@ -3260,6 +3959,27 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_NCHITTEST: {
+            const LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
+            if (hit != HTCLIENT) return hit;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            const Layout layout = computeLayout(hwnd);
+            if (!PtInRect(&layout.menuBar, pt)) return HTCLIENT;
+            for (int i = 0; i < 3; ++i) {
+                const RECT button = windowControlBounds(layout, i);
+                if (PtInRect(&button, pt)) return HTCLIENT;
+            }
+            const RECT centre = commandCenterBounds(layout);
+            if (PtInRect(&centre, pt)) return HTCLIENT;
+            if (hitMenuBar(pt.x) >= 0) return HTCLIENT;
+            return HTCAPTION;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) != 0 && HIWORD(wParam) <= 1) {
+                executeCommand(LOWORD(wParam));
+            }
+            return 0;
         case WM_PAINT:
             paint();
             return 0;
@@ -3281,25 +4001,38 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (nm->code == SCN_UPDATEUI) {
                     updateStatusFromCaret();
                     g_findBar.onEditorUpdate();
+                    syncPreviewFromEditor();
                 } else if (nm->code == SCN_MODIFIED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
                         g_ghost.hide();
                         scheduleGhost();
+                        if (isMarkdownPath(g_filePath) && activeEditorMode() != EditorText) {
+                            scheduleMarkdownPreview();
+                        }
                     }
                 } else if (nm->code == SCN_SAVEPOINTLEFT) {
-                    g_dirty = true;
+                    const int tabIndex = tabIndexForEditor(nm->hwndFrom);
+                    if (tabIndex >= 0) g_tabs[static_cast<size_t>(tabIndex)].dirty = true;
+                    if (tabIndex == g_activeTab) g_dirty = true;
                     updateTitle();
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    InvalidateRect(g_main, nullptr, FALSE);
                 } else if (nm->code == SCN_SAVEPOINTREACHED) {
-                    g_dirty = false;
+                    const int tabIndex = tabIndexForEditor(nm->hwndFrom);
+                    if (tabIndex >= 0) g_tabs[static_cast<size_t>(tabIndex)].dirty = false;
+                    if (tabIndex == g_activeTab) g_dirty = false;
                     updateTitle();
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    InvalidateRect(g_main, nullptr, FALSE);
                 }
             }
             return 0;
         }
         case WM_TIMER:
+            if (wParam == 23) {
+                // --ai-hold: keep the finished AI window visible long enough to capture.
+                KillTimer(hwnd, 23);
+                PostQuitMessage(0);
+            }
             if (wParam == 15) {
                 KillTimer(hwnd, 15);
                 newDocument();
@@ -3350,8 +4083,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == 9) { lspPump(); }
     if (wParam == 19) { KillTimer(hwnd, 19); showMockGhost(); }
-    if (wParam == 18) { KillTimer(hwnd, 18); toggleChat(); }
-    if (wParam == 20) { KillTimer(hwnd, 20); showInlineChat(); }
+    if (wParam == 18) {
+        KillTimer(hwnd, 18);
+        toggleChat();
+        if (g_demoChat) g_chat.showDemoConversation();
+    }
+    if (wParam == 20) {
+        KillTimer(hwnd, 20);
+        showInlineChat();
+        if (g_demoInline) g_inlineChat.showDemoConversation();
+    }
     if (wParam == 21) {
         KillTimer(hwnd, 21);
         if (g_editor) {
@@ -3364,6 +4105,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_ghost.show(L"vector<int>");
             SetFocus(g_editor);
         }
+    }
+    if (wParam == 22) {
+        KillTimer(hwnd, 22);
+        updateMarkdownPreview(false);
     }
             if (wParam == 12) { KillTimer(hwnd, 12); toggleSplit(); SetTimer(g_main, 13, 900, nullptr); }
             if (wParam == 13) { KillTimer(hwnd, 13); toggleSplit(); }
@@ -3418,6 +4163,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverTabClose = false;
             g_hoverActivity = -1;
             g_hoverCommandCenter = false;
+            g_hoverWindowControl = -1;
             g_hoverScrollbar = false;
             g_hoverTreeRow = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -3427,6 +4173,21 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_mousePoint = pt;
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
+            if (g_sashDrag != 0) {
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                const int delta = pt.x - g_sashDragStartX;
+                if (g_sashDrag == 1) {
+                    const int wanted = g_sashDragStartWidth + delta;
+                    g_sideBarWidth = std::clamp(wanted, S(170), std::max<int>(S(170), client.right / 3));
+                } else {
+                    const int wanted = g_sashDragStartWidth - delta;
+                    g_chatWidth = std::clamp(wanted, S(250), std::max<int>(S(250), client.right / 2));
+                }
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
             if (g_terminalSashDrag) {
                 const Layout dragging = computeLayout(hwnd);
                 const int available = dragging.statusBar.top - dragging.tabStrip.bottom;
@@ -3489,6 +4250,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, &layout.activityBar, FALSE);
             }
 
+            int controlHover = -1;
+            for (int i = 0; i < 3; ++i) {
+                const RECT button = windowControlBounds(layout, i);
+                if (PtInRect(&button, pt)) controlHover = i;
+            }
+            if (controlHover != g_hoverWindowControl) {
+                g_hoverWindowControl = controlHover;
+                InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
+
             const bool scrollbarHover = PtInRect(&layout.scrollbar, pt) ||
                                         PtInRect(&layout.hScroll, pt) ||
                                         PtInRect(&layout.sidebarScroll, pt);
@@ -3504,6 +4275,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_terminalSashHover = overSash;
                 SetCursor(LoadCursorW(nullptr, overSash ? IDC_SIZENS : IDC_ARROW));
                 InvalidateRect(hwnd, &layout.panelSash, FALSE);
+            }
+            const bool overSideSash = PtInRect(&layout.sidebarSash, pt) != 0;
+            const bool overChatSash = g_chatVisible && PtInRect(&layout.chatSash, pt) != 0;
+            if (overSideSash != g_sideBarSashHover || overChatSash != g_chatSashHover) {
+                g_sideBarSashHover = overSideSash;
+                g_chatSashHover = overChatSash;
+                InvalidateRect(hwnd, &layout.sidebarSash, FALSE);
+                InvalidateRect(hwnd, &layout.chatSash, FALSE);
+            }
+            if (overSideSash || overChatSash) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             }
             int hoverRow = -1;
             if (PtInRect(&layout.sidebar, pt)) {
@@ -3546,6 +4328,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Clicking the shell dismisses the quick input (clicks on Scintilla
             // are handled by the editor focus path).
             if (g_palette.visible()) g_palette.hide();
+
+            // Explorer / chat sashes: drag to resize, double-click resets.
+            if (PtInRect(&layout.sidebarSash, pt) && layout.sidebarSash.right > layout.sidebarSash.left) {
+                g_sashDrag = 1;
+                g_sashDragStartX = pt.x;
+                g_sashDragStartWidth = layout.sidebar.right - layout.sidebar.left;
+                SetCapture(hwnd);
+                return 0;
+            }
+            if (g_chatVisible && PtInRect(&layout.chatSash, pt) &&
+                layout.chatSash.right > layout.chatSash.left) {
+                g_sashDrag = 2;
+                g_sashDragStartX = pt.x;
+                g_sashDragStartWidth = layout.chat.right - layout.chat.left;
+                SetCapture(hwnd);
+                return 0;
+            }
 
             // Panel sash: drag to resize the bottom panel, like VS Code's grid.
             if (g_terminalVisible && !g_terminalMaximized && PtInRect(&layout.panelSash, pt) &&
@@ -3597,8 +4396,21 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Menu bar.
+            // Menu bar and custom title-bar controls.
             if (PtInRect(&layout.menuBar, pt)) {
+                for (int i = 0; i < 3; ++i) {
+                    const RECT button = windowControlBounds(layout, i);
+                    if (PtInRect(&button, pt)) {
+                        if (i == 0) {
+                            ShowWindow(hwnd, SW_MINIMIZE);
+                        } else if (i == 1) {
+                            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+                        } else {
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                        return 0;
+                    }
+                }
                 const int index = hitMenuBar(pt.x);
                 if (index >= 0) {
                     // VS Code anchors the dropdown to the menu title's left edge,
@@ -3751,18 +4563,50 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (g_sashDrag != 0) {
+                g_sashDrag = 0;
+                ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                return 0;
+            }
             break;
+        case WM_LBUTTONDBLCLK: {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const Layout layout = computeLayout(hwnd);
+            if (PtInRect(&layout.sidebarSash, pt)) {
+                g_sideBarWidth = 0;
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
+            if (g_chatVisible && PtInRect(&layout.chatSash, pt)) {
+                g_chatWidth = 0;
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, TRUE);
+                return 0;
+            }
+            break;
+        }
         case WM_CAPTURECHANGED:
             g_terminalSashDrag = false;
+            g_sashDrag = 0;
             return 0;
         case WM_SETCURSOR:
             if (g_terminalSashHover && LOWORD(lParam) == HTCLIENT) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
                 return TRUE;
             }
+            if ((g_sideBarSashHover || g_chatSashHover) && LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
             break;
         case WM_SETFOCUS:
             if (g_editor) SetFocus(g_editor);
+            return 0;
+        case WM_CLOSE:
+            if (!confirmCloseAll()) return 0;
+            DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -3787,9 +4631,105 @@ void loadTheme() {
     }
 }
 
+bool handleShortcut(WPARAM key) {
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+
+    if (alt && !ctrl && !shift) {
+        int menu = -1;
+        switch (key) {
+            case 'F': menu = 0; break;
+            case 'E': menu = 1; break;
+            case 'S': menu = 2; break;
+            case 'V': menu = 3; break;
+            case 'G': menu = 4; break;
+            case 'T': menu = 5; break;
+            case 'H': menu = 6; break;
+            default: break;
+        }
+        if (menu >= 0) {
+            const Layout layout = computeLayout(g_main);
+            int itemLeft = layout.menuBar.left + S(g_theme.menuBarPadding);
+            for (int i = 0; i < menu; ++i) itemLeft += menuLabelWidth(i);
+            POINT screen{itemLeft, layout.menuBar.bottom};
+            ClientToScreen(g_main, &screen);
+            showMenuAt(menu, screen);
+            return true;
+        }
+    }
+
+    if (ctrl && !alt) {
+        if (shift) {
+            switch (key) {
+                case 'P': executeCommand(CmdPalette); return true;
+                case 'F': executeCommand(CmdFindInFiles); return true;
+                case 'S': executeCommand(CmdSaveAs); return true;
+                case 'V': executeCommand(CmdReopenMarkdownPreview); return true;
+                case 'L': executeCommand(CmdSelectAllOccurrences); return true;
+                case VK_TAB: executeCommand(CmdPreviousTab); return true;
+                case VK_OEM_3: executeCommand(CmdNewTerminal); return true;
+                case VK_OEM_PLUS: executeCommand(CmdZoomIn); return true;
+                default: break;
+            }
+        } else {
+            switch (key) {
+                case 'N': executeCommand(CmdNew); return true;
+                case 'O': executeCommand(CmdOpenFile); return true;
+                case 'S': executeCommand(CmdSave); return true;
+                case 'W': executeCommand(CmdCloseTab); return true;
+                case 'E': executeCommand(CmdToggleExplorer); return true;
+                case 'B': executeCommand(CmdToggleSidebar); return true;
+                case 'F': executeCommand(CmdFind); return true;
+                case 'H': executeCommand(CmdReplace); return true;
+                case 'G': executeCommand(CmdGotoLine); return true;
+                case 'D': executeCommand(CmdAddNext); return true;
+                case 'I': executeCommand(CmdInlineChat); return true;
+                case 'P': executeCommand(CmdPalette); return true;
+                case VK_TAB: executeCommand(CmdNextTab); return true;
+                case VK_OEM_5: executeCommand(CmdSplitEditor); return true;
+                case VK_OEM_3: executeCommand(CmdToggleTerminal); return true;
+                case VK_PRIOR: executeCommand(CmdPreviousTerminal); return true;
+                case VK_NEXT: executeCommand(CmdNextTerminal); return true;
+                case VK_OEM_PLUS: executeCommand(CmdZoomIn); return true;
+                case VK_OEM_MINUS: executeCommand(CmdZoomOut); return true;
+                case '0': executeCommand(CmdResetZoom); return true;
+                default: break;
+            }
+        }
+    }
+    if (ctrl && alt && key == 'I') {
+        executeCommand(CmdToggleChat);
+        return true;
+    }
+    if (alt && !ctrl && !shift && key == 'Z') {
+        executeCommand(CmdToggleWrap);
+        return true;
+    }
+    if (alt && shift && !ctrl && key == 'F') {
+        executeCommand(CmdFormat);
+        return true;
+    }
+    if (!ctrl && !alt) {
+        if (key == VK_F3) {
+            executeCommand(shift ? CmdFindPrevious : CmdFindNext);
+            return true;
+        }
+        if (key == VK_F12) {
+            executeCommand(CmdGoToDefinition);
+            return true;
+        }
+    }
+    return false;
+}
+
 int runMessageLoop() {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+            handleShortcut(msg.wParam)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -3867,6 +4807,8 @@ void writeDiagnostics(const std::wstring &path) {
                  static_cast<int>(g_tabs.size()), g_filePath.empty() ? 0 : 1,
                  g_rootDir.empty() ? 0 : 1, g_sidebarVisible ? 1 : 0);
     std::fprintf(f, "theme=%s\n", g_theme.name.c_str());
+    std::fprintf(f, "chat %s\n", narrow(g_chat.diagnostics()).c_str());
+    std::fprintf(f, "inline %s\n", narrow(g_inlineChat.diagnostics()).c_str());
     for (int role = 0; role < static_cast<int>(nc::TokenRole::Count); ++role) {
         const nc::TokenStyle &t = g_theme.tokens[static_cast<size_t>(role)];
         std::fprintf(f, "role[%2d] fg=%s bg=%s italic=%d\n", role,
@@ -3927,6 +4869,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         g_assetDir = std::wstring(exePath) + L"\\assets";
     }
 
+    if (commandLine && wcsstr(commandLine, L"--register-associations")) {
+        wchar_t exePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring error;
+        const bool ok = nc::registerFileAssociations(exePath, g_assetDir, &error);
+        std::wstring message =
+            ok ? nc::T(nc::Str::AssociationsRegistered) : nc::T(nc::Str::AssociationsFailed);
+        if (!ok && !error.empty()) message += L"\n" + error;
+        MessageBoxW(nullptr, message.c_str(), nc::T(nc::Str::RegisterAssociations),
+                    MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+        return ok ? 0 : 1;
+    }
+
     // Icon fonts must be registered before the DirectWrite factory is created,
     // so the system collection already contains them.
     loadPrivateFont(g_assetDir + L"\\fonts\\codicon.ttf");
@@ -3937,6 +4892,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     nc::setLanguage((GetUserDefaultUILanguage() & 0x3FF) == 0x04);
 
     loadTheme();
+
+    // Deliberately leaked: the editor host must outlive the chat/inline workers,
+    // which may still be unwinding when static destruction starts.
+    g_aiHostPtr = new EditorAiHost();
 
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2dFactory))) return 1;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -3953,14 +4912,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     wc.lpfnWndProc = mainProc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    wc.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(1));
     wc.hbrBackground = nullptr;
     wc.lpszClassName = L"NightCodeMain";
     RegisterClassExW(&wc);
 
     g_main = CreateWindowExW(WS_EX_APPWINDOW | WS_CLIPCHILDREN, L"NightCodeMain",
-                             L"NightCode", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-                             S(1180), S(760), nullptr, nullptr, instance, nullptr);
+                             L"NightCode", (WS_OVERLAPPEDWINDOW & ~WS_CAPTION),
+                             CW_USEDEFAULT, CW_USEDEFAULT, S(1180), S(760), nullptr, nullptr,
+                             instance, nullptr);
     if (!g_main) return 1;
+    // Keep the custom title bar: some Windows versions add WS_CAPTION back for
+    // a top-level WS_THICKFRAME window, so strip it explicitly after creation.
+    LONG_PTR windowStyle = GetWindowLongPtrW(g_main, GWL_STYLE);
+    windowStyle &= ~static_cast<LONG_PTR>(WS_CAPTION);
+    SetWindowLongPtrW(g_main, GWL_STYLE, windowStyle);
+    SetWindowPos(g_main, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    const int windowDpi = static_cast<int>(GetDpiForWindow(g_main));
+    if (windowDpi > 0) g_dpi = windowDpi;
 
     // Dark title bar + rounded corners on Windows 11.
     BOOL dark = TRUE;
@@ -3973,6 +4944,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_chat.create(g_main, g_assetDir)) {
         g_chat.setTheme(g_theme);
+        g_chat.setAiHost(g_aiHostPtr);
         g_chat.setCloseHandler([] {
             g_chatVisible = false;
             layoutChildren();
@@ -3982,12 +4954,40 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     // The inline widgets need a real editor; they are created lazily on first use
     // and re-bound to the active tab in layoutChildren().
-    if (g_inlineChat.create(g_main, g_editor, g_assetDir)) g_inlineChat.setTheme(g_theme);
+    if (g_inlineChat.create(g_main, g_editor, g_assetDir)) {
+        g_inlineChat.setTheme(g_theme);
+        g_inlineChat.setAiHost(g_aiHostPtr);
+    }
+    if (g_modelDialog.create(g_main, g_theme, g_assetDir)) {
+        g_modelDialog.setSavedHandler([] { g_chat.refreshModels(); });
+        g_chat.setModelDialogHandler([] {
+            if (!g_modelDialog.hwnd()) g_modelDialog.create(g_main, g_theme, g_assetDir);
+            g_modelDialog.setTheme(g_theme);
+            g_modelDialog.show();
+        });
+    }
+    if (g_markdownPreview.create(g_main, g_assetDir)) g_markdownPreview.setTheme(g_theme);
+    g_markdownPreview.setScrollHandler([](int scroll, int maximum) {
+        if (g_syncingPreviewScroll || !g_editor || maximum <= 0 ||
+            activeEditorMode() != EditorMarkdownEditor) {
+            return;
+        }
+        const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+        const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
+        if (lines <= visible) return;
+        const long long first = static_cast<long long>(
+            static_cast<double>(scroll) / maximum * (lines - visible) + 0.5);
+        g_syncingPreviewScroll = true;
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
+                     static_cast<WPARAM>(std::max<long long>(0, first)), 0);
+        g_syncingPreviewScroll = false;
+    });
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
 
     std::wstring directory;
     std::wstring fileToOpen;
     std::vector<std::wstring> filesToOpen;
+    int startupEditorMode = EditorText;
     bool demoMode = false;
     if (commandLine && *commandLine) {
         int argc = 0;
@@ -4014,10 +5014,44 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoPalette = true;
                 } else if (arg == L"--demo-chat") {
                     g_demoChat = true;
+                } else if (arg == L"--demo-chat-welcome") {
+                    g_demoChatWelcome = true;
+                } else if (arg == L"--preview-md") {
+                    startupEditorMode = EditorMarkdownPreview;
+                } else if (arg == L"--markdown-editor-md") {
+                    startupEditorMode = EditorMarkdownEditor;
                 } else if (arg == L"--demo-inline") {
                     g_demoInline = true;
                 } else if (arg == L"--demo-ghost") {
                     g_demoGhost = true;
+                } else if (arg == L"--ai-check") {
+                    g_aiCheck = true;
+                    if (k + 1 < argc && argv[k + 1][0] != L'-') g_aiCheckPrompt = argv[++k];
+                } else if (arg == L"--ai-check-tools") {
+                    g_aiCheckTools = true;
+                } else if (arg == L"--ai-chat") {
+                    g_aiChat = true;
+                    if (k + 1 < argc && argv[k + 1][0] != L'-') g_aiChatPrompt = argv[++k];
+                } else if (arg == L"--ai-inline") {
+                    g_aiInline = true;
+                    if (k + 1 < argc && argv[k + 1][0] != L'-') g_aiInlinePrompt = argv[++k];
+                } else if (arg == L"--ai-edit") {
+                    g_aiEdit = true;
+                } else if (arg == L"--ai-inline-apply") {
+                    g_aiInline = true;
+                    g_aiInlineApply = true;
+                } else if (arg == L"--ai-hold") {
+                    g_aiHold = true;
+                } else if (arg == L"--models-dialog") {
+                    g_modelsDialog = true;
+                } else if (arg == L"--models-check") {
+                    g_modelsCheck = true;
+                } else if (arg == L"--sash-check") {
+                    g_sashCheck = true;
+                } else if (arg == L"--mention-check") {
+                    g_mentionCheck = true;
+                } else if (arg == L"--mention-insert-check") {
+                    g_mentionInsertCheck = true;
                 } else if (arg == L"--demo-wrap") {
                     g_demoWrap = true;
                 } else if (arg == L"--diag") {
@@ -4067,7 +5101,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     g_showWelcome = g_filePath.empty();
 
     buildPalette();
+    if (!g_demoChat && !g_demoChatWelcome && !g_demoInline && !g_demoGhost && !g_aiCheck &&
+        !g_aiCheckTools && !g_aiChat && !g_aiInline && !g_aiEdit) {
+        g_chat.restoreLastSession();
+    }
     layoutChildren();
+    if (startupEditorMode != EditorText && g_activeTab >= 0) {
+        setActiveEditorMode(startupEditorMode);
+    }
 
     ShowWindow(g_main, SW_SHOW);
 
@@ -4085,6 +5126,195 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     UpdateWindow(g_main);
     SetFocus(g_editor);
+
+    if (g_modelsDialog) g_modelDialog.show();
+
+    if (g_modelsCheck) {
+        nc::AiProviderStore store = nc::loadAiProviderStore();
+        if (store.providers.empty()) store.providers.push_back(nc::aiConfigForPreset("deepseek"));
+        store.active = store.providers.front().providerId;
+        const bool saved = nc::saveAiProviderStore(store);
+        const nc::AiProviderStore reloaded = nc::loadAiProviderStore();
+        const nc::AiConfig config = nc::loadAiConfig();
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        if (FILE *file = nullptr;
+            _wfopen_s(&file, (std::wstring(module) + L"\\models-check.txt").c_str(), L"wb") == 0 &&
+            file) {
+            std::fprintf(file,
+                         "saved=%d active=%s count=%zu model=%s effort=%s key=%d\n",
+                         saved ? 1 : 0, reloaded.active.c_str(), reloaded.providers.size(),
+                         config.model.c_str(), config.effort.c_str(),
+                         config.apiKey.empty() ? 0 : 1);
+            std::fclose(file);
+        }
+        return saved && !config.apiKey.empty() ? 0 : 1;
+    }
+
+    if (g_sashCheck) {
+        if (!g_chatVisible) toggleChat();
+        Layout layout = computeLayout(g_main);
+        const int y = layout.chatSash.top + S(100);
+        const int chatX = layout.chatSash.left + S(1);
+        SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(chatX, y));
+        SendMessageW(g_main, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(chatX - S(80), y));
+        SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(chatX - S(80), y));
+        layout = computeLayout(g_main);
+        const int sideX = layout.sidebarSash.left + S(1);
+        SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(sideX, y));
+        SendMessageW(g_main, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(sideX + S(50), y));
+        SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(sideX + S(50), y));
+        layout = computeLayout(g_main);
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        if (FILE *file = nullptr;
+            _wfopen_s(&file, (std::wstring(module) + L"\\sash-check.txt").c_str(), L"wb") == 0 &&
+            file) {
+            std::fprintf(file, "chat=%d sidebar=%d chat_rect=%d sidebar_rect=%d\n", g_chatWidth,
+                         g_sideBarWidth, layout.chat.right - layout.chat.left,
+                         layout.sidebar.right - layout.sidebar.left);
+            std::fclose(file);
+        }
+        return 0;
+    }
+
+    if (g_mentionCheck) {
+        if (!g_chatVisible) toggleChat();
+        g_chat.typeForTest(L"@main");
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        if (FILE *file = nullptr;
+            _wfopen_s(&file, (std::wstring(module) + L"\\mention-check.txt").c_str(), L"wb") == 0 &&
+            file) {
+            std::fprintf(file, "%s\n", narrow(g_chat.mentionDiagnostics()).c_str());
+            std::fclose(file);
+        }
+        return 0;
+    }
+
+    if (g_mentionInsertCheck) {
+        if (!g_chatVisible) toggleChat();
+        g_chat.typeForTest(L"@ai.hpp");
+        const std::wstring inserted = g_chat.acceptMentionForTest();
+        const std::string prompt = g_chat.promptForTest();
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        if (FILE *file = nullptr;
+            _wfopen_s(&file, (std::wstring(module) + L"\\mention-insert-check.txt").c_str(),
+                      L"wb") == 0 &&
+            file) {
+            std::fprintf(file, "input=%s\nprompt_len=%zu has_file=%d\n",
+                         narrow(inserted).c_str(), prompt.size(),
+                         prompt.find("<file path=\"src/ai.hpp\">") != std::string::npos ? 1 : 0);
+            std::fclose(file);
+        }
+        return 0;
+    }
+
+    if (g_aiCheck || g_aiCheckTools) {
+        return runAiCheck(g_aiCheckPrompt, g_aiCheckTools);
+    }
+
+    if (g_aiChat) {
+        // Deterministic UI verification: open the sidebar, ask one real question,
+        // then write the diagnostics file and exit when the turn finishes.
+        if (!g_chatVisible) toggleChat();
+        g_chat.setDoneHandler([] { finishAiVerificationRun(); });
+        if (g_aiChatPrompt.empty()) {
+            wchar_t module[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, module, MAX_PATH);
+            PathRemoveFileSpecW(module);
+            const std::wstring inputPath = std::wstring(module) + L"\\ai-chat-input.txt";
+            if (FILE *file = nullptr; _wfopen_s(&file, inputPath.c_str(), L"wb") == 0 && file) {
+                std::fputs("kanade-chat\n", file);
+                std::fclose(file);
+            }
+            g_aiChatPrompt = L"Use read_file on " + inputPath +
+                             L" and reply with exactly its content.";
+        }
+        g_chat.ask(g_aiChatPrompt);
+    }
+
+    if (g_aiInline) {
+        if (g_aiInlineApply) {
+            // Accept needs a real editor buffer, not the welcome page's null editor.
+            wchar_t module[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, module, MAX_PATH);
+            PathRemoveFileSpecW(module);
+            const std::wstring demoPath = std::wstring(module) + L"\\ai-inline-demo.txt";
+            if (FILE *file = nullptr; _wfopen_s(&file, demoPath.c_str(), L"wb") == 0 && file) {
+                std::fputs("// base\n", file);
+                std::fclose(file);
+            }
+            openFile(demoPath);
+            if (g_editor) {
+                const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+                SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(length), 0);
+            }
+        }
+        showInlineChat();
+        g_inlineChat.setDoneHandler([] {
+            bool applied = false;
+            if (g_aiInlineApply) {
+                applied = g_inlineChat.applyResponse();
+            }
+            finishAiVerificationRun();
+            if (g_aiInlineApply) {
+                wchar_t dir[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, dir, MAX_PATH);
+                PathRemoveFileSpecW(dir);
+                if (FILE *file = nullptr;
+                    _wfopen_s(&file, (std::wstring(dir) + L"\\ai-inline-result.txt").c_str(),
+                              L"wb") == 0 &&
+                    file) {
+                    const std::string text = editorTextUtf8(g_editor);
+                    std::fprintf(file, "applied=%d editor_len=%zu\n", applied ? 1 : 0, text.size());
+                    std::fwrite(text.data(), 1, text.size(), file);
+                    std::fclose(file);
+                }
+            }
+        });
+        if (g_aiInlinePrompt.empty()) {
+            g_aiInlinePrompt = L"Write a C++ function that adds two integers.";
+        }
+        g_inlineChat.ask(g_aiInlinePrompt);
+    }
+
+    if (g_aiEdit) {
+        // End-to-end edit proof: the agent must change an open Scintilla buffer
+        // through edit_file, not just the file on disk.
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring demoPath = std::wstring(module) + L"\\ai-edit-demo.txt";
+        if (FILE *file = nullptr; _wfopen_s(&file, demoPath.c_str(), L"wb") == 0 && file) {
+            std::fputs("alpha\nbeta\ngamma\n", file);
+            std::fclose(file);
+        }
+        openFile(demoPath);
+        g_aiAutoApproveForTest = true;
+        if (!g_chatVisible) toggleChat();
+        g_chat.setMode(2);  // Agent: edit_file is denied in Ask mode
+        g_chat.setDoneHandler([] {
+            wchar_t dir[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, dir, MAX_PATH);
+            PathRemoveFileSpecW(dir);
+            if (FILE *file = nullptr;
+                _wfopen_s(&file, (std::wstring(dir) + L"\\ai-edit-result.txt").c_str(), L"wb") == 0 &&
+                file) {
+                const std::string text = editorTextUtf8(g_editor);
+                std::fwrite(text.data(), 1, text.size(), file);
+                std::fclose(file);
+            }
+            finishAiVerificationRun();
+        });
+        g_chat.ask(L"Use the edit_file tool to replace the exact text 'beta' with 'BETA' in " +
+                   demoPath + L". Then reply with exactly: DONE");
+    }
 
     if (demoMode) {
         // Deterministic state for screenshots and benchmarks: caret at the end of
@@ -4118,7 +5348,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_demoPalette) {
         SetTimer(g_main, 6, 500, nullptr);
     }
-    if (g_demoChat) SetTimer(g_main, 18, 700, nullptr);
+    if (g_demoChat || g_demoChatWelcome) SetTimer(g_main, 18, 700, nullptr);
     if (g_demoInline) SetTimer(g_main, 20, 1000, nullptr);
     if (g_demoGhost) SetTimer(g_main, 21, 1200, nullptr);
     if (g_demoSearch) {

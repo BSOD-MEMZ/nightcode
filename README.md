@@ -37,7 +37,11 @@ primary development machine has 4 GB of RAM.
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
 | Shell-drawn editor scrollbar (14 px, theme slider, no arrows) | ✅ |
 | Command palette (Ctrl+Shift+P, fuzzy, matches EN and ZH labels) | ✅ |
-| Copilot frontend shell: right chat sidebar, inline chat (Ctrl+I), ghost text (Tab/Esc); mock backend, no network | ✅ |
+| KanadeAI: sidebar + inline chat on a native multi-provider backend (DeepSeek V4, Claude, GPT-6, GLM-5, Kimi K3; Chat/Responses/Anthropic wires), streaming tool loop, view-only/workspace-edit/full-access modes, persisted sessions, `@` file attachments; ghost text still mock | ✅ |
+| KanadeAI model dialog (provider templates, base URL, key, model, reasoning effort) | ✅ |
+| Draggable explorer↔editor and editor↔chat sashes (hover line, double-click reset) | ✅ |
+| Markdown Preview / Markdown Editor (custom-editor style modes for `.md`, live split editor) | ✅ |
+| NightCode-branded VS Code `resources/win32` `.ico` assets, embedded app icon, per-user file associations | ✅ code (registry write blocked in agent sandbox) |
 | **Bottom panel with VS Code's five views** — 问题 / 输出 / 调试控制台 / 终端 / 端口, 35 px title bar, 11 px tabs, maximise/close, 4 px draggable sash | ✅ |
 | **Problems view backed by clangd** (error/warning icons, message + `Ln, Col`, click jumps to the line) | ✅ |
 | **Multi-session terminal** (ConPTY, UTF-8): session list (120 px, 22 px rows), `+` new session, kill, clear, Ctrl+PageUp/PageDown switching; 1000-line scrollback | ✅ |
@@ -46,7 +50,7 @@ primary development machine has 4 GB of RAM.
 | LSP client: clangd diagnostics, completion, F12 go-to-definition | ✅ |
 | Split view: two editor groups, per-group tab strips — Ctrl+\ | ✅ |
 | New tab creates its own document (never clears the open one) | ✅ |
-| Session restore | ❌ next |
+| Editor session restore | ❌ next (KanadeAI chat sessions are restored) |
 
 ## Keyboard
 
@@ -58,8 +62,10 @@ primary development machine has 4 GB of RAM.
 | `Ctrl+Shift+F` | Find in files (word under caret or selection) |
 | `Shift+Alt+F` | Format document (clangd) |
 | `Ctrl+Shift+P` | Command palette |
-| `Ctrl+Alt+I` | Copilot chat sidebar |
-| `Ctrl+I` | Inline Copilot chat (shell) |
+| `Ctrl+Alt+I` | KanadeAI chat sidebar |
+| `Ctrl+I` | Inline KanadeAI chat (Accept applies the answer to the selection) |
+| `Ctrl+Shift+V` | Markdown Preview |
+| `Ctrl+Shift+P` → Text Editor / Markdown Preview / Markdown Editor | Reopen a Markdown tab |
 | `Tab` / `Esc` | Accept / dismiss ghost suggestion |
 | `` Ctrl+` `` | Toggle terminal panel |
 | `Ctrl+Shift+`` ` `` | New terminal session |
@@ -92,6 +98,14 @@ slightly softer glyphs. `--demo`, `--demo-find`, `--demo-search`, `--demo-termin
 states for screenshots; `--diag` dumps lexer, style, tab and terminal state to
 `build\nightcode-diag.txt`.
 
+KanadeAI checks (real API): `--ai-check` (streamed chat), `--ai-check-tools` (tool loop),
+`--ai-chat` (sidebar), `--ai-inline` (inline chat), `--ai-edit` (model edits an open buffer),
+`--models-dialog` / `--models-check` (provider store), `--sash-check` (splitter drags),
+`--mention-check` / `--mention-insert-check` (`@` file attachment).
+Credentials live in `%APPDATA%\NightCode\models.json` (DeepSeek can fall back to DSH's
+`~/.dsh/.credentials.yaml`); see `docs/kanadeai.md`. The Kanade persona/system prompt is an
+editable runtime file, `prompts/kanade.md` (see `docs/kanade-persona-prompt.md`).
+
 ## Measured
 
 Win10 x64, same machine, same files (see `docs/prototype-report.md`):
@@ -115,8 +129,14 @@ shared with system DLLs plus Scintilla/Lexilla/DirectWrite.
 src/main.cpp        Win32 shell, Direct2D chrome, Scintilla setup, commands
 src/findbar.*       Find / Replace / Go-to-line overlay (owned popup)
 src/quickpick.*     Command palette overlay (owned popup + EDIT)
-src/chatpanel.*     Copilot chat sidebar (child window, mock backend)
-src/inlinechat.*    Ctrl+I inline chat popup (mock backend)
+src/ai.*            KanadeAI agent backend (providers, SSE, tool loop, sessions)
+src/modeldialog.*   KanadeAI provider/model dialog
+src/mentionpopup.*  @ workspace-file picker
+src/chatpanel.*     KanadeAI chat sidebar (child window, real backend)
+src/chatmarkdown.*  Markdown model + GDI renderer (chat and preview)
+src/markdownpreview.* Markdown Preview window
+src/fileassociation.* Per-user file associations and file-type icons
+src/inlinechat.*    Ctrl+I inline chat popup (real backend, tools off)
 src/ghosttext.*     Layered ghost-text preview at the caret
 src/menupopup.*     Themed popup menu
 src/icons.*         PNG icon blitting for GDI windows

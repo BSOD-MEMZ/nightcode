@@ -71,6 +71,13 @@ void GhostText::setTheme(const Theme &theme) {
     if (visible()) hide();
 }
 
+void GhostText::setDpi(int dpi) {
+    if (dpi <= 0 || dpi == dpi_) return;
+    dpi_ = dpi;
+    ensureFont();
+    if (visible()) hide();
+}
+
 bool GhostText::visible() const { return window_ && IsWindowVisible(window_); }
 
 bool GhostText::show(const std::wstring &text) {

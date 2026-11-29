@@ -92,9 +92,9 @@ constexpr Entry kStrings[] = {
     {L"Formatted document", L"已格式化文档"},                            // Formatted
     {L"No formatting changes", L"没有需要格式化的内容"},                  // NoFormatChanges
     {L"No formatter available for this file", L"此文件没有可用的格式化程序"},  // NoFormatter
-    {L"Copilot Chat", L"Copilot Chat"},                                  // CopilotChat
-    {L"Copilot", L"Copilot"},                                            // Copilot
-    {L"Ask Copilot...", L"询问 Copilot..."},                             // AskCopilot
+    {L"KanadeAI Chat", L"KanadeAI 聊天"},                                  // CopilotChat
+    {L"KanadeAI", L"KanadeAI"},                                           // Copilot
+    {L"Ask KanadeAI...", L"询问 KanadeAI..."},                            // AskCopilot
     {L"New Chat", L"新建对话"},                                           // NewChat
     {L"Send", L"发送"},                                                  // SendMessage
     {L"Mock reply: the chat backend is not connected yet. This bubble proves the "
@@ -106,6 +106,70 @@ constexpr Entry kStrings[] = {
     {L"Current file", L"当前文件"},                                       // ChatContext
     {L"Ask about the current file, or start a new chat.",
      L"询问当前文件，或开始新对话。"},                                     // ChatWelcome
+    {L"Chat", L"聊天"},                                                   // ChatTitle
+    {L"Ask KanadeAI about your code.", L"向 KanadeAI 询问你的代码。"},    // ChatWelcomeTitle
+    {L"Chat is powered by AI, so mistakes are possible. Review output carefully before use.",
+     L"聊天由 AI 驱动，因此可能出现错误。使用前请仔细检查输出。"},         // ChatDisclaimer
+    {L"Working", L"正在工作"},                                            // ChatWorking
+    {L"Copy", L"复制"},                                                   // ChatCopy
+    {L"Copied", L"已复制"},                                               // ChatCopied
+    {L"Good response", L"回答有帮助"},                                    // ChatGoodResponse
+    {L"Bad response", L"回答没帮助"},                                     // ChatBadResponse
+    {L"Regenerate", L"重新生成"},                                         // ChatRegenerate
+    {L"Hide Chat", L"隐藏聊天"},                                          // ChatHide
+    {L"Attach context", L"附加上下文"},                                   // ChatAttach
+    {L"View Only", L"仅查看"},                                             // ChatModeAsk
+    {L"Workspace Edit", L"工作区修改"},                                    // ChatModeEdit
+    {L"Full Access", L"完全权限"},                                         // ChatModeAgent
+    {L"Accept", L"接受"},                                                 // ChatAccept
+    {L"Discard", L"放弃"},                                                // ChatDiscard
+    {L"Stop", L"停止"},                                                   // ChatStop
+    {L"How do I iterate over a std::vector and print each value?",
+     L"如何遍历 std::vector 并打印每个值？"},                              // ChatDemoQuestion
+    {L"Use a range-based `for` loop:\n\n"
+     L"```cpp\n#include <iostream>\n#include <vector>\n\nint main() {\n"
+     L"    std::vector<int> values{1, 2, 3};\n"
+     L"    for (int value : values) {\n        std::cout << value << '\\n';\n    }\n}\n```\n\n"
+     L"**Note:** this prints one value per line.\n\n"
+     L"- `std::vector` owns its elements.\n"
+     L"- Use `const auto&` when the elements are expensive to copy.",
+     L"使用范围 `for` 循环：\n\n"
+     L"```cpp\n#include <iostream>\n#include <vector>\n\nint main() {\n"
+     L"    std::vector<int> values{1, 2, 3};\n"
+     L"    for (int value : values) {\n        std::cout << value << '\\n';\n    }\n}\n```\n\n"
+     L"**注意：** 每个值打印一行。\n\n"
+     L"- `std::vector` 拥有它的元素。\n"
+     L"- 元素复制代价较高时使用 `const auto&`。"},                          // ChatDemoAnswer
+    {L"Change the workspace.", L"修改工作区。"},                           // ChatWelcomeEditTitle
+    {L"KanadeAI can edit files and run commands here, but every change asks for your "
+     L"approval first.",
+     L"在这个模式下，KanadeAI 可以修改文件、运行命令，但每一步都会先征得你的同意。"}, // ChatWelcomeEditMessage
+    {L"Full access.", L"完全权限。"},                                       // ChatWelcomeAgentTitle
+    {L"KanadeAI edits files and runs commands without asking. Only use this when you trust "
+     L"the task and the workspace is safe to change.",
+     L"KanadeAI 会直接修改文件、运行命令，不再逐次询问。请只在信任任务、且工作区可以安全改动时使用。"}, // ChatWelcomeAgentMessage
+    {L"No chat history yet", L"暂无聊天记录"},                             // ChatNoHistory
+    {L"Register File Associations...", L"注册文件关联..."},               // RegisterAssociations
+    {L"File associations registered.", L"文件关联已注册。"},              // AssociationsRegistered
+    {L"Could not register file associations.", L"无法注册文件关联。"},    // AssociationsFailed
+    {L"Text Editor", L"文本编辑器"},                                      // TextEditor
+    {L"Markdown Preview", L"Markdown 预览"},                              // MarkdownPreview
+    {L"Markdown Editor", L"Markdown 编辑器"},                             // MarkdownEditor
+    {L"This command only applies to Markdown files.",
+     L"此命令仅适用于 Markdown 文件。"},                                  // NotMarkdown
+    {L"Unsaved Changes", L"未保存的更改"},                                // UnsavedChanges
+    {L"Do you want to save the changes you made to \"%s\"?",
+     L"是否保存对“%s”所做的更改？"},                                      // SaveChangesMessage
+    {L"Allow KanadeAI to make this edit?", L"允许 KanadeAI 进行此编辑吗？"}, // ChatPermissionEdit
+    {L"Allow KanadeAI to write this file?", L"允许 KanadeAI 写入此文件吗？"}, // ChatPermissionWrite
+    {L"Allow KanadeAI to run this command?", L"允许 KanadeAI 运行此命令吗？"}, // ChatPermissionCommand
+    {L"KanadeAI has no API key. Set DEEPSEEK_API_KEY or add one to %APPDATA%\\NightCode\\ai.json.",
+     L"KanadeAI 没有可用的 API 密钥。请设置 DEEPSEEK_API_KEY，或在 %APPDATA%\\NightCode\\ai.json "
+     L"中填写。"},                                                         // ChatNoApiKey
+    {L"Stopped", L"已停止"},                                              // ChatStopped
+    {L"Thinking", L"正在思考"},                                           // ChatThinking
+    {L"KanadeAI could not complete the request.", L"KanadeAI 无法完成该请求。"}, // ChatError
+    {L"Manage Models...", L"管理模型..."},                                  // ManageModels
 };
 
 bool g_chinese = false;

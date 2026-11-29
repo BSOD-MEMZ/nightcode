@@ -37,6 +37,7 @@ $outDir = Join-Path $root 'build'
 if ($Clean) {
     Remove-Item (Join-Path $outDir 'NightCode.exe') -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $outDir 'themes') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $outDir 'prompts') -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if (-not (Test-Path $scintillaLib)) {
@@ -58,15 +59,24 @@ $common = @(
 $mode = if ($Debug) { @('-g', '-O0', '-D_DEBUG') } else { @('-O2', '-DNDEBUG', '-s') }
 
 $exe = Join-Path $outDir 'NightCode.exe'
+$res = Join-Path $outDir 'nightcode-res.o'
+Write-Host "Compiling resources..."
+& $resource -i "$root\NightCode.rc" -o $res -I "$root" -O coff
+if ($LASTEXITCODE -ne 0) { throw "Resource compile failed ($LASTEXITCODE)" }
+
 Write-Host "Compiling $($sources.Count) sources -> $exe"
 
-& $cxx @common @mode $sources $scintillaLib `
+& $cxx @common @mode $sources $res $scintillaLib `
     '-ld2d1' '-ldwrite' '-ldwmapi' '-lcomctl32' '-lgdi32' '-luser32' `
-    '-lole32' '-loleaut32' '-luuid' '-lshell32' '-lshlwapi' '-limm32' '-luxtheme' '-lwindowscodecs' '-lmsimg32' `
+    '-lole32' '-loleaut32' '-luuid' '-lshell32' '-lshlwapi' '-limm32' '-luxtheme' '-lwindowscodecs' '-lmsimg32' '-ladvapi32' '-lwinhttp' `
     '-static' '-o' $exe
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 
-Copy-Item (Join-Path $root 'themes') (Join-Path $outDir 'themes') -Recurse -Force
+foreach ($folder in @('themes', 'prompts')) {
+    $destination = Join-Path $outDir $folder
+    Remove-Item $destination -Recurse -Force -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $root $folder) $destination -Recurse -Force
+}
 Remove-Item (Join-Path $outDir 'assets') -Recurse -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $root 'assets') (Join-Path $outDir 'assets') -Recurse -Force
 

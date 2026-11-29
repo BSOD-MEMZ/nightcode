@@ -1,9 +1,15 @@
-// NightCode - Copilot-style chat sidebar (frontend shell).
+// NightCode - native Copilot chat sidebar.
 //
-// This is a native Win32 child window docked on the right, not a webview. It owns
-// the message list, the composer, the context chip and the header actions. No
-// network code lives here: `ChatMockReply` is appended so the shell can be tested
-// before an OpenAI-compatible endpoint is wired in.
+// This is a Win32 child window docked on the right, not a webview. The layout
+// and metrics follow VS Code 1.104.0's chat view (chat.css, chatInputPart.ts,
+// codeBlockPart.css): 300 px sidebar, 35 px view title, right-aligned request
+// bubbles, markdown responses with code blocks, a footer action bar, and a
+// rounded composer with context chips, mode/model pickers and a send button.
+//
+// Replies come from the native KanadeAI agent in ai.cpp (a resident thread that
+// streams DeepSeek responses and runs workspace tools). When no credentials are
+// configured the panel says so instead of fabricating an answer; the demo
+// conversation is still available through --demo-chat.
 #pragma once
 
 #include <windows.h>
@@ -12,6 +18,9 @@
 #include <string>
 #include <vector>
 
+#include "ai.hpp"
+#include "chatmarkdown.hpp"
+#include "mentionpopup.hpp"
 #include "theme.hpp"
 
 namespace nc {
@@ -20,19 +29,69 @@ class ChatPanel {
 public:
     bool create(HWND owner, const std::wstring &assetDir);
     void setTheme(const Theme &theme);
+    void setDpi(int dpi);
     void setEditorContext(const std::wstring &fileName);
+    void setAiHost(AiHost *host);
+    void ask(const std::wstring &prompt);
+    void setMode(int mode);
+    void restoreLastSession();
+    void refreshModels() { reloadModels(); }
+    void typeForTest(const std::wstring &text);
+    std::wstring mentionDiagnostics() const;
+    std::wstring acceptMentionForTest();
+    std::string promptForTest() const;
+    void setModelDialogHandler(std::function<void()> handler) {
+        modelDialogHandler_ = std::move(handler);
+    }
+    void setDoneHandler(std::function<void()> handler) { doneHandler_ = std::move(handler); }
     void show();
     void hide();
     void toggle();
     bool visible() const;
     void reposition(const RECT &rect);
+    void showDemoConversation();
+    std::wstring diagnostics() const;
     void setCloseHandler(std::function<void()> handler) { closeHandler_ = std::move(handler); }
     HWND hwnd() const { return window_; }
 
 private:
+    enum class Mode { Ask, Edit, Agent };
+    enum class Role { User, Assistant };
+
+    struct ToolNote {
+        std::wstring name;
+        std::wstring detail;
+        bool running = false;
+        bool ok = true;
+    };
+
     struct Message {
-        bool user = false;
+        Role role = Role::User;
         std::wstring text;
+        bool complete = true;
+        int thumbs = 0;  // 0 none, 1 up, -1 down
+        std::vector<ToolNote> tools;
+    };
+
+    struct MessageLayout {
+        int top = 0;
+        int height = 0;
+        RECT bubble{};    // user request bubble; empty for responses
+        RECT content{};   // markdown origin inside the list
+        int toolsTop = 0;
+        int toolsHeight = 0;
+        RECT footer{};    // response action toolbar
+        RECT actions[4]{};  // copy, thumbs up, thumbs down, regenerate
+        bool showFooter = false;
+        std::vector<ChatCodeBlockHit> code;
+    };
+
+    struct Session {
+        std::wstring title;
+        std::wstring path;
+        long long updated = 0;
+        Mode mode = Mode::Ask;
+        std::vector<Message> messages;
     };
 
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
@@ -42,18 +101,65 @@ private:
     void ensureFonts();
     void destroyFonts();
     int S(int value) const { return MulDiv(value, dpi_, 96); }
+    ChatFontSet fonts() const;
+    ChatMarkdownStyle markdownStyle() const;
+
     void layout();
+    void layoutComposer();
+    void relayoutMessages();
     void paint(HDC dc);
-    void addMessage(bool user, std::wstring text);
+    void paintHeader(HDC dc);
+    void paintWelcome(HDC dc, const RECT &area);
+    void paintComposer(HDC dc);
+    void paintMessage(HDC dc, int index, const MessageLayout &layout);
+    void paintFooter(HDC dc, int index, const MessageLayout &layout);
+
+    void addMessage(Role role, std::wstring text, bool complete = true);
     void send();
+    void finishStream();
+    void stopStream();
+    void drainAi();
+    void handleAiEvent(const AiEvent &event);
+    std::string composePrompt(const std::wstring &text) const;
+    void reloadModels();
+    void updateModelLabel();
+    void updateMention();
+    void insertMention(const std::wstring &path);
+    const std::vector<std::wstring> &mentionFiles();
     void clear();
+    void archiveCurrentSession();
+    void saveSession();
+    void loadSessionFile(const std::wstring &path);
+    void refreshSessionList();
+    void startNewSession();    void showHistoryMenu();
+    void showModeMenu();
+    void showModelMenu();
+    void showMoreMenu();
+    void copyText(const std::wstring &text) const;
+    void copyCode(int messageIndex, int codeIndex);
+
     void showPlaceholder();
     void clearPlaceholder();
+    void paintPlaceholder(HWND edit);
     bool hasInput() const;
+    std::wstring inputText() const;
+    int inputLineCount(int textWidth) const;
+    int editorHeightFor(int width) const;
+    int chipHeight() const;
+    int composerHeightFor(int width) const;
     void scrollToBottom();
-    int textHeight(HDC dc, HFONT font, const std::wstring &text, int width) const;
-    int contentHeight(HDC dc, int width) const;
+    void clampScroll();
     int maxScroll() const;
+    int contentHeight() const;
+    bool atBottom() const { return scroll_ >= maxScroll(); }
+
+    void hitTest(POINT point);
+    void updateScrollThumb();
+    void paintScrollbar(HDC dc);
+    RECT scrollTrack() const;
+    RECT scrollThumb() const;
+
+    void hideAndNotify();
 
     HWND owner_ = nullptr;
     HWND window_ = nullptr;
@@ -61,30 +167,79 @@ private:
     std::wstring assetDir_;
     std::wstring editorContext_;
     Theme theme_{};
+    AiSession ai_;
+    AiHost *host_ = nullptr;
+    MentionPopup mention_;
+    std::vector<std::wstring> mentionCache_;
+    ULONGLONG mentionCacheAt_ = 0;
+    size_t mentionStart_ = 0;
+    std::vector<AiConfig> models_;
+    std::wstring modelLabel_;
+    std::wstring activity_;
     std::vector<Message> messages_;
-    int pendingReplies_ = 0;
-    int scroll_ = 0;
-    bool placeholder_ = false;
+    std::vector<MessageLayout> layouts_;
+    std::vector<Session> history_;
+    std::wstring sessionId_;
     int dpi_ = 96;
+    Mode mode_ = Mode::Ask;
+    int modelIndex_ = 0;
+    bool contextAttached_ = true;
+    bool placeholder_ = false;
+    bool stickToBottom_ = true;
+
+    // Streaming state.
+    bool streaming_ = false;
+
+    int scroll_ = 0;
+    bool draggingThumb_ = false;
+    int dragOffset_ = 0;
+    int hover_ = 0;          // composer/header action id
+    int hoverMessage_ = -1;
+    int hoverFooterAction_ = -1;
+    int hoverCodeMessage_ = -1;
+    int hoverCodeIndex_ = -1;
+
     HFONT uiFont_ = nullptr;
+    HFONT boldFont_ = nullptr;
+    HFONT italicFont_ = nullptr;
+    HFONT boldItalicFont_ = nullptr;
+    HFONT h1Font_ = nullptr;
+    HFONT h2Font_ = nullptr;
+    HFONT h3Font_ = nullptr;
+    HFONT codeFont_ = nullptr;
     HFONT smallFont_ = nullptr;
+    HFONT titleFont_ = nullptr;
+    HFONT welcomeTitleFont_ = nullptr;
+    HFONT welcomeMessageFont_ = nullptr;
     HBRUSH inputBrush_ = nullptr;
     WNDPROC oldEditProc_ = nullptr;
+
     HDC memDC_ = nullptr;
     HBITMAP memBitmap_ = nullptr;
     HGDIOBJ memOld_ = nullptr;
     int memWidth_ = 0;
     int memHeight_ = 0;
+
     RECT header_{};
     RECT list_{};
     RECT composer_{};
+    RECT inputPart_{};
+    RECT inputContainer_{};
+    RECT chipRect_{};
+    RECT chipClose_{};
     RECT editRect_{};
     RECT sendRect_{};
-    RECT newRect_{};
-    RECT closeRect_{};
-    RECT chipRect_{};
-    int hover_ = -1;  // -1 none, 0 new, 1 close, 2 send
+    RECT attachRect_{};
+    RECT modeRect_{};
+    RECT modelRect_{};
+    RECT newChatRect_{};
+    RECT historyRect_{};
+    RECT moreRect_{};
+    RECT scrollDownRect_{};
+
     std::function<void()> closeHandler_;
+    std::function<void()> doneHandler_;
+    std::function<void()> modelDialogHandler_;
 };
 
 }  // namespace nc
