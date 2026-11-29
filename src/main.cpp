@@ -157,6 +157,7 @@ std::vector<TreeItem> g_treeRows;
 std::wstring g_rootDir;
 std::set<std::wstring> g_expanded;
 bool g_showWelcome = true;
+bool g_sidebarVisible = true;
 POINT g_mousePoint{};
 bool g_wrapLines = false;
 int g_activityIndex = 0;
@@ -1694,6 +1695,11 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (ctrl) {
             switch (wParam) {
                 case 'D': addNextOccurrence(); return 0;
+                case 'B':
+                    g_sidebarVisible = !g_sidebarVisible;
+                    layoutChildren();
+                    InvalidateRect(g_main, nullptr, TRUE);
+                    return 0;
                 case 'W':
                     if (g_activeTab >= 0) closeTab(g_activeTab);
                     return 0;
@@ -1722,6 +1728,17 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
     }
     if (msg == WM_CHAR) {
+        // With Ctrl held, TranslateMessage turns the key into a control character
+        // (Ctrl+F becomes 0x06) and Scintilla would happily insert it. Drop those
+        // here; the editing keys that legitimately arrive as control codes still
+        // pass through.
+        if (GetKeyState(VK_CONTROL) & 0x8000) {
+            const UINT code = static_cast<UINT>(wParam);
+            if (code < 0x20 && code != 0x09 /*Tab*/ && code != 0x0D /*Enter*/ &&
+                code != 0x08 /*Backspace*/ && code != 0x1B /*Esc*/) {
+                return 0;
+            }
+        }
         // Auto-pop the completion list after an identifier character, but only
         // once the user has typed two of them (avoids noise on every keystroke).
         if (isWordChar(static_cast<char>(wParam & 0x7F)) && !SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0)) {
@@ -2079,6 +2096,9 @@ void writeDiagnostics(const std::wstring &path) {
                      return buf;
                  }());
 
+    std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d\n", g_showWelcome ? 1 : 0,
+                 static_cast<int>(g_tabs.size()), g_filePath.empty() ? 0 : 1,
+                 g_rootDir.empty() ? 0 : 1, g_sidebarVisible ? 1 : 0);
     std::fprintf(f, "theme=%s\n", g_theme.name.c_str());
     for (int role = 0; role < static_cast<int>(nc::TokenRole::Count); ++role) {
         const nc::TokenStyle &t = g_theme.tokens[static_cast<size_t>(role)];
@@ -2180,12 +2200,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     DwmSetWindowAttribute(g_main, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
     int corner = 2;  // DWMWCP_ROUND
     DwmSetWindowAttribute(g_main, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
-
-    g_editor = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                               0, 0, 100, 100, g_main, nullptr, instance, nullptr);
-    if (!g_editor) return 1;
-
-    configureEditor();
 
     if (g_findBar.create(g_main, g_editor)) {
         g_findBar.setTheme(g_theme);
