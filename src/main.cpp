@@ -1265,6 +1265,21 @@ void paint() {
         EndPaint(g_main, &ps);
         return;
     }
+
+    // Exclude the editor child from the shell's DC explicitly. Direct2D's DC
+    // render target writes through GDI but is not bounded by the update region,
+    // so without this clip any shell repaint also paints over Scintilla and the
+    // editor flashes white/grey on every scroll.
+    const Layout layout = computeLayout(g_main);
+    HRGN clip = CreateRectRgnIndirect(&client);
+    if (!g_showWelcome) {
+        HRGN editorRegion = CreateRectRgnIndirect(&layout.editor);
+        CombineRgn(clip, clip, editorRegion, RGN_DIFF);
+        DeleteObject(editorRegion);
+    }
+    SelectClipRgn(dc, clip);
+    DeleteObject(clip);
+
     if (FAILED(g_renderTarget->BindDC(dc, &client))) {
         EndPaint(g_main, &ps);
         return;
@@ -1272,8 +1287,11 @@ void paint() {
 
     g_renderTarget->BeginDraw();
     g_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
-    fillRect(client, g_theme.editorBackground);
 
+    // Deliberately no full-client fill. Direct2D's DC render target does not
+    // honour the WS_CLIPCHILDREN exclusion the way GDI does, so painting the
+    // whole client also painted over the Scintilla child and every scroll
+    // produced a full-window flash. Each chrome region paints itself below.
     Layout l = computeLayout(g_main);
     paintMenuBar(l);
     paintActivityBar(l);
@@ -1320,7 +1338,13 @@ void updateStatusFromCaret() {
         SendMessageW(g_editor, SCI_GETCOLUMN, static_cast<WPARAM>(pos), 0));
     g_statusLine = static_cast<int>(line) + 1;
     g_statusColumn = column + 1;
-    InvalidateRect(g_main, nullptr, FALSE);
+
+    // Only the two chrome regions that change with the caret get repainted.
+    // Invalidating the whole window on every scroll event was the other half of
+    // the flicker.
+    const Layout layout = computeLayout(g_main);
+    InvalidateRect(g_main, &layout.statusBar, FALSE);
+    InvalidateRect(g_main, &layout.scrollbar, FALSE);
 }
 
 // ---------------------------------------------------------------- tabs
