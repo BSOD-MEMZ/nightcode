@@ -87,6 +87,7 @@ struct Theme {
     std::string editorFont = "Consolas";
     int editorFontSizePx = 14;
     int uiFontSizePx = 13;
+    int statusBarFontSizePx = 12;
     float lineHeightRatio = 1.35f;  // Windows/Linux: GOLDEN_LINE_HEIGHT_RATIO
 
     // Layout metrics (logical px at 96 dpi)
@@ -97,6 +98,9 @@ struct Theme {
     int sideBarWidth = 300;
     int radius = 4;
     int spacingUnit = 4;
+    int tabPaddingLeft = 10;   // VS Code: .tab { padding-left: 10px }
+    int sectionFontSizePx = 11; // VS Code: .title-label h2 { font-size: 11px }
+    int scrollbarWidth = 14;    // VS Code: verticalScrollbarSize
 
     std::vector<TokenStyle> tokens;
 
@@ -106,6 +110,11 @@ struct Theme {
     // Returns false and leaves the theme untouched when parsing fails.
     bool loadFromVsCodeTheme(const std::string &jsonText, std::string *error = nullptr);
     bool loadFromFile(const std::string &path, std::string *error = nullptr);
+
+    // Reads themes/tokens.json: metrics and colours measured from the VS Code
+    // tree named in the file's "source" block. Overrides the built-in defaults.
+    bool loadTokens(const std::string &jsonText, std::string *error = nullptr);
+    bool loadTokensFromFile(const std::string &path, std::string *error = nullptr);
 
     const TokenStyle &token(TokenRole role) const;
 };

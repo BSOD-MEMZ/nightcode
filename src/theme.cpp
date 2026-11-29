@@ -299,4 +299,91 @@ bool Theme::loadFromFile(const std::string &path, std::string *error) {
     return loadFromVsCodeTheme(buffer.str(), error);
 }
 
+bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
+    std::string parseError;
+    const Json root = Json::parse(jsonText, &parseError);
+    if (!root.isObject()) {
+        if (error) *error = parseError.empty() ? "root is not an object" : parseError;
+        return false;
+    }
+
+    const Json *metrics = root.find("metrics");
+    if (!metrics || !metrics->isObject()) {
+        if (error) *error = "missing metrics";
+        return false;
+    }
+
+    // Every metric is {"value": n, "source": "file:line"}; read the value and
+    // keep the citation in the JSON for anyone reading it later.
+    auto metric = [&](const char *name, int *target) {
+        const Json *entry = metrics->find(name);
+        if (!entry || !entry->isObject()) return;
+        const Json *value = entry->find("value");
+        if (!value || value->type != Json::Type::Number) return;
+        *target = static_cast<int>(value->numberValue + 0.5);
+    };
+
+    metric("activityBarWidth", &activityBarWidth);
+    metric("statusBarHeight", &statusBarHeight);
+    metric("statusBarFontSize", &statusBarFontSizePx);
+    metric("titleBarHeight", &titleBarHeight);
+    metric("tabHeight", &tabHeight);
+    metric("tabPaddingLeft", &tabPaddingLeft);
+    metric("partTitleFontSize", &sectionFontSizePx);
+    metric("uiFontSize", &uiFontSizePx);
+    metric("editorFontSize", &editorFontSizePx);
+    metric("sideBarWidth", &sideBarWidth);
+    metric("radiusControl", &radius);
+    metric("spacingUnit", &spacingUnit);
+    metric("scrollbarWidth", &scrollbarWidth);
+
+    if (const Json *entry = metrics->find("lineHeightRatio");
+        entry && entry->isObject()) {
+        if (const Json *value = entry->find("value");
+            value && value->type == Json::Type::Number) {
+            lineHeightRatio = static_cast<float>(value->numberValue);
+        }
+    }
+
+    const Json *colors = root.find("colors");
+    if (colors && colors->isObject()) {
+        applyColor(*colors, "editor.background", &editorBackground);
+        applyColor(*colors, "editor.foreground", &editorForeground);
+        applyColor(*colors, "sideBar.background", &sideBarBackground);
+        applyColor(*colors, "activityBar.background", &activityBarBackground);
+        applyColor(*colors, "statusBar.background", &statusBarBackground);
+        applyColor(*colors, "statusBar.foreground", &statusBarForeground);
+        applyColor(*colors, "titleBar.activeBackground", &titleBarBackground);
+        applyColor(*colors, "tab.activeBackground", &tabActiveBackground);
+        applyColor(*colors, "tab.inactiveBackground", &tabInactiveBackground);
+        applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
+        applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
+        applyColor(*colors, "tab.border", &border);
+        applyColor(*colors, "focusBorder", &focusBorder);
+        applyColor(*colors, "list.hoverBackground", &listHoverBackground);
+        applyColor(*colors, "list.activeSelectionBackground", &listActiveSelectionBackground);
+        applyColor(*colors, "list.activeSelectionForeground", &listActiveSelectionForeground);
+        applyColor(*colors, "editorLineNumber.foreground", &lineNumberForeground);
+        applyColor(*colors, "editorLineNumber.activeForeground", &lineNumberActiveForeground);
+        applyColor(*colors, "editor.selectionBackground", &selectionBackground);
+        applyColor(*colors, "editor.lineHighlightBackground", &currentLineBackground);
+        applyColor(*colors, "editorIndentGuide.background1", &indentGuide);
+        applyColor(*colors, "editorWidget.background", &widgetBackground);
+        applyColor(*colors, "widget.border", &widgetBorder);
+        applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
+    }
+    return true;
+}
+
+bool Theme::loadTokensFromFile(const std::string &path, std::string *error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        if (error) *error = "cannot open " + path;
+        return false;
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return loadTokens(buffer.str(), error);
+}
+
 }  // namespace nc

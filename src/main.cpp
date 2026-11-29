@@ -297,6 +297,7 @@ struct Layout {
     RECT sidebar;
     RECT tabStrip;
     RECT editor;
+    RECT scrollbar;  // VS Code style overlay scrollbar, painted by the shell
     RECT statusBar;
 };
 
@@ -314,7 +315,10 @@ Layout computeLayout(HWND hwnd) {
     l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + S(g_theme.sideBarWidth),
                  rc.bottom - S(g_theme.statusBarHeight)};
     l.tabStrip = {l.sidebar.right, bodyTop, rc.right, bodyTop + S(g_theme.tabHeight)};
-    l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right,
+    const int scrollWidth = S(g_theme.scrollbarWidth);
+    l.scrollbar = {rc.right - scrollWidth, l.tabStrip.bottom, rc.right,
+                   rc.bottom - S(g_theme.statusBarHeight)};
+    l.editor = {l.sidebar.right, l.tabStrip.bottom, rc.right - scrollWidth,
                 rc.bottom - S(g_theme.statusBarHeight)};
     l.statusBar = {0, rc.bottom - S(g_theme.statusBarHeight), rc.right, rc.bottom};
     return l;
@@ -352,7 +356,7 @@ void rebuildTextFormats() {
                          DWRITE_FONT_WEIGHT_NORMAL);
     g_fmtUiBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
                              DWRITE_FONT_WEIGHT_SEMI_BOLD);
-    g_fmtSection = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 2),
+    g_fmtSection = makeFormat(family(), static_cast<float>(g_theme.sectionFontSizePx),
                               DWRITE_FONT_WEIGHT_BOLD);
     // CJK UI text must not fall back to the bitmap SimSun: YaHei UI has real
     // outlines and ships with every supported Windows. Latin-only builds keep
@@ -804,6 +808,10 @@ void configureEditor() {
     SendMessageW(g_editor, SCI_SETBACKSPACEUNINDENTS, 1, 0);
     SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
 
+    // The shell paints a VS Code style scrollbar, so Scintilla's own is hidden.
+    SendMessageW(g_editor, SCI_SETVSCROLLBAR, 0, 0);
+    SendMessageW(g_editor, SCI_SETHSCROLLBAR, 0, 0);
+
     SendMessageW(g_editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
     SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
@@ -1149,7 +1157,8 @@ void paintTabStrip(const Layout &l) {
 
         drawText(tab.title, g_fmtUi,
                  active ? g_theme.tabActiveForeground : g_theme.tabInactiveForeground,
-                 static_cast<float>(box.left + S(12)), static_cast<float>(box.top),
+                 static_cast<float>(box.left + S(g_theme.tabPaddingLeft)),
+                 static_cast<float>(box.top),
                  static_cast<float>(width - S(34)), static_cast<float>(box.bottom - box.top));
 
         const RECT close{box.right - S(24), box.top + S(11), box.right - S(8),
@@ -1172,6 +1181,38 @@ void paintTabStrip(const Layout &l) {
 
     RECT sep = {l.tabStrip.left, l.tabStrip.bottom - 1, l.tabStrip.right, l.tabStrip.bottom};
     fillRect(sep, g_theme.border);
+}
+// VS Code's editor scrollbar: a thin slider over the content, no arrows, no
+// track buttons. Scintilla's native scrollbar is hidden in configureEditor().
+void paintScrollbar(const Layout &l) {
+    if (l.scrollbar.right <= l.scrollbar.left) return;
+
+    fillRect(l.scrollbar, g_theme.editorBackground);
+
+    const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+    const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
+    if (lines <= 0 || visible <= 0 || lines <= visible) return;
+
+    const long long first = SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+
+    const int trackTop = l.scrollbar.top + S(2);
+    const int trackBottom = l.scrollbar.bottom - S(2);
+    const int trackHeight = trackBottom - trackTop;
+    if (trackHeight <= 0) return;
+
+    int thumbHeight = static_cast<int>(trackHeight * visible / lines);
+    thumbHeight = std::max(thumbHeight, S(20));
+    thumbHeight = std::min(thumbHeight, trackHeight);
+
+    const long long scrollable = lines - visible;
+    const int travel = trackHeight - thumbHeight;
+    const int thumbTop = trackTop + (scrollable > 0
+                                        ? static_cast<int>(travel * first / scrollable)
+                                        : 0);
+
+    RECT thumb{l.scrollbar.left + S(3), thumbTop, l.scrollbar.right - S(3),
+               thumbTop + thumbHeight};
+    fillRound(thumb, g_theme.scrollbarSlider, 0.0f);
 }
 void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
@@ -1232,6 +1273,7 @@ void paint() {
     } else {
         paintTabStrip(l);
     }
+    paintScrollbar(l);
     paintStatusBar(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
@@ -1970,6 +2012,24 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (pt.y >= firstRow && index >= 0 &&
                     index < static_cast<int>(std::size(kWelcomeCommands))) {
                     executeCommand(kWelcomeCommands[index]);
+                }
+                return 0;
+            }
+
+            // Scrollbar: click or drag jumps the view, like VS Code's overlay one.
+            if (PtInRect(&layout.scrollbar, pt)) {
+                const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+                const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
+                const int trackTop = layout.scrollbar.top + S(2);
+                const int trackHeight = layout.scrollbar.bottom - S(2) - trackTop;
+                if (lines > visible && trackHeight > 0) {
+                    const double ratio =
+                        static_cast<double>(pt.y - trackTop) / static_cast<double>(trackHeight);
+                    const long long target = static_cast<long long>(
+                        ratio * static_cast<double>(lines - visible) + 0.5);
+                    SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
+                                 static_cast<WPARAM>(std::max<long long>(0, target)), 0);
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
             }
