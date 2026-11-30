@@ -253,6 +253,7 @@ void transformSelection(bool upper);
 void formatSelection();
 void closeAllTabs();
 void reopenClosedTab();
+void openRecentFolder();
 void requestRename();
 void requestSymbolNavigation(nc::LspNavigationKind kind);
 void jumpToLocation(const std::wstring &path, int line, int characterUtf16);
@@ -4521,6 +4522,30 @@ void reopenClosedTab() {
     }
 }
 
+// "Open Recent..." on the welcome page: reopen the most recent folder, or the first
+// one that still exists (a deleted folder should not be opened).
+void openRecentFolder() {
+    const std::vector<std::wstring> recents = nc::loadRecentFolders();
+    for (const std::wstring &folder : recents) {
+        const DWORD attributes = GetFileAttributesW(folder.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            continue;
+        }
+        g_rootDir = folder;
+        g_expanded.clear();
+        rebuildTree();
+        g_showingResults = false;
+        g_showWelcome = false;
+        g_gitGraphVisible = false;
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, TRUE);
+        return;
+    }
+    g_statusMessage = nc::isChinese() ? L"没有可打开的近期文件夹" : L"No recent folder to open";
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 // ------------------------------------------------------- symbol navigation
 //
 // VS Code exposes Definition (F12), Declaration, Type Definition, Implementations
@@ -7325,17 +7350,66 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Welcome page shortcuts.
+            // Welcome page: the Start list rows and the footer checkbox. Both use the
+            // same geometry the painter does, so a click can never land on a row that
+            // is not where it was drawn.
             if (g_showWelcome && PtInRect(&layout.editor, pt)) {
-                static const int kWelcomeCommands[] = {CmdNew, CmdOpenFile, CmdOpenFolder,
-                                                       CmdFindInFiles};
-                const int rowHeight = S(26);
-                // Mirrors paintWelcome(): title block is 90 + 56 + 40 logical px tall.
-                const int firstRow = layout.editor.top + S(90) + S(56) + S(40);
-                const int index = (pt.y - firstRow) / rowHeight;
-                if (pt.y >= firstRow && index >= 0 &&
-                    index < static_cast<int>(std::size(kWelcomeCommands))) {
-                    executeCommand(kWelcomeCommands[index]);
+                const WelcomeGeometry geometry = computeWelcomeGeometry(layout.editor);
+                const std::vector<nc::WelcomeEntry> entries =
+                    nc::welcomeStartEntries(!g_rootDir.empty());
+                // Row tops mirror paintWelcome(): header, "Start" heading, then 24 px
+                // rows starting after it.
+                const int h2Size =
+                    static_cast<int>(std::lround(kWelcomeRootFontSize * 1.5f * g_dpi / 96.0f));
+                const int h2Line = static_cast<int>(std::lround(h2Size * 1.35f));
+                int firstRow = geometry.rowTop + h2Line + S(5);
+                const int rowHeight = S(kWelcomeListLineHeight);
+                for (size_t index = 0; index < entries.size(); ++index) {
+                    RECT row{geometry.leftColumn.left, firstRow,
+                             geometry.leftColumn.right, firstRow + rowHeight};
+                    if (PtInRect(&row, pt)) {
+                        switch (entries[index].action) {
+                            case nc::WelcomeAction::NewFile: executeCommand(CmdNew); break;
+                            case nc::WelcomeAction::OpenFile: executeCommand(CmdOpenFile); break;
+                            case nc::WelcomeAction::OpenFolder: executeCommand(CmdOpenFolder); break;
+                            case nc::WelcomeAction::OpenRecent: openRecentFolder(); break;
+                            case nc::WelcomeAction::SearchInFiles:
+                                executeCommand(CmdFindInFiles);
+                                break;
+                            case nc::WelcomeAction::CloneRepository:
+                            case nc::WelcomeAction::ConnectTo:
+                            case nc::WelcomeAction::GenerateWorkspace:
+                                // These need the git/remote/chat-workspace features this
+                                // build does not have; say so instead of doing nothing.
+                                g_statusMessage = nc::isChinese()
+                                                      ? L"此功能尚未实现"
+                                                      : L"Not implemented yet";
+                                InvalidateRect(g_main, nullptr, FALSE);
+                                break;
+                            default: break;
+                        }
+                        return 0;
+                    }
+                    firstRow += rowHeight;
+                }
+                // Footer: the "Show welcome page on startup" checkbox. Its geometry is
+                // mirrored from paintWelcome() so the hit box matches the drawn box.
+                const int checkbox = S(18);
+                const int footerY = geometry.footer.top;
+                const int labelWidth =
+                    static_cast<int>(measureText(g_fmtUi, L"Show welcome page on startup"));
+                const int footerContentWidth = checkbox + S(9) + labelWidth;
+                const int footerX = geometry.footer.left +
+                                    (geometry.footer.right - geometry.footer.left -
+                                     footerContentWidth) / 2;
+                RECT checkboxRect{footerX, footerY + (S(24) - checkbox) / 2,
+                                  footerX + checkbox,
+                                  footerY + (S(24) - checkbox) / 2 + checkbox};
+                RECT labelRect{checkboxRect.right + S(9), footerY,
+                               checkboxRect.right + S(9) + labelWidth, footerY + S(24)};
+                if (PtInRect(&checkboxRect, pt) || PtInRect(&labelRect, pt)) {
+                    g_welcomeOnStartup = !g_welcomeOnStartup;
+                    InvalidateRect(g_main, nullptr, TRUE);
                 }
                 return 0;
             }
