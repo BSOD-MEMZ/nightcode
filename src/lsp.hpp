@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,6 +45,15 @@ struct LspTextEdit {
     std::string newText;
 };
 
+// One `Hover` result. LSP allows MarkupContent ({kind,value}) or a MarkedString
+// array (a bare string or {language, value}); `markdown` is the flattened text and
+// `isMarkdown` says whether it was declared as markdown, so the renderer can pick
+// between "render headings/code" and "show verbatim".
+struct LspHover {
+    std::string markdown;
+    bool isMarkdown = true;
+};
+
 struct LspEvents {
     // Diagnostics keyed by the file URI the server reported.
     std::vector<std::pair<std::wstring, std::vector<LspDiagnostic>>> diagnostics;
@@ -55,6 +65,10 @@ struct LspEvents {
     bool hasFormatting = false;
     std::wstring formattingPath;
     std::vector<LspTextEdit> formatting;
+    // Hover: `hoverPending` reports that the server answered (even with null), so
+    // the caller can stop showing "loading".
+    bool hoverAnswered = false;
+    std::optional<LspHover> hover;
     bool serverReady = false;
     bool serverExited = false;
 };
@@ -78,6 +92,8 @@ public:
 
     void requestCompletion(const std::wstring &path, int line, int character);
     void requestDefinition(const std::wstring &path, int line, int character);
+    // textDocument/hover. The reply arrives through LspEvents::hover in pump().
+    void requestHover(const std::wstring &path, int line, int character);
     // `options` mirror LSP FormattingOptions; clangd still prefers .clang-format.
     void requestFormatting(const std::wstring &path, int tabSize, bool insertSpaces);
 
@@ -114,6 +130,7 @@ private:
     std::vector<std::string> queue_;  // complete JSON messages
     int pendingCompletion_ = -1;
     int pendingDefinition_ = -1;
+    int pendingHover_ = -1;
     int pendingFormatting_ = -1;
     std::wstring pendingFormattingPath_;
 };

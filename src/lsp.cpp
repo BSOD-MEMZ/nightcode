@@ -205,7 +205,16 @@ bool LspClient::start(const std::wstring &root, const std::wstring &commandLine)
     Json clientCapabilities = Json::makeObject();
     Json completion = Json::makeObject();
     completion.set("snippetSupport", Json::makeBool(false));
-    clientCapabilities.set("textDocument", Json::makeObject().set("completion", completion));
+    // Hover: markdown first, plaintext as the fallback the protocol allows.
+    Json hover = Json::makeObject();
+    Json formats = Json::makeArray();
+    formats.push(Json::makeString("markdown"));
+    formats.push(Json::makeString("plaintext"));
+    hover.set("contentFormat", formats);
+    Json textDocument = Json::makeObject();
+    textDocument.set("completion", completion);
+    textDocument.set("hover", hover);
+    clientCapabilities.set("textDocument", textDocument);
 
     Json params = Json::makeObject();
     params.set("processId", Json::makeNumber(static_cast<double>(GetCurrentProcessId())));
@@ -335,6 +344,17 @@ void LspClient::requestDefinition(const std::wstring &path, int line, int charac
     request.set("method", Json::makeString("textDocument/definition"));
     request.set("params", positionParams(path, line, character));
     pendingDefinition_ = id;
+    send(frame(request.dump()));
+}
+
+void LspClient::requestHover(const std::wstring &path, int line, int character) {
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/hover"));
+    request.set("params", positionParams(path, line, character));
+    pendingHover_ = id;
     send(frame(request.dump()));
 }
 
@@ -486,6 +506,49 @@ LspEvents LspClient::pump() {
                 events.definitionLine = static_cast<int>(line->numberValue);
             if (const Json *character = start->find("character"))
                 events.definitionCharacter = static_cast<int>(character->numberValue);
+        } else if (responseId == pendingHover_ && pendingHover_ != -1) {
+            pendingHover_ = -1;
+            events.hoverAnswered = true;
+            const Json *result = message.find("result");
+            if (!result || !result->isObject()) continue;
+            const Json *contents = result->find("contents");
+            if (!contents) continue;
+
+            LspHover hover;
+            std::string text;
+            bool markdown = true;
+            // MarkupContent: { kind: "markdown"|"plaintext", value: "..." }
+            if (const Json *kind = contents->find("kind")) {
+                markdown = kind->stringValue != "plaintext";
+            }
+            if (const Json *value = contents->find("value")) {
+                text = value->stringValue;
+            } else if (contents->isString()) {
+                // A bare MarkedString.
+                text = contents->stringValue;
+                markdown = false;
+            } else if (contents->isArray()) {
+                // MarkedString[]: each element is a string or {language, value}.
+                for (const Json &item : contents->arrayValue) {
+                    if (item.isString()) {
+                        if (!text.empty()) text += "\n\n";
+                        text += item.stringValue;
+                        markdown = false;
+                    } else if (item.isObject()) {
+                        const Json *value = item.find("value");
+                        if (!value) continue;
+                        if (!text.empty()) text += "\n\n";
+                        text += "```";
+                        if (const Json *language = item.find("language"))
+                            text += language->stringValue;
+                        text += "\n" + value->stringValue + "\n```";
+                    }
+                }
+            }
+            if (text.empty()) continue;
+            hover.markdown = std::move(text);
+            hover.isMarkdown = markdown;
+            events.hover = std::move(hover);
         } else if (responseId == pendingFormatting_ && pendingFormatting_ != -1) {
             pendingFormatting_ = -1;
             events.hasFormatting = true;

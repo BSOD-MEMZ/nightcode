@@ -58,6 +58,7 @@
 #include "autotag.hpp"
 #include "autopair.hpp"
 #include "hexviewer.hpp"
+#include "hoverpanel.hpp"
 #include "imageviewer.hpp"
 #include "languages.hpp"
 #include "search.hpp"
@@ -114,6 +115,13 @@ bool g_tagCheck = false;
 // and writes build\pair-check.txt, like --tag-check does for tags.
 bool g_pairCheck = false;
 bool g_lspCheck = false;
+// --hover-check: waits for the language server, requests hover on the first
+// identifier and writes build\hover-check.txt, so the hover path is verifiable
+// without a real mouse dwell.
+bool g_hoverCheck = false;
+std::wstring g_lastHoverText;
+int g_hoverRequests = 0;
+int g_hoverAnswers = 0;
 std::string g_startupLanguage;  // --language <vscode id>
 // Ctrl+K is a chord prefix (VS Code: Ctrl+K M = change language mode). Holding
 // it here is what distinguishes "K was pressed" from an ordinary shortcut.
@@ -151,6 +159,14 @@ RECT g_hexViewerRect{};
 RECT g_imageViewerRect{};
 bool g_syncingPreviewScroll = false;
 nc::GhostText g_ghost;
+nc::HoverPanel g_hover;
+// Hover state: the caret position and word the pending request was made for, so a
+// late answer for a previous word is not painted over the current one.
+bool g_hoverPending = false;
+long long g_hoverAnchorPos = -1;
+int g_hoverAnchorX = 0;
+int g_hoverAnchorY = 0;
+int g_hoverAnchorHeight = 0;
 bool g_chatVisible = false;
 // The KanadeAI host is heap-allocated in wWinMain and intentionally never freed,
 // so it outlives every window and the ChatPanel's worker thread during shutdown.
@@ -199,6 +215,8 @@ void toggleChat();
 void showInlineChat();
 void requestLspCompletion();
 void syncLspToActiveTab();
+bool requestLspHover();
+bool requestLspHoverAt(long long documentPosition);
 bool showHtmlAutocomplete(HWND editor);
 bool handleHtmlQuoteChar(HWND editor, WPARAM wParam);
 void handleCharAdded(HWND editor, int ch);
@@ -1347,6 +1365,9 @@ void configureEditor() {
     SendMessageW(g_editor, SCI_AUTOCSETIGNORECASE, 1, 0);
     SendMessageW(g_editor, SCI_AUTOCSETMAXHEIGHT, 10, 0);
     SendMessageW(g_editor, SCI_AUTOCSETMAXWIDTH, 0, 0);
+    // editor.hover.delay default is 300 ms; Scintilla's dwell timer is what turns a
+    // resting mouse into SCN_DWELLSTART/SCN_DWELLEND for the hover request.
+    SendMessageW(g_editor, SCI_SETMOUSEDWELLTIME, 300, 0);
     SendMessageW(g_editor, SCI_AUTOCSETFILLUPS, 0, reinterpret_cast<LPARAM>("([{"));
 
     // Untitled buffers start as VS Code's Plain Text; openFile() replaces this
@@ -3309,6 +3330,29 @@ void lspPump() {
                          reinterpret_cast<LPARAM>(filtered.c_str()));
         }
     }
+    if (events.hoverAnswered) {
+        g_hoverPending = false;
+        ++g_hoverAnswers;
+        if (events.hover) {
+            // The anchor is whatever the request captured (Ctrl+K Ctrl+I puts it on
+            // the word; the mouse path passes the hovered position), so it is used
+            // as-is rather than recomputed from a caret that may have moved.
+            g_lastHoverText = widen(events.hover->markdown);
+            {
+                RECT anchor{g_hoverAnchorX, g_hoverAnchorY,
+                            g_hoverAnchorX + S(80), g_hoverAnchorY + g_hoverAnchorHeight};
+                POINT origin{anchor.left, anchor.top};
+                POINT farPoint{anchor.right, anchor.bottom};
+                ClientToScreen(g_editor, &origin);
+                ClientToScreen(g_editor, &farPoint);
+                anchor = RECT{origin.x, origin.y, farPoint.x, farPoint.y};
+                g_hover.show(anchor, g_lastHoverText);
+            }
+        } else {
+            g_hover.hide();
+            g_lastHoverText.clear();
+        }
+    }
 }
 
 void requestDefinition() {
@@ -3326,6 +3370,48 @@ void requestDefinition() {
     const std::string lineText = lineUtf8(static_cast<int>(line));
     g_lsp.requestDefinition(g_filePath, static_cast<int>(line),
                             byteToUtf16(lineText, static_cast<int>(position - lineStart)));
+}
+
+// Asks the language server for `textDocument/hover` at a document position. The
+// position and the anchor are remembered so the answer can be placed at the word it
+// belongs to, and dropped when the caret has moved since. Returns false when there
+// is no server that can answer.
+bool requestLspHoverAt(long long documentPosition) {
+    if (!g_editor || g_filePath.empty()) return false;
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!def.lspCommand) return false;
+    ensureLspFor(activeLanguage());
+    if (!g_lsp.running() || !g_lspReady) return false;
+    const Sci_Position position = static_cast<Sci_Position>(documentPosition);
+    const Sci_Position line = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (line < 0 || lineStart < 0) return false;
+    const std::string lineText = lineUtf8(static_cast<int>(line));
+    g_hoverPending = true;
+    g_hoverAnchorPos = position;
+    // The word rectangle, so the tooltip sits under the identifier rather than
+    // wherever the caret happens to be.
+    g_hoverAnchorX = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(position)));
+    g_hoverAnchorY = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(position)));
+    g_hoverAnchorHeight = S(17);
+    g_lsp.requestHover(g_filePath, static_cast<int>(line),
+                       byteToUtf16(lineText, static_cast<int>(position - lineStart)));
+    ++g_hoverRequests;
+    return true;
+}
+
+// Ctrl+K Ctrl+I: hover for the symbol under the caret.
+bool requestLspHover() {
+    if (!g_editor) return false;
+    const Sci_Position position =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(position), 1));
+    return requestLspHoverAt(start);
 }
 
 // Splits the editor area into two groups, or collapses it back. The active tab
@@ -4833,6 +4919,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hexViewer.setDpi(g_dpi);
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
+            g_hover.setDpi(g_dpi);
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
                 SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
@@ -4955,10 +5042,31 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 } else if (nm->code == SCN_CHARADDED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     handleCharAdded(nm->hwndFrom, scn->ch);
+                } else if (nm->code == SCN_DWELLSTART) {
+                    // Mouse rested over the editor: ask for hover at that position,
+                    // like VS Code's `editor.hover.delay` (default 300 ms, which is
+                    // also Scintilla's SCI_SETMOUSEDWELLTIME).
+                    const auto *scn = reinterpret_cast<SCNotification *>(nm);
+                    const POINT client{scn->x, scn->y};
+                    const Sci_Position position = static_cast<Sci_Position>(
+                        SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE,
+                                     static_cast<WPARAM>(client.x),
+                                     static_cast<LPARAM>(client.y)));
+                    if (position >= 0) {
+                        const Sci_Position start = static_cast<Sci_Position>(SendMessageW(
+                            g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(position), 1));
+                        requestLspHoverAt(start);
+                    }
+                } else if (nm->code == SCN_DWELLEND) {
+                    g_hover.hide();
+                    g_hoverPending = false;
                 } else if (nm->code == SCN_MODIFIED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
                         g_ghost.hide();
+                        // Typing invalidates a hover: VS Code hides it on any edit.
+                        g_hover.hide();
+                        g_hoverPending = false;
                         scheduleGhost();
                         if (isMarkdownPath(g_filePath) && activeEditorMode() != EditorText) {
                             scheduleMarkdownPreview();
@@ -5007,6 +5115,61 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 wchar_t directory[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, directory, MAX_PATH);
                 PathRemoveFileSpecW(directory);
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 28) {
+                // --hover-check: poll readiness, then request hover on the first
+                // identifier of the buffer and give the answer time to arrive.
+                static int hoverAttempts = 0;
+                if (!g_lspReady && ++hoverAttempts < 30) {
+                    SetTimer(hwnd, 28, 1000, nullptr);
+                } else {
+                    KillTimer(hwnd, 28);
+                    if (g_editor) {
+                        // Hover on a keyword answers null, so aim at an identifier
+                        // that also occurs a second time: in a normal file that is a
+                        // definition plus its use, which is what a hover is for.
+                        const std::string text = editorText(g_editor);
+                        const long long length = static_cast<long long>(text.size());
+                        long long target = -1;
+                        for (long long p = 0; p < length && target < 0; ++p) {
+                            if (!isWordChar(text[static_cast<size_t>(p)])) continue;
+                            if (p > 0 && isWordChar(text[static_cast<size_t>(p - 1)])) continue;
+                            long long end = p;
+                            while (end < length && isWordChar(text[static_cast<size_t>(end)])) ++end;
+                            if (end - p < 3) continue;
+                            const std::string word = text.substr(static_cast<size_t>(p),
+                                                                 static_cast<size_t>(end - p));
+                            // A second occurrence makes it worth asking about.
+                            if (text.find(word, static_cast<size_t>(end)) != std::string::npos) {
+                                target = p;
+                            }
+                            p = end;
+                        }
+                        if (target >= 0) requestLspHoverAt(target);
+                    }
+                    SetTimer(hwnd, 29, 4000, nullptr);
+                }
+            }
+            if (wParam == 29) {
+                KillTimer(hwnd, 29);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\hover-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file, "visible=%d chars=%zu text=%s\n",
+                                 g_hover.visible() ? 1 : 0, g_lastHoverText.size(),
+                                 narrow(g_lastHoverText).c_str());
+                    std::fprintf(file, "requests=%d answers=%d ready=%d running=%d\n",
+                                 g_hoverRequests, g_hoverAnswers, g_lspReady ? 1 : 0,
+                                 g_lsp.running() ? 1 : 0);
+                    const RECT bounds = g_hover.bounds();
+                    std::fprintf(file, "bounds=%ld,%ld %ldx%ld\n", bounds.left, bounds.top,
+                                 bounds.right - bounds.left, bounds.bottom - bounds.top);
+                    std::fclose(file);
+                }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
             }
             if (wParam == 23) {
@@ -5624,8 +5787,11 @@ bool handleShortcut(WPARAM key) {
         const WPARAM pending = g_pendingChord;
         g_pendingChord = 0;
         KillTimer(g_main, 24);
-        if (pending == 'K' && key == 'M' && !alt && !shift) {
+        if (pending == 'K' && !alt && !shift && key == 'M') {
             openLanguagePicker();
+        } else if (pending == 'K' && !alt && !shift && key == 'I') {
+            // editor.action.showHover: Ctrl+K Ctrl+I.
+            requestLspHover();
         }
         return true;
     }
@@ -5999,6 +6165,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         g_imageViewer.setDpi(g_dpi);
     }
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
+    if (g_hover.create(g_main)) {
+        g_hover.setTheme(g_theme);
+        g_hover.setDpi(g_dpi);
+    }
 
     std::wstring directory;
     std::wstring fileToOpen;
@@ -6036,6 +6206,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_pairCheck = true;
                 } else if (arg == L"--lsp-check") {
                     g_lspCheck = true;
+                } else if (arg == L"--hover-check") {
+                    g_hoverCheck = true;
                 } else if (arg == L"--language") {
                     if (k + 1 < argc) g_startupLanguage = narrow(argv[++k]);
                 } else if (arg == L"--demo-chat") {
@@ -6532,6 +6704,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_lspCheck) {
         SetTimer(g_main, 26, 3000, nullptr);  // poll readiness, then ask for completion
+    }
+    if (g_hoverCheck) {
+        SetTimer(g_main, 28, 3000, nullptr);  // poll readiness, then ask for hover
     }
     if (g_demoChat || g_demoChatWelcome) SetTimer(g_main, 18, 700, nullptr);
     if (g_demoInline) SetTimer(g_main, 20, 1000, nullptr);
