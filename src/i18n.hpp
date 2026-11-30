@@ -147,6 +147,12 @@ enum class Str {
     CloseAllEditors,
     ReopenClosedEditor,
     CommandPalette,
+    SourceControl,
+    NoRepository,
+    CommitGraph,
+    Changes,
+    NoChanges,
+    GitNotAvailable,
     Count
 };
 

@@ -212,6 +212,12 @@ constexpr Entry kStrings[] = {
     {L"This editor group has no open editors. Use File > New File to start, or open a folder.",
      L"此编辑器组没有打开的编辑器。使用“文件 > 新建文件”开始，或打开文件夹。"}, // ClosingEditorGroup
     {L"Command Palette...", L"命令面板..."},                                // CommandPalette
+    {L"Source Control", L"源代码管理"},                                     // SourceControl
+    {L"No git repository in this folder", L"此文件夹不是 Git 仓库"},          // NoRepository
+    {L"Commit Graph", L"提交图形"},                                        // CommitGraph
+    {L"Changes", L"更改"},                                                // Changes
+    {L"No changes", L"没有更改"},                                          // NoChanges
+    {L"Git is not available", L"Git 不可用"},                              // GitNotAvailable
 };
 
 bool g_chinese = false;

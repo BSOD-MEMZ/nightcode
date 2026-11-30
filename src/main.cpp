@@ -62,6 +62,7 @@
 #include "hexviewer.hpp"
 #include "hoverpanel.hpp"
 #include "imageviewer.hpp"
+#include "gitgraphview.hpp"
 #include "languages.hpp"
 #include "search.hpp"
 #include "searchview.hpp"
@@ -113,6 +114,8 @@ bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
 bool g_demoLanguage = false;
+// --git-check: opens the commit graph at startup and writes build\git-check.txt.
+bool g_gitCheck = false;
 // --demo-empty: close every tab so the empty editor group can be captured.
 bool g_demoEmpty = false;
 bool g_tagCheck = false;
@@ -164,9 +167,14 @@ nc::MarkdownPreview g_markdownPreview;
 RECT g_markdownPreviewRect{};
 nc::HexViewer g_hexViewer;
 nc::ImageViewer g_imageViewer;
+nc::GitGraphView g_gitGraph;
 RECT g_hexViewerRect{};
 RECT g_imageViewerRect{};
+RECT g_gitGraphRect{};
 bool g_syncingPreviewScroll = false;
+// The commit graph is an overlay over the editor area (the lanes need the width),
+// shown from the Source Control activity-bar item and Ctrl+Shift+G.
+bool g_gitGraphVisible = false;
 nc::GhostText g_ghost;
 nc::HoverPanel g_hover;
 // Hover state: the caret position and word the pending request was made for, so a
@@ -221,6 +229,8 @@ void layoutChildren();
 void showFind(nc::FindBar::Mode mode);
 void formatDocument();
 void toggleChat();
+void toggleGitGraph();
+void openGitGraph();
 void showInlineChat();
 void requestLspCompletion();
 void syncLspToActiveTab();
@@ -655,6 +665,7 @@ enum Command {
     CmdFoldToggle = 98,           // editor.toggleFold                  (Ctrl+K Ctrl+L)
     CmdGoBack = 99,               // workbench.action.navigateBack      (Alt+Left)
     CmdGoForward = 100,           // workbench.action.navigateForward   (Alt+Right)
+    CmdToggleGitGraph = 101,      // Source Control graph (Ctrl+Shift+G)
 };
 
 struct MenuEntry {
@@ -703,6 +714,7 @@ const MenuEntry kViewMenu[] = {
     {CmdReopenMarkdownEditor, nc::Str::MarkdownEditor, L""},
     {CmdReopenHex, nc::Str::HexViewer, L""},
     {CmdReopenImage, nc::Str::ImageViewer, L""},
+    {CmdToggleGitGraph, nc::Str::CommitGraph, L"Ctrl+Shift+G"},
 };
 const MenuEntry kGoMenu[] = {
     {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
@@ -2920,6 +2932,11 @@ void paint() {
         CombineRgn(clip, clip, viewerRegion, RGN_DIFF);
         DeleteObject(viewerRegion);
     }
+    if (g_gitGraph.visible() && g_gitGraphRect.right > g_gitGraphRect.left) {
+        HRGN region = CreateRectRgnIndirect(&g_gitGraphRect);
+        CombineRgn(clip, clip, region, RGN_DIFF);
+        DeleteObject(region);
+    }
     SelectClipRgn(dc, clip);
     DeleteObject(clip);
 
@@ -3013,6 +3030,22 @@ void layoutChildren() {
         g_markdownPreviewRect = RECT{};
         g_hexViewerRect = RECT{};
         g_imageViewerRect = RECT{};
+        // No tab, but the commit graph can still be open: it is not a tab, and the
+        // welcome/empty state must not leave it floating at its old size.
+        g_gitGraphRect = RECT{};
+        if (g_gitGraph.hwnd()) {
+            if (g_gitGraphVisible) {
+                // Reuse the whole editor area, including the scrollbar strip: the
+                // graph has its own scrollbar.
+                RECT area = l.editor;
+                if (l.scrollbar.right > area.right) area.right = l.scrollbar.right;
+                g_gitGraph.reposition(area);
+                g_gitGraphRect = area;
+                g_gitGraph.show();
+            } else {
+                g_gitGraph.hide();
+            }
+        }
         return;
     }
 
@@ -3085,6 +3118,18 @@ void layoutChildren() {
         placeOverlay(g_hexViewer.hwnd(), g_hexViewerRect);
     } else if (editorMode == EditorImage && g_imageViewer.hwnd()) {
         placeOverlay(g_imageViewer.hwnd(), g_imageViewerRect);
+    }
+
+    // The commit graph is not a tab: it overlays whatever the editor is showing and
+    // takes the whole editor area, so it is placed after the per-tab viewers.
+    g_gitGraphRect = RECT{};
+    if (g_gitGraphVisible && g_gitGraph.hwnd()) {
+        g_gitGraph.reposition(activeEditorRect);
+        g_gitGraphRect = activeEditorRect;
+        g_gitGraph.show();
+        if (g_editor) ShowWindow(g_editor, SW_HIDE);
+    } else if (g_gitGraph.hwnd()) {
+        g_gitGraph.hide();
     }
 
     if (editorMode != EditorMarkdownPreview && editorMode != EditorMarkdownEditor &&
@@ -4877,6 +4922,10 @@ void openViewerTab(const std::wstring &path, int mode) {
 }
 
 void openFile(const std::wstring &path) {
+    // Opening a file means looking at that file: the commit graph overlay would hide
+    // it again, so it closes first (VS Code does the same when a graph view is docked
+    // over the editor and an editor is opened).
+    g_gitGraphVisible = false;
     // Already open: just raise its tab.
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         if (g_tabs[i].path == path) {
@@ -5325,6 +5374,7 @@ void openDocumentDialog() {
 // collection), which looked exactly like data loss.
 void newDocument() {
     storeActiveTab();
+    g_gitGraphVisible = false;
 
     HWND editor = createTabEditor();
     if (!editor) return;
@@ -5728,6 +5778,48 @@ void toggleChat() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// ---------------------------------------------------------------- git graph
+//
+// The graph lives over the editor area, so opening it is a layout change rather than
+// a new tab: the tab strip keeps the file that is open, and closing the graph shows
+// that file again (which is what VS Code's Source Control Graph view does when it is
+// docked over the editor).
+void openGitGraph() {
+    if (!g_gitGraph.hwnd() && !g_gitGraph.create(g_main)) return;
+    g_gitGraph.setTheme(g_theme);
+    g_gitGraph.setDpi(g_dpi);
+    // The repository is the open folder; without one, fall back to the file's folder.
+    std::wstring root = g_rootDir;
+    if (root.empty() && !g_filePath.empty()) {
+        wchar_t dir[MAX_PATH]{};
+        wcscpy_s(dir, g_filePath.c_str());
+        PathRemoveFileSpecW(dir);
+        root = dir;
+    }
+    std::wstring message;
+    if (!g_gitGraph.load(root, &message)) {
+        g_statusMessage = message.empty() ? std::wstring(nc::T(nc::Str::NoRepository)) : message;
+        InvalidateRect(g_main, nullptr, FALSE);
+    } else {
+        g_statusMessage = std::wstring(nc::T(nc::Str::CommitGraph)) + L": " +
+                          std::to_wstring(g_gitGraph.commits().size()) + L" commits";
+    }
+    g_gitGraphVisible = true;
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+void toggleGitGraph() {
+    if (g_gitGraphVisible) {
+        g_gitGraphVisible = false;
+        layoutChildren();
+        if (g_editor) SetFocus(g_editor);
+        InvalidateRect(g_main, nullptr, TRUE);
+        return;
+    }
+    openGitGraph();
+}
+
 void showInlineChat() {
     if (!g_editor) return;
     if (!g_inlineChat.hwnd() && !g_inlineChat.create(g_main, g_editor, g_assetDir)) return;
@@ -5985,6 +6077,7 @@ void executeCommand(int command) {
         case CmdReopenMarkdownEditor: setActiveEditorMode(EditorMarkdownEditor); break;
         case CmdReopenHex: setActiveEditorMode(EditorHex); break;
         case CmdReopenImage: setActiveEditorMode(EditorImage); break;
+        case CmdToggleGitGraph: toggleGitGraph(); break;
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;
@@ -6536,6 +6629,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
             g_hover.setDpi(g_dpi);
+            g_gitGraph.setDpi(g_dpi);
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
                 SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
@@ -6723,6 +6817,33 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 wchar_t directory[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, directory, MAX_PATH);
                 PathRemoveFileSpecW(directory);
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 31) {
+                // --git-check: open the graph, then dump what it found.
+                KillTimer(hwnd, 31);
+                const bool created = g_gitGraph.hwnd() != nullptr || g_gitGraph.create(g_main);
+                const DWORD createError = created ? 0 : GetLastError();
+                openGitGraph();
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\git-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file, "hwnd=%p visible=%d commits=%zu selected=%d repo=%s created=%d createerr=%lu\n",
+                                 static_cast<void *>(g_gitGraph.hwnd()),
+                                 g_gitGraph.visible() ? 1 : 0, g_gitGraph.commits().size(),
+                                 g_gitGraph.selected(),
+                                 narrow(g_rootDir).c_str(), created ? 1 : 0, createError);
+                    for (size_t i = 0; i < g_gitGraph.commits().size() && i < 12; ++i) {
+                        const nc::GitCommit &commit = g_gitGraph.commits()[i];
+                        std::fprintf(file, "lane=%2d %s %s%s\n", commit.lane,
+                                     commit.shortHash.c_str(), commit.subject.c_str(),
+                                     commit.refs.empty() ? "" : (" [" + commit.refs.front() + "]").c_str());
+                    }
+                    std::fclose(file);
+                }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
             }
             if (wParam == 26) {
@@ -7288,6 +7409,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_showingResults = false;
                     } else if (index == 1) {
                         g_showingResults = true;
+                    } else if (index == 2) {
+                        // Source Control: the commit graph is the only SCM surface this
+                        // build has, so the activity item opens it.
+                        toggleGitGraph();
                     } else if (index == 4) {
                         executeCommand(CmdAbout);
                     }
@@ -7498,6 +7623,7 @@ bool handleShortcut(WPARAM key) {
             switch (key) {
                 case 'P': executeCommand(CmdPalette); return true;
                 case 'F': executeCommand(CmdFindInFiles); return true;
+                case 'G': executeCommand(CmdToggleGitGraph); return true;
                 case 'S': executeCommand(CmdSaveAs); return true;
                 case 'V': executeCommand(CmdReopenMarkdownPreview); return true;
                 case 'L': executeCommand(CmdSelectAllOccurrences); return true;
@@ -7689,9 +7815,10 @@ void writeDiagnostics(const std::wstring &path) {
         std::fprintf(f, "tab[%zu] group=%d len=%lld title=%s path=%s\n", ti, g_tabs[ti].group,
                      length, narrow(g_tabs[ti].title).c_str(), narrow(g_tabs[ti].path).c_str());
     }
-    std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d\n", g_showWelcome ? 1 : 0,
-                 static_cast<int>(g_tabs.size()), g_filePath.empty() ? 0 : 1,
-                 g_rootDir.empty() ? 0 : 1, g_sidebarVisible ? 1 : 0);
+    std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d gitgraph=%d\n",
+                 g_showWelcome ? 1 : 0, static_cast<int>(g_tabs.size()),
+                 g_filePath.empty() ? 0 : 1, g_rootDir.empty() ? 0 : 1,
+                 g_sidebarVisible ? 1 : 0, g_gitGraphVisible ? 1 : 0);
     std::fprintf(f, "theme=%s\n", g_theme.name.c_str());
     std::fprintf(f, "chat %s\n", narrow(g_chat.diagnostics()).c_str());
     std::fprintf(f, "inline %s\n", narrow(g_inlineChat.diagnostics()).c_str());
@@ -7876,6 +8003,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         g_imageViewer.setTheme(g_theme);
         g_imageViewer.setDpi(g_dpi);
     }
+    if (g_gitGraph.create(g_main)) {
+        g_gitGraph.setTheme(g_theme);
+        g_gitGraph.setDpi(g_dpi);
+    }
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
     if (g_hover.create(g_main)) {
         g_hover.setTheme(g_theme);
@@ -7924,6 +8055,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_hoverCheck = true;
                 } else if (arg == L"--ctx-check") {
                     g_ctxCheck = true;
+                } else if (arg == L"--git-check") {
+                    g_gitCheck = true;
                 } else if (arg == L"--language") {
                     if (k + 1 < argc) g_startupLanguage = narrow(argv[++k]);
                 } else if (arg == L"--demo-chat") {
@@ -8433,6 +8566,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_demoGhost) SetTimer(g_main, 21, 1200, nullptr);
     if (g_demoSearch) {
         SetTimer(g_main, 3, 400, nullptr);
+    }
+    if (g_gitCheck) {
+        // The graph shells out to git, so it cannot run before the window exists:
+        // a timer gives the shell a chance to lay the window out first.
+        SetTimer(g_main, 31, 900, nullptr);
     }
 
     int result = runMessageLoop();

@@ -136,6 +136,16 @@ struct Theme {
     Rgba inputOptionActiveBackground{0, 120, 212, 51};   // inputOption.activeBackground
     Rgba inputOptionActiveBorder{0, 120, 212, 255};      // inputOption.activeBorder
     Rgba inputOptionActiveForeground{255, 255, 255, 255};// inputOption.activeForeground
+    // Git graph lanes (charts.* in VS Code: src/vs/platform/theme/common/colors/
+    // chartsColors.ts). red/blue/yellow alias editorError/Info/Warning.foreground,
+    // orange is minimap.findMatch, green and purple are their own dark values.
+    Rgba chartRed{241, 76, 76, 255};      // charts.red = editorError.foreground #F14C4C
+    Rgba chartBlue{55, 148, 255, 255};    // charts.blue = editorInfo.foreground #3794FF
+    Rgba chartYellow{204, 167, 0, 255};   // charts.yellow = editorWarning.foreground #CCA700
+    Rgba chartOrange{209, 134, 22, 255};  // charts.orange = minimap.findMatch #D18616
+    Rgba chartGreen{137, 209, 133, 255};  // charts.green #89D185
+    Rgba chartPurple{177, 128, 215, 255}; // charts.purple #B180D7
+    Rgba chartsLines{204, 204, 204, 128}; // charts.lines = foreground @ 0.5
 
     // Typography
     std::string uiFont = "Segoe UI";
