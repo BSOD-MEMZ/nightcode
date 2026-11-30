@@ -35,6 +35,10 @@ CODICONS = {
     "chevron-right": 0xEAB6,
     "chevron-down": 0xEAB4,
     "close": 0xEA76,
+    # Welcome page "Start" rows (gettingStartedContent.ts icons).
+    "file-add": 0xEA7F,
+    "go-to-file": 0xEA94,
+    "remote": 0xEB3A,
     # Bottom panel tabs, title actions and the terminal find widget.
     "terminal": 0xEA85,
     "output": 0xEB9D,
@@ -55,6 +59,13 @@ CODICONS = {
     "regex": 0xEB38,
     "replace": 0xEB3D,
     "replace-all": 0xEB3C,
+    # Window controls. VS Code's own codicon names; tools/replace-vscode-logo.py and
+    # the title bar both look these up by "caption-*", so the generator writes both
+    # spellings from the same upstream glyph (chrome-close = 0xeab8 etc.).
+    "caption-close": 0xEAB8,
+    "caption-maximize": 0xEAB9,
+    "caption-minimize": 0xEABA,
+    "caption-restore": 0xEABB,
     "arrow-up": 0xEAA1,
     "arrow-down": 0xEA9A,
     "terminal-cmd": 0xEBC4,

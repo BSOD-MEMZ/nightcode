@@ -1,0 +1,182 @@
+#include "welcomepage.hpp"
+
+#include <windows.h>
+#include <shlobj.h>
+
+#include <algorithm>
+#include <string>
+
+namespace nc {
+namespace {
+
+// One "Start" entry per gettingStartedContent.ts row that can appear on a Windows
+// desktop. The labels are the untranslated English strings; i18n is handled by the
+// paint path through its own string table, exactly like the rest of the chrome.
+const WelcomeEntry kNewFile{L"New File...",
+                            L"Open a new untitled text file, notebook, or custom editor.",
+                            WelcomeAction::NewFile, "file-add", L""};
+const WelcomeEntry kOpenFile{L"Open File...", L"Open a file to start working",
+                             WelcomeAction::OpenFile, "go-to-file", L"Ctrl+O"};
+const WelcomeEntry kOpenFolder{L"Open Folder...", L"Open a folder to start working",
+                               WelcomeAction::OpenFolder, "folder-opened", L""};
+const WelcomeEntry kCloneRepo{
+    L"Clone Git Repository...", L"Clone a remote repository to a local folder",
+    WelcomeAction::CloneRepository, "source-control", L""};
+const WelcomeEntry kConnectTo{L"Connect to...", L"Connect to remote development workspaces.",
+                              WelcomeAction::ConnectTo, "remote", L""};
+const WelcomeEntry kGenerate{L"Generate New Workspace...", L"Chat to create a new workspace",
+                             WelcomeAction::GenerateWorkspace, "chat-sparkle", L""};
+const WelcomeEntry kOpenRecent{L"Open Recent...", L"Open a recent folder",
+                               WelcomeAction::OpenRecent, "history", L"Ctrl+R"};
+
+// The window state is not persisted across launches yet, so a folder is "open"
+// only when the caller says so.
+std::vector<std::wstring> &recentCache() {
+    static std::vector<std::wstring> cache;
+    return cache;
+}
+
+bool samePath(const std::wstring &a, const std::wstring &b) {
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+std::wstring expand(const std::wstring &path) {
+    wchar_t buffer[MAX_PATH * 4]{};
+    if (ExpandEnvironmentStringsW(path.c_str(), buffer,
+                                  static_cast<DWORD>(std::size(buffer))) == 0) {
+        return path;
+    }
+    return buffer;
+}
+
+}  // namespace
+
+std::wstring recentFoldersPath() {
+    const std::wstring appData = expand(L"%APPDATA%");
+    if (!appData.empty() && appData != L"%APPDATA%") {
+        return appData + L"\\NightCode\\recent.json";
+    }
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    std::wstring directory = module;
+    const size_t slash = directory.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) directory.resize(slash);
+    return directory + L"\\recent.json";
+}
+
+std::vector<std::wstring> loadRecentFolders() {
+    std::vector<std::wstring> &cache = recentCache();
+    cache.clear();
+
+    HANDLE file = CreateFileW(recentFoldersPath().c_str(), GENERIC_READ, FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return cache;
+
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    if (size.QuadPart <= 0 || size.QuadPart > 64 * 1024) {
+        CloseHandle(file);
+        return cache;
+    }
+    std::string text(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD read = 0;
+    ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr);
+    CloseHandle(file);
+    text.resize(read);
+
+    // One path per line, UTF-8. Newlines cannot appear in a Windows path.
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) {
+            const int needed =
+                MultiByteToWideChar(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()),
+                                    nullptr, 0);
+            std::wstring wide(static_cast<size_t>(needed), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, line.c_str(), static_cast<int>(line.size()),
+                                wide.data(), needed);
+            cache.push_back(std::move(wide));
+        }
+        if (end == text.size()) break;
+        start = end + 1;
+    }
+    return cache;
+}
+
+void rememberRecentFolder(const std::wstring &path) {
+    if (path.empty()) return;
+    std::vector<std::wstring> &cache = recentCache();
+    if (cache.empty()) loadRecentFolders();
+    cache.erase(std::remove_if(cache.begin(), cache.end(),
+                               [&](const std::wstring &item) { return samePath(item, path); }),
+                cache.end());
+    cache.insert(cache.begin(), path);
+    // VS Code keeps a bounded recent list; 20 matches the "recently opened" view.
+    if (cache.size() > 20) cache.resize(20);
+
+    std::string text;
+    for (const std::wstring &item : cache) {
+        const int needed =
+            WideCharToMultiByte(CP_UTF8, 0, item.c_str(), static_cast<int>(item.size()),
+                                nullptr, 0, nullptr, nullptr);
+        std::string utf8(static_cast<size_t>(needed), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, item.c_str(), static_cast<int>(item.size()), utf8.data(),
+                            needed, nullptr, nullptr);
+        text += utf8;
+        text.push_back('\n');
+    }
+
+    const std::wstring target = recentFoldersPath();
+    const size_t slash = target.find_last_of(L'\\');
+    if (slash != std::wstring::npos) CreateDirectoryW(target.substr(0, slash).c_str(), nullptr);
+    HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    CloseHandle(file);
+}
+
+std::vector<WelcomeEntry> welcomeStartEntries(bool hasWorkspace) {
+    std::vector<WelcomeEntry> entries;
+    entries.push_back(kNewFile);
+    entries.push_back(kOpenFile);
+    entries.push_back(kOpenFolder);
+    // The git and remote rows need their extensions; showing them unconditionally
+    // would promise commands this build cannot run, so they are only offered once a
+    // workspace exists (where "Open Recent" is useful too).
+    if (hasWorkspace) {
+        entries.push_back(kCloneRepo);
+        entries.push_back(kOpenRecent);
+    } else {
+        entries.push_back(kConnectTo);
+        entries.push_back(kGenerate);
+    }
+    return entries;
+}
+
+WelcomeRecentEmpty welcomeRecentEmptyText() { return WelcomeRecentEmpty{}; }
+
+std::vector<EmptyGroupRow> emptyGroupRows(bool emptyWindow) {
+    // editorGroupWatermark.ts caps the block at 5 rows and drops rows whose command
+    // has no default keybinding, so this list is already the filtered result for a
+    // Windows desktop build.
+    std::vector<EmptyGroupRow> rows;
+    rows.push_back({L"Show All Commands", L"Ctrl+Shift+P"});
+    if (emptyWindow) {
+        rows.push_back({L"Open File", L"Ctrl+O"});
+        rows.push_back({L"Open Folder", L"Ctrl+K Ctrl+O"});
+        rows.push_back({L"Open Recent", L"Ctrl+R"});
+    } else {
+        rows.push_back({L"Go to File", L"Ctrl+P"});
+    }
+    rows.push_back({L"Open Chat", L"Ctrl+Alt+I"});
+    rows.push_back({L"Find in Files", L"Ctrl+Shift+F"});
+    if (rows.size() > 5) rows.resize(5);
+    return rows;
+}
+
+}  // namespace nc

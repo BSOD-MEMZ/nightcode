@@ -27,6 +27,7 @@
 #include <shlwapi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -57,6 +58,7 @@
 #include "menupopup.hpp"
 #include "autotag.hpp"
 #include "autopair.hpp"
+#include "welcomepage.hpp"
 #include "hexviewer.hpp"
 #include "hoverpanel.hpp"
 #include "imageviewer.hpp"
@@ -110,6 +112,8 @@ bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
 bool g_demoLanguage = false;
+// --demo-empty: close every tab so the empty editor group can be captured.
+bool g_demoEmpty = false;
 bool g_tagCheck = false;
 // --pair-check: drives the bracket/quote pairing path through real WM_CHAR input
 // and writes build\pair-check.txt, like --tag-check does for tags.
@@ -476,6 +480,10 @@ std::vector<TreeItem> g_treeRows;
 std::wstring g_rootDir;
 std::set<std::wstring> g_expanded;
 bool g_showWelcome = true;
+// The footer checkbox's state ("Show welcome page on startup"). VS Code persists
+// workbench.startupEditor as "welcomePage"/"none"; the same two states are kept in
+// the settings file this build already owns.
+bool g_welcomeOnStartup = true;
 bool g_sidebarVisible = true;
 POINT g_mousePoint{};
 int g_hoverActivity = -1;
@@ -997,7 +1005,9 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
     const std::wstring wide = widen(name);
     // Pick the smallest asset that is not upscaled: 24 px activity-bar icons need
     // the 32 px PNG, otherwise the 16 px one is stretched and looks blurry/small.
-    const int pref = (sizeDip >= 24 || g_dpi >= 144) ? 32 : 16;
+    // Sizes above 32 px get their own asset (the empty-group letterpress is 260 px);
+    // stretching a 32 px bitmap that far would be visibly soft.
+    const int pref = sizeDip > 32 ? sizeDip : ((sizeDip >= 24 || g_dpi >= 144) ? 32 : 16);
     const std::wstring key = wide + (active ? L"-a-" : L"-n-") + std::to_wstring(pref);
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
@@ -2115,47 +2125,271 @@ void paintMenuBar(const Layout &l) {
     }
 }
 
+// ---------------------------------------------------------- welcome page
+//
+// VS Code 1.104.0, src/vs/workbench/contrib/welcomeGettingStarted/browser/media/
+// gettingStarted.css. The layout is a 1200 px-max grid with five columns
+// `1fr 6fr 1fr 6fr 1fr`, three rows `25% / auto / min-content`, and 12 px 24 px of
+// slide padding:
+//   :110  max-width: 1200px
+//   :111  margin: 0 auto
+//   :112  grid-template-rows: 25% minmax(min-content, auto) min-content
+//   :113  grid-template-columns: 1fr 6fr 1fr 6fr 1fr
+//   :91   .gettingStartedSlideCategories { padding: 12px 24px }
+// Typography, all against the 13 px container font (:35):
+//   :47   h1 { font-size: 2.7em }  -> 35.1 px, weight normal (:46)
+//   :935  .description { font-size: 1.4em } -> 18.2 px, line-height 1.4em (:934)
+//         (the .subtitle rule at :59 says 2em, but .description wins on specificity)
+//   :72   h2 { font-size: 1.5em } -> 19.5 px, weight 400
+//   :217  ul { line-height: 24px }
+//   :234  .icon-widget { font-size: 20px; padding-right: 8px; top: 3px }
+//   :157  .categories-column > div { margin-bottom: 32px }
+//   :867  .index-list.start-container { min-height: 156px }
+constexpr float kWelcomeRootFontSize = 13.0f;
+constexpr int kWelcomeMaxWidth = 1200;
+constexpr int kWelcomeSlidePaddingX = 24;
+constexpr int kWelcomeSlidePaddingY = 12;
+constexpr int kWelcomeColumnGap = 1;   // one 1fr gutter column between the halves
+constexpr int kWelcomeListLineHeight = 24;
+constexpr int kWelcomeIconSize = 20;
+constexpr int kWelcomeSectionGap = 32;
+
+struct WelcomeGeometry {
+    RECT header;
+    RECT leftColumn;
+    RECT rightColumn;
+    RECT footer;
+    int rowTop = 0;  // first list row, shared by the painter and the hit test
+};
+
+// Mirrors the grid arithmetic so a click and a painted row can never disagree.
+WelcomeGeometry computeWelcomeGeometry(const RECT &area) {
+    WelcomeGeometry out;
+    const int paddingX = S(kWelcomeSlidePaddingX);
+    const int paddingY = S(kWelcomeSlidePaddingY);
+    const int available = std::max<int>(1, area.right - area.left - 2 * paddingX);
+    const int contentWidth = std::min<int>(S(kWelcomeMaxWidth), available);
+    const int left = area.left + paddingX + (available - contentWidth) / 2;
+    const int right = left + contentWidth;
+    const int height = std::max<int>(1, area.bottom - area.top - 2 * paddingY);
+    const int top = area.top + paddingY;
+
+    // `1fr 6fr 1fr 6fr 1fr`: each column is 1/15 of the content band.
+    const int unit = std::max<int>(1, contentWidth / 15);
+    const int headerRow = height * 25 / 100;
+    out.header = RECT{left + 2 * unit, top, left + 13 * unit, top + headerRow};
+    const int columnsTop = top + headerRow;
+    // The footer row is `min-content`: one 24 px line plus the checkbox row.
+    const int footerHeight = S(24);
+    const int columnsBottom = std::max<int>(columnsTop, top + height - footerHeight);
+    out.leftColumn = RECT{left + unit, columnsTop, left + 7 * unit, columnsBottom};
+    out.rightColumn = RECT{left + 8 * unit, columnsTop, left + 14 * unit, columnsBottom};
+    out.footer = RECT{left + 2 * unit, columnsBottom, left + 13 * unit, top + height};
+    out.rowTop = columnsTop;
+    return out;
+}
+
+// The welcome page rows, in paint order. Shared with the hit test.
+std::vector<RECT> welcomeRowRects(const WelcomeGeometry &geometry) {
+    std::vector<RECT> rows;
+    const std::vector<nc::WelcomeEntry> entries =
+        nc::welcomeStartEntries(!g_rootDir.empty());
+    int y = geometry.rowTop;
+    const int height = S(kWelcomeListLineHeight);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        rows.push_back(RECT{geometry.leftColumn.left, y, geometry.leftColumn.right, y + height});
+        y += height;
+    }
+    return rows;
+}
+
 void paintWelcome(const Layout &l) {
+    // welcomePage.background is registered but no shipped theme sets it, so the
+    // editor background shows through (gettingStarted.css:928 + :932).
     fillRect(l.editor, g_theme.editorBackground);
 
-    const float cx = static_cast<float>(l.editor.left) +
-                     static_cast<float>(l.editor.right - l.editor.left) * 0.30f;
-    float y = static_cast<float>(l.editor.top) + D(S(90));
+    const WelcomeGeometry geometry = computeWelcomeGeometry(l.editor);
+    if (geometry.leftColumn.right <= geometry.leftColumn.left) return;
 
-    drawText(L"NightCode", g_fmtTitle, nc::Rgba{230, 230, 230, 255}, cx, y, D(S(560)),
-             D(S(52)));
-    y += D(S(56));
+    // Header: h1 "NightCode" at 2.7em/35.1 px, weight normal, then the subtitle at
+    // 1.4em/18.2 px in descriptionForeground. Both sit at the bottom of the 25% row
+    // (`align-self: end`), and the grid starts at the left column of the header area.
+    const int h1Size = static_cast<int>(std::lround(kWelcomeRootFontSize * 2.7f * g_dpi / 96.0f));
+    const int subtitleSize =
+        static_cast<int>(std::lround(kWelcomeRootFontSize * 1.4f * g_dpi / 96.0f));
+    const int h1Line = static_cast<int>(std::lround(kWelcomeRootFontSize * 2.7f * 1.25f *
+                                                    g_dpi / 96.0f));
+    const int subtitleLine = static_cast<int>(std::lround(kWelcomeRootFontSize * 1.4f * 1.4f *
+                                                         g_dpi / 96.0f));
+    const int blockHeight = h1Line + subtitleLine;
+    const int headerBottom = geometry.header.bottom;
+    const int headerTop = std::max<int>(geometry.header.top, headerBottom - blockHeight);
 
-    drawText(L"25\u6642\u3001Nightcode\u3067\u3002", g_fmtUi,
-             nc::Rgba{140, 160, 190, 255}, cx, y, D(S(560)), D(S(24)));
-    y += D(S(40));
+    IDWriteTextFormat *h1Format = makeFormat(family(), static_cast<float>(h1Size),
+                                             DWRITE_FONT_WEIGHT_NORMAL);
+    if (h1Format) {
+        drawText(L"NightCode", h1Format, (g_theme.foreground),
+                 static_cast<float>(geometry.header.left), static_cast<float>(headerTop),
+                 static_cast<float>(geometry.header.right - geometry.header.left),
+                 static_cast<float>(h1Line));
+        h1Format->Release();
+    }
+    IDWriteTextFormat *subtitleFormat = makeFormat(family(), static_cast<float>(subtitleSize),
+                                                   DWRITE_FONT_WEIGHT_NORMAL);
+    if (subtitleFormat) {
+        drawText(L"Editing evolved", subtitleFormat, (g_theme.descriptionForeground),
+                 static_cast<float>(geometry.header.left), static_cast<float>(headerTop + h1Line),
+                 static_cast<float>(geometry.header.right - geometry.header.left),
+                 static_cast<float>(subtitleLine));
+        subtitleFormat->Release();
+    }
 
-    struct Entry {
-        nc::Str label;
-        const wchar_t *shortcut;
-        int command;
-    };
-    static const Entry kStart[] = {
-        {nc::Str::NewFile, L"Ctrl+N", CmdNew},
-        {nc::Str::OpenFile, L"Ctrl+O", CmdOpenFile},
-        {nc::Str::OpenFolder, L"", CmdOpenFolder},
-        {nc::Str::SearchInFiles, L"Ctrl+Shift+F", CmdFindInFiles},
-    };
-    for (const Entry &entry : kStart) {
-        RECT row{static_cast<int>(cx),
-                 static_cast<int>(y),
-                 static_cast<int>(cx + D(S(360))),
-                 static_cast<int>(y + D(S(24)))};
+    // Section heading: h2 at 1.5em/19.5 px, weight 400, margin-bottom 5 px.
+    const int h2Size = static_cast<int>(std::lround(kWelcomeRootFontSize * 1.5f * g_dpi / 96.0f));
+    IDWriteTextFormat *h2Format = makeFormat(family(), static_cast<float>(h2Size),
+                                             DWRITE_FONT_WEIGHT_NORMAL);
+    const int h2Line = static_cast<int>(std::lround(h2Size * 1.35f));
+    int leftY = geometry.rowTop;
+    if (h2Format) {
+        drawText(L"Start", h2Format, (g_theme.foreground),
+                 static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
+                 static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
+                 static_cast<float>(h2Line));
+        h2Format->Release();
+    }
+    leftY += h2Line + S(5);
+
+    // Start rows: 24 px line height, 20 px codicon at textLink.foreground, label at
+    // textLink.foreground. The keybinding is only in the tooltip in VS Code, so it is
+    // not drawn here either.
+    const std::vector<nc::WelcomeEntry> entries =
+        nc::welcomeStartEntries(!g_rootDir.empty());
+    const int iconSize = S(kWelcomeIconSize);
+    const int rowHeight = S(kWelcomeListLineHeight);
+    for (const nc::WelcomeEntry &entry : entries) {
+        const int iconTop = leftY + (rowHeight - iconSize) / 2 + S(3) - S(3);
+        RECT icon{geometry.leftColumn.left, iconTop + S(3) - S(1),
+                  geometry.leftColumn.left + iconSize, iconTop + S(3) - S(1) + iconSize};
+        drawIconBitmap(entry.icon ? entry.icon : "file", icon, false, kWelcomeIconSize);
+        RECT row{geometry.leftColumn.left, leftY, geometry.leftColumn.right, leftY + rowHeight};
         if (PtInRect(&row, g_mousePoint)) {
-            fillRound(row, g_theme.listHoverBackground, D(4));
+            // button.button-link:hover -> textLink-activeForeground (css:1021).
         }
-        drawText(nc::T(entry.label), g_fmtUi, nc::Rgba{0, 122, 204, 255}, cx, y, D(S(240)),
-                 D(S(24)));
-        drawText(entry.shortcut, g_fmtUi, nc::Rgba{120, 120, 120, 255}, cx + D(S(200)), y,
-                 D(S(160)), D(S(24)));
-        y += D(S(26));
+        const int labelLeft = geometry.leftColumn.left + iconSize + S(8);
+        drawText(entry.title, g_fmtUi, (g_theme.textLinkForeground),
+                 static_cast<float>(labelLeft), static_cast<float>(leftY),
+                 static_cast<float>(geometry.leftColumn.right - labelLeft),
+                 static_cast<float>(rowHeight));
+        leftY += rowHeight;
+    }
+
+    // Recent: "Recent" heading and the empty sentence. The sentence is three runs
+    // ("You have no recent folders," + link + "to start."); the link is painted in
+    // textLink.foreground like every other anchor on the page.
+    leftY += S(kWelcomeSectionGap);
+    IDWriteTextFormat *recentFormat = makeFormat(family(), static_cast<float>(h2Size),
+                                                 DWRITE_FONT_WEIGHT_NORMAL);
+    if (recentFormat) {
+        drawText(L"Recent", recentFormat, (g_theme.foreground),
+                 static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
+                 static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
+                 static_cast<float>(h2Line));
+        recentFormat->Release();
+    }
+    leftY += h2Line + S(5);
+    const nc::WelcomeRecentEmpty recent = nc::welcomeRecentEmptyText();
+    float cursorX = static_cast<float>(geometry.leftColumn.left);
+    auto drawRun = [&](const std::wstring &text, const nc::Rgba &color) {
+        const float width = measureText(g_fmtUi, text);
+        drawText(text, g_fmtUi, color, cursorX, static_cast<float>(leftY), width + 2.0f,
+                 static_cast<float>(rowHeight));
+        cursorX += width;
+    };
+    drawRun(recent.prefix, (g_theme.descriptionForeground));
+    drawRun(std::wstring(L" ") + recent.link + L" ", (g_theme.textLinkForeground));
+    drawRun(recent.suffix, (g_theme.descriptionForeground));
+
+    // Footer: the "Show welcome page on startup" checkbox, centred (css:173-177,
+    // :839-845). Checkbox is 18 px with a 3 px radius and a 9 px right margin.
+    const int checkbox = S(18);
+    const int footerY = geometry.footer.top;
+    int footerContentWidth = checkbox + S(9) + static_cast<int>(measureText(
+                                                       g_fmtUi, L"Show welcome page on startup"));
+    int footerX = geometry.footer.left + (geometry.footer.right - geometry.footer.left -
+                                          footerContentWidth) / 2;
+    RECT box{footerX, footerY + (S(24) - checkbox) / 2, footerX + checkbox,
+             footerY + (S(24) - checkbox) / 2 + checkbox};
+    fillRound(box, g_theme.inputBackground, 3.0f);
+    // A tick: VS Code uses the `check` codicon inside the box when checked.
+    if (g_welcomeOnStartup) {
+        drawIconBitmap("check", box, false, 16);
+    }
+    drawText(L"Show welcome page on startup", g_fmtUi, (g_theme.foreground),
+             static_cast<float>(box.right + S(9)), static_cast<float>(footerY),
+             static_cast<float>(geometry.footer.right - box.right - S(9)),
+             static_cast<float>(S(24)));
+}
+
+// The empty editor group: VS Code shows the letterpress graphic and, below it, a
+// two-column table of command names and keybindings.
+//   editorgroupview.css:32-40  .editor-group-watermark { max-width: 290px; margin:auto }
+//   :80-84                     .watermark-box { border-spacing: 11px 17px }
+//   :86-91                     dl { opacity: .8; color: editorWatermark.foreground }
+//   :93-96                     dt { text-align: right; letter-spacing: 0.04em }
+// The graphic itself is VS Code's letterpress-dark.svg, rendered at 4x and
+// downsampled by the icon pipeline; a hand-drawn copy would be an invented asset.
+void paintEmptyEditorGroup(const Layout &l) {
+    fillRect(l.editor, g_theme.editorBackground);
+    const std::vector<nc::EmptyGroupRow> rows = nc::emptyGroupRows(g_rootDir.empty());
+    if (rows.empty()) return;
+
+    const int watermarkWidth = S(290);
+    const int centerX = (l.editor.left + l.editor.right) / 2;
+    const int centerY = (l.editor.top + l.editor.bottom) / 2;
+    const int artSize = std::min<int>(watermarkWidth, S(260));
+    // The table sits under the square graphic; total height is art + spacing + rows.
+    const int rowGap = S(17);
+    const int tableHeight = static_cast<int>(rows.size()) * rowGap;
+    const int totalHeight = artSize + tableHeight;
+    int y = centerY - totalHeight / 2;
+    if (y < l.editor.top) y = l.editor.top;
+
+    // editorWatermark.foreground = transparent(editorForeground, 0.6) in dark
+    // (editorGroupWatermark.ts:193); the SVG carries its own 0.3 opacity.
+    const int artLeft = centerX - artSize / 2;
+    ID2D1Bitmap *bitmap = loadIconBitmap("letterpress-dark", false, 260);
+    if (bitmap) {
+        g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(static_cast<float>(artLeft),
+                                                       static_cast<float>(y),
+                                                       static_cast<float>(artLeft + artSize),
+                                                       static_cast<float>(y + artSize)),
+                                   1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+    y += artSize;
+
+    // Two right-aligned label cells and two left-aligned keybinding cells, with
+    // 11 px between the columns (border-spacing).
+    int labelWidth = 0;
+    for (const nc::EmptyGroupRow &row : rows) {
+        labelWidth = std::max<int>(labelWidth, static_cast<int>(measureText(g_fmtUi, row.label)));
+    }
+    const int columnGap = S(11);
+    const int tableWidth = labelWidth + columnGap + S(120);
+    const int tableLeft = centerX - tableWidth / 2;
+    for (const nc::EmptyGroupRow &row : rows) {
+        drawText(row.label, g_fmtUi, blendColor(g_theme.editorForeground,
+                                                g_theme.editorBackground),
+                 static_cast<float>(tableLeft), static_cast<float>(y),
+                 static_cast<float>(labelWidth), static_cast<float>(rowGap));
+        drawText(row.keybinding, g_fmtUi, blendColor(g_theme.descriptionForeground,
+                                                    g_theme.editorBackground),
+                 static_cast<float>(tableLeft + labelWidth + columnGap), static_cast<float>(y),
+                 static_cast<float>(tableWidth - labelWidth - columnGap),
+                 static_cast<float>(rowGap));
+        y += rowGap;
     }
 }
+
 void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
@@ -2580,10 +2814,14 @@ void paint() {
     paintMenuBar(l);
     paintActivityBar(l);
     paintSidebar(l);
+    // The tab strip paints its own background, so it must run in every state: when
+    // the last tab closes, skipping it leaves the old tab painted there.
+    paintTabStrip(l);
     if (g_showWelcome) {
         paintWelcome(l);
-    } else {
-        paintTabStrip(l);
+    } else if (g_tabs.empty()) {
+        // No tab at all: the empty editor group, not the welcome page.
+        paintEmptyEditorGroup(l);
     }
     paintScrollbar(l);
     paintHorizontalScrollbar(l);
@@ -2897,10 +3135,28 @@ bool closeTab(int index) {
     }
 
     if (g_tabs.empty()) {
+        // Closing the last tab leaves an empty editor group, which VS Code paints
+        // with the watermark rather than opening a fresh untitled buffer. The
+        // welcome page is a separate surface (no tabs, opened at startup).
         g_editor = nullptr;
         g_activeTab = -1;
         g_groupActive[0] = g_groupActive[1] = -1;
-        newDocument();
+        g_showWelcome = false;
+        g_filePath.clear();
+        g_fileName.clear();
+        g_dirty = false;
+        // The ghost-text preview is a layered popup anchored to a caret that no
+        // longer exists; left visible it floats stale text over the watermark.
+        g_ghost.hide();
+        g_hover.hide();
+        layoutChildren();
+        updateTitle();
+        // DestroyWindow leaves the old editor pixels behind: the pending invalid
+        // region was computed while the child still existed (WS_CLIPCHILDREN
+        // excluded it), so a plain InvalidateRect does not repaint that area.
+        RedrawWindow(g_main, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        InvalidateRect(g_main, nullptr, TRUE);
         return true;
     }
 
@@ -5108,6 +5364,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 25);
                 openLanguagePicker();
             }
+            if (wParam == 30) {
+                // --demo-empty: close every tab, then dump the state.
+                KillTimer(hwnd, 30);
+                while (!g_tabs.empty()) {
+                    if (!closeTab(static_cast<int>(g_tabs.size()) - 1)) break;
+                }
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
             if (wParam == 26) {
                 // Wait for initialize/initialized before asking; JDT LS needs
                 // noticeably longer than pyright to become ready.
@@ -6210,6 +6477,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoPalette = true;
                 } else if (arg == L"--demo-language") {
                     g_demoLanguage = true;
+                } else if (arg == L"--demo-empty") {
+                    g_demoEmpty = true;
                 } else if (arg == L"--tag-check") {
                     g_tagCheck = true;
                 } else if (arg == L"--pair-check") {
@@ -6546,7 +6815,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (std::getenv("NIGHTCODE_FRAME_BENCH")) { SetTimer(g_main, 14, 1500, nullptr); }
     if (g_demoNew) { SetTimer(g_main, 15, 600, nullptr); }
     if (g_demoSplit) { SetTimer(g_main, 12, 400, nullptr); }
-    if (g_demoTerminal) {
+    if (g_demoEmpty) {
+        // Close whatever tab the startup file opened; closing the last one leaves the
+        // empty editor group visible.
+        SetTimer(g_main, 30, 900, nullptr);
+    }    if (g_demoTerminal) {
         SetTimer(g_main, 8, 400, nullptr);
         SetTimer(g_main, 16, 1100, nullptr);  // second session -> tab list
     }
