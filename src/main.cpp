@@ -56,6 +56,7 @@
 #include "json.hpp"
 #include "menupopup.hpp"
 #include "autotag.hpp"
+#include "autopair.hpp"
 #include "hexviewer.hpp"
 #include "imageviewer.hpp"
 #include "languages.hpp"
@@ -109,6 +110,9 @@ bool g_demoSplit = false;
 bool g_demoNew = false;
 bool g_demoLanguage = false;
 bool g_tagCheck = false;
+// --pair-check: drives the bracket/quote pairing path through real WM_CHAR input
+// and writes build\pair-check.txt, like --tag-check does for tags.
+bool g_pairCheck = false;
 bool g_lspCheck = false;
 std::string g_startupLanguage;  // --language <vscode id>
 // Ctrl+K is a chord prefix (VS Code: Ctrl+K M = change language mode). Holding
@@ -1681,6 +1685,132 @@ void handleCharAdded(HWND editor, int ch) {
         isWordChar(c)) {
         showHtmlAutocomplete(editor);
     }
+}
+
+// ------------------------------------------------------- bracket/quote pairing
+//
+// `editor.autoClosingOvertype: "auto"` only steps over a closer that the pair
+// logic inserted itself. Scintilla has no per-character provenance, so the one
+// closer we inserted (and the caret position it sits at) is remembered here; any
+// other edit or caret move invalidates it.
+struct AutoCloseMarker {
+    HWND editor = nullptr;
+    long long closePosition = -1;  // position of the auto-inserted closer
+    char closeChar = 0;
+};
+AutoCloseMarker g_autoClose;
+
+void clearAutoCloseMarker() { g_autoClose = AutoCloseMarker{}; }
+
+nc::TokenRole tokenRoleAt(HWND editor, long long position, nc::LanguageId language) {
+    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
+    if (position < 0 || position >= length) return nc::TokenRole::Default;
+    const int style = static_cast<int>(SendMessageW(editor, SCI_GETSTYLEAT,
+                                                    static_cast<WPARAM>(position), 0));
+    return nc::roleForStyle(language, style);
+}
+
+// Applies VS Code's auto-closing rules to a typed character. Returns true when the
+// character was fully handled (the caller must not forward WM_CHAR).
+bool handleAutoPairChar(HWND editor, WPARAM wParam) {
+    if (!editor) return false;
+    const char typed = static_cast<char>(wParam & 0x7F);
+    if (typed == 0) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return false;
+
+    const nc::LanguageId language = languageForEditor(editor);
+    nc::AutoPairInput input;
+    input.language = language;
+    input.typed = typed;
+
+    const Sci_Position selectionStart =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position selectionEnd =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0));
+    const Sci_Position caret =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    input.hasSelection = selectionStart != selectionEnd;
+    input.before = textBeforeCaret(editor, 8);
+    input.after = textAfterCaret(editor, 8);
+    input.beforeRole = tokenRoleAt(editor, caret - 1, language);
+    input.afterRole = tokenRoleAt(editor, caret, language);
+    input.closingWasAutoInserted = g_autoClose.editor == editor &&
+                                   g_autoClose.closePosition == caret &&
+                                   g_autoClose.closeChar == typed;
+
+    const nc::AutoPairAction action = nc::decideAutoPair(input);
+    switch (action) {
+        case nc::AutoPairAction::None:
+            clearAutoCloseMarker();
+            return false;
+
+        case nc::AutoPairAction::WrapSelection: {
+            const char close = nc::closingFor(language, typed);
+            const std::string openText(1, typed);
+            const std::string closeText(1, close);
+            SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+            SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(selectionEnd),
+                         reinterpret_cast<LPARAM>(closeText.c_str()));
+            SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(selectionStart),
+                         reinterpret_cast<LPARAM>(openText.c_str()));
+            SendMessageW(editor, SCI_SETSEL, static_cast<WPARAM>(selectionStart + 1),
+                         static_cast<LPARAM>(selectionEnd + 1));
+            SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+            clearAutoCloseMarker();
+            return true;
+        }
+
+        case nc::AutoPairAction::SkipOver: {
+            SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(caret + 1), 0);
+            clearAutoCloseMarker();
+            return true;
+        }
+
+        case nc::AutoPairAction::InsertPair: {
+            const char close = nc::closingFor(language, typed);
+            const std::string pair{typed, close};
+            SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(caret),
+                         reinterpret_cast<LPARAM>(pair.c_str()));
+            SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(caret + 1), 0);
+            g_autoClose.editor = editor;
+            g_autoClose.closePosition = caret + 1;
+            g_autoClose.closeChar = close;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Backspace between an empty pair deletes both characters, like VS Code's
+// `autoClosingDelete: "auto"`. Returns true when the key was consumed.
+bool handleAutoPairBackspace(HWND editor) {
+    if (!editor) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return false;
+    const Sci_Position selectionStart =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position selectionEnd =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0));
+    if (selectionStart != selectionEnd) return false;  // a selection deletes normally
+    const Sci_Position caret =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    if (caret <= 0) return false;
+    const int previous =
+        static_cast<int>(SendMessageW(editor, SCI_GETCHARAT, static_cast<WPARAM>(caret - 1), 0));
+    const int next =
+        static_cast<int>(SendMessageW(editor, SCI_GETCHARAT, static_cast<WPARAM>(caret), 0));
+    if (!nc::deletesEmptyPair(static_cast<char>(previous), static_cast<char>(next))) return false;
+    // `autoClosingDelete: "auto"` only joins an empty pair whose closer the editor
+    // inserted. An empty `()` the user typed on purpose is not special-cased: the
+    // marker only survives while both characters are still there.
+    if (g_autoClose.editor != editor || g_autoClose.closePosition != caret ||
+        g_autoClose.closeChar != next) {
+        return false;
+    }
+    SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+    SendMessageW(editor, SCI_DELETERANGE, static_cast<WPARAM>(caret - 1), 2);
+    SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+    clearAutoCloseMarker();
+    return true;
 }
 
 // Line height note: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO (1.35 on
@@ -3857,6 +3987,18 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if ((wParam == '"' || wParam == '\'') && handleHtmlQuoteChar(hwnd, wParam)) {
             return 0;
         }
+        // Language-defined bracket/quote pairing for every other language. HTML/XML
+        // keep their own tag-aware path above (quotes inside a tag also drive the
+        // attribute-value list). Backspace is checked first: it must see the marker
+        // before the fall-through below invalidates it.
+        if (!isHtmlLike(hwnd) && wParam == VK_BACK && handleAutoPairBackspace(hwnd)) {
+            return 0;
+        }
+        if (!isHtmlLike(hwnd) && handleAutoPairChar(hwnd, wParam)) {
+            return 0;
+        }
+        // Any other character breaks the "this closer was auto-inserted" link.
+        clearAutoCloseMarker();
         // Auto-pop the completion list after an identifier character, but only
         // once the user has typed two of them (avoids noise on every keystroke).
         if (isWordChar(static_cast<char>(wParam & 0x7F)) && !SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0)) {
@@ -5890,6 +6032,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoLanguage = true;
                 } else if (arg == L"--tag-check") {
                     g_tagCheck = true;
+                } else if (arg == L"--pair-check") {
+                    g_pairCheck = true;
                 } else if (arg == L"--lsp-check") {
                     g_lspCheck = true;
                 } else if (arg == L"--language") {
@@ -6253,6 +6397,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         bool attributeSuggestions = false;
         std::string quotes;
         std::string closing;
+        if (!g_editor) newDocument();
         if (g_editor) {
             reset("");
             type("<div");
@@ -6301,6 +6446,84 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                                          "<div><span></span>") == 0
                              ? 1
                              : 0);
+            std::fclose(file);
+        }
+    }
+    if (g_pairCheck) {
+        // Same idea as --tag-check, but for the language-defined bracket/quote
+        // rules: the real WM_CHAR subclass path decides, not the pure function.
+        auto type = [](const char *text) {
+            for (const char *ch = text; *ch; ++ch) {
+                SendMessageW(g_editor, WM_CHAR, static_cast<WPARAM>(*ch), 0);
+            }
+        };
+        auto reset = [](const char *text) {
+            SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text));
+            const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(length), 0);
+            SendMessageW(g_editor, SCI_AUTOCCANCEL, 0, 0);
+        };
+
+        std::string paren;
+        std::string closerSkipped;
+        std::string backspace;
+        std::string beforeWord;
+        std::string wrapped;
+        // The welcome page leaves no Scintilla window behind, and the probe is
+        // about editor input, so make the untitled buffer it needs.
+        if (!g_editor) newDocument();
+        if (g_editor) {
+            // The pairing rules are per language, so pin Python: an untitled
+            // buffer is Plain Text, which deliberately has no pairs.
+            applyLanguageToActiveTab(nc::LanguageId::Python);
+            // `print(` -> `print()` with the caret between the parens.
+            reset("");
+            type("print(");
+            paren = editorText(g_editor);
+
+            // Typing the auto-inserted `)` steps over it instead of doubling.
+            type(")");
+            closerSkipped = editorText(g_editor);
+
+            // Backspace between the empty pair removes both characters.
+            reset("");
+            type("print(");
+            SendMessageW(g_editor, WM_CHAR, VK_BACK, 0);
+            backspace = editorText(g_editor);
+
+            // `(x` must not become `()x`: a bracket before a word stays single.
+            reset("x");
+            SendMessageW(g_editor, SCI_GOTOPOS, 0, 0);
+            type("(");
+            beforeWord = editorText(g_editor);
+
+            // A selection is wrapped rather than replaced.
+            reset("value");
+            SendMessageW(g_editor, SCI_SETSEL, 0, 5);
+            type("(");
+            wrapped = editorText(g_editor);
+        }
+
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\pair-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "editor=%p lang=%s\n"
+                         "paren=%s expected=print() ok=%d\n"
+                         "skip=%s expected=print() ok=%d\n"
+                         "backspace=%s expected=print ok=%d\n"
+                         "before_word=%s expected=(x ok=%d\n"
+                         "wrap=%s expected=(value) ok=%d\n",
+                         static_cast<void *>(g_editor),
+                         g_editor ? nc::language(languageForEditor(g_editor)).vscodeId : "-",
+                         paren.c_str(), paren == "print()" ? 1 : 0,
+                         closerSkipped.c_str(), closerSkipped == "print()" ? 1 : 0,
+                         backspace.c_str(), backspace == "print" ? 1 : 0,
+                         beforeWord.c_str(), beforeWord == "(x" ? 1 : 0,
+                         wrapped.c_str(), wrapped == "(value)" ? 1 : 0);
             std::fclose(file);
         }
     }
