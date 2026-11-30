@@ -3318,14 +3318,24 @@ void lspPump() {
         // Scintilla cancels the widget when the list's first entries do not match
         // the prefix (a server list usually starts with dunders/other names), so
         // filter to the matching labels and pass the typed prefix for replacement.
+        //
+        // SCI_AUTOCSETTYPESEPARATOR makes each entry `label<sep>detail`, which draws
+        // the server's `detail` (a signature, a type) as grey text beside the name
+        // instead of throwing it away: this is the column VS Code's suggest widget
+        // fills from the same field.
         std::string filtered;
         for (const nc::LspCompletionItem &item : events.completion) {
             if (typed.size() > item.label.size()) continue;
             if (_strnicmp(item.label.c_str(), typed.c_str(), typed.size()) != 0) continue;
             filtered += item.label;
+            if (!item.detail.empty()) {
+                filtered.push_back('\x01');
+                filtered += item.detail;
+            }
             filtered.push_back('\n');
         }
         if (!filtered.empty()) {
+            SendMessageW(g_editor, SCI_AUTOCSETTYPESEPARATOR, '\x01', 0);
             SendMessageW(g_editor, SCI_AUTOCSHOW, static_cast<WPARAM>(prefix),
                          reinterpret_cast<LPARAM>(filtered.c_str()));
         }
