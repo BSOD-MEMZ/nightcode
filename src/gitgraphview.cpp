@@ -158,6 +158,7 @@ bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
         return false;
     }
     if (selected_ < 0 && !commits_.empty()) selected_ = 0;
+    computeLaneOccupancy();
     InvalidateRect(window_, nullptr, TRUE);
     return true;
 }
@@ -188,6 +189,39 @@ int GitGraphView::visibleRows() const {
 void GitGraphView::clampScroll() {
     const int maxRow = std::max(0, static_cast<int>(commits_.size()) - visibleRows());
     scrollRow_ = std::clamp(scrollRow_, 0, maxRow);
+}
+
+void GitGraphView::computeLaneOccupancy() {
+    const int count = static_cast<int>(commits_.size());
+    lanes_.assign(static_cast<size_t>(count), {});
+    if (count == 0) return;
+
+    // Every commit's lane is drawn from its own row down to the row of its last
+    // parent; a run longer than one row is what makes a branch line continuous even
+    // when the child has scrolled out of view.
+    std::vector<int> lastRow(static_cast<size_t>(count), -1);
+    for (int index = 0; index < count; ++index) {
+        int last = index;
+        for (const std::string &parentHash : commits_[static_cast<size_t>(index)].parents) {
+            for (int j = index + 1; j < count; ++j) {
+                if (commits_[static_cast<size_t>(j)].hash == parentHash) {
+                    last = std::max(last, j);
+                    break;
+                }
+            }
+        }
+        lastRow[static_cast<size_t>(index)] = last;
+    }
+    for (int index = 0; index < count; ++index) {
+        const int lane = commits_[static_cast<size_t>(index)].lane;
+        for (int row = index; row <= lastRow[static_cast<size_t>(index)] && row < count; ++row) {
+            lanes_[static_cast<size_t>(row)].push_back(lane);
+        }
+    }
+    for (std::vector<int> &row : lanes_) {
+        std::sort(row.begin(), row.end());
+        row.erase(std::unique(row.begin(), row.end()), row.end());
+    }
 }
 
 void GitGraphView::paint(HDC dc) {
@@ -260,9 +294,24 @@ void GitGraphView::paintRow(HDC dc, int index, int y, int rowHeightPx, const REC
         DeleteObject(brush);
     }
 
-    // Lane lines. A commit's own lane is drawn as a vertical line through its row;
-    // a parent edge is a short diagonal from this commit's lane to the parent's lane.
+    // Lane lines. Vertical segments come from the occupancy table, so a branch line
+    // stays continuous while scrolling; a parent edge that changes lane is a short
+    // diagonal from this commit's lane to the parent's lane over the row below.
     const int centreY = y + row / 2;
+    const int rightEdge = S(12) + laneCount() * lane;
+    auto laneX = [&](int laneIndex) { return S(12) + laneIndex * lane + lane / 2; };
+    if (index < static_cast<int>(lanes_.size())) {
+        for (int laneIndex : lanes_[static_cast<size_t>(index)]) {
+            if (laneX(laneIndex) >= rightEdge) continue;
+            HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)),
+                                 toColor(laneColor(theme_, laneIndex)));
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            MoveToEx(dc, laneX(laneIndex), y, nullptr);
+            LineTo(dc, laneX(laneIndex), y + row);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+        }
+    }
     for (size_t p = 0; p < commit.parents.size(); ++p) {
         const std::string &parentHash = commit.parents[p];
         // Find the parent's row and lane. `git log --topo-order` guarantees the
@@ -270,23 +319,14 @@ void GitGraphView::paintRow(HDC dc, int index, int y, int rowHeightPx, const REC
         for (size_t j = static_cast<size_t>(index) + 1; j < commits_.size(); ++j) {
             if (commits_[j].hash != parentHash) continue;
             const int parentLane = commits_[j].lane;
-            const int parentY = y + row / 2 +
-                                static_cast<int>((j - static_cast<size_t>(index)) * row);
-            const int x1 = S(12) + commit.lane * lane + lane / 2;
-            const int x2 = S(12) + parentLane * lane + lane / 2;
-            HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), toColor(laneColor(theme_, commit.lane)));
+            if (parentLane == commit.lane) break;  // straight line, already drawn
+            const int x1 = laneX(commit.lane);
+            const int x2 = laneX(parentLane);
+            HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)),
+                                 toColor(laneColor(theme_, commit.lane)));
             HGDIOBJ oldPen = SelectObject(dc, pen);
-            if (x1 == x2) {
-                MoveToEx(dc, x1, centreY, nullptr);
-                LineTo(dc, x2, parentY);
-            } else {
-                // Diagonal to the parent's lane: draw it across one row then straight
-                // down, which keeps crossings readable.
-                MoveToEx(dc, x1, centreY, nullptr);
-                LineTo(dc, x2, centreY + row);
-                MoveToEx(dc, x2, centreY + row, nullptr);
-                LineTo(dc, x2, parentY);
-            }
+            MoveToEx(dc, x1, centreY, nullptr);
+            LineTo(dc, x2, y + row);
             SelectObject(dc, oldPen);
             DeleteObject(pen);
             break;
@@ -308,7 +348,7 @@ void GitGraphView::paintRow(HDC dc, int index, int y, int rowHeightPx, const REC
 
     // Subject, then the refs as small badges, then short hash and author.
     int textLeft = S(12) + graphWidth + S(10);
-    const int reserved = S(8) + S(60) + S(96);
+    const int reserved = S(16) + S(60) + S(96);
     int subjectWidth = client.right - textLeft - reserved;
 
     // Refs: "HEAD -> master" is drawn right-aligned as a badge. The subject is

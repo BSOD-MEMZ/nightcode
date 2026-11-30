@@ -58,6 +58,9 @@ private:
     void clampScroll();
     void paint(HDC dc);
     void paintRow(HDC dc, int index, int y, int rowHeight, const RECT &client);
+    // Recomputes lanes_ from the loaded commits: a lane is occupied on row r when a
+    // commit at or above r has a parent at or below r in that lane.
+    void computeLaneOccupancy();
     void scrollThumb(HDC dc, const RECT &client);
     RECT thumbRect(const RECT &client) const;
 
@@ -72,6 +75,10 @@ private:
     std::wstring repo_;
     std::wstring error_;
     std::vector<GitCommit> commits_;
+    // Per-row lane occupancy: `lanes_[row]` holds every lane that has a line crossing
+    // that row. Without it, scrolling would drop the vertical segments whose commit
+    // is above the viewport.
+    std::vector<std::vector<int>> lanes_;
     int scrollRow_ = 0;
     int selected_ = -1;
     bool dragging_ = false;

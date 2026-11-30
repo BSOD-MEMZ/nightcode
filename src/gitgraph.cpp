@@ -211,10 +211,11 @@ void assignLanes(std::vector<GitCommit> &commits) {
         laneOf[commit.hash] = lane;
 
         // Reserve the parent's lane: the first parent inherits this lane (so the
-        // branch line continues straight), later parents take a fresh one.
+        // branch line continues straight), later parents take the next lane over.
         for (size_t p = 0; p < commit.parents.size(); ++p) {
             const std::string &parent = commit.parents[p];
-            const int handedDown = (p == 0) ? lane : lane + 1 + static_cast<int>(p);
+            const int handedDown =
+                (p == 0) ? lane : lane + static_cast<int>(p);
             reserved[parent].insert(handedDown);
         }
     }
