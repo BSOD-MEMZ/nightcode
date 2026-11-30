@@ -64,6 +64,7 @@
 #include "imageviewer.hpp"
 #include "languages.hpp"
 #include "search.hpp"
+#include "searchview.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
 
@@ -463,6 +464,19 @@ int g_hoverTreeRow = -1;
 int g_listScroll = 0;  // pixels scrolled in the explorer / results list
 std::vector<nc::SearchMatch> g_searchResults;
 bool g_showingResults = false;
+// Search view state: the query the results belong to (so the preview highlight and
+// the include/exclude globs survive until the next search) and the grouped rows.
+nc::SearchQuery g_searchQuery;
+std::vector<nc::SearchFileResult> g_searchFiles;
+// Flattened tree rows: a file header followed by its matches, in paint order.
+struct SearchRow {
+    bool header = true;
+    int file = 0;
+    int match = 0;
+};
+std::vector<SearchRow> g_searchRows;
+std::wstring g_searchSummary;
+bool g_searchTruncated = false;
 std::wstring g_statusMessage;
 int g_statusLine = 1;
 int g_statusColumn = 1;
@@ -2472,24 +2486,77 @@ void paintSidebar(const Layout &l) {
     int y = header.bottom - rowOffset;
 
     if (g_showingResults) {
-        for (size_t k = static_cast<size_t>(firstRow); k < g_searchResults.size(); ++k) {
+        // Two-level tree: a file header row, then its matches. Indentation and the
+        // match highlight follow VS Code's search results view.
+        for (size_t k = static_cast<size_t>(firstRow); k < g_searchRows.size(); ++k) {
             if (y + row > l.sidebar.bottom) break;
             RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
             if (static_cast<int>(k) == g_selectedTreeRow) {
                 fillRect(item, g_theme.listActiveSelectionBackground);
+            } else if (static_cast<int>(k) == g_hoverTreeRow) {
+                fillRect(item, g_theme.listHoverBackground);
             }
-            const nc::SearchMatch &m = g_searchResults[k];
-            std::wstring label = PathFindFileNameW(m.path.c_str());
-            label += L":" + std::to_wstring(m.line) + L"  " + widen(m.preview);
-            drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
-                     static_cast<float>(item.left + S(g_theme.treeIndent) + S(g_theme.listIconGap)),
-                     static_cast<float>(item.top),
-                     static_cast<float>(item.right - item.left - 2 * S(g_theme.listIconGap)),
-                     static_cast<float>(row));
+            const SearchRow &entry = g_searchRows[k];
+            const nc::SearchFileResult &file = g_searchFiles[static_cast<size_t>(entry.file)];
+            const int indent = S(g_theme.treeIndent);
+            const int gap = S(g_theme.listIconGap);
+            if (entry.header) {
+                RECT chevron{item.left + indent, y, item.left + indent + S(g_theme.listTwistySize),
+                             y + row};
+                drawIconBitmap(file.expanded ? "chevron-down" : "chevron-right", chevron, false);
+                RECT icon{chevron.right, y, chevron.right + S(g_theme.listIconSize), y + row};
+                drawIconBitmap("seti-" + setiDefinitionFor(file.name), icon, false);
+                const int labelLeft = icon.right + gap;
+                const std::wstring label =
+                    file.name + L"  " + std::to_wstring(file.matches.size());
+                drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
+                         static_cast<float>(labelLeft), static_cast<float>(item.top),
+                         static_cast<float>(item.right - labelLeft - gap),
+                         static_cast<float>(row));
+            } else {
+                const nc::SearchMatch &match =
+                    file.matches[static_cast<size_t>(entry.match)];
+                const int left = item.left + indent * 2 + S(g_theme.listIconSize);
+                const int lineWidth =
+                    static_cast<int>(measureText(g_fmtUi, std::to_wstring(match.line)));
+                const std::wstring number = std::to_wstring(match.line);
+                drawText(number, g_fmtUi, nc::Rgba{133, 133, 133, 255},
+                         static_cast<float>(left), static_cast<float>(item.top),
+                         static_cast<float>(lineWidth + 2), static_cast<float>(row));
+                const std::wstring preview = widen(match.preview);
+                const float previewLeft =
+                    static_cast<float>(left + lineWidth + S(8));
+                drawText(preview, g_fmtUi, nc::Rgba{204, 204, 204, 255}, previewLeft,
+                         static_cast<float>(item.top),
+                         static_cast<float>(item.right - previewLeft - gap),
+                         static_cast<float>(row));
+                // Match highlight: VS Code colours the matched substring inside the
+                // preview (searchEditor.foreground / editor.findMatchHighlightBackground).
+                const nc::PreviewSpan span = nc::findPreviewSpan(match.preview, g_searchQuery);
+                if (span.found && span.length > 0) {
+                    const std::wstring prefix = widen(match.preview.substr(
+                        0, static_cast<size_t>(span.start)));
+                    const std::wstring matched = widen(match.preview.substr(
+                        static_cast<size_t>(span.start), static_cast<size_t>(span.length)));
+                    const float prefixWidth = measureText(g_fmtUi, prefix);
+                    const float matchedWidth = measureText(g_fmtUi, matched);
+                    if (matchedWidth > 0.5f) {
+                        RECT highlight{static_cast<int>(previewLeft + prefixWidth),
+                                       static_cast<int>(item.top + row / 6),
+                                       static_cast<int>(previewLeft + prefixWidth +
+                                                        matchedWidth),
+                                       static_cast<int>(item.bottom - row / 6)};
+                        fillRect(highlight, g_theme.findMatchBackground);
+                        drawText(matched, g_fmtUi, nc::Rgba{255, 255, 255, 255}, 
+                                 previewLeft + prefixWidth, static_cast<float>(item.top),
+                                 matchedWidth + 2.0f, static_cast<float>(row));
+                    }
+                }
+            }
             y += row;
         }
-        if (g_searchResults.empty()) {
-            drawText(L"No results", g_fmtUi, nc::Rgba{133, 133, 133, 255},
+        if (g_searchRows.empty()) {
+            drawText(nc::T(nc::Str::NoResults), g_fmtUi, nc::Rgba{133, 133, 133, 255},
                      static_cast<float>(l.sidebar.left + S(g_theme.treeIndent) + S(g_theme.listIconGap)),
                      static_cast<float>(y),
                      static_cast<float>(l.sidebar.right - l.sidebar.left - 2 * S(g_theme.listIconGap)),
@@ -2675,7 +2742,7 @@ void paintSidebarScrollbar(const Layout &l) {
     if (l.sidebarScroll.right <= l.sidebarScroll.left) return;
     if (l.sidebar.right <= l.sidebar.left) return;
 
-    const int rowCount = g_showingResults ? static_cast<int>(g_searchResults.size())
+    const int rowCount = g_showingResults ? static_cast<int>(g_searchRows.size())
                                           : static_cast<int>(g_treeRows.size());
     const int rowHeight = S(g_theme.listRowHeight);
     const int headerHeight = S(g_theme.paneHeaderHeight);
@@ -5003,13 +5070,24 @@ void runFindInFilesWith(const std::string &query) {
     if (query.empty()) return;
 
     nc::SearchRequest request;
-    request.query = query;
+    // The query's own flags (case / whole word / regex / include) come from the
+    // search box when it has been used; the plain Ctrl+Shift+F path keeps the
+    // defaults and searches the word under the caret, like VS Code.
+    g_searchQuery.text = query;
+    nc::applyQueryToRequest(g_searchQuery, &request);
+    if (request.query.empty()) request.query = query;
     // One list, derived from the language registry: a newly registered language
     // is searchable without a second extension list to forget about.
-    request.includeExtensions = nc::sourceFileExtensions();
-    request.includeExtensions.push_back(".txt");
+    if (request.includeExtensions.empty()) {
+        request.includeExtensions = nc::sourceFileExtensions();
+        request.includeExtensions.push_back(".txt");
+    }
 
-    if (!g_filePath.empty()) {
+    if (!g_rootDir.empty()) {
+        // A folder is open: search the whole workspace, not just the current file's
+        // directory. VS Code's search view is workspace-scoped.
+        request.root = g_rootDir;
+    } else if (!g_filePath.empty()) {
         wchar_t dir[MAX_PATH]{};
         wcscpy_s(dir, g_filePath.c_str());
         PathRemoveFileSpecW(dir);
@@ -5021,14 +5099,46 @@ void runFindInFilesWith(const std::string &query) {
     }
 
     const nc::SearchResult result = nc::findInFiles(request);
-    g_searchResults = result.matches;
+    // Exclude globs and path-level include patterns are applied here: the scanner
+    // filters by extension and skips its own default directories, but a pattern like
+    // "src/*.cpp" or "*.min.js" cannot be expressed as an extension list.
+    std::vector<nc::SearchMatch> kept;
+    kept.reserve(result.matches.size());
+    for (const nc::SearchMatch &match : result.matches) {
+        if (!g_searchQuery.exclude.empty() &&
+            nc::globListMatches(g_searchQuery.exclude, match.path)) {
+            continue;
+        }
+        if (!g_searchQuery.include.empty() &&
+            g_searchQuery.include.find('/') != std::string::npos &&
+            !nc::globListMatches(g_searchQuery.include, match.path)) {
+            continue;
+        }
+        kept.push_back(match);
+    }
+    g_searchResults = std::move(kept);
     g_showingResults = true;
     g_selectedTreeRow = 0;
+    g_listScroll = 0;
+
+    // Build the tree the painter and the hit test share: one header row per file,
+    // then one row per match, exactly like VS Code's search results view.
+    g_searchFiles = nc::groupSearchResults(g_searchResults);
+    g_searchRows.clear();
+    for (size_t file = 0; file < g_searchFiles.size(); ++file) {
+        g_searchRows.push_back(SearchRow{true, static_cast<int>(file), -1});
+        if (!g_searchFiles[file].expanded) continue;
+        for (size_t match = 0; match < g_searchFiles[file].matches.size(); ++match) {
+            g_searchRows.push_back(
+                SearchRow{false, static_cast<int>(file), static_cast<int>(match)});
+        }
+    }
+    g_searchTruncated = result.truncated;
+    g_searchSummary = nc::searchSummary(g_searchFiles, result.truncated);
 
     wchar_t status[200];
-    wchar_t matches[96];
-    swprintf_s(matches, nc::T(nc::Str::Matches), static_cast<int>(g_searchResults.size()));
-    swprintf_s(status, L"%s  %d F  %.0f ms", matches, result.filesMatched, result.elapsedMs);
+    swprintf_s(status, L"%s  %d F  %.0f ms", g_searchSummary.c_str(), result.filesMatched,
+               result.elapsedMs);
     g_statusMessage = status;
 
     InvalidateRect(g_main, nullptr, FALSE);
@@ -5040,11 +5150,21 @@ void runFindInFiles() {
     runFindInFilesWith(query);
 }
 
-void openSearchResult(size_t index) {
-    if (index >= g_searchResults.size()) return;
-    const nc::SearchMatch &m = g_searchResults[index];
+void openSearchResult(size_t fileIndex, size_t matchIndex) {
+    if (fileIndex >= g_searchFiles.size()) return;
+    const nc::SearchFileResult &file = g_searchFiles[fileIndex];
+    if (matchIndex >= file.matches.size()) return;
+    const nc::SearchMatch &m = file.matches[matchIndex];
     if (m.path != g_filePath) openFile(m.path);
     SendMessageW(g_editor, SCI_GOTOLINE, static_cast<WPARAM>(m.line - 1), 0);
+    // Select the matched span so the hit is visible, like VS Code's search view.
+    const Sci_Position lineStart = static_cast<Sci_Position>(SendMessageW(
+        g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(m.line - 1), 0));
+    if (lineStart >= 0) {
+        const int length = static_cast<int>(g_searchQuery.text.size());
+        SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(lineStart + (m.column - 1)),
+                     static_cast<LPARAM>(lineStart + (m.column - 1) + length));
+    }
     SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
     SetFocus(g_editor);
     InvalidateRect(g_main, nullptr, FALSE);
@@ -6965,7 +7085,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const Layout layout = computeLayout(hwnd);
             if (PtInRect(&layout.sidebar, pt) && !g_showWelcome) {
                 const int rowCount = g_showingResults
-                                         ? static_cast<int>(g_searchResults.size())
+                                         ? static_cast<int>(g_searchRows.size())
                                          : static_cast<int>(g_treeRows.size());
                 const int rowHeight = S(g_theme.listRowHeight);
                 const int viewHeight = (layout.sidebar.bottom - layout.sidebar.top) -
@@ -7017,7 +7137,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!g_showWelcome && PtInRect(&layout.sidebarScroll, pt) &&
                 layout.sidebarScroll.right > layout.sidebarScroll.left) {
                 const int rowCount = g_showingResults
-                                         ? static_cast<int>(g_searchResults.size())
+                                         ? static_cast<int>(g_searchRows.size())
                                          : static_cast<int>(g_treeRows.size());
                 const int rowHeight = S(g_theme.listRowHeight);
                 const int headerHeight = S(g_theme.paneHeaderHeight);
@@ -7187,9 +7307,28 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const int index = (pt.y - top + g_listScroll) / row;
                 if (index >= 0) {
                     if (g_showingResults &&
-                        static_cast<size_t>(index) < g_searchResults.size()) {
+                        static_cast<size_t>(index) < g_searchRows.size()) {
                         g_selectedTreeRow = index;
-                        openSearchResult(static_cast<size_t>(index));
+                        const SearchRow &entry = g_searchRows[static_cast<size_t>(index)];
+                        if (entry.header) {
+                            // Collapse or expand the file group, like VS Code.
+                            nc::SearchFileResult &file =
+                                g_searchFiles[static_cast<size_t>(entry.file)];
+                            file.expanded = !file.expanded;
+                            // Rebuild the flat row list from the group flags.
+                            g_searchRows.clear();
+                            for (size_t f = 0; f < g_searchFiles.size(); ++f) {
+                                g_searchRows.push_back(SearchRow{true, static_cast<int>(f), -1});
+                                if (!g_searchFiles[f].expanded) continue;
+                                for (size_t m = 0; m < g_searchFiles[f].matches.size(); ++m) {
+                                    g_searchRows.push_back(SearchRow{
+                                        false, static_cast<int>(f), static_cast<int>(m)});
+                                }
+                            }
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        } else {
+                            openSearchResult(static_cast<size_t>(entry.file), entry.match);
+                        }
                     } else if (!g_showingResults &&
                                static_cast<size_t>(index) < g_treeRows.size()) {
                         g_selectedTreeRow = index;
