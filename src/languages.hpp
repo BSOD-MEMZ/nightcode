@@ -103,6 +103,13 @@ const char *languageExtraCompletionWords(LanguageId id);
 
 const wchar_t *languageDisplayName(LanguageId id);
 
+// Comment tokens for the editor's comment commands (Ctrl+/ and Shift+Alt+A), from
+// VS Code's language configurations. Empty when the language has no such comment
+// form (e.g. JSON has no comments; CSS has no line comment).
+const char *lineCommentToken(LanguageId id);
+const char *blockCommentOpen(LanguageId id);
+const char *blockCommentClose(LanguageId id);
+
 // Every extension the registry knows, as ".cpp" style (UTF-8) strings. Used by
 // find in files so a new language is searchable without a second list.
 std::vector<std::string> sourceFileExtensions();

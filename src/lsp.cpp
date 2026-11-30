@@ -292,6 +292,80 @@ Json positionParams(const std::wstring &path, int line, int character) {
     return params;
 }
 
+// Reads one Location / LocationLink into `out`. Returns false when the object does
+// not carry a URI and a start position, so a malformed entry is skipped rather than
+// producing a jump to line 0 of an empty path.
+bool readLocation(const Json &item, LspLocation *out) {
+    if (!item.isObject()) return false;
+    const Json *uri = item.find("uri");
+    const Json *range = item.find("range");
+    // A LocationLink uses targetUri/targetRange (and targetSelectionRange).
+    if (!uri) {
+        uri = item.find("targetUri");
+        range = item.find("targetSelectionRange");
+        if (!range) range = item.find("targetRange");
+    }
+    if (!uri || !range || !uri->isString()) return false;
+    const Json *start = range->find("start");
+    if (!start) return false;
+    out->path = LspClient::fromUri(uri->stringValue);
+    if (const Json *line = start->find("line"))
+        out->line = static_cast<int>(line->numberValue);
+    if (const Json *character = start->find("character"))
+        out->character = static_cast<int>(character->numberValue);
+    return !out->path.empty();
+}
+
+// Reads a WorkspaceEdit into `out`: either `changes` (map uri -> TextEdit[]) or
+// `documentChanges` (TextDocumentEdit[]). The latter is what clangd and pyright
+// send for a rename, and its edits are the same shape.
+void readWorkspaceEdit(const Json &edit, std::vector<LspRenameEdit> *out) {
+    auto pushEdits = [&](const std::string &uri, const Json &edits) {
+        if (!edits.isArray()) return;
+        for (const Json &item : edits.arrayValue) {
+            const Json *range = item.find("range");
+            const Json *newText = item.find("newText");
+            if (!range || !newText) continue;
+            LspRenameEdit entry;
+            entry.path = LspClient::fromUri(uri);
+            entry.newText = newText->stringValue;
+            if (const Json *start = range->find("start")) {
+                if (const Json *line = start->find("line"))
+                    entry.startLine = static_cast<int>(line->numberValue);
+                if (const Json *character = start->find("character"))
+                    entry.startChar = static_cast<int>(character->numberValue);
+            }
+            if (const Json *end = range->find("end")) {
+                if (const Json *line = end->find("line"))
+                    entry.endLine = static_cast<int>(line->numberValue);
+                if (const Json *character = end->find("character"))
+                    entry.endChar = static_cast<int>(character->numberValue);
+            }
+            out->push_back(std::move(entry));
+        }
+    };
+
+    if (const Json *changes = edit.find("changes")) {
+        if (changes->isObject()) {
+            for (const auto &entry : changes->objectValue) {
+                pushEdits(entry.first, entry.second);
+            }
+        }
+    }
+    if (const Json *documentChanges = edit.find("documentChanges")) {
+        if (documentChanges->isArray()) {
+            for (const Json &item : documentChanges->arrayValue) {
+                const Json *textDocument = item.find("textDocument");
+                const Json *edits = item.find("edits");
+                if (!textDocument || !edits) continue;
+                const Json *uri = textDocument->find("uri");
+                if (!uri) continue;
+                pushEdits(uri->stringValue, *edits);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void LspClient::didOpen(const std::wstring &path, const std::string &languageId,
@@ -355,6 +429,50 @@ void LspClient::requestHover(const std::wstring &path, int line, int character) 
     request.set("method", Json::makeString("textDocument/hover"));
     request.set("params", positionParams(path, line, character));
     pendingHover_ = id;
+    send(frame(request.dump()));
+}
+
+void LspClient::requestNavigation(LspNavigationKind kind, const std::wstring &path, int line,
+                                  int character) {
+    const char *method = "textDocument/definition";
+    switch (kind) {
+        case kLspDeclaration: method = "textDocument/declaration"; break;
+        case kLspImplementation: method = "textDocument/implementation"; break;
+        case kLspTypeDefinition: method = "textDocument/typeDefinition"; break;
+        case kLspReferences: method = "textDocument/references"; break;
+        case kLspDefinition:
+        default: method = "textDocument/definition"; break;
+    }
+    Json params = positionParams(path, line, character);
+    if (kind == kLspReferences) {
+        // `includeDeclaration` makes the reply match VS Code's "Find All References",
+        // which lists the declaration too.
+        Json context = Json::makeObject();
+        context.set("includeDeclaration", Json::makeBool(true));
+        params.set("context", context);
+    }
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString(method));
+    request.set("params", params);
+    pendingNavigation_ = id;
+    pendingNavigationKind_ = static_cast<int>(kind);
+    send(frame(request.dump()));
+}
+
+void LspClient::requestRename(const std::wstring &path, int line, int character,
+                              const std::string &newName) {
+    Json params = positionParams(path, line, character);
+    params.set("newName", Json::makeString(newName));
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/rename"));
+    request.set("params", params);
+    pendingRename_ = id;
     send(frame(request.dump()));
 }
 
@@ -494,18 +612,58 @@ LspEvents LspClient::pump() {
                 if (result->arrayValue.empty()) continue;
                 location = &result->arrayValue.front();
             }
-            if (!location->isObject()) continue;
-            const Json *uri = location->find("uri");
-            const Json *range = location->find("range");
-            if (!uri || !range) continue;
-            const Json *start = range->find("start");
-            if (!start) continue;
+            LspLocation parsed;
+            if (!readLocation(*location, &parsed)) continue;
             events.hasDefinition = true;
-            events.definitionPath = fromUri(uri->stringValue);
-            if (const Json *line = start->find("line"))
-                events.definitionLine = static_cast<int>(line->numberValue);
-            if (const Json *character = start->find("character"))
-                events.definitionCharacter = static_cast<int>(character->numberValue);
+            events.definitionPath = parsed.path;
+            events.definitionLine = parsed.line;
+            events.definitionCharacter = parsed.character;
+        } else if (responseId == pendingNavigation_ && pendingNavigation_ != -1) {
+            pendingNavigation_ = -1;
+            events.navigationAnswered = true;
+            events.navigationKind = pendingNavigationKind_;
+            const Json *result = message.find("result");
+            if (!result) continue;
+            if (result->isArray()) {
+                for (const Json &item : result->arrayValue) {
+                    LspLocation parsed;
+                    if (readLocation(item, &parsed)) events.locations.push_back(std::move(parsed));
+                }
+            } else {
+                LspLocation parsed;
+                if (readLocation(*result, &parsed)) events.locations.push_back(std::move(parsed));
+            }
+            // A plain "Go to Definition" still goes through the old single-result
+            // path so existing callers keep working.
+            if (events.navigationKind == kLspDefinition && !events.locations.empty()) {
+                events.hasDefinition = true;
+                events.definitionPath = events.locations.front().path;
+                events.definitionLine = events.locations.front().line;
+                events.definitionCharacter = events.locations.front().character;
+            }
+        } else if (responseId == pendingRename_ && pendingRename_ != -1) {
+            pendingRename_ = -1;
+            const Json *error = message.find("error");
+            if (error) {
+                events.renameAnswered = true;
+                if (const Json *text = error->find("message")) events.renameError = text->stringValue;
+                continue;
+            }
+            const Json *result = message.find("result");
+            if (!result || !result->isObject()) {
+                events.renameAnswered = true;
+                events.renameError = "no edits";
+                continue;
+            }
+            std::vector<LspRenameEdit> edits;
+            readWorkspaceEdit(*result, &edits);
+            // Servers that implement rename/resolve return placeholders whose newText
+            // is empty and expect one resolve round-trip per edit. This client does not
+            // track those handles, so it applies whatever text arrived: clangd and
+            // pyright both fill newText in the first reply, and an empty edit is
+            // skipped by the caller instead of replacing text with nothing.
+            events.renameAnswered = true;
+            events.renameEdits = std::move(edits);
         } else if (responseId == pendingHover_ && pendingHover_ != -1) {
             pendingHover_ = -1;
             events.hoverAnswered = true;

@@ -20,6 +20,17 @@
 
 namespace nc {
 
+// Which symbol-navigation request a reply belongs to. The four share one reply
+// shape (Location | Location[] | LocationLink[]), so the kind only selects the
+// caller's behaviour.
+enum LspNavigationKind {
+    kLspDefinition = 0,
+    kLspImplementation = 1,
+    kLspTypeDefinition = 2,
+    kLspReferences = 3,
+    kLspDeclaration = 4,
+};
+
 struct LspDiagnostic {
     int line = 0;       // 0-based
     int startChar = 0;
@@ -54,6 +65,23 @@ struct LspHover {
     bool isMarkdown = true;
 };
 
+// One location from definition / implementation / typeDefinition / references.
+struct LspLocation {
+    std::wstring path;
+    int line = 0;
+    int character = 0;
+};
+
+// One TextEdit inside a rename. Same units as LspTextEdit.
+struct LspRenameEdit {
+    std::wstring path;
+    int startLine = 0;
+    int startChar = 0;
+    int endLine = 0;
+    int endChar = 0;
+    std::string newText;
+};
+
 struct LspEvents {
     // Diagnostics keyed by the file URI the server reported.
     std::vector<std::pair<std::wstring, std::vector<LspDiagnostic>>> diagnostics;
@@ -69,6 +97,17 @@ struct LspEvents {
     // the caller can stop showing "loading".
     bool hoverAnswered = false;
     std::optional<LspHover> hover;
+    // Symbol navigation. `navigationKind` says which request answered, because the
+    // four are one code path but different menus (Go to Definition, Go to
+    // Implementation, Go to Type Definition, Go to References).
+    bool navigationAnswered = false;
+    int navigationKind = 0;  // LspNavigationKind
+    std::vector<LspLocation> locations;
+    // Rename: prepared edits for every affected file. `renameAnswered` is true even
+    // when the server refused, so the caller can report it.
+    bool renameAnswered = false;
+    std::string renameError;
+    std::vector<LspRenameEdit> renameEdits;
     bool serverReady = false;
     bool serverExited = false;
 };
@@ -92,6 +131,13 @@ public:
 
     void requestCompletion(const std::wstring &path, int line, int character);
     void requestDefinition(const std::wstring &path, int line, int character);
+    // Definition / Declaration / Implementation / TypeDefinition / References.
+    // `kind` is an LspNavigationKind; the reply lands in LspEvents::locations.
+    void requestNavigation(LspNavigationKind kind, const std::wstring &path, int line,
+                           int character);
+    // textDocument/rename + resolve; the edits arrive in LspEvents::renameEdits.
+    void requestRename(const std::wstring &path, int line, int character,
+                       const std::string &newName);
     // textDocument/hover. The reply arrives through LspEvents::hover in pump().
     void requestHover(const std::wstring &path, int line, int character);
     // `options` mirror LSP FormattingOptions; clangd still prefers .clang-format.
@@ -131,6 +177,9 @@ private:
     int pendingCompletion_ = -1;
     int pendingDefinition_ = -1;
     int pendingHover_ = -1;
+    int pendingNavigation_ = -1;
+    int pendingRename_ = -1;
+    int pendingNavigationKind_ = 0;
     int pendingFormatting_ = -1;
     std::wstring pendingFormattingPath_;
 };

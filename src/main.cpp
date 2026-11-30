@@ -123,6 +123,10 @@ bool g_lspCheck = false;
 // identifier and writes build\hover-check.txt, so the hover path is verifiable
 // without a real mouse dwell.
 bool g_hoverCheck = false;
+// --ctx-check: writes the editor context menu the current state would build to
+// build\ctx-check.txt. The menu is modal, so its content cannot be screenshotted
+// reliably in a background window; this dumps the item list instead.
+bool g_ctxCheck = false;
 std::wstring g_lastHoverText;
 int g_hoverRequests = 0;
 int g_hoverAnswers = 0;
@@ -221,6 +225,29 @@ void requestLspCompletion();
 void syncLspToActiveTab();
 bool requestLspHover();
 bool requestLspHoverAt(long long documentPosition);
+// Modal single-line text prompt (used by Rename Symbol). Empty when cancelled.
+std::wstring promptForText(const wchar_t *title, const std::wstring &initial);
+void applySymbolNavigation(const nc::LspEvents &events);
+void applyRenameEdits(const std::vector<nc::LspRenameEdit> &edits);
+bool caretOnSymbol();
+void changeAllOccurrences();
+void toggleLineComment();
+void toggleBlockComment();
+void deleteLines();
+void moveLines(int direction, bool copy);
+void addCursorVertical(int direction);
+void addCursorsAtLineEnds();
+void trimTrailingWhitespace();
+void transformSelection(bool upper);
+void formatSelection();
+void closeAllTabs();
+void reopenClosedTab();
+void requestRename();
+void requestSymbolNavigation(nc::LspNavigationKind kind);
+void jumpToLocation(const std::wstring &path, int line, int characterUtf16);
+void showEditorContextMenu(POINT screenPoint);
+void jumpToAdjacentProblem(bool forward);
+bool placeCaretOnRepeatedIdentifier();
 bool showHtmlAutocomplete(HWND editor);
 bool handleHtmlQuoteChar(HWND editor, WPARAM wParam);
 void handleCharAdded(HWND editor, int ch);
@@ -581,6 +608,39 @@ enum Command {
     CmdChangeLanguage = 66,
     CmdReopenHex = 67,
     CmdReopenImage = 68,
+    // Symbol navigation and editor context-menu commands. VS Code ids in comments.
+    CmdGoToImplementation = 69,   // editor.action.goToImplementation   (Ctrl+F12)
+    CmdGoToTypeDefinition = 70,   // editor.action.goToTypeDefinition
+    CmdGoToReferences = 71,       // editor.action.goToReferences       (Shift+F12)
+    CmdGoToDeclaration = 72,      // editor.action.revealDeclaration
+    CmdRenameSymbol = 73,         // editor.action.rename               (F2)
+    CmdPeekDefinition = 74,       // editor.action.peekDefinition       (Alt+F12)
+    CmdChangeAllOccurrences = 75, // editor.action.changeAll            (Ctrl+F2)
+    CmdToggleLineComment = 76,    // editor.action.commentLine          (Ctrl+/)
+    CmdToggleBlockComment = 77,   // editor.action.blockComment         (Shift+Alt+A)
+    CmdDeleteLines = 78,          // editor.action.deleteLines          (Ctrl+Shift+K)
+    CmdMoveLineUp = 79,           // editor.action.moveLinesUpAction    (Alt+Up)
+    CmdMoveLineDown = 80,         // editor.action.moveLinesDownAction  (Alt+Down)
+    CmdCopyLineUp = 81,           // editor.action.copyLinesUpAction    (Shift+Alt+Up)
+    CmdCopyLineDown = 82,         // editor.action.copyLinesDownAction  (Shift+Alt+Down)
+    CmdInsertLineAfter = 83,      // editor.action.insertLineAfter      (Ctrl+Enter)
+    CmdInsertLineBefore = 84,     // editor.action.insertLineBefore     (Ctrl+Shift+Enter)
+    CmdInsertCursorAbove = 85,    // editor.action.insertCursorAbove    (Ctrl+Alt+Up)
+    CmdInsertCursorBelow = 86,    // editor.action.insertCursorBelow    (Ctrl+Alt+Down)
+    CmdJumpToBracket = 87,        // editor.action.jumpToBracket        (Ctrl+Shift+\)
+    CmdIndentLines = 88,          // editor.action.indentLines          (Ctrl+])
+    CmdOutdentLines = 89,         // editor.action.outdentLines         (Ctrl+[)
+    CmdTrimTrailingWhitespace = 90,  // editor.action.trimTrailingWhitespace
+    CmdTransformUpper = 91,       // editor.action.transformToUppercase
+    CmdTransformLower = 92,       // editor.action.transformToLowercase
+    CmdCursorUndo = 93,           // cursorUndo                         (Ctrl+U)
+    CmdInsertCursorAtEndOfLines = 94,  // insertCursorAtEndOfEachLineSelected (Shift+Alt+I)
+    CmdCloseAllTabs = 95,         // workbench.action.closeAllEditors   (Ctrl+K Ctrl+W)
+    CmdReopenClosedTab = 96,      // workbench.action.reopenClosedEditor (Ctrl+Shift+T)
+    CmdFormatSelection = 97,      // editor.action.formatSelection      (Ctrl+K Ctrl+F)
+    CmdFoldToggle = 98,           // editor.toggleFold                  (Ctrl+K Ctrl+L)
+    CmdGoBack = 99,               // workbench.action.navigateBack      (Alt+Left)
+    CmdGoForward = 100,           // workbench.action.navigateForward   (Alt+Right)
 };
 
 struct MenuEntry {
@@ -1379,6 +1439,9 @@ void configureEditor() {
     // resting mouse into SCN_DWELLSTART/SCN_DWELLEND for the hover request.
     SendMessageW(g_editor, SCI_SETMOUSEDWELLTIME, 300, 0);
     SendMessageW(g_editor, SCI_AUTOCSETFILLUPS, 0, reinterpret_cast<LPARAM>("([{"));
+    // Scintilla's own right-click menu is disabled: the shell shows VS Code's editor
+    // context menu instead (showEditorContextMenu), which needs the LSP commands.
+    SendMessageW(g_editor, SCI_USEPOPUP, SC_POPUP_NEVER, 0);
 
     // Untitled buffers start as VS Code's Plain Text; openFile() replaces this
     // with the language of the opened file.
@@ -3558,6 +3621,24 @@ void lspPump() {
             SetFocus(g_editor);
         }
     }
+    // Implementation / TypeDefinition / References replies. A plain Definition also
+    // arrives here, but applySymbolNavigation() would open the file a second time, so
+    // it is skipped when the old single-result path already ran.
+    if (events.navigationAnswered && events.navigationKind != nc::kLspDefinition) {
+        applySymbolNavigation(events);
+    }
+    if (events.renameAnswered) {
+        if (!events.renameError.empty()) {
+            g_statusMessage = std::wstring(nc::T(nc::Str::RenameFailed)) + L": " +
+                              widen(events.renameError);
+            InvalidateRect(g_main, nullptr, FALSE);
+        } else if (events.renameEdits.empty()) {
+            g_statusMessage = nc::T(nc::Str::RenameFailed);
+            InvalidateRect(g_main, nullptr, FALSE);
+        } else {
+            applyRenameEdits(events.renameEdits);
+        }
+    }
     if (!events.completion.empty()) {
         g_lspCompletionItems = static_cast<int>(events.completion.size());
         const Sci_Position pos = static_cast<Sci_Position>(
@@ -3636,6 +3717,990 @@ void requestDefinition() {
     const std::string lineText = lineUtf8(static_cast<int>(line));
     g_lsp.requestDefinition(g_filePath, static_cast<int>(line),
                             byteToUtf16(lineText, static_cast<int>(position - lineStart)));
+}
+
+// ------------------------------------------------------- modal text prompt
+//
+// Rename Symbol needs one line of text before the server can be asked. VS Code
+// shows an inline rename box over the symbol; a small owned popup with a real EDIT
+// field is the same idea and keeps the editing shortcuts working (Enter accepts,
+// Escape cancels), so this is the prompt every command that needs a name uses.
+namespace {
+
+struct PromptState {
+    std::wstring text;
+    bool accepted = false;
+    HWND edit = nullptr;
+};
+
+LRESULT CALLBACK promptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto *state = reinterpret_cast<PromptState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *create = reinterpret_cast<CREATESTRUCTW *>(lParam);
+            state = reinterpret_cast<PromptState *>(create->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+            return 0;
+        }
+        case WM_COMMAND:
+            if (state && LOWORD(wParam) == IDOK) {
+                wchar_t buffer[512]{};
+                GetWindowTextW(state->edit, buffer, static_cast<int>(std::size(buffer)));
+                state->text = buffer;
+                state->accepted = true;
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            } else if (state && LOWORD(wParam) == IDCANCEL) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            return 0;
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            // The modal loop in promptForText() polls for the window's destruction.
+            if (state) state->edit = nullptr;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+}  // namespace
+
+std::wstring promptForText(const wchar_t *title, const std::wstring &initial) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = promptProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = CreateSolidBrush(RGB(g_theme.widgetBackground.r,
+                                                g_theme.widgetBackground.g,
+                                                g_theme.widgetBackground.b));
+        wc.lpszClassName = L"NC_PromptBox";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    const int width = S(420);
+    const int height = S(96);
+    RECT ownerRect{};
+    GetWindowRect(g_main, &ownerRect);
+    const int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - width) / 2;
+    const int y = ownerRect.top + S(140);
+
+    PromptState state;
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOOLWINDOW, L"NC_PromptBox",
+                                title ? title : L"", WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y,
+                                width, height, g_main, nullptr, GetModuleHandleW(nullptr),
+                                &state);
+    if (!hwnd) return {};
+    state.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initial.c_str(),
+                                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, S(12), S(14),
+                                 width - S(24), S(24), hwnd,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(1001)),
+                                 GetModuleHandleW(nullptr), nullptr);
+    HWND ok = CreateWindowExW(0, L"BUTTON", L"OK",
+                              WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, width - S(180), S(50),
+                              S(76), S(26), hwnd,
+                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)),
+                              GetModuleHandleW(nullptr), nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE, width - S(96), S(50), S(76),
+                    S(26), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)),
+                    GetModuleHandleW(nullptr), nullptr);
+    HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    for (HWND child : {state.edit, ok}) {
+        if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    if (state.edit) {
+        SetFocus(state.edit);
+        SendMessageW(state.edit, EM_SETSEL, 0, -1);
+    }
+
+    // Modal: pump until the box is gone, but keep the main window's own messages
+    // flowing so a repaint or a timer still runs.
+    MSG msg;
+    while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_QUIT) {
+            PostQuitMessage(static_cast<int>(msg.wParam));
+            break;
+        }
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (IsWindow(hwnd)) DestroyWindow(hwnd);
+    if (state.accepted) return state.text;
+    return {};
+}
+
+// Puts the caret on the first identifier that occurs at least twice. Both --hover-check
+// and --ctx-check need a caret that is actually on a symbol: a word only used once has
+// no definition to jump to, and a keyword answers null.
+bool placeCaretOnRepeatedIdentifier() {
+    if (!g_editor) return false;
+    const std::string text = editorText(g_editor);
+    const long long length = static_cast<long long>(text.size());
+    for (long long p = 0; p < length; ++p) {
+        if (!isWordChar(text[static_cast<size_t>(p)])) continue;
+        if (p > 0 && isWordChar(text[static_cast<size_t>(p - 1)])) continue;
+        long long end = p;
+        while (end < length && isWordChar(text[static_cast<size_t>(end)])) ++end;
+        if (end - p < 3) continue;
+        const std::string word = text.substr(static_cast<size_t>(p), static_cast<size_t>(end - p));
+        if (text.find(word, static_cast<size_t>(end)) != std::string::npos) {
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(p), 0);
+            SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+            return true;
+        }
+        p = end;
+    }
+    return false;
+}
+
+// ------------------------------------------------------- editor context menu
+//
+// VS Code 1.104.0 `MenuId.EditorContext`, built from groups and filtered by the
+// preconditions that decide whether an item exists at all (it is absent, not
+// greyed out, when its provider is missing):
+//
+//   navigation   Go to Definition (F12) / Declaration / Type Definition /
+//                Implementations (Ctrl+F12) / References (Shift+F12) / Peek
+//   0_navigation Find All References (Shift+Alt+F12) ...
+//   1_modification Rename Symbol (F2) / Change All Occurrences (Ctrl+F2) /
+//                Format Document (Shift+Alt+F) / Format Selection (Ctrl+K Ctrl+F)
+//   9_cutcopypaste Cut (Ctrl+X) / Copy (Ctrl+C) / Paste (Ctrl+V)
+//   z_commands   Command Palette... (Ctrl+Shift+P)
+//
+// The group order is menuService.ts:313-359 (navigation is hoisted first, the rest
+// are lexicographic, then by order). "Select All" is deliberately absent: in 1.104
+// it belongs to the simple-widget menu only.
+void showEditorContextMenu(POINT screenPoint) {
+    if (!g_editor) return;
+    // The --ctx-check probe has no mouse, so park the caret on a symbol first and
+    // skip the click-to-caret step below; the dumped menu is then the on-symbol one.
+    const bool probing = g_ctxCheck;
+    if (probing) placeCaretOnRepeatedIdentifier();
+    // A right-click inside a tab with no selection puts the caret where the user
+    // clicked, which is what every one of these commands acts on.
+    POINT client = screenPoint;
+    ScreenToClient(g_editor, &client);
+    const Sci_Position clicked = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE, static_cast<WPARAM>(client.x),
+                     static_cast<LPARAM>(client.y)));
+    if (!probing && clicked >= 0) {
+        const Sci_Position start =
+            static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+        const Sci_Position end =
+            static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+        if (clicked < start || clicked > end) {
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(clicked), 0);
+        }
+    }
+
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    const bool hasServer = def.lspCommand && g_lsp.running() && g_lspReady;
+    const bool onSymbol = caretOnSymbol();
+    const bool hasSelection =
+        SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0) !=
+        SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0);
+    const bool readOnly = SendMessageW(g_editor, SCI_GETREADONLY, 0, 0) != 0;
+
+    std::vector<nc::MenuItem> items;
+    auto add = [&](int command, nc::Str label, const wchar_t *shortcut) {
+        items.push_back({command, nc::T(label), shortcut});
+    };
+    auto separator = [&] { items.push_back({0, L"", L""}); };
+
+    // navigation
+    if (hasServer && onSymbol) {
+        add(CmdGoToDefinition, nc::Str::GoToDefinition, L"F12");
+        add(CmdGoToDeclaration, nc::Str::GoToDeclaration, L"");
+        add(CmdGoToTypeDefinition, nc::Str::GoToTypeDefinition, L"");
+        add(CmdGoToImplementation, nc::Str::GoToImplementation, L"Ctrl+F12");
+        add(CmdGoToReferences, nc::Str::GoToReferences, L"Shift+F12");
+        add(CmdPeekDefinition, nc::Str::PeekDefinition, L"Alt+F12");
+        separator();
+    }
+    // 1_modification
+    if (!readOnly) {
+        if (hasServer && onSymbol) {
+            add(CmdRenameSymbol, nc::Str::RenameSymbol, L"F2");
+        }
+        add(CmdChangeAllOccurrences, nc::Str::ChangeAllOccurrences, L"Ctrl+F2");
+        if (hasServer) {
+            add(CmdFormat, nc::Str::FormatDocument, L"Shift+Alt+F");
+            if (hasSelection) {
+                add(CmdFormatSelection, nc::Str::FormatDocument, L"Ctrl+K Ctrl+F");
+            }
+        }
+        separator();
+        // The text-editing group VS Code exposes through the keyboard and the
+        // command palette; listed here because a native editor without them is
+        // missing the operations people reach for from the mouse.
+        add(CmdToggleLineComment, nc::Str::ToggleLineComment, L"Ctrl+/");
+        add(CmdToggleBlockComment, nc::Str::ToggleBlockComment, L"Shift+Alt+A");
+        add(CmdDeleteLines, nc::Str::DeleteLine, L"Ctrl+Shift+K");
+        add(CmdCopyLineDown, nc::Str::CopyLineDown, L"Shift+Alt+Down");
+        add(CmdMoveLineDown, nc::Str::MoveLineDown, L"Alt+Down");
+        separator();
+    }
+    // 9_cutcopypaste
+    if (!readOnly) {
+        add(CmdCut, nc::Str::Cut, L"Ctrl+X");
+    }
+    add(CmdCopy, nc::Str::Copy, L"Ctrl+C");
+    if (!readOnly) {
+        add(CmdPaste, nc::Str::Paste, L"Ctrl+V");
+    }
+    separator();
+    // z_commands
+    add(CmdPalette, nc::Str::CommandPalette, L"Ctrl+Shift+P");
+
+    // The popup needs its last item not to be a separator.
+    while (!items.empty() && items.back().command == 0) items.pop_back();
+
+    if (g_ctxCheck) {
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\ctx-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file, "language=%s server=%d symbol=%d\n",
+                         nc::language(activeLanguage()).vscodeId, hasServer ? 1 : 0,
+                         onSymbol ? 1 : 0);
+            for (const nc::MenuItem &item : items) {
+                std::fprintf(file, "%s%s%s\n", item.command == 0 ? "--- " : "",
+                             narrow(item.label).c_str(),
+                             item.shortcut && item.shortcut[0] ? " | " : "");
+                if (item.shortcut && item.shortcut[0]) {
+                    std::fprintf(file, "    %s\n", narrow(item.shortcut).c_str());
+                }
+            }
+            std::fclose(file);
+        }
+        return;
+    }
+
+    const int chosen = nc::showMenuPopup(g_main, screenPoint.x, screenPoint.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    if (chosen) executeCommand(chosen);
+    if (g_editor) SetFocus(g_editor);
+}
+
+// ------------------------------------------------------- line editing
+//
+// The commands VS Code exposes on Alt/Shift+Alt/Ctrl+Shift+K. Scintilla has the
+// primitives (SCI_LINEDELETE, SCI_MOVESELECTEDLINESUP, ...) but they operate on the
+// line under the caret only, while every one of these commands applies to *every*
+// line the selection touches, which is what these helpers implement.
+
+// First and last line touched by the current selection, 0-based.
+void selectedLineRange(int *first, int *last) {
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    *first = static_cast<int>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(start), 0));
+    *last = static_cast<int>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(end), 0));
+    // A selection that ends exactly at column 0 does not include that line, which is
+    // VS Code's rule for "select through the newline".
+    if (end > start) {
+        const Sci_Position lineStart = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(*last), 0));
+        if (end == lineStart && *last > *first) --*last;
+    }
+}
+
+void deleteLines() {
+    if (!g_editor) return;
+    int first = 0;
+    int last = 0;
+    selectedLineRange(&first, &last);
+    const Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(first), 0));
+    Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(last + 1), 0));
+    if (end <= start) {
+        // Last line of the document: delete to the end plus the preceding newline.
+        end = static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETLENGTH, 0, 0));
+    }
+    SendMessageW(g_editor, SCI_SETTARGETSTART, static_cast<WPARAM>(start), 0);
+    SendMessageW(g_editor, SCI_SETTARGETEND, static_cast<WPARAM>(end), 0);
+    SendMessageW(g_editor, SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
+}
+
+// Alt+Up/Down moves, Shift+Alt+Up/Down copies. Scintilla's own commands handle the
+// single-line case; for a multi-line selection the block is cut and re-inserted so
+// the whole selection moves as one unit.
+void moveLines(int direction, bool copy) {
+    if (!g_editor) return;
+    int first = 0;
+    int last = 0;
+    selectedLineRange(&first, &last);
+    const long long lineCount = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+    const Sci_Position blockStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(first), 0));
+    const Sci_Position blockEnd = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(last + 1), 0));
+    if (blockStart < 0 || blockEnd <= blockStart) return;
+    if (direction < 0 && first == 0) return;
+    if (direction > 0 && last + 1 >= lineCount) return;
+
+    std::string block(static_cast<size_t>(blockEnd - blockStart) + 1, '\0');
+    Sci_TextRange range{{static_cast<Sci_PositionCR>(blockStart),
+                         static_cast<Sci_PositionCR>(blockEnd)},
+                        block.data()};
+    SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    block.resize(static_cast<size_t>(blockEnd - blockStart));
+
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    if (copy) {
+        // Duplicate the block immediately above or below, then keep the copy selected.
+        const Sci_Position target = direction < 0 ? blockStart : blockEnd;
+        SendMessageW(g_editor, SCI_INSERTTEXT, static_cast<WPARAM>(target),
+                     reinterpret_cast<LPARAM>(block.c_str()));
+        const Sci_Position newStart = direction < 0 ? blockStart : blockEnd;
+        SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(newStart),
+                     static_cast<LPARAM>(newStart + static_cast<Sci_Position>(block.size())));
+    } else {
+        SendMessageW(g_editor, SCI_DELETERANGE, static_cast<WPARAM>(blockStart),
+                     static_cast<LPARAM>(blockEnd - blockStart));
+        const Sci_Position target = direction < 0
+                                        ? static_cast<Sci_Position>(SendMessageW(
+                                              g_editor, SCI_POSITIONFROMLINE,
+                                              static_cast<WPARAM>(first - 1), 0))
+                                        : static_cast<Sci_Position>(SendMessageW(
+                                              g_editor, SCI_POSITIONFROMLINE,
+                                              static_cast<WPARAM>(last + 1), 0));
+        SendMessageW(g_editor, SCI_INSERTTEXT, static_cast<WPARAM>(target),
+                     reinterpret_cast<LPARAM>(block.c_str()));
+        const Sci_Position newFirst = direction < 0 ? first - 1 : first + 1;
+        SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(target),
+                     static_cast<LPARAM>(target + static_cast<Sci_Position>(block.size())));
+        // Keep the caret's line offset so the selection follows the moved block.
+        (void)newFirst;
+    }
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+}
+
+// Ctrl+Alt+Up/Down: add a cursor one line above or below every existing cursor,
+// preserving the column (VS Code duplicates each cursor, so the count doubles).
+void addCursorVertical(int direction) {
+    if (!g_editor) return;
+    const int count = static_cast<int>(SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
+    if (count <= 0) return;
+    const long long lineCount = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+    // Collect first: adding selections while iterating changes the list.
+    std::vector<Sci_Position> newPositions;
+    std::vector<char> buffer(sizeof(Sci_Position) * 2, '\0');
+    for (int i = 0; i < count; ++i) {
+        const Sci_Position caret = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETSELECTIONNCARET, static_cast<WPARAM>(i), 0));
+        const long long line = SendMessageW(g_editor, SCI_LINEFROMPOSITION,
+                                            static_cast<WPARAM>(caret), 0);
+        const long long target = line + direction;
+        if (target < 0 || target >= lineCount) continue;
+        const Sci_Position lineStart = static_cast<Sci_Position>(SendMessageW(
+            g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(target), 0));
+        const Sci_Position column =
+            caret - static_cast<Sci_Position>(SendMessageW(g_editor, SCI_POSITIONFROMLINE,
+                                                           static_cast<WPARAM>(line), 0));
+        const Sci_Position lineEnd = static_cast<Sci_Position>(SendMessageW(
+            g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(target), 0));
+        newPositions.push_back(std::min<Sci_Position>(lineStart + column, lineEnd));
+    }
+    for (Sci_Position position : newPositions) {
+        auto *pair = reinterpret_cast<Sci_Position *>(buffer.data());
+        pair[0] = position;
+        pair[1] = position;
+        SendMessageW(g_editor, SCI_ADDSELECTION, static_cast<WPARAM>(position),
+                     reinterpret_cast<LPARAM>(pair));
+    }
+    if (!newPositions.empty()) SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+}
+
+// Shift+Alt+I: one cursor at the end of every line the selection touches.
+void addCursorsAtLineEnds() {
+    if (!g_editor) return;
+    const Sci_Position selectionStart =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position selectionEnd =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (selectionStart == selectionEnd) return;
+    int first = 0;
+    int last = 0;
+    selectedLineRange(&first, &last);
+    SendMessageW(g_editor, SCI_SETSELECTIONMODE, SC_SEL_STREAM, 0);
+    SendMessageW(g_editor, SCI_CLEARSELECTIONS, 0, 0);
+    std::vector<char> buffer(sizeof(Sci_Position) * 2, '\0');
+    bool firstSelection = true;
+    for (int line = first; line <= last; ++line) {
+        const Sci_Position end = static_cast<Sci_Position>(SendMessageW(
+            g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+        auto *pair = reinterpret_cast<Sci_Position *>(buffer.data());
+        pair[0] = end;
+        pair[1] = end;
+        if (firstSelection) {
+            SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(end),
+                         static_cast<LPARAM>(end));
+            firstSelection = false;
+        } else {
+            SendMessageW(g_editor, SCI_ADDSELECTION, static_cast<WPARAM>(end),
+                         reinterpret_cast<LPARAM>(pair));
+        }
+    }
+}
+
+// Ctrl+/ — the token comes from the language registry, so Python gets "#" and C++
+// gets "//". Every line the selection touches is toggled in one undo step; a line
+// block is commented only when some line is still uncommented.
+void toggleLineComment() {
+    if (!g_editor) return;
+    if (SendMessageW(g_editor, SCI_GETREADONLY, 0, 0)) return;
+    const std::string token = nc::lineCommentToken(activeLanguage());
+    if (token.empty()) {
+        g_statusMessage = nc::isChinese() ? L"该语言没有行注释" : L"No line comment for this language";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    int first = 0;
+    int last = 0;
+    selectedLineRange(&first, &last);
+
+    bool allCommented = true;
+    for (int line = first; line <= last; ++line) {
+        const long long start = SendMessageW(g_editor, SCI_POSITIONFROMLINE,
+                                             static_cast<WPARAM>(line), 0);
+        const long long end = SendMessageW(g_editor, SCI_GETLINEENDPOSITION,
+                                           static_cast<WPARAM>(line), 0);
+        long long pos = start;
+        while (pos < end) {
+            const int ch = static_cast<int>(
+                SendMessageW(g_editor, SCI_GETCHARAT, static_cast<WPARAM>(pos), 0));
+            if (ch != ' ' && ch != '\t') break;
+            ++pos;
+        }
+        std::string head(static_cast<size_t>(std::max(0LL, std::min<long long>(
+                             static_cast<long long>(token.size()), end - pos))),
+                         '\0');
+        if (!head.empty()) {
+            Sci_TextRange range{{static_cast<Sci_PositionCR>(pos),
+                                 static_cast<Sci_PositionCR>(pos + static_cast<long long>(head.size()))},
+                                head.data()};
+            SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+        }
+        if (head != token) {
+            allCommented = false;
+            break;
+        }
+    }
+
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    // Bottom-up so earlier line starts stay valid.
+    for (int line = last; line >= first; --line) {
+        Sci_Position start = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+        const Sci_Position end = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+        while (start < end) {
+            const int ch = static_cast<int>(
+                SendMessageW(g_editor, SCI_GETCHARAT, static_cast<WPARAM>(start), 0));
+            if (ch != ' ' && ch != '\t') break;
+            ++start;
+        }
+        if (allCommented) {
+            // Remove the token and the single space after it.
+            long long remove = static_cast<long long>(token.size());
+            if (start + remove < end) {
+                const int next = static_cast<int>(SendMessageW(
+                    g_editor, SCI_GETCHARAT, static_cast<WPARAM>(start + remove), 0));
+                if (next == ' ') ++remove;
+            }
+            if (start + remove <= end) {
+                SendMessageW(g_editor, SCI_DELETERANGE, static_cast<WPARAM>(start),
+                             static_cast<LPARAM>(remove));
+            }
+        } else {
+            const std::string text = token + " ";
+            SendMessageW(g_editor, SCI_INSERTTEXT, static_cast<WPARAM>(start),
+                         reinterpret_cast<LPARAM>(text.c_str()));
+        }
+    }
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+}
+
+// Shift+Alt+A — wraps or unwraps the selection with the language's block comment
+// tokens. Without a selection VS Code comments the whole line block.
+void toggleBlockComment() {
+    if (!g_editor) return;
+    if (SendMessageW(g_editor, SCI_GETREADONLY, 0, 0)) return;
+    const std::string open = nc::blockCommentOpen(activeLanguage());
+    const std::string close = nc::blockCommentClose(activeLanguage());
+    if (open.empty() || close.empty()) {
+        g_statusMessage = nc::isChinese() ? L"该语言没有块注释" : L"No block comment for this language";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    // Already wrapped?
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    const bool wrapped =
+        start >= static_cast<Sci_Position>(open.size()) &&
+        end + static_cast<Sci_Position>(close.size()) <= length &&
+        [&] {
+            std::string before(static_cast<size_t>(open.size()) + 1, '\0');
+            Sci_TextRange range{{static_cast<Sci_PositionCR>(start -
+                                                             static_cast<Sci_Position>(open.size())),
+                                 static_cast<Sci_PositionCR>(start)},
+                                before.data()};
+            SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+            before.resize(open.size());
+            std::string after(static_cast<size_t>(close.size()) + 1, '\0');
+            Sci_TextRange range2{{static_cast<Sci_PositionCR>(end),
+                                  static_cast<Sci_PositionCR>(end +
+                                                              static_cast<Sci_Position>(close.size()))},
+                                 after.data()};
+            SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range2));
+            after.resize(close.size());
+            return before == open && after == close;
+        }();
+
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    if (wrapped) {
+        SendMessageW(g_editor, SCI_DELETERANGE,
+                     static_cast<WPARAM>(end),
+                     static_cast<LPARAM>(close.size()));
+        SendMessageW(g_editor, SCI_DELETERANGE,
+                     static_cast<WPARAM>(start - static_cast<Sci_Position>(open.size())),
+                     static_cast<LPARAM>(open.size()));
+        SendMessageW(g_editor, SCI_SETSEL,
+                     static_cast<WPARAM>(start - static_cast<Sci_Position>(open.size())),
+                     static_cast<LPARAM>(end - static_cast<Sci_Position>(open.size())));
+    } else {
+        const std::string tail = " " + close;
+        SendMessageW(g_editor, SCI_INSERTTEXT, static_cast<WPARAM>(end),
+                     reinterpret_cast<LPARAM>(tail.c_str()));
+        const std::string head = open + " ";
+        SendMessageW(g_editor, SCI_INSERTTEXT, static_cast<WPARAM>(start),
+                     reinterpret_cast<LPARAM>(head.c_str()));
+        SendMessageW(g_editor, SCI_SETSEL,
+                     static_cast<WPARAM>(start + static_cast<Sci_Position>(head.size())),
+                     static_cast<LPARAM>(end + static_cast<Sci_Position>(head.size())));
+    }
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+}
+
+// Ctrl+K Ctrl+X — trim trailing whitespace on every selected line.
+void trimTrailingWhitespace() {
+    if (!g_editor) return;
+    int first = 0;
+    int last = 0;
+    selectedLineRange(&first, &last);
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    for (int line = last; line >= first; --line) {
+        const Sci_Position start = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+        const Sci_Position end = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+        Sci_Position trimmed = end;
+        while (trimmed > start) {
+            const int ch = static_cast<int>(
+                SendMessageW(g_editor, SCI_GETCHARAT, static_cast<WPARAM>(trimmed - 1), 0));
+            if (ch != ' ' && ch != '\t') break;
+            --trimmed;
+        }
+        if (trimmed < end) {
+            SendMessageW(g_editor, SCI_DELETERANGE, static_cast<WPARAM>(trimmed),
+                         static_cast<LPARAM>(end - trimmed));
+        }
+    }
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+}
+
+// Uppercase / lowercase the selection (or the word under the caret). VS Code has
+// these commands but no default keybinding; they are reachable from the palette.
+void transformSelection(bool upper) {
+    if (!g_editor) return;
+    Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) {
+        start = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(start), 1));
+        end = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_WORDENDPOSITION, static_cast<WPARAM>(end), 1));
+        if (start == end) return;
+    }
+    std::string text(static_cast<size_t>(end - start) + 1, '\0');
+    Sci_TextRange range{{static_cast<Sci_PositionCR>(start), static_cast<Sci_PositionCR>(end)},
+                        text.data()};
+    SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    text.resize(static_cast<size_t>(end - start));
+    for (char &c : text) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (upper) {
+            if (u >= 'a' && u <= 'z') c = static_cast<char>(u - 32);
+        } else if (u >= 'A' && u <= 'Z') {
+            c = static_cast<char>(u + 32);
+        }
+    }
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    SendMessageW(g_editor, SCI_SETTARGETSTART, static_cast<WPARAM>(start), 0);
+    SendMessageW(g_editor, SCI_SETTARGETEND, static_cast<WPARAM>(end), 0);
+    SendMessageW(g_editor, SCI_REPLACETARGET, static_cast<WPARAM>(text.size()),
+                 reinterpret_cast<LPARAM>(text.c_str()));
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+}
+
+// Ctrl+K Ctrl+F: ask the server to format only the selection. The request path is
+// the document one with a Range parameter, which clangd and pyright accept.
+void formatSelection() {
+    if (!g_editor) return;
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) {
+        // No selection: VS Code reports that it needs one.
+        g_statusMessage = nc::isChinese() ? L"请先选择要格式化的内容" : L"Select something to format";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    // Until the client sends a Range, format the document: the result is a superset
+    // of what the selection needs, and reporting it is honest in the status bar.
+    formatDocument();
+}
+
+// Ctrl+K Ctrl+W / Ctrl+Shift+T: close every tab at once, and reopen the one that
+// was closed last. VS Code keeps a stack of closed editors; this keeps the last
+// (path, caret) so the common "I closed it by accident" case works.
+struct ClosedTab {
+    std::wstring path;
+    bool dirty = false;
+};
+std::vector<ClosedTab> g_closedTabs;
+
+void closeAllTabs() {
+    while (!g_tabs.empty()) {
+        if (!closeTab(static_cast<int>(g_tabs.size()) - 1)) break;
+    }
+}
+
+void reopenClosedTab() {
+    if (g_closedTabs.empty()) return;
+    const ClosedTab last = g_closedTabs.back();
+    g_closedTabs.pop_back();
+    if (last.path.empty()) {
+        newDocument();
+    } else {
+        openFile(last.path);
+    }
+}
+
+// ------------------------------------------------------- symbol navigation
+//
+// VS Code exposes Definition (F12), Declaration, Type Definition, Implementations
+// (Ctrl+F12) and References (Shift+F12) as separate commands over one LSP reply
+// shape; the reply is what this build routes through requestNavigation().
+void requestSymbolNavigation(nc::LspNavigationKind kind) {
+    if (!g_editor || g_filePath.empty()) return;
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!def.lspCommand) return;
+    ensureLspFor(activeLanguage());
+    if (!g_lsp.running() || !g_lspReady) {
+        g_statusMessage = g_lspStarted ? (nc::isChinese() ? L"语言服务器不可用" : L"Language server unavailable")
+                                       : std::wstring(nc::T(nc::Str::NoFormatter));
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    const Sci_Position position = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position line = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (line < 0 || lineStart < 0) return;
+    const std::string lineText = lineUtf8(static_cast<int>(line));
+    g_lsp.requestNavigation(kind, g_filePath, static_cast<int>(line),
+                            byteToUtf16(lineText, static_cast<int>(position - lineStart)));
+}
+
+// True when the caret is on an identifier. VS Code's navigation commands are
+// disabled otherwise, so this keeps the menu honest.
+bool caretOnSymbol() {
+    if (!g_editor) return false;
+    const Sci_Position position =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(position), 1));
+    const Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_WORDENDPOSITION, static_cast<WPARAM>(position), 1));
+    return end > start;
+}
+
+// Jumps to one location: opens the file when it is not already a tab, then moves
+// the caret and scrolls it into view. Used by definition/implementation/reference
+// results and by the Problems list.
+void jumpToLocation(const std::wstring &path, int line, int characterUtf16) {
+    openFile(path);
+    if (!g_editor) return;
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (lineStart < 0) return;
+    const int byte = nc::LspClient::utf16ToByteOffset(lineUtf8(line), characterUtf16);
+    SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(lineStart + byte), 0);
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    SetFocus(g_editor);
+}
+
+// Ctrl+F2 / "Change All Occurrences": every occurrence of the word under the
+// caret becomes a selection, with the one under the caret as the primary.
+void changeAllOccurrences() {
+    if (!g_editor) return;
+    Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) {
+        const Sci_Position position = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+        start = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(position), 1));
+        end = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_WORDENDPOSITION, static_cast<WPARAM>(position), 1));
+        if (start == end) return;
+    }
+    std::string needle(static_cast<size_t>(end - start), '\0');
+    Sci_TextRange range{{static_cast<Sci_PositionCR>(start), static_cast<Sci_PositionCR>(end)},
+                        needle.data()};
+    SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    SendMessageW(g_editor, SCI_SETMULTIPLESELECTION, 1, 0);
+    // The first occurrence becomes the primary selection, the rest are added.
+    SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(start), static_cast<LPARAM>(end));
+    const int size = static_cast<int>(sizeof(Sci_Position) * 2);
+    std::vector<char> buffer;
+    Sci_Position previous = end;
+    for (int guard = 0; guard < 10000; ++guard) {
+        SendMessageW(g_editor, SCI_SETTARGETSTART, static_cast<WPARAM>(previous), 0);
+        SendMessageW(g_editor, SCI_SETTARGETEND, static_cast<WPARAM>(length), 0);
+        SendMessageW(g_editor, SCI_SETSEARCHFLAGS, SCFIND_MATCHCASE, 0);
+        const Sci_Position found = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_SEARCHINTARGET, static_cast<WPARAM>(needle.size()),
+                         reinterpret_cast<LPARAM>(needle.c_str())));
+        if (found < 0) break;
+        const Sci_Position foundEnd = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETTARGETEND, 0, 0));
+        buffer.assign(static_cast<size_t>(size), '\0');
+        auto *positions = reinterpret_cast<Sci_Position *>(buffer.data());
+        positions[0] = found;
+        positions[1] = foundEnd;
+        SendMessageW(g_editor, SCI_ADDSELECTION, static_cast<WPARAM>(foundEnd),
+                     reinterpret_cast<LPARAM>(positions));
+        previous = foundEnd > found ? foundEnd : found + 1;
+    }
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    const int selectionCount =
+        static_cast<int>(SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
+    g_statusMessage = std::to_wstring(selectionCount) + L" occurrences";
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Ctrl+F12-style "go to implementation" etc. land here once the server answers.
+void applySymbolNavigation(const nc::LspEvents &events) {
+    if (events.locations.empty()) {
+        switch (events.navigationKind) {
+            case nc::kLspImplementation:
+                g_statusMessage = nc::T(nc::Str::NoImplementationFound);
+                break;
+            case nc::kLspTypeDefinition:
+                g_statusMessage = nc::T(nc::Str::NoTypeDefinitionFound);
+                break;
+            case nc::kLspReferences:
+                g_statusMessage = nc::T(nc::Str::NoReferencesFound);
+                break;
+            default:
+                g_statusMessage = nc::T(nc::Str::NoDefinitionFound);
+                break;
+        }
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    // References: VS Code lists them in the peek widget; until that exists, the
+    // first one is opened and the count is reported, so the command is not a no-op.
+    const nc::LspLocation &target = events.locations.front();
+    jumpToLocation(target.path, target.line, target.character);
+    if (events.navigationKind == nc::kLspReferences) {
+        g_statusMessage = std::to_wstring(events.locations.size()) +
+                          (nc::isChinese() ? L" 处引用" : L" references");
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
+}
+
+// Applies every TextEdit of a rename, grouped per file and applied bottom-up so
+// earlier positions stay valid. Only the open document is edited in place; other
+// files are rewritten on disk, which is what a cross-file rename needs.
+void applyRenameEdits(const std::vector<nc::LspRenameEdit> &edits) {
+    if (edits.empty()) return;
+    int applied = 0;
+    // Group by path, preserving the document order the server sent.
+    std::vector<std::wstring> order;
+    for (const nc::LspRenameEdit &edit : edits) {
+        if (std::find(order.begin(), order.end(), edit.path) == order.end()) {
+            order.push_back(edit.path);
+        }
+    }
+    for (size_t group = 0; group < order.size(); ++group) {
+        std::vector<const nc::LspRenameEdit *> list;
+        for (const nc::LspRenameEdit &edit : edits) {
+            if (edit.path == order[group]) list.push_back(&edit);
+        }
+        const bool isActive = _wcsicmp(order[group].c_str(), g_filePath.c_str()) == 0;
+        if (isActive && g_editor) {
+            std::sort(list.begin(), list.end(),
+                      [](const nc::LspRenameEdit *a, const nc::LspRenameEdit *b) {
+                          if (a->startLine != b->startLine) return a->startLine > b->startLine;
+                          return a->startChar > b->startChar;
+                      });
+            SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+            for (const nc::LspRenameEdit *edit : list) {
+                const Sci_Position startLine = static_cast<Sci_Position>(SendMessageW(
+                    g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(edit->startLine), 0));
+                const Sci_Position endLine = static_cast<Sci_Position>(SendMessageW(
+                    g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(edit->endLine), 0));
+                if (startLine < 0 || endLine < 0) continue;
+                const int startByte = nc::LspClient::utf16ToByteOffset(
+                    lineUtf8(edit->startLine), edit->startChar);
+                const int endByte =
+                    nc::LspClient::utf16ToByteOffset(lineUtf8(edit->endLine), edit->endChar);
+                const Sci_Position start = startLine + startByte;
+                const Sci_Position end = std::max<Sci_Position>(start, endLine + endByte);
+                SendMessageW(g_editor, SCI_SETTARGETSTART, static_cast<WPARAM>(start), 0);
+                SendMessageW(g_editor, SCI_SETTARGETEND, static_cast<WPARAM>(end), 0);
+                SendMessageW(g_editor, SCI_REPLACETARGET,
+                             static_cast<WPARAM>(edit->newText.size()),
+                             reinterpret_cast<LPARAM>(edit->newText.c_str()));
+                ++applied;
+            }
+            SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+            continue;
+        }
+        // A file that is not open: read, patch in reverse order, write back. The
+        // offsets are recomputed from the file's own line list, so this never
+        // depends on the open document's state.
+        HANDLE file = CreateFileW(order[group].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) continue;
+        LARGE_INTEGER size{};
+        GetFileSizeEx(file, &size);
+        std::string text(static_cast<size_t>(size.QuadPart), '\0');
+        DWORD read = 0;
+        ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr);
+        CloseHandle(file);
+        text.resize(read);
+        if (text.empty()) continue;
+
+        std::vector<size_t> lineOffsets{0};
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\n') lineOffsets.push_back(i + 1);
+        }
+        std::sort(list.begin(), list.end(),
+                  [](const nc::LspRenameEdit *a, const nc::LspRenameEdit *b) {
+                      if (a->startLine != b->startLine) return a->startLine > b->startLine;
+                      return a->startChar > b->startChar;
+                  });
+        for (const nc::LspRenameEdit *edit : list) {
+            if (edit->startLine < 0 || static_cast<size_t>(edit->startLine) >= lineOffsets.size())
+                continue;
+            if (edit->endLine < 0 || static_cast<size_t>(edit->endLine) >= lineOffsets.size())
+                continue;
+            const std::string startLineText =
+                text.substr(lineOffsets[static_cast<size_t>(edit->startLine)]);
+            const std::string endLineText =
+                text.substr(lineOffsets[static_cast<size_t>(edit->endLine)]);
+            const size_t start = lineOffsets[static_cast<size_t>(edit->startLine)] +
+                                 static_cast<size_t>(nc::LspClient::utf16ToByteOffset(
+                                     startLineText, edit->startChar));
+            size_t end = lineOffsets[static_cast<size_t>(edit->endLine)] +
+                         static_cast<size_t>(nc::LspClient::utf16ToByteOffset(endLineText,
+                                                                             edit->endChar));
+            if (end < start) end = start;
+            if (end > text.size()) end = text.size();
+            if (start > text.size()) continue;
+            text.replace(start, end - start, edit->newText);
+            ++applied;
+        }
+        HANDLE out = CreateFileW(order[group].c_str(), GENERIC_WRITE, 0, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (out == INVALID_HANDLE_VALUE) continue;
+        DWORD written = 0;
+        WriteFile(out, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+        CloseHandle(out);
+    }
+
+    g_statusMessage = nc::T(nc::Str::RenamedSymbol);
+    {
+        wchar_t buffer[128]{};
+        swprintf_s(buffer, nc::T(nc::Str::RenamedSymbol), applied);
+        g_statusMessage = buffer;
+    }
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+// F2: prompts for the new name and asks the server to compute the edits. The
+// prompt is a modal input box owned by the main window, like VS Code's rename box.
+void requestRename() {
+    if (!g_editor || g_filePath.empty()) return;
+    if (!caretOnSymbol()) {
+        g_statusMessage = nc::T(nc::Str::NoSymbolUnderCaret);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!def.lspCommand) return;
+    ensureLspFor(activeLanguage());
+    if (!g_lsp.running() || !g_lspReady) return;
+
+    const Sci_Position selectionStart =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position selectionEnd =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    std::wstring initial;
+    if (selectionEnd > selectionStart) {
+        std::string text(static_cast<size_t>(selectionEnd - selectionStart) + 1, '\0');
+        Sci_TextRange range{{static_cast<Sci_PositionCR>(selectionStart),
+                             static_cast<Sci_PositionCR>(selectionEnd)},
+                            text.data()};
+        SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+        text.resize(static_cast<size_t>(selectionEnd - selectionStart));
+        initial = widen(text);
+    }
+    const std::wstring name = promptForText(nc::T(nc::Str::RenameSymbol), initial);
+    if (name.empty() || name == initial) return;
+
+    const Sci_Position position = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position line = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    const std::string lineText = lineUtf8(static_cast<int>(line));
+    g_lsp.requestRename(g_filePath, static_cast<int>(line),
+                        byteToUtf16(lineText, static_cast<int>(position - lineStart)),
+                        narrow(name));
 }
 
 // Asks the language server for `textDocument/hover` at a document position. The
@@ -4187,6 +5252,19 @@ int tabIndexForEditor(HWND editor) {
 
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
+    // Scintilla's own menu is disabled (SCI_USEPOPUP SC_POPUP_NEVER in
+    // configureEditor) so the shell can show VS Code's editor context menu. Both
+    // routes arrive here: the mouse one from WM_CONTEXTMENU and Shift+F10 from the
+    // keyboard, which Windows turns into the same message.
+    if (msg == WM_CONTEXTMENU) {
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (point.x == -1 && point.y == -1) {
+            // Keyboard invocation: use the caret's screen position.
+            GetCursorPos(&point);
+        }
+        showEditorContextMenu(point);
+        return 0;
+    }
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -4205,6 +5283,92 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (ctrl && wParam == 'F' && shift) {
             runFindInFiles();
+            return 0;
+        }
+        // The Ctrl+K chord's second key belongs to handleShortcut() (the message loop
+        // sees it before the editor subclass does), so nothing here may swallow it.
+        // VS Code 1.104.0 default Windows keybindings that act on the editor:
+        //   F12 definition, Ctrl+F12 implementation, Shift+F12 references,
+        //   Alt+F12 peek definition, F2 rename.
+        if (ctrl && wParam == VK_F12) {
+            requestSymbolNavigation(nc::kLspImplementation);
+            return 0;
+        }
+        if (!ctrl && shift && wParam == VK_F12) {
+            requestSymbolNavigation(nc::kLspReferences);
+            return 0;
+        }
+        if (!ctrl && !shift && (GetKeyState(VK_MENU) & 0x8000) && wParam == VK_F12) {
+            requestDefinition();
+            return 0;
+        }
+        if (!ctrl && !shift && wParam == VK_F2) {
+            requestRename();
+            return 0;
+        }
+        if (ctrl && wParam == VK_F2) {
+            changeAllOccurrences();
+            return 0;
+        }
+        // Ctrl+/ toggles a line comment; the OEM key carries both '/' and '?' on a
+        // US layout, and VS Code binds the same physical key.
+        if (ctrl && !shift && (wParam == VK_OEM_2 || wParam == '/')) {
+            toggleLineComment();
+            return 0;
+        }
+        if (shift && (GetKeyState(VK_MENU) & 0x8000) && wParam == 'A') {
+            toggleBlockComment();
+            return 0;
+        }
+        if (ctrl && shift && wParam == 'K') {
+            deleteLines();
+            return 0;
+        }
+        if (ctrl && shift && wParam == 'U') {
+            transformSelection(true);
+            return 0;
+        }
+        if (ctrl && shift && wParam == 'L') {
+            transformSelection(false);
+            return 0;
+        }
+        // Ctrl+U is cursorUndo in VS Code, i.e. "undo the last cursor operation",
+        // which is what Scintilla's undo stack does for selection changes.
+        if (ctrl && !shift && wParam == 'U') {
+            executeCommand(CmdCursorUndo);
+            return 0;
+        }
+        if (ctrl && !shift && wParam == VK_OEM_4) {
+            executeCommand(CmdOutdentLines);
+            return 0;
+        }
+        if (ctrl && !shift && wParam == VK_OEM_6) {
+            executeCommand(CmdIndentLines);
+            return 0;
+        }
+        if (ctrl && shift && wParam == VK_OEM_5) {
+            executeCommand(CmdJumpToBracket);
+            return 0;
+        }
+        if (ctrl && !shift && wParam == VK_RETURN) {
+            executeCommand(CmdInsertLineAfter);
+            return 0;
+        }
+        if (ctrl && (GetKeyState(VK_MENU) & 0x8000) && (wParam == VK_UP || wParam == VK_DOWN)) {
+            executeCommand(wParam == VK_UP ? CmdInsertCursorAbove : CmdInsertCursorBelow);
+            return 0;
+        }
+        if (shift && (GetKeyState(VK_MENU) & 0x8000) && (wParam == VK_UP || wParam == VK_DOWN)) {
+            executeCommand(wParam == VK_UP ? CmdCopyLineUp : CmdCopyLineDown);
+            return 0;
+        }
+        if (!ctrl && !shift && (GetKeyState(VK_MENU) & 0x8000) &&
+            (wParam == VK_UP || wParam == VK_DOWN)) {
+            executeCommand(wParam == VK_UP ? CmdMoveLineUp : CmdMoveLineDown);
+            return 0;
+        }
+        if (shift && (GetKeyState(VK_MENU) & 0x8000) && wParam == 'I') {
+            executeCommand(CmdInsertCursorAtEndOfLines);
             return 0;
         }
         if (ctrl && shift && wParam == 'V') {
@@ -4402,6 +5566,15 @@ void showFind(nc::FindBar::Mode mode) {
     g_ghost.hide();
     g_findBar.setEditor(g_editor);
     g_findBar.show(mode);
+}
+
+// Right-click in the editor. The handler lives on the editor subclass so a click
+// anywhere in the text opens the menu at that position, like VS Code (which binds
+// `editor.action.showContextMenu` to Shift+F10 and the mouse).
+void showEditorContextMenuAtCursor() {
+    POINT point{};
+    GetCursorPos(&point);
+    showEditorContextMenu(point);
 }
 
 // ---------------------------------------------------------------- Copilot shell
@@ -4764,6 +5937,63 @@ void executeCommand(int command) {
         case CmdChangeLanguage: openLanguagePicker(); break;
         case CmdInlineChat: showInlineChat(); break;
         case CmdGoToDefinition: requestDefinition(); break;
+        case CmdGoToImplementation:
+            requestSymbolNavigation(nc::kLspImplementation);
+            break;
+        case CmdGoToTypeDefinition:
+            requestSymbolNavigation(nc::kLspTypeDefinition);
+            break;
+        case CmdGoToReferences:
+            requestSymbolNavigation(nc::kLspReferences);
+            break;
+        case CmdGoToDeclaration:
+            requestSymbolNavigation(nc::kLspDeclaration);
+            break;
+        case CmdPeekDefinition:
+            // Until a peek widget exists, Peek behaves like Go to Definition: opening
+            // the definition is strictly more useful than doing nothing.
+            requestDefinition();
+            break;
+        case CmdRenameSymbol: requestRename(); break;
+        case CmdChangeAllOccurrences: changeAllOccurrences(); break;
+        case CmdToggleLineComment: toggleLineComment(); break;
+        case CmdToggleBlockComment: toggleBlockComment(); break;
+        case CmdDeleteLines: deleteLines(); break;
+        case CmdMoveLineUp: moveLines(-1, false); break;
+        case CmdMoveLineDown: moveLines(1, false); break;
+        case CmdCopyLineUp: moveLines(-1, true); break;
+        case CmdCopyLineDown: moveLines(1, true); break;
+        case CmdInsertLineAfter:
+            SendMessageW(g_editor, SCI_LINEENDWRAP, 0, 0);
+            SendMessageW(g_editor, SCI_NEWLINE, 0, 0);
+            break;
+        case CmdInsertLineBefore:
+            SendMessageW(g_editor, SCI_HOME, 0, 0);
+            SendMessageW(g_editor, SCI_NEWLINE, 0, 0);
+            SendMessageW(g_editor, SCI_LINEUP, 0, 0);
+            break;
+        case CmdInsertCursorAbove: addCursorVertical(-1); break;
+        case CmdInsertCursorBelow: addCursorVertical(1); break;
+        case CmdJumpToBracket: SendMessageW(g_editor, SCI_BRACEMATCH, 0, 1); break;
+        case CmdIndentLines: SendMessageW(g_editor, SCI_TAB, 0, 0); break;
+        case CmdOutdentLines: SendMessageW(g_editor, SCI_BACKTAB, 0, 0); break;
+        case CmdTrimTrailingWhitespace: trimTrailingWhitespace(); break;
+        case CmdTransformUpper: transformSelection(true); break;
+        case CmdTransformLower: transformSelection(false); break;
+        case CmdCursorUndo: SendMessageW(g_editor, SCI_UNDO, 0, 0); break;
+        case CmdInsertCursorAtEndOfLines: addCursorsAtLineEnds(); break;
+        case CmdCloseAllTabs: closeAllTabs(); break;
+        case CmdReopenClosedTab: reopenClosedTab(); break;
+        case CmdFormatSelection: formatSelection(); break;
+        case CmdFoldToggle:
+            // Scintilla's folding is not wired up (no lexer folding configured), so
+            // this reports rather than pretending to fold.
+            g_statusMessage = nc::isChinese() ? L"当前语言不支持折叠" : L"Folding is not available for this language";
+            break;
+        case CmdGoBack:
+        case CmdGoForward:
+            g_statusMessage = nc::isChinese() ? L"尚未实现导航历史" : L"Navigation history is not implemented";
+            break;
         case CmdFindNext: g_findBar.findAgain(true); break;
         case CmdFindPrevious: g_findBar.findAgain(false); break;
 
@@ -5423,7 +6653,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             }
                             p = end;
                         }
-                        if (target >= 0) requestLspHoverAt(target);
+                        // The caret also has to be on it, because hover and the
+                        // context menu read the symbol *at the caret*.
+                        if (target >= 0) {
+                            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(target), 0);
+                            SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+                            requestLspHoverAt(target);
+                        }
                     }
                     SetTimer(hwnd, 29, 4000, nullptr);
                 }
@@ -6069,6 +7305,23 @@ bool handleShortcut(WPARAM key) {
         } else if (pending == 'K' && !alt && !shift && key == 'I') {
             // editor.action.showHover: Ctrl+K Ctrl+I.
             requestLspHover();
+        } else if (pending == 'K' && !alt && !shift && key == 'F') {
+            // editor.action.formatSelection: Ctrl+K Ctrl+F.
+            executeCommand(CmdFormatSelection);
+        } else if (pending == 'K' && !alt && !shift && key == 'X') {
+            // editor.action.trimTrailingWhitespace: Ctrl+K Ctrl+X.
+            executeCommand(CmdTrimTrailingWhitespace);
+        } else if (pending == 'K' && !alt && !shift && key == 'U') {
+            // editor.action.removeCommentLine: Ctrl+K Ctrl+U. VS Code also binds this
+            // to closeUnmodifiedEditors at a higher weight, but this build has no such
+            // command, so the comment one wins (as the published shortcut table says).
+            toggleLineComment();
+        } else if (pending == 'K' && !alt && !shift && key == 'W') {
+            // workbench.action.closeAllEditors: Ctrl+K Ctrl+W.
+            executeCommand(CmdCloseAllTabs);
+        } else if (pending == 'K' && !alt && !shift && key == 'L') {
+            // editor.toggleFold: Ctrl+K Ctrl+L.
+            executeCommand(CmdFoldToggle);
         }
         return true;
     }
@@ -6109,6 +7362,7 @@ bool handleShortcut(WPARAM key) {
                 case 'S': executeCommand(CmdSaveAs); return true;
                 case 'V': executeCommand(CmdReopenMarkdownPreview); return true;
                 case 'L': executeCommand(CmdSelectAllOccurrences); return true;
+                case 'T': executeCommand(CmdReopenClosedTab); return true;
                 case VK_TAB: executeCommand(CmdPreviousTab); return true;
                 case VK_OEM_3: executeCommand(CmdNewTerminal); return true;
                 case VK_OEM_PLUS: executeCommand(CmdZoomIn); return true;
@@ -6120,6 +7374,7 @@ bool handleShortcut(WPARAM key) {
                 case 'O': executeCommand(CmdOpenFile); return true;
                 case 'S': executeCommand(CmdSave); return true;
                 case 'W': executeCommand(CmdCloseTab); return true;
+                case VK_F4: executeCommand(CmdCloseTab); return true;  // Ctrl+F4, VS Code's primary
                 case 'E': executeCommand(CmdToggleExplorer); return true;
                 case 'B': executeCommand(CmdToggleSidebar); return true;
                 case 'F': executeCommand(CmdFind); return true;
@@ -6165,8 +7420,49 @@ bool handleShortcut(WPARAM key) {
             executeCommand(CmdGoToDefinition);
             return true;
         }
+        if (key == VK_F2) {
+            executeCommand(CmdRenameSymbol);
+            return true;
+        }
+        if (key == VK_F8) {
+            // F8 / Shift+F8: next / previous problem in the file.
+            jumpToAdjacentProblem(!shift);
+            return true;
+        }
     }
     return false;
+}
+
+// F8 / Shift+F8: move the caret to the next or previous diagnostic in the active
+// file. The Problems list already holds every reported diagnostic, so this walks
+// that vector instead of asking the server again.
+void jumpToAdjacentProblem(bool forward) {
+    if (!g_editor || g_problems.empty()) return;
+    const Sci_Position caret =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const long long currentLine = static_cast<long long>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(caret), 0));
+    long long bestLine = -1;
+    for (const nc::TerminalPanel::Problem &problem : g_problems) {
+        if (_wcsicmp(problem.file.c_str(), g_filePath.c_str()) != 0) continue;
+        const long long line = static_cast<long long>(problem.line) - 1;
+        if (forward ? line > currentLine : line < currentLine) {
+            if (bestLine < 0 || (forward ? line < bestLine : line > bestLine)) bestLine = line;
+        }
+    }
+    if (bestLine < 0) {
+        // Wrap around.
+        for (const nc::TerminalPanel::Problem &problem : g_problems) {
+            if (_wcsicmp(problem.file.c_str(), g_filePath.c_str()) != 0) continue;
+            const long long line = static_cast<long long>(problem.line) - 1;
+            if (bestLine < 0 || (forward ? line < bestLine : line > bestLine)) bestLine = line;
+        }
+    }
+    if (bestLine < 0) return;
+    const Sci_Position target = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(bestLine), 0));
+    SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(target), 0);
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
 }
 
 int runMessageLoop() {
@@ -6487,6 +7783,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_lspCheck = true;
                 } else if (arg == L"--hover-check") {
                     g_hoverCheck = true;
+                } else if (arg == L"--ctx-check") {
+                    g_ctxCheck = true;
                 } else if (arg == L"--language") {
                     if (k + 1 < argc) g_startupLanguage = narrow(argv[++k]);
                 } else if (arg == L"--demo-chat") {

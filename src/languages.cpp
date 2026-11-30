@@ -1161,6 +1161,113 @@ TokenRole roleForStyle(LanguageId id, int style) {
 
 bool isCppLanguage(LanguageId id) { return id == LanguageId::C || id == LanguageId::Cpp; }
 
+// Comment tokens, taken from each language's `language-configuration.json` in VS
+// Code (lineComment / blockComment). A null return means the language has no such
+// form, and the editor command reports that instead of inserting a wrong token.
+const char *lineCommentToken(LanguageId id) {
+    switch (id) {
+        case LanguageId::C:
+        case LanguageId::Cpp:
+        case LanguageId::CSharp:
+        case LanguageId::Java:
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+        case LanguageId::Go:
+        case LanguageId::Rust:
+        case LanguageId::Php:
+        case LanguageId::Dart:
+        case LanguageId::Json:
+            return "//";
+        case LanguageId::Python:
+        case LanguageId::Shell:
+        case LanguageId::PowerShell:
+        case LanguageId::Ruby:
+        case LanguageId::Perl:
+        case LanguageId::Yaml:
+        case LanguageId::Toml:
+        case LanguageId::Makefile:
+        case LanguageId::CMake:
+            return "#";
+        case LanguageId::Sql:
+        case LanguageId::Lua:
+            return "--";
+        case LanguageId::Batch:
+            return "REM";
+        case LanguageId::Latex:
+            return "%";
+        case LanguageId::Ini:
+            return ";";
+        case LanguageId::Css:
+        case LanguageId::Html:
+        case LanguageId::Xml:
+        case LanguageId::Markdown:
+        case LanguageId::Diff:
+        case LanguageId::PlainText:
+        default:
+            return nullptr;
+    }
+}
+
+const char *blockCommentOpen(LanguageId id) {
+    switch (id) {
+        case LanguageId::C:
+        case LanguageId::Cpp:
+        case LanguageId::CSharp:
+        case LanguageId::Java:
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+        case LanguageId::Go:
+        case LanguageId::Rust:
+        case LanguageId::Php:
+        case LanguageId::Dart:
+        case LanguageId::Css:
+        case LanguageId::Sql:
+            return "/*";
+        case LanguageId::Html:
+        case LanguageId::Xml:
+        case LanguageId::Markdown:
+            return "<!--";
+        case LanguageId::Python:
+            return "\"\"\"";
+        case LanguageId::Lua:
+            return "--[[";
+        case LanguageId::Batch:
+            return "REM";
+        default:
+            return nullptr;
+    }
+}
+
+const char *blockCommentClose(LanguageId id) {
+    switch (id) {
+        case LanguageId::C:
+        case LanguageId::Cpp:
+        case LanguageId::CSharp:
+        case LanguageId::Java:
+        case LanguageId::JavaScript:
+        case LanguageId::TypeScript:
+        case LanguageId::Go:
+        case LanguageId::Rust:
+        case LanguageId::Php:
+        case LanguageId::Dart:
+        case LanguageId::Css:
+        case LanguageId::Sql:
+            return "*/";
+        case LanguageId::Html:
+        case LanguageId::Xml:
+        case LanguageId::Markdown:
+            return "-->";
+        case LanguageId::Python:
+            return "\"\"\"";
+        case LanguageId::Lua:
+            return "]]";
+        case LanguageId::Batch:
+            return "";
+        default:
+            return nullptr;
+    }
+}
+
 const char *languageExtraCompletionWords(LanguageId id) {
     switch (id) {
         case LanguageId::Java:

@@ -173,6 +173,45 @@ constexpr Entry kStrings[] = {
     {L"Hex Viewer", L"Hex 查看器"},                                        // HexViewer
     {L"Image Viewer", L"图片查看器"},                                      // ImageViewer
     {L"This command only applies to image files.", L"此命令仅适用于图片文件。"}, // NotImage
+    {L"Go to Definition", L"转到定义"},                                    // GoToDefinition
+    {L"Go to Declaration", L"转到声明"},                                   // GoToDeclaration
+    {L"Go to Type Definition", L"转到类型定义"},                            // GoToTypeDefinition
+    {L"Go to Implementations", L"转到实现"},                               // GoToImplementation
+    {L"Go to References", L"转到引用"},                                    // GoToReferences
+    {L"Peek Definition", L"速览定义"},                                     // PeekDefinition
+    {L"Rename Symbol", L"重命名符号"},                                     // RenameSymbol
+    {L"Change All Occurrences", L"更改所有匹配项"},                         // ChangeAllOccurrences
+    {L"Toggle Line Comment", L"切换行注释"},                                // ToggleLineComment
+    {L"Toggle Block Comment", L"切换块注释"},                               // ToggleBlockComment
+    {L"Delete Line", L"删除行"},                                          // DeleteLine
+    {L"Move Line Up", L"上移行"},                                          // MoveLineUp
+    {L"Move Line Down", L"下移行"},                                        // MoveLineDown
+    {L"Copy Line Up", L"向上复制行"},                                      // CopyLineUp
+    {L"Copy Line Down", L"向下复制行"},                                    // CopyLineDown
+    {L"Insert Line Below", L"在下方插入行"},                                // InsertLineBelow
+    {L"Insert Line Above", L"在上方插入行"},                                // InsertLineAbove
+    {L"Add Cursor Above", L"在上方添加光标"},                               // AddCursorAbove
+    {L"Add Cursor Below", L"在下方添加光标"},                               // AddCursorBelow
+    {L"Go to Bracket", L"转到括号"},                                       // JumpToBracket
+    {L"Indent Line", L"增加行缩进"},                                        // IndentLines
+    {L"Outdent Line", L"减少行缩进"},                                       // OutdentLines
+    {L"Trim Trailing Whitespace", L"删除行尾空格"},                          // TrimTrailingWhitespace
+    {L"Transform to Uppercase", L"转换为大写"},                             // TransformToUppercase
+    {L"Transform to Lowercase", L"转换为小写"},                             // TransformToLowercase
+    {L"No symbol under the caret", L"光标处没有符号"},                       // NoSymbolUnderCaret
+    {L"No definition found", L"未找到定义"},                                // NoDefinitionFound
+    {L"No implementation found", L"未找到实现"},                            // NoImplementationFound
+    {L"No type definition found", L"未找到类型定义"},                        // NoTypeDefinitionFound
+    {L"No references found", L"未找到引用"},                                // NoReferencesFound
+    {L"New name", L"新名称"},                                              // RenamePrompt
+    {L"Rename failed", L"重命名失败"},                                      // RenameFailed
+    {L"Renamed %d occurrence(s)", L"已重命名 %d 处"},                        // RenamedSymbol
+    {L"Show Welcome Page", L"显示欢迎页"},                                  // ShowWelcomePage
+    {L"Close All Editors", L"关闭所有编辑器"},                              // CloseAllEditors
+    {L"Reopen Closed Editor", L"重新打开已关闭的编辑器"},                      // ReopenClosedEditor
+    {L"This editor group has no open editors. Use File > New File to start, or open a folder.",
+     L"此编辑器组没有打开的编辑器。使用“文件 > 新建文件”开始，或打开文件夹。"}, // ClosingEditorGroup
+    {L"Command Palette...", L"命令面板..."},                                // CommandPalette
 };
 
 bool g_chinese = false;
