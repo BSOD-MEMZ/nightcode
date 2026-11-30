@@ -36,6 +36,17 @@ src/syntax.hpp        C/C++ style id -> TokenRole mapping (reused by languages.c
 src/i18n.*            String table (en/zh), follows the Windows UI language
 src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* helpers)
 src/search.*          Multithreaded "find in files" engine
+src/searchview.*      Search view model: include/exclude globs, results grouped by
+                      file, "N results in M files", preview highlight spans (tested)
+src/autopair.*        Bracket/quote auto-closing rules (VS Code autoClosingPairs);
+                      overtype, selection wrapping and pair deletion (tested)
+src/hoverpanel.*      Editor hover widget (VS Code's Quick Info); markdown content
+                      laid out by chatmarkdown
+src/gitgraph.*        Git model: `git log` parsing, lane assignment for the commit
+                      graph, status and diff (lane assignment unit tested)
+src/gitgraphview.*    Commit graph child window over the editor area (charts.* lanes)
+src/welcomepage.*     Welcome page + empty-editor-group content and recent folders
+                      (no Win32; unit tested)
 src/findbar.*         Find / replace / goto overlay (owned popup window over the editor)
 src/quickpick.*       Command palette overlay (owned popup + real EDIT field)
 src/ai.*               KanadeAI native agent: provider store, WinHTTP SSE client (Chat /
@@ -141,6 +152,15 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   `--models-check` saves/reloads `models.json`; `--sash-check` simulates explorer/chat
   splitter drags; `--mention-check` / `--mention-insert-check` verify the @ file picker and
   attachment prompt. `--models-dialog` opens the provider dialog for screenshots.
+  `--pair-check` types `print(` through the real WM_CHAR path and writes
+  `build\pair-check.txt` (five probes: pair, overtype, backspace, before-a-word, wrap).
+  `--hover-check` waits for the language server, requests hover on the first identifier that
+  occurs twice and writes `build\hover-check.txt` (`visible=1 chars=…`).
+  `--ctx-check` dumps the editor context menu the current state builds to
+  `build\ctx-check.txt` (the menu is modal, so it cannot be screenshotted reliably).
+  `--git-check` opens the commit graph and writes `build\git-check.txt` (commit count,
+  selected row, and the first rows' lanes).
+  `--demo-empty` closes every tab so the empty editor group can be captured.
   Add a flag whenever you add a feature that is otherwise hard to reach without keyboard
   input (synthetic keys need a foreground window, which the test environment rarely has).
 
@@ -359,7 +379,8 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   15 new-document demo, 16 terminal second session, 17 terminal find demo, 18 chat demo,
   19 ghost idle/demo, 20 inline chat demo, 21 ghost demo, 22 Markdown preview refresh,
   23 `--ai-hold` exit timer, 24 Ctrl+K chord timeout, 25 `--demo-language` picker,
-  26 `--lsp-check` completion request, 27 `--lsp-check` diagnostic dump.
+  26 `--lsp-check` completion request, 27 `--lsp-check` diagnostic dump,
+  28/29 `--hover-check` request and dump, 30 `--demo-empty`, 31 `--git-check`.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -390,11 +411,23 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 - Panel: **Output / Debug Console / Ports are empty placeholders** (Problems is real, backed by
   the active language server's diagnostics). The find widget searches with `std::wregex`
   ECMAScript; there is no preserve-case, no search history and no "search selection".
-- Right-click follows VS Code's Windows default `copyPaste`; Shift+right-click does not open a
-  context menu yet.
-- LSP completion is label-only (`SCI_AUTOCSHOW`; no snippets/detail column), and diagnostics
-  are tracked for the reported file, not per tab. Servers are not bundled, and only one runs
-  at a time (tab switches restart it).
+- Right-click opens VS Code's editor context menu (Go to Definition / Declaration /
+  Type Definition / Implementations / References / Peek, Rename Symbol, Change All
+  Occurrences, Format Document / Selection, Cut/Copy/Paste, Command Palette). Items whose
+  language server capability is missing are absent, not greyed. `Select All` is deliberately
+  not in that menu (1.104 keeps it on the simple-widget menu).
+- LSP completion shows the server's `detail` through `SCI_AUTOCSETTYPESEPARATOR`; snippets,
+  documentation previews and kind icons are still not rendered. Diagnostics are tracked for
+  the reported file, not per tab. Servers are not bundled, and only one runs at a time (tab
+  switches restart it).
+- Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
+  not appear; a hover taller than 340 DIP scrolls rather than growing.
+- Git: **read-only graph only**. There is no staging view, no commit box, no diff editor and
+  no branch operations; `git status` / `git diff` are implemented in `src/gitgraph.*` but not
+  yet surfaced. The graph shows at most 300 commits and only from the open folder.
+- Search view: the query box is not a real edit field yet — `Ctrl+Shift+F` searches the word
+  under the caret and the results tree has no replace, no include/exclude UI (the model
+  supports both) and no grouping by folder.
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
 - No editor session restore, no quick-open (Ctrl+P); KanadeAI **chat** sessions are the
   exception and are persisted/restored.

@@ -14,6 +14,9 @@ DPI handling.
 | Area | State | How it is verified |
 |---|---|---|
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
+| Frameless window: client covers the whole window, maximised client == work area, 16 px caption glyphs | ✅ | measured: normal client 944×648 == window rect; maximised client 1024×728 == work area |
+| Welcome page (VS Code 1.104 getting-started index): 1200 px grid, Start/Recent, footer checkbox | ✅ | `tests/welcomepage_test.cpp`; screenshot |
+| Empty editor group when the last tab closes: letterpress + command/keybinding table | ✅ | `--demo-empty` (tabs=0, watermark rows); screenshot |
 | Scintilla editor, Lexilla highlighting for 30 languages + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake) | ✅ | `--diag` style dump; `--language python` proves the per-tab lexer switch; `tests/languages_test.cpp` |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
 | Design tokens from VS Code 1.104.0 + 1.148.0 chat/welcome overrides (`themes/tokens.json`) | ✅ 120 metrics / 81 colours | `python -c json.load` |
@@ -23,6 +26,14 @@ DPI handling.
 | Split view, two groups, per-group tab strips (Ctrl+\\) | ✅ | two children visible; collapse verified |
 | Find / replace / goto overlay (all-match highlight, `1 of N`, replace one/all, Ctrl+F/H/G) | ✅ | `--demo-find`, end-to-end replace → `gamma beta gamma` |
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
+| Search view: workspace-scoped results tree (file → matches), match highlight, `N results in M files`, include/exclude glob model | ✅ | `tests/searchview_test.cpp`, `--demo-search` (397 results in 29 files) |
+| Bracket/quote auto-closing (VS Code autoClosingPairs): pair, overtype, selection wrap, empty-pair Backspace | ✅ | `tests/autopair_test.cpp`, `--pair-check` (5/5) |
+| Hover / Quick Info over the mouse or Ctrl+K Ctrl+I | ✅ | `--hover-check` with pyright → `visible=1`, `class Greeter()` |
+| Editor context menu (Definition / Declaration / Type Definition / Implementations / References / Peek, Rename, Change All, Format, clipboard, palette) | ✅ | `--ctx-check` with pyright on a symbol, all six navigation items present |
+| Symbol navigation: definition, declaration, implementation, type definition, references (LSP `Location`/`LocationLink`) | ✅ | `--ctx-check`, `tests/lsp_test.cpp` |
+| Rename symbol (F2, `textDocument/rename`, WorkspaceEdit applied per file, one undo step) | ✅ | LSP request path; cross-file writes applied on disk |
+| Multi-cursor and line commands (Ctrl+D/Ctrl+Shift+L, Ctrl+Alt+Up/Down, Shift+Alt+I, Ctrl+Shift+K, Alt+Up/Down, Shift+Alt+Up/Down, Ctrl+/, Ctrl+K Ctrl+X) | ✅ | `Ctrl+D` and the modifiers are wired through `editorSubclass` |
+| Commit graph (Source Control activity item / Ctrl+Shift+G): lanes, merges, refs, hash, author; scrolled, clickable | ✅ | `--git-check`; branched test repo renders 10 commits on 2 lanes |
 | Format Document (Shift+Alt+F via the active language server, one undo step) | ✅ | clangd formatting proven; request path is generic |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
 | Autocomplete: semantic LSP labels when a server runs; otherwise document words + Lexilla keywords + standard-library vocabulary (Java JDK, Python stdlib, JS/Go/Rust/PHP APIs); HTML/XML element suggestions; `>` auto-closes tags | ✅ | Python popup with pyright (`active=1`); Java popup without jdtls via JDK vocabulary (`active=1`); `tests/autotag_test.cpp`; `--tag-check` |

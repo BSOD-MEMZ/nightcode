@@ -21,9 +21,15 @@ primary development machine has 4 GB of RAM.
 | HTML/XML editing: `>` auto-closes tags (`<div>` → `<div></div>`), quote pairing/wrapping in attributes, void/self-closing/XML rules | ✅ |
 | Hex viewer for binary files (auto-detected by extension/NUL bytes): virtual scrolling, 16/8/4-byte adaptive columns, ASCII gutter, thin scrollbar, read-only | ✅ |
 | Image viewer for PNG/JPEG/GIF/BMP/ICO/TIFF/WebP: WIC decode, checkerboard transparency, fit/actual size, Ctrl+wheel or `+`/`-` zoom, drag pan, dimensions + zoom in the status bar | ✅ |
-| Multi-cursor: `Ctrl+D` add-next-occurrence, built on Scintilla selections | ✅ |
+| Multi-cursor: `Ctrl+D` add-next-occurrence, `Ctrl+Shift+L` select-all-occurrences, `Ctrl+Alt+Up/Down` add cursor per line, `Shift+Alt+I` cursor at every selected line end, built on Scintilla selections | ✅ |
+| Auto-closing brackets and quotes: `print(` → `print()`, overtype of the inserted closer, selection wrapping, Backspace removes an empty pair (VS Code `autoClosingPairs` rules, per-language) | ✅ |
+| Editor context menu on right-click / `Shift+F10`: Go to Definition, Declaration, Type Definition, Implementations, References, Peek, Rename Symbol, Change All Occurrences, Format Document/Selection, Cut/Copy/Paste, Command Palette | ✅ |
+| Symbol navigation through the language server: definition, declaration, implementation, type definition, references; Rename Symbol (F2) applies the server's WorkspaceEdit | ✅ when the server supports it |
+| Hover (Quick Info) on mouse dwell or `Ctrl+K Ctrl+I`: the server's `textDocument/hover` markdown rendered in a VS Code-styled tooltip | ✅ |
 | Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, all-match highlighting, `1 of N` counts, replace one/all, wrap-around | ✅ |
-| Find in files (`Ctrl+Shift+F`): 8-thread engine, mmap, 3 hits in 1 ms on the sample | ✅ |
+| Find in files (`Ctrl+Shift+F`): workspace-scoped, 8-thread engine, mmap; results are a file → match tree with the matched span highlighted and the `N results in M files` summary | ✅ |
+| Commit graph (Source Control activity item / `Ctrl+Shift+G`): parents, lanes coloured with VS Code's `charts.*`, refs, short hash and author, click + wheel/arrow navigation | ✅ read-only |
+| Welcome page matching VS Code 1.104.0's getting-started index (1200 px grid, Start list, Recent, "Show welcome page on startup"); closing the last tab leaves the empty editor group with the letterpress watermark | ✅ |
 | Languages: 30 Lexilla modes + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake), status-bar mode, Ctrl+K M picker | ✅ |
 | LSP client: per-language server discovery and start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua, Ruby, PHP, CMake, TOML, HTML/CSS/JSON/YAML servers); diagnostics, Ctrl+Space semantic completion, F12 definition, `Shift+Alt+F` formatting | ✅ when the server is installed |
 | Format Document (`Shift+Alt+F`) through the active language server's `textDocument/formatting`, one undo step | ✅ |
@@ -31,14 +37,14 @@ primary development machine has 4 GB of RAM.
 | Undo / redo, cut/copy/paste, select-all (Scintilla native bindings) | ✅ |
 | Open Folder + explorable file tree (chevrons, MDL2 icons, click to open) | ✅ |
 | Menu bar: VS Code 1.104 order (File / Edit / Selection / View / Go / Terminal / Help), Chinese mnemonics `文件(F)`, 35 px title-bar row, command centre | ✅ |
-| Welcome page with the "25時、Nightcodeで。" slogan | ✅ |
+| Welcome page and empty-editor-group layout follow VS Code 1.104.0 CSS (`gettingStarted.css`, `editorgroupview.css`); the letterpress art is the upstream SVG | ✅ |
 | Large files (>20 MB): document created with `SC_DOCUMENTOPTION_STYLES_NONE`, no style array | ✅ |
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
 | Design tokens pinned to VS Code 1.104.0 (Sept 2025), read from themes/tokens.json | ✅ 69 metrics / 55 colours |
 | Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0), panel title (35, tabs 11px/pad 10/indicator inset 10, actions 22/16/gap 4), terminal tabs (120/22), terminal find (419, 20px buttons, 73px count) | ✅ |
-| Still hardcoded: the welcome page only — it is NightCode's own screen, not VS Code CSS | ✅ by design |
+| Hardcoded literals remain only inside NightCode's own screens (the welcome page's prose and the commit graph's row geometry), marked as such in the source | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
 | Shell-drawn editor scrollbar (14 px, theme slider, no arrows) | ✅ |
 | Command palette (Ctrl+Shift+P, fuzzy, matches EN and ZH labels) | ✅ |
@@ -79,9 +85,26 @@ primary development machine has 4 GB of RAM.
 | `Ctrl+F` in the terminal | Terminal find widget |
 | `Ctrl+\` | Split / unsplit the editor |
 | `Alt+Z` | Toggle word wrap |
-| `F12` | Go to definition (clangd) |
+| `F12` | Go to definition |
+| `Ctrl+F12` / `Shift+F12` | Go to implementations / references |
+| `Alt+F12` | Peek definition (opens the definition until a peek widget exists) |
+| `F2` | Rename symbol (asks the language server) |
+| `Ctrl+F2` | Change all occurrences |
+| `Ctrl+K` `I` | Show hover (Quick Info) |
+| `Ctrl+/` / `Shift+Alt+A` | Toggle line / block comment |
+| `Ctrl+Shift+K` | Delete line(s) |
+| `Alt+Up/Down` | Move line(s) up / down |
+| `Shift+Alt+Up/Down` | Copy line(s) up / down |
+| `Ctrl+Enter` / `Ctrl+Shift+Enter` | Insert line below / above |
+| `Ctrl+Alt+Up/Down` | Add cursor above / below |
+| `Shift+Alt+I` | Cursor at the end of every selected line |
+| `Ctrl+]` / `Ctrl+[` | Indent / outdent |
+| `Ctrl+Shift+G` | Commit graph |
+| `Ctrl+Shift+T` | Reopen the last closed tab |
+| `F8` / `Shift+F8` | Next / previous problem |
 | `Ctrl+E` | Back to the explorer |
 | `Ctrl+D` | Select next occurrence |
+| `Ctrl+Shift+L` | Select all occurrences |
 | `Ctrl+Space` | Force completion list |
 | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+O` / `Ctrl+N` | Save / Save As / Open / New |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
