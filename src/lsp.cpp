@@ -149,7 +149,7 @@ int LspClient::utf16ToByteOffset(const std::string &utf8Line, int utf16Column) {
     return bytes;
 }
 
-bool LspClient::start(const std::wstring &root, const std::wstring &server) {
+bool LspClient::start(const std::wstring &root, const std::wstring &commandLine) {
     if (running_.load()) return false;
 
     SECURITY_ATTRIBUTES attributes{};
@@ -174,9 +174,9 @@ bool LspClient::start(const std::wstring &root, const std::wstring &server) {
     startup.hStdOutput = childStdoutWrite;
     startup.hStdError = childStdoutWrite;
 
-    // No arguments: clangd speaks LSP over stdin/stdout by default. Passing
-    // "--stdio" is rejected as an unknown argument by the LLVM-MinGW build.
-    std::wstring commandLine = L"\"" + server + L"\"";
+    // The caller owns quoting and arguments: clangd takes none (the LLVM-MinGW
+    // build rejects --stdio), pyright/typescript-language-server need --stdio,
+    // and npm .cmd shims run through cmd.exe.
     std::vector<wchar_t> writable(commandLine.begin(), commandLine.end());
     writable.push_back(L'\0');
 

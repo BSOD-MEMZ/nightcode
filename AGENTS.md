@@ -28,7 +28,11 @@ src/main.cpp          Win32 shell: window, Direct2D chrome, Scintilla setup, com
                       tab/split model, explorer, status bar, scrollbars, welcome page
 src/theme.*           Theme model; loads VS Code theme JSON (colors + tokenColors)
                       and themes/tokens.json (geometry + colours, see below)
-src/syntax.hpp        Lexilla style id -> TokenRole mapping
+src/languages.*       Language registry: extension/filename -> Lexilla lexer, keyword sets,
+                      lexer properties, and per-lexer style id -> TokenRole mapping
+src/autotag.*         HTML/XML tag rules: closing tag for a typed '>', tag-name context,
+                      document/HTML tag lists (no Win32; unit tested)
+src/syntax.hpp        C/C++ style id -> TokenRole mapping (reused by languages.cpp)
 src/i18n.*            String table (en/zh), follows the Windows UI language
 src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* helpers)
 src/search.*          Multithreaded "find in files" engine
@@ -42,6 +46,8 @@ src/chatpanel.*       KanadeAI chat sidebar (child window, VS Code 1.104/1.148 l
                       streaming backend via ai.hpp)
 src/chatmarkdown.*    Chat markdown model + GDI layout/paint (headings, lists, task lists, pipe tables, images, inline math, inline code, fenced code)
 src/markdownpreview.* Markdown Preview window (custom editor for .md)
+src/hexviewer.*       Read-only hex viewer child window (mmap, virtual rows, ASCII gutter)
+src/imageviewer.*     Read-only image viewer child window (WIC decode, zoom/pan, checkerboard)
 src/inlinechat.*      Ctrl+I inline chat zone widget (real backend, tools disabled)
 src/fileassociation.* Per-user file associations and file-type icon lookup
 src/ghosttext.*       Layered ghost-text preview at the caret
@@ -52,8 +58,8 @@ src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY
 src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
                       Console / Terminal / Ports), session list, GDI terminal grid,
                       terminal find widget, mouse selection
-src/lsp.*             LSP client: JSON-RPC framing, clangd process, diagnostics/completion/
-                      definition/formatting
+src/lsp.*             LSP client: JSON-RPC framing, child process, diagnostics/completion/
+                      definition/formatting (server command chosen by languages.cpp)
 tests/                Standalone checks, built and run by tests/run.ps1
 themes/               dark_plus.json and tokens.json (design tokens)
 prompts/              Runtime system prompts; kanade.md is the editable persona
@@ -113,7 +119,14 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   (e.g. `SCI_INDICATORALLONFOR` to prove an indicator is set).
 - **`--demo-*` flags drive deterministic states**: `--demo`, `--demo-find`, `--demo-search`,
   `--demo-wrap`, `--demo-terminal`, `--demo-terminal-find`, `--demo-palette`, `--demo-split`,
-  `--demo-new`, `--demo-chat`, `--demo-chat-welcome`, `--demo-inline`, `--demo-ghost`.
+  `--demo-new`, `--demo-chat`, `--demo-chat-welcome`, `--demo-inline`, `--demo-ghost`,
+  `--demo-language` (opens the Ctrl+K M language picker). `--language <vscode-id>` pins the
+  active tab's language at startup, which is how the per-lexer style path is verified
+  without synthetic keystrokes. `--tag-check` types `<div>` through the real
+  `WM_CHAR`/`SCN_CHARADDED` path in the opened HTML file and writes `build\tag-check.txt`
+  (`html=<div></div> ok=1`, plus attribute/quote/closing-tag probes). `--lsp-check` waits
+  for the active language server, requests completion, then writes `build\nightcode-diag.txt`
+  with `lsp ... errors=N completion=N` (use a Python file with pyright installed).
   `--preview-md` and `--markdown-editor-md` open the first file directly in the corresponding
   Markdown custom-editor mode (see the View menu entries for Text Editor / Markdown Preview /
   Markdown Editor).
@@ -171,6 +184,22 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
 - **Completion list colours come from `SCI_SETELEMENTCOLOUR` + `SC_ELEMENT_LIST*`.**
 - **Diagnostics need one indicator per severity.** Scintilla stores one colour per indicator
   id, so errors use 8 and warnings 9; changing the colour mid-loop colours everything the same.
+- **Tag completion/auto-close runs on `SCN_CHARADDED` in `WM_NOTIFY`, not in the WM_CHAR
+  subclass.** Typing `<`/`d`/`i`/`v` re-shows the element list with the new prefix, and `>`
+  inserts the closing tag after the character has been inserted (caret is moved back with
+  `SCI_GOTOPOS`). The generic WM_CHAR autocomplete must hand off to `showHtmlAutocomplete()`
+  while inside a tag, otherwise it overwrites the element/attribute list with document words.
+  Quotes are paired in the WM_CHAR path (`handleHtmlQuoteChar`), which is also where a
+  selection is wrapped and where typing over the auto-inserted quote steps past it.
+- **Binary files must never be loaded into Scintilla as text.** `openFile()` maps the file,
+  checks `isBinaryExtension()` + `looksBinary()` (first 8 KB NUL scan) and opens a HexViewer
+  tab instead; images go straight to ImageViewer via WIC. Viewer tabs keep an empty Scintilla
+  document, so `saveTab()` refuses to save them (otherwise Ctrl+S would truncate the file).
+- **HexViewer/ImageViewer are child windows over the editor area**, created once in
+  `wWinMain` like MarkdownPreview. `layoutChildren()` hides Scintilla and positions the
+  active viewer; `paint()`'s clip subtracts `g_hexViewerRect` / `g_imageViewerRect`.
+  Hex columns adapt to width (16/8/4 bytes) because 16 bytes + offsets + ASCII does not fit
+  in a 944 px window at 13 px Consolas.
 - **`SCI_SETEXTRAASCENT/DESCENT` does nothing here and can blank the view.** Target line
   height stays `fontSize * 1.35` unapplied; `lineHeightRatio` sits in tokens.json documented.
 - **Do not copy Notepad4's `SCFIND_*` values.** Its patched Scintilla renumbers the flags
@@ -300,10 +329,21 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   path; `--ai-edit` is the only flag that proves the Scintilla write path.
 
 **LSP**
+- **The server command lives in `LanguageDef::lspCommand`, not in main.cpp.** `ensureLspFor()`
+  resolves the executable on `PATH` and in npm/pnpm/Node directories; `.cmd`/`.bat` shims
+  (pyright/typescript-language-server) are launched through `cmd.exe /c` with a quoted
+  command line. `LspClient::start()` takes the finished command line, not an exe name.
+- **Only one server process is kept.** `syncLspToActiveTab()` stops the old server when the
+  active tab's language changes and re-sends `didOpen`. `g_lspLanguage` is the authority for
+  `didChange`; do not compare with `isCppPath` any more.
 - **clangd from LLVM-MinGW rejects `--stdio`.** Launch it with no arguments (upstream speaks
-  LSP over stdio by default).
+  LSP over stdio by default); the other servers do need `--stdio`.
 - **Diagnostics arrive asynchronously**: pump on a 40 ms timer (id 9) and match the URI
-  against the active file before drawing.
+  against the active file before drawing. Switching servers clears indicators 8/9 and the
+  problem counts, otherwise the old language's squiggles stay visible.
+- **Completion is requested, not pushed**: typing two identifier characters or Ctrl+Space
+  calls `requestLspCompletion()`; the result arrives through `lspPump()` and replaces the
+  word list. `SCI_AUTOCSETSEPARATOR` is `\n`, so the label list must be newline-separated.
 
 ## State that is easy to get wrong when resuming
 
@@ -318,7 +358,8 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   pump, 8 terminal demo, 9 LSP pump, 11 late diag, 12/13 split demo, 14 frame bench,
   15 new-document demo, 16 terminal second session, 17 terminal find demo, 18 chat demo,
   19 ghost idle/demo, 20 inline chat demo, 21 ghost demo, 22 Markdown preview refresh,
-  23 `--ai-hold` exit timer.
+  23 `--ai-hold` exit timer, 24 Ctrl+K chord timeout, 25 `--demo-language` picker,
+  26 `--lsp-check` completion request, 27 `--lsp-check` diagnostic dump.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -347,12 +388,13 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   mouse reporting**, and **no session restore**. Scrollback is 1000 lines per session and is
   not reflowed when the panel narrows (history is truncated to the new column count).
 - Panel: **Output / Debug Console / Ports are empty placeholders** (Problems is real, backed by
-  clangd diagnostics). The find widget searches with `std::wregex` ECMAScript; there is no
-  preserve-case, no search history and no "search selection".
+  the active language server's diagnostics). The find widget searches with `std::wregex`
+  ECMAScript; there is no preserve-case, no search history and no "search selection".
 - Right-click follows VS Code's Windows default `copyPaste`; Shift+right-click does not open a
   context menu yet.
-- LSP completion is basic (`SCI_AUTOCSHOW` over labels, no filtering/snippets); diagnostics
-  are tracked for the reported file, not per tab.
+- LSP completion is label-only (`SCI_AUTOCSHOW`; no snippets/detail column), and diagnostics
+  are tracked for the reported file, not per tab. Servers are not bundled, and only one runs
+  at a time (tab switches restart it).
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
 - No editor session restore, no quick-open (Ctrl+P); KanadeAI **chat** sessions are the
   exception and are persisted/restored.
@@ -364,11 +406,28 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   one/all and Scintilla-backed search. `Ctrl+F` always opens/focuses (it does not close the
   widget); Escape or the close button hide it. Regex uses Scintilla's C++11 engine, so
   replacement backreferences are Scintilla's `\1` syntax.
-- Formatting: **Format Document only** (`Shift+Alt+F`), through clangd, C/C++ only. There is
-  no Format Selection / range formatting and no formatter for other languages.
-- Languages: **C/C++ is the only lexer** (`.c/.cc/.cpp/.cxx/.h/.hpp/.hxx/.hh`). Every other
-  extension opens as plain text; Seti icons may still show a type icon, but there is no
-  syntax highlighting or language server for it.
+- Formatting: **Format Document only** (`Shift+Alt+F`), through the active language server.
+  The request path is generic, but the server must implement `textDocument/formatting`; there
+  is no Format Selection / range formatting.
+- Languages: **30 Lexilla modes plus Plain Text** through `src/languages.cpp` (C/C++, C#,
+  Java, JavaScript, TypeScript, Go, Python, JSON, Markdown, HTML, XML, CSS, YAML, Shell,
+  PowerShell, Batch, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff,
+  Makefile, CMake). C#, Java, JS, TS and Go reuse Lexilla's `cpp` lexer with their own keyword sets
+  (LexCPP is documented as "C++, C, Java, and JavaScript"); JS regex/template-literal
+  handling is LexCPP's, not a TextMate grammar. `Ctrl+K M` (or the command palette's
+  "Change Language Mode") pins a language per tab; Save As keeps a pinned mode. Language
+  servers are **optional and not bundled**: `LanguageDef::lspCommand` names the command
+  (clangd, pyright-langserver, typescript-language-server, gopls, rust-analyzer, jdtls,
+  lua-language-server, solargraph, intelephense, cmake-language-server, taplo, dart,
+  vscode-html/css/json-language-server, yaml-language-server, bash-language-server).
+  When the executable is missing, the tab falls back to word + Lexilla-keyword +
+  standard-library vocabulary completion (`languageExtraCompletionWords()`), and the status
+  bar names the missing server. Python has pyright installed on this machine; Java has
+  `jdtls` installed via the npm wrapper plus a user-level `JAVA_HOME`/`PATH` pointing at
+  `D:\Tools\jdk-21.0.12.1+1`. Only one server process is
+  kept, so switching a .py tab to a .cpp tab restarts it. HTML/XML completion covers
+  elements, attributes, enumerated attribute values and `</`; quotes are paired inside
+  attributes, and `>` auto-closes non-void/non-self-closing tags.
 - AI/KanadeAI: **native backend, real model, persisted sessions.** `src/ai.cpp` streams
   DeepSeek / Claude / OpenAI / GLM / Kimi over Chat Completions, Responses or Anthropic
   Messages on a worker thread and runs a DSH-style tool loop (`read_file`, `list_dir`,
@@ -391,6 +450,10 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   remote images, task-list interaction, or HTML tables/scripts. **Markdown Editor** is a native
   split source + live preview with proportional scroll sync, not the 1.148 contenteditable
   WYSIWYG editor, and the split is fixed at 50%.
+- Viewers: **Hex Viewer** is read-only (no selection/search/edit/save), shows 16/8/4 bytes per
+  row by width, and is available for any file through View → Hex Viewer. **Image Viewer**
+  decodes the first frame via WIC (no animated GIF playback), supports fit/actual size,
+  Ctrl+wheel and +/- zoom, drag pan; no image metadata/EXIF panel.
 - File associations: `File → Register File Associations...` / `--register-associations`
   writes per-user ProgIDs and `OpenWithProgids`; it does not silently take over an existing
   default handler. Per-user registry writes are denied inside the agent sandbox, so this path
@@ -413,6 +476,7 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 ## Where to look first
 
 - `docs/status.md` — current feature matrix, known bugs, next steps (start here).
+- `docs/languages.md` — how to add a language (registry row, style-role switch, keywords, Ctrl+K M).
 - `docs/kanadeai.md` — KanadeAI backend: providers, tools, approvals, threading, sessions, @ files, verification, limits.
 - `docs/kanade-persona-prompt.md` — persona prompt rationale, relationships and load order; the editable text is `prompts/kanade.md`.
 - `docs/plugin-architecture.md` — plugin DLL / out-of-process AI helper plan (not implemented).

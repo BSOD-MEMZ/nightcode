@@ -12,6 +12,7 @@ $bin = Get-ChildItem $toolchains[0].FullName -Directory -Recurse -Depth 2 |
 $cxx = Join-Path $bin.FullName 'x86_64-w64-mingw32-clang++.exe'
 
 $root = Split-Path $PSScriptRoot -Parent
+$lexillaInc = Join-Path $root 'third_party\lexilla\include'
 $out = Join-Path $root 'build\tests'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
@@ -33,7 +34,7 @@ foreach ($test in $tests) {
     if ((Test-Path $i18n) -and ($sources -notcontains $i18n)) { $sources += $i18n }
 
     & $cxx '-std=c++20' '-O1' '-DNOMINMAX' '-DWIN32_LEAN_AND_MEAN' '-DUNICODE' '-D_UNICODE' `
-        "-I$root\src" @sources '-static' '-lgdi32' '-luser32' '-lmsimg32' '-lshlwapi' '-lwindowscodecs' '-lole32' '-lwinhttp' '-o' $exe
+        "-I$root\src" "-I$lexillaInc" @sources '-static' '-lgdi32' '-luser32' '-lmsimg32' '-lshlwapi' '-lwindowscodecs' '-lole32' '-lwinhttp' '-o' $exe
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  build failed"
         $failed++

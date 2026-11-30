@@ -18,6 +18,9 @@ struct PaletteItem {
     Str label = Str::AppName;
     Str category = Str::AppName;
     const wchar_t *shortcut = L"";
+    // Literal label for entries that are not i18n enum values (the language
+    // picker). When set it is used for filtering and painting instead of `label`.
+    std::wstring text;
 };
 
 // Returns a score for matching `query` against `text`, or -1 when `query` is not

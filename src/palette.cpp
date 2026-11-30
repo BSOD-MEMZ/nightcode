@@ -107,6 +107,13 @@ void PaletteModel::refilter() {
         // the best score. Without the English pass, typing "save" in the Chinese
         // UI would never find 保存.
         int best = -1;
+        if (!item.text.empty()) {
+            // Language names are literal strings, not Str rows: no English pass
+            // and no category ("C++ Python" style matches would be noise).
+            const int score = fuzzyScore(query_, item.text);
+            if (score >= 0) scored.emplace_back(score, &item);
+            continue;
+        }
         const std::wstring label = T(item.label);
         const std::wstring category = T(item.category);
         const std::wstring englishLabel = TEnglish(item.label);

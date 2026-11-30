@@ -105,6 +105,9 @@ enum class Str {
     ChatThinking,
     ChatError,
     ManageModels,
+    HexViewer,
+    ImageViewer,
+    NotImage,
     Count
 };
 

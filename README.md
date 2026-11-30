@@ -16,12 +16,17 @@ primary development machine has 4 GB of RAM.
 | Native Win32 window, Direct2D chrome (activity bar, sidebar, tab strip, status bar) | ✅ |
 | Scintilla 5.6.9 + Lexilla 5.5.5 text engine (125 lexers compiled in) | ✅ |
 | Syntax highlighting driven by real VS Code theme JSON (`colors` + `tokenColors`) | ✅ |
-| Autocomplete (`SCI_AUTOCSHOW`) with document words + keywords, themed popup | ✅ |
+| Autocomplete (`SCI_AUTOCSHOW`): semantic LSP results when a server is running, otherwise document words + Lexilla keywords + standard-library vocabulary (Java JDK, Python stdlib, JS globals, Go/Rust/PHP APIs) | ✅ |
+| HTML/XML completion: element names, attribute names (global + per-element), enumerated attribute values (input type, rel, crossorigin…), `</` closing-tag suggestions | ✅ |
+| HTML/XML editing: `>` auto-closes tags (`<div>` → `<div></div>`), quote pairing/wrapping in attributes, void/self-closing/XML rules | ✅ |
+| Hex viewer for binary files (auto-detected by extension/NUL bytes): virtual scrolling, 16/8/4-byte adaptive columns, ASCII gutter, thin scrollbar, read-only | ✅ |
+| Image viewer for PNG/JPEG/GIF/BMP/ICO/TIFF/WebP: WIC decode, checkerboard transparency, fit/actual size, Ctrl+wheel or `+`/`-` zoom, drag pan, dimensions + zoom in the status bar | ✅ |
 | Multi-cursor: `Ctrl+D` add-next-occurrence, built on Scintilla selections | ✅ |
 | Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, all-match highlighting, `1 of N` counts, replace one/all, wrap-around | ✅ |
 | Find in files (`Ctrl+Shift+F`): 8-thread engine, mmap, 3 hits in 1 ms on the sample | ✅ |
-| Languages: C/C++ lexer + clangd (diagnostics, completion, definition, formatting); other files open as plain text | ✅ |
-| Format Document (`Shift+Alt+F`) through clangd's `textDocument/formatting`, one undo step | ✅ |
+| Languages: 30 Lexilla modes + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake), status-bar mode, Ctrl+K M picker | ✅ |
+| LSP client: per-language server discovery and start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua, Ruby, PHP, CMake, TOML, HTML/CSS/JSON/YAML servers); diagnostics, Ctrl+Space semantic completion, F12 definition, `Shift+Alt+F` formatting | ✅ when the server is installed |
+| Format Document (`Shift+Alt+F`) through the active language server's `textDocument/formatting`, one undo step | ✅ |
 | New / Open / Save / Save As, dirty tracking, save points | ✅ |
 | Undo / redo, cut/copy/paste, select-all (Scintilla native bindings) | ✅ |
 | Open Folder + explorable file tree (chevrons, MDL2 icons, click to open) | ✅ |
@@ -62,6 +67,7 @@ primary development machine has 4 GB of RAM.
 | `Ctrl+Shift+F` | Find in files (word under caret or selection) |
 | `Shift+Alt+F` | Format document (clangd) |
 | `Ctrl+Shift+P` | Command palette |
+| `Ctrl+K` `M` | Change language mode (VS Code chord) |
 | `Ctrl+Alt+I` | KanadeAI chat sidebar |
 | `Ctrl+I` | Inline KanadeAI chat (Accept applies the answer to the selection) |
 | `Ctrl+Shift+V` | Markdown Preview |
@@ -94,9 +100,25 @@ winget install MartinStorsjo.LLVM-MinGW.UCRT   # clang + UCRT, no MSVC needed
 `NIGHTCODE_GDI=1` switches text rendering from DirectWrite to GDI: **−21 MB** working set,
 slightly softer glyphs. `--demo`, `--demo-find`, `--demo-search`, `--demo-terminal`,
 `--demo-terminal-find`, `--demo-palette`, `--demo-split`, `--demo-new`, `--demo-chat`,
-`--demo-inline`, `--demo-ghost` set up deterministic
-states for screenshots; `--diag` dumps lexer, style, tab and terminal state to
-`build\nightcode-diag.txt`.
+`--demo-inline`, `--demo-ghost`, `--demo-language` set up deterministic
+states for screenshots; `--language <id>` pins a language, `--tag-check` drives HTML
+tag/attribute/quote completion, `--lsp-check` asks the active server for completion.
+`--diag` dumps lexer, style, LSP, tab and terminal state to `build\nightcode-diag.txt`.
+
+Language servers are optional and not bundled; NightCode looks on `PATH` and in the npm
+global folders. Examples:
+
+```powershell
+npm install -g pyright                                   # Python (installed on this machine)
+npm install -g typescript typescript-language-server     # JS/TS
+npm install -g vscode-langservers-extracted              # HTML/CSS/JSON
+npm install -g yaml-language-server
+npm install -g @vscjava/java-language-server             # Java (Eclipse JDT LS wrapper; installed here)
+# clangd ships with LLVM; gopls/rust-analyzer/jdtls exist as normal packages
+```
+
+Without a server the tab keeps Lexilla highlighting and word/keyword completion; the status
+bar says which server is missing.
 
 KanadeAI checks (real API): `--ai-check` (streamed chat), `--ai-check-tools` (tool loop),
 `--ai-chat` (sidebar), `--ai-inline` (inline chat), `--ai-edit` (model edits an open buffer),
@@ -144,7 +166,11 @@ src/search.*        Multithreaded find-in-files engine
 src/terminal.*      VT interpreter (scrollback, OSC titles) + ConPTY process
 src/terminalpanel.* Bottom panel: title bar, sessions, terminal grid, find widget
 src/theme.*         Theme model, VS Code theme loader, colour parsing
-src/syntax.hpp      Lexilla style id -> token role mapping
+src/languages.*     Language registry: extension/filename -> Lexilla lexer, keywords,
+                    properties, and that lexer's style id -> token role mapping
+src/syntax.hpp      C/C++ style id -> token role mapping (used by the registry)
+src/hexviewer.*     Read-only hex viewer (mmap, virtual rows, ASCII gutter)
+src/imageviewer.*   Read-only image viewer (WIC decode, zoom/pan, checkerboard)
 src/json.hpp        Minimal JSON parser
 tests/              Standalone test programs + runner, plus ConPTY probes
 themes/             dark_plus.json (VS Code theme), tokens.json (design tokens)

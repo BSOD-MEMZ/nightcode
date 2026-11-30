@@ -64,8 +64,9 @@ public:
     LspClient() = default;
     ~LspClient();
 
-    // `root` is the folder the server indexes; `server` the executable name.
-    bool start(const std::wstring &root, const std::wstring &server);
+    // `root` is the folder the server indexes; `commandLine` is the fully quoted
+    // executable plus arguments ("C:\...\clangd.exe" or cmd.exe /c "....cmd").
+    bool start(const std::wstring &root, const std::wstring &commandLine);
     void stop();
     bool running() const { return running_.load(); }
 

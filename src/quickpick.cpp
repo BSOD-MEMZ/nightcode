@@ -339,7 +339,7 @@ void CommandPalette::paint(HDC dc) {
                 toColor(selected ? theme_.listActiveSelectionForeground : theme_.editorForeground);
             SetTextColor(target, foreground);
             RECT label{row.left + px(10), row.top, row.right - px(110), row.bottom};
-            DrawTextW(target, T(item.label), -1, &label,
+            DrawTextW(target, item.text.empty() ? T(item.label) : item.text.c_str(), -1, &label,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             if (item.shortcut && item.shortcut[0]) {

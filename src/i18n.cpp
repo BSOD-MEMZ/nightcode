@@ -170,6 +170,9 @@ constexpr Entry kStrings[] = {
     {L"Thinking", L"正在思考"},                                           // ChatThinking
     {L"KanadeAI could not complete the request.", L"KanadeAI 无法完成该请求。"}, // ChatError
     {L"Manage Models...", L"管理模型..."},                                  // ManageModels
+    {L"Hex Viewer", L"Hex 查看器"},                                        // HexViewer
+    {L"Image Viewer", L"图片查看器"},                                      // ImageViewer
+    {L"This command only applies to image files.", L"此命令仅适用于图片文件。"}, // NotImage
 };
 
 bool g_chinese = false;

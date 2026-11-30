@@ -55,6 +55,10 @@
 #include "i18n.hpp"
 #include "json.hpp"
 #include "menupopup.hpp"
+#include "autotag.hpp"
+#include "hexviewer.hpp"
+#include "imageviewer.hpp"
+#include "languages.hpp"
 #include "search.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
@@ -103,6 +107,13 @@ bool g_demoTerminal = false;
 bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
+bool g_demoLanguage = false;
+bool g_tagCheck = false;
+bool g_lspCheck = false;
+std::string g_startupLanguage;  // --language <vscode id>
+// Ctrl+K is a chord prefix (VS Code: Ctrl+K M = change language mode). Holding
+// it here is what distinguishes "K was pressed" from an ordinary shortcut.
+WPARAM g_pendingChord = 0;
 bool g_demoChat = false;
 bool g_demoChatWelcome = false;
 bool g_demoInline = false;
@@ -130,6 +141,10 @@ nc::InlineChat g_inlineChat;
 nc::ModelDialog g_modelDialog;
 nc::MarkdownPreview g_markdownPreview;
 RECT g_markdownPreviewRect{};
+nc::HexViewer g_hexViewer;
+nc::ImageViewer g_imageViewer;
+RECT g_hexViewerRect{};
+RECT g_imageViewerRect{};
 bool g_syncingPreviewScroll = false;
 nc::GhostText g_ghost;
 bool g_chatVisible = false;
@@ -145,6 +160,8 @@ bool g_lspStarted = false;
 bool g_lspReady = false;
 std::wstring g_lspServer;
 std::wstring g_lspLastUri;
+nc::LanguageId g_lspLanguage = nc::LanguageId::PlainText;
+int g_lspCompletionItems = 0;
 int g_diagnosticErrors = 0;
 int g_diagnosticWarnings = 0;
 std::vector<nc::TerminalPanel::Problem> g_problems;
@@ -176,6 +193,12 @@ void showFind(nc::FindBar::Mode mode);
 void formatDocument();
 void toggleChat();
 void showInlineChat();
+void requestLspCompletion();
+void syncLspToActiveTab();
+bool showHtmlAutocomplete(HWND editor);
+bool handleHtmlQuoteChar(HWND editor, WPARAM wParam);
+void handleCharAdded(HWND editor, int ch);
+int tabIndexForEditor(HWND editor);
 void scheduleGhost();
 void showMockGhost();
 
@@ -186,6 +209,10 @@ struct Tab {
     bool dirty = false;
     int group = 0;  // 0 = left editor group, 1 = the split group
     int mode = 0;   // EditorMode: 0 text, 1 Markdown Preview, 2 Markdown Editor
+    nc::LanguageId language = nc::LanguageId::PlainText;
+    // Set by Ctrl+K M. A pinned language must survive Save As: VS Code keeps the
+    // language mode the user picked, it does not re-guess from the new extension.
+    bool languagePinned = false;
 };
 
 std::vector<Tab> g_tabs;
@@ -205,12 +232,16 @@ void updateMarkdownPreview(bool resetScroll);
 void syncEditorVisibility();
 void layoutChildren();
 void newDocument();
+void openLanguagePicker();
+void applyLanguageToActiveTab(nc::LanguageId language);
 bool confirmCloseTab(int index);
 
 enum EditorMode {
     EditorText = 0,
     EditorMarkdownPreview = 1,
     EditorMarkdownEditor = 2,
+    EditorHex = 3,
+    EditorImage = 4,
 };
 
 std::wstring widen(const std::string &s);
@@ -226,9 +257,52 @@ bool isMarkdownPath(const std::wstring &path) {
            extension == L"mkd" || extension == L"mkdn";
 }
 
+std::wstring lowerExtension(const std::wstring &path) {
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return L"";
+    std::wstring extension = path.substr(dot + 1);
+    std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+    return extension;
+}
+
+bool isImageViewerPath(const std::wstring &path) {
+    static const wchar_t *const kExtensions[] = {
+        L"png", L"jpg", L"jpeg", L"jpe", L"gif", L"bmp", L"dib", L"ico", L"tif", L"tiff",
+        L"webp"};
+    const std::wstring extension = lowerExtension(path);
+    for (const wchar_t *candidate : kExtensions) {
+        if (extension == candidate) return true;
+    }
+    return false;
+}
+
+bool isBinaryExtension(const std::wstring &path) {
+    static const wchar_t *const kExtensions[] = {
+        L"exe",  L"dll",  L"lib",  L"obj",  L"o",    L"a",     L"so",   L"class",
+        L"jar",  L"pyc",  L"pdb",  L"zip",  L"7z",   L"rar",   L"gz",   L"tgz",
+        L"bz2",  L"xz",   L"zst",  L"pdf",  L"bin",  L"dat",   L"db",   L"sqlite",
+        L"docx", L"xlsx", L"pptx", L"ttf",  L"otf",  L"woff",  L"woff2", L"mp3",
+        L"mp4",  L"mkv",  L"wav",  L"flac", L"psd",  L"blend", L"dmp",  L"rom"};
+    const std::wstring extension = lowerExtension(path);
+    for (const wchar_t *candidate : kExtensions) {
+        if (extension == candidate) return true;
+    }
+    return false;
+}
+
+bool looksBinary(const char *data, size_t length) {
+    const size_t probe = std::min<size_t>(length, 8192);
+    for (size_t i = 0; i < probe; ++i) {
+        const unsigned char byte = static_cast<unsigned char>(data[i]);
+        if (byte == 0) return true;
+    }
+    return false;
+}
+
 int activeEditorMode() {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return EditorText;
     const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (tab.mode == EditorHex || tab.mode == EditorImage) return tab.mode;
     if (!isMarkdownPath(tab.path)) return EditorText;
     return std::clamp(tab.mode, static_cast<int>(EditorText),
                       static_cast<int>(EditorMarkdownEditor));
@@ -265,6 +339,18 @@ void scheduleMarkdownPreview() {
     SetTimer(g_main, 22, 120, nullptr);
 }
 
+// Loads the active file into whichever custom viewer the tab is using. The
+// viewer windows are shared (one hex, one image), like MarkdownPreview.
+void updateActiveViewers() {
+    if (!g_hexViewer.hwnd() || g_filePath.empty()) return;
+    const int mode = activeEditorMode();
+    if (mode == EditorHex) {
+        g_hexViewer.setFile(g_filePath);
+    } else if (mode == EditorImage) {
+        g_imageViewer.setFile(g_filePath);
+    }
+}
+
 void syncPreviewFromEditor() {
     if (g_syncingPreviewScroll || !g_editor || !g_markdownPreview.visible() ||
         activeEditorMode() != EditorMarkdownEditor) {
@@ -283,15 +369,24 @@ void syncPreviewFromEditor() {
 void setActiveEditorMode(int mode) {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
     Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
-    if (!isMarkdownPath(tab.path)) {
+    if ((mode == EditorMarkdownPreview || mode == EditorMarkdownEditor) &&
+        !isMarkdownPath(tab.path)) {
         g_statusMessage = nc::T(nc::Str::NotMarkdown);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
-    tab.mode = std::clamp(mode, static_cast<int>(EditorText),
-                          static_cast<int>(EditorMarkdownEditor));
+    if (mode == EditorImage && !isImageViewerPath(tab.path)) {
+        g_statusMessage = nc::T(nc::Str::NotImage);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    if (mode == EditorHex && tab.path.empty()) return;
+    tab.mode = std::clamp(mode, static_cast<int>(EditorText), static_cast<int>(EditorImage));
+    updateActiveViewers();
     layoutChildren();
     updateMarkdownPreview(true);
+    if (mode == EditorHex) SetFocus(g_hexViewer.hwnd());
+    if (mode == EditorImage) SetFocus(g_imageViewer.hwnd());
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
@@ -299,6 +394,16 @@ void writeDiagnostics(const std::wstring &path);
 
 std::wstring g_filePath;
 std::wstring g_fileName = L"untitled";
+
+// The language of the active tab. Tabs remember their own language so switching
+// between a .py and a .cpp tab never depends on the order they were opened.
+nc::LanguageId activeLanguage() {
+    if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
+        return g_tabs[static_cast<size_t>(g_activeTab)].language;
+    }
+    if (!g_filePath.empty()) return nc::languageIdForPath(g_filePath);
+    return nc::LanguageId::PlainText;
+}
 std::vector<std::wstring> g_treeEntries;
 int g_selectedTreeRow = 0;
 int g_hoverTreeRow = -1;
@@ -443,6 +548,9 @@ enum Command {
     CmdGoToDefinition = 63,
     CmdFindNext = 64,
     CmdFindPrevious = 65,
+    CmdChangeLanguage = 66,
+    CmdReopenHex = 67,
+    CmdReopenImage = 68,
 };
 
 struct MenuEntry {
@@ -489,6 +597,8 @@ const MenuEntry kViewMenu[] = {
     {CmdReopenText, nc::Str::TextEditor, L""},
     {CmdReopenMarkdownPreview, nc::Str::MarkdownPreview, L"Ctrl+Shift+V"},
     {CmdReopenMarkdownEditor, nc::Str::MarkdownEditor, L""},
+    {CmdReopenHex, nc::Str::HexViewer, L""},
+    {CmdReopenImage, nc::Str::ImageViewer, L""},
 };
 const MenuEntry kGoMenu[] = {
     {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
@@ -848,6 +958,9 @@ std::string setiDefinitionFor(const std::wstring &name) {
             {"yaml", "yaml"},   {"rs", "rust"},      {"go", "go"},
             {"java", "java"},   {"cs", "csharp"},    {"vb", "vb"},
             {"sql", "sql"},     {"php", "php"},      {"rb", "ruby"},
+            {"lua", "lua"},     {"pl", "perl"},      {"pm", "perl"},
+            {"tex", "latex"},   {"dart", "dart"},    {"toml", "toml"},
+            {"ini", "ini"},     {"cfg", "ini"},      {"diff", "diff"},
         };
         auto language = kLanguageByExtension.find(ext);
         if (language != kLanguageByExtension.end()) {
@@ -1086,49 +1199,49 @@ void setStyleFontSize(int style, int pixelSize) {
                  static_cast<LPARAM>(hundredths));
 }
 
-void applyThemeToEditor() {
-    if (!g_editor) return;
+void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
+    if (!editor) return;
 
-    SendMessageW(g_editor, SCI_STYLESETFONT, STYLE_DEFAULT,
+    SendMessageW(editor, SCI_STYLESETFONT, STYLE_DEFAULT,
                  reinterpret_cast<LPARAM>(g_theme.editorFont.c_str()));
     setStyleFontSize(STYLE_DEFAULT, g_theme.editorFontSizePx);
-    SendMessageW(g_editor, SCI_STYLECLEARALL, 0, 0);
+    SendMessageW(editor, SCI_STYLECLEARALL, 0, 0);
 
     const std::string &fontName = g_theme.editorFont;
     for (int style = 0; style < nc::kStyleCount; ++style) {
-        SendMessageW(g_editor, SCI_STYLESETFONT, static_cast<WPARAM>(style),
+        SendMessageW(editor, SCI_STYLESETFONT, static_cast<WPARAM>(style),
                      reinterpret_cast<LPARAM>(fontName.c_str()));
         setStyleFontSize(style, g_theme.editorFontSizePx);
     }
 
     for (int style = 0; style < nc::kStyleCount; ++style) {
-        nc::TokenRole role = nc::roleForCppStyle(style);
+        nc::TokenRole role = nc::roleForStyle(language, style);
         const nc::TokenStyle &t = g_theme.token(role);
-        SendMessageW(g_editor, SCI_STYLESETFORE, static_cast<WPARAM>(style),
+        SendMessageW(editor, SCI_STYLESETFORE, static_cast<WPARAM>(style),
                      static_cast<LPARAM>(t.foreground.colorref()));
-        SendMessageW(g_editor, SCI_STYLESETBACK, static_cast<WPARAM>(style),
+        SendMessageW(editor, SCI_STYLESETBACK, static_cast<WPARAM>(style),
                      static_cast<LPARAM>(g_theme.editorBackground.colorref()));
-        SendMessageW(g_editor, SCI_STYLESETITALIC, static_cast<WPARAM>(style),
+        SendMessageW(editor, SCI_STYLESETITALIC, static_cast<WPARAM>(style),
                      static_cast<LPARAM>(t.italic ? 1 : 0));
-        SendMessageW(g_editor, SCI_STYLESETBOLD, static_cast<WPARAM>(style),
+        SendMessageW(editor, SCI_STYLESETBOLD, static_cast<WPARAM>(style),
                      static_cast<LPARAM>(t.bold ? 1 : 0));
-        SendMessageW(g_editor, SCI_STYLESETUNDERLINE, static_cast<WPARAM>(style),
+        SendMessageW(editor, SCI_STYLESETUNDERLINE, static_cast<WPARAM>(style),
                      static_cast<LPARAM>(t.underline ? 1 : 0));
     }
 
     // Line number margin.
-    SendMessageW(g_editor, SCI_STYLESETFORE, STYLE_LINENUMBER,
+    SendMessageW(editor, SCI_STYLESETFORE, STYLE_LINENUMBER,
                  static_cast<LPARAM>(g_theme.lineNumberForeground.colorref()));
-    SendMessageW(g_editor, SCI_STYLESETBACK, STYLE_LINENUMBER,
+    SendMessageW(editor, SCI_STYLESETBACK, STYLE_LINENUMBER,
                  static_cast<LPARAM>(g_theme.editorBackground.colorref()));
-    SendMessageW(g_editor, SCI_STYLESETFONT, STYLE_LINENUMBER,
+    SendMessageW(editor, SCI_STYLESETFONT, STYLE_LINENUMBER,
                  reinterpret_cast<LPARAM>(fontName.c_str()));
     setStyleFontSize(STYLE_LINENUMBER, g_theme.editorFontSizePx);
 
     // Selection / caret / current line colours (Scintilla 5 element API).
-    auto setElement = [](int element, nc::Rgba c) {
+    auto setElement = [editor](int element, nc::Rgba c) {
         uint32_t value = (static_cast<uint32_t>(c.a) << 24) | c.colorref();
-        SendMessageW(g_editor, SCI_SETELEMENTCOLOUR, static_cast<WPARAM>(element),
+        SendMessageW(editor, SCI_SETELEMENTCOLOUR, static_cast<WPARAM>(element),
                      static_cast<LPARAM>(value));
     };
     setElement(SC_ELEMENT_SELECTION_BACK, g_theme.selectionBackground);
@@ -1144,15 +1257,15 @@ void applyThemeToEditor() {
 
     // Diagnostic squiggles: 8 = error, 9 = warning. Scintilla stores one colour
     // per indicator, so severities need separate identifiers.
-    SendMessageW(g_editor, SCI_INDICSETSTYLE, 8, INDIC_SQUIGGLE);
-    SendMessageW(g_editor, SCI_INDICSETFORE, 8, g_theme.editorErrorForeground.colorref());
-    SendMessageW(g_editor, SCI_INDICSETSTYLE, 9, INDIC_SQUIGGLE);
-    SendMessageW(g_editor, SCI_INDICSETFORE, 9, g_theme.editorWarningForeground.colorref());
+    SendMessageW(editor, SCI_INDICSETSTYLE, 8, INDIC_SQUIGGLE);
+    SendMessageW(editor, SCI_INDICSETFORE, 8, g_theme.editorErrorForeground.colorref());
+    SendMessageW(editor, SCI_INDICSETSTYLE, 9, INDIC_SQUIGGLE);
+    SendMessageW(editor, SCI_INDICSETFORE, 9, g_theme.editorWarningForeground.colorref());
 
     // Calltip uses widget colours.
-    SendMessageW(g_editor, SCI_CALLTIPSETBACK,
+    SendMessageW(editor, SCI_CALLTIPSETBACK,
                  static_cast<WPARAM>(g_theme.widgetBackground.colorref()), 0);
-    SendMessageW(g_editor, SCI_CALLTIPSETFORE,
+    SendMessageW(editor, SCI_CALLTIPSETFORE,
                  static_cast<WPARAM>(g_theme.editorForeground.colorref()), 0);
 
     // Line height: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO, but
@@ -1161,34 +1274,34 @@ void applyThemeToEditor() {
     // applied and gone with it disabled), so the ratio is recorded in
     // tokens.json and left unapplied until the cause is understood.
 
-    InvalidateRect(g_editor, nullptr, TRUE);
+    InvalidateRect(editor, nullptr, TRUE);
 }
 
-void setupLexer() {
-    Scintilla::ILexer5 *lexer = ::CreateLexer("cpp");
+void applyThemeToEditor() { applyThemeToEditorFor(g_editor, activeLanguage()); }
+
+// Attaches a language to one Scintilla control: Lexilla lexer, keyword sets,
+// lexer properties, then the style colours for that lexer's style ids. Every tab
+// owns its Scintilla window, so this runs per tab, not once for the app.
+void setEditorLanguage(HWND editor, nc::LanguageId language) {
+    if (!editor) return;
+    const nc::LanguageDef &def = nc::language(language);
+
+    Scintilla::ILexer5 *lexer = def.lexer ? ::CreateLexer(def.lexer) : nullptr;
+    if (!lexer) lexer = ::CreateLexer("null");
     if (lexer) {
-        SendMessageW(g_editor, SCI_SETILEXER, 0, reinterpret_cast<LPARAM>(lexer));
+        SendMessageW(editor, SCI_SETILEXER, 0, reinterpret_cast<LPARAM>(lexer));
     }
-
-    static const char kKeywords[] =
-        "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t "
-        "char16_t char32_t class compl concept const consteval constexpr constinit const_cast "
-        "continue co_await co_return co_yield decltype default delete do double dynamic_cast "
-        "else enum explicit export extern false float for friend goto if inline int long mutable "
-        "namespace new noexcept not not_eq nullptr operator or or_eq private protected public "
-        "register reinterpret_cast requires return short signed sizeof static static_assert "
-        "static_cast struct switch template this thread_local throw true try typedef typeid "
-        "typename union unsigned using virtual void volatile wchar_t while xor xor_eq "
-        "override final import module";
-
-    static const char kTypes[] =
-        "std string vector map set unordered_map unordered_set shared_ptr unique_ptr weak_ptr "
-        "optional variant tuple array deque list forward_list size_t int8_t int16_t int32_t "
-        "int64_t uint8_t uint16_t uint32_t uint64_t intptr_t uintptr_t FILE HANDLE HWND HINSTANCE "
-        "LPCWSTR LPSTR DWORD UINT BOOL RECT POINT";
-
-    SendMessageW(g_editor, SCI_SETKEYWORDS, 0, reinterpret_cast<LPARAM>(kKeywords));
-    SendMessageW(g_editor, SCI_SETKEYWORDS, 1, reinterpret_cast<LPARAM>(kTypes));
+    for (int set = 0; set < 9; ++set) {
+        if (!def.keywords[set]) continue;
+        SendMessageW(editor, SCI_SETKEYWORDS, static_cast<WPARAM>(set),
+                     reinterpret_cast<LPARAM>(def.keywords[set]));
+    }
+    for (const nc::LanguageProperty &property : def.properties) {
+        if (!property.name) continue;
+        SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>(property.name),
+                     reinterpret_cast<LPARAM>(property.value));
+    }
+    applyThemeToEditorFor(editor, language);
 }
 
 void configureEditor() {
@@ -1198,7 +1311,6 @@ void configureEditor() {
     const bool useGdi = std::getenv("NIGHTCODE_GDI") != nullptr;
     SendMessageW(g_editor, SCI_SETTECHNOLOGY,
                  useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITE, 0);
-    setupLexer();
 
     SendMessageW(g_editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     SendMessageW(g_editor, SCI_SETTABWIDTH, 4, 0);
@@ -1233,7 +1345,9 @@ void configureEditor() {
     SendMessageW(g_editor, SCI_AUTOCSETMAXWIDTH, 0, 0);
     SendMessageW(g_editor, SCI_AUTOCSETFILLUPS, 0, reinterpret_cast<LPARAM>("([{"));
 
-    applyThemeToEditor();
+    // Untitled buffers start as VS Code's Plain Text; openFile() replaces this
+    // with the language of the opened file.
+    setEditorLanguage(g_editor, nc::LanguageId::PlainText);
 }
 
 // ---------------------------------------------------------------- commands
@@ -1251,7 +1365,55 @@ bool isWordChar(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
+// Text of one editor (each tab owns a Scintilla window).
+std::string editorText(HWND editor) {
+    if (!editor) return {};
+    const size_t length = static_cast<size_t>(SendMessageW(editor, SCI_GETLENGTH, 0, 0));
+    std::string buffer(length + 1, '\0');
+    SendMessageW(editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
+                 reinterpret_cast<LPARAM>(buffer.data()));
+    buffer.resize(length);
+    return buffer;
+}
+
+// Up to `maxChars` characters immediately before the caret. Tag parsing never
+// needs the whole document (and a 50 MB buffer must not be copied per keystroke).
+std::string textBeforeCaret(HWND editor, size_t maxChars = 4096) {
+    if (!editor) return {};
+    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
+    const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
+    const long long start = std::max<long long>(0, caret - static_cast<long long>(maxChars));
+    if (caret <= start) return {};
+    std::string buffer(static_cast<size_t>(caret - start), '\0');
+    Sci_TextRange range{{static_cast<Sci_PositionCR>(start), static_cast<Sci_PositionCR>(caret)},
+                        buffer.data()};
+    SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    return buffer;
+}
+
+std::string textAfterCaret(HWND editor, size_t maxChars = 128) {
+    if (!editor) return {};
+    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
+    const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
+    const long long end = std::min<long long>(length, caret + static_cast<long long>(maxChars));
+    if (end <= caret) return {};
+    std::string buffer(static_cast<size_t>(end - caret), '\0');
+    Sci_TextRange range{{static_cast<Sci_PositionCR>(caret), static_cast<Sci_PositionCR>(end)},
+                        buffer.data()};
+    SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    return buffer;
+}
+
+bool showHtmlAutocomplete(HWND editor);
+
 void showAutocomplete() {
+    // Inside an HTML/XML tag name the useful list is elements, not document
+    // words; the tag path also runs on '<' before any word character exists.
+    const nc::LanguageId language = activeLanguage();
+    if (language == nc::LanguageId::Html || language == nc::LanguageId::Xml) {
+        if (showHtmlAutocomplete(g_editor)) return;
+    }
+
     std::string text = documentText();
     std::unordered_set<std::string> seen;
     std::vector<std::string> words;
@@ -1274,11 +1436,27 @@ void showAutocomplete() {
     }
     if (!current.empty()) add(current);
 
-    for (const char *kw : {"return", "const", "static", "struct", "class", "namespace",
-                           "template", "typename", "void", "int", "char", "bool", "auto",
-                           "constexpr", "for", "while", "switch", "case", "break", "continue"}) {
-        add(kw);
-    }
+    // Keywords now come from the active language's Lexilla word lists instead of
+    // a C++-only literal list, so Python/JS/SQL/... get useful completions even
+    // in an empty buffer. Document words stay first-class for every language.
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    auto addSpaced = [&](const char *spaced) {
+        if (!spaced) return;
+        std::string word;
+        for (const char *p = spaced;; ++p) {
+            if (*p == ' ' || *p == '\0') {
+                if (!word.empty()) add(word);
+                word.clear();
+                if (*p == '\0') break;
+            } else {
+                word.push_back(*p);
+            }
+        }
+    };
+    for (int set = 0; set < 9; ++set) addSpaced(def.keywords[set]);
+    // Standard-library vocabulary keeps completion useful without a server
+    // (Java without jdtls, Python without pyright, ...).
+    addSpaced(nc::languageExtraCompletionWords(activeLanguage()));
 
     if (words.empty()) return;
     std::sort(words.begin(), words.end());
@@ -1298,6 +1476,211 @@ void showAutocomplete() {
 
     SendMessageW(g_editor, SCI_AUTOCSHOW, static_cast<WPARAM>(prefix),
                  reinterpret_cast<LPARAM>(list.c_str()));
+}
+
+nc::LanguageId languageForEditor(HWND editor) {
+    const int tab = tabIndexForEditor(editor);
+    if (tab >= 0 && tab < static_cast<int>(g_tabs.size())) {
+        return g_tabs[static_cast<size_t>(tab)].language;
+    }
+    return activeLanguage();
+}
+
+bool isHtmlLike(HWND editor) {
+    const nc::LanguageId language = languageForEditor(editor);
+    return language == nc::LanguageId::Html || language == nc::LanguageId::Xml;
+}
+
+void showList(HWND editor, const std::vector<std::string> &items, size_t prefixLength) {
+    if (items.empty()) {
+        SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
+        return;
+    }
+    std::string list;
+    for (const std::string &item : items) {
+        list += item;
+        list.push_back('\n');
+    }
+    SendMessageW(editor, SCI_AUTOCSHOW, static_cast<WPARAM>(prefixLength),
+                 reinterpret_cast<LPARAM>(list.c_str()));
+}
+
+std::vector<std::string> htmlElementList(HWND editor) {
+    const nc::LanguageId language = languageForEditor(editor);
+    std::vector<std::string> tags;
+    if (language == nc::LanguageId::Html) tags = nc::htmlTags();
+    for (const std::string &tag : nc::documentTags(editorText(editor))) {
+        if (std::find(tags.begin(), tags.end(), tag) == tags.end()) tags.push_back(tag);
+    }
+    if (language == nc::LanguageId::Html) std::sort(tags.begin(), tags.end());
+    return tags;
+}
+
+// Closing tag completion: after `</` list the unclosed elements (most recent
+// first) and insert "name>" so accepting produces `</name>` directly.
+void showClosingTagAutocomplete(HWND editor) {
+    const std::string before = textBeforeCaret(editor, 8192);
+    const size_t open = before.rfind('<');
+    if (open == std::string::npos || open + 1 >= before.size() || before[open + 1] != '/') return;
+    if (before.find('>', open) != std::string::npos) return;
+    const std::string typed = before.substr(open + 2);
+    for (char c : typed) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == ':' || c == '-' || c == '_' || c == '.')) {
+            return;
+        }
+    }
+
+    std::vector<std::string> tags = nc::openTags(before.substr(0, open), languageForEditor(editor));
+    if (tags.empty()) tags = nc::documentTags(editorText(editor));
+    if (tags.empty()) {
+        SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
+        return;
+    }
+    std::vector<std::string> items;
+    items.reserve(tags.size());
+    for (const std::string &tag : tags) items.push_back(tag + ">");
+    showList(editor, items, typed.size());
+}
+
+// One entry point for the three completion positions: element name, attribute
+// name, attribute value. Returns true when the caret was in an HTML/XML tag (so
+// the generic document-word list must not replace this one).
+bool showHtmlAutocomplete(HWND editor) {
+    if (!editor || !isHtmlLike(editor)) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return true;
+
+    const std::string before = textBeforeCaret(editor, 8192);
+    const size_t open = before.rfind('<');
+    if (open != std::string::npos && open + 1 < before.size() && before[open + 1] == '/' &&
+        before.find('>', open) == std::string::npos) {
+        showClosingTagAutocomplete(editor);
+        return true;
+    }
+    // Right after '<' there is no tag name yet, so tagContextAt() has nothing to
+    // report; show the whole element list instead.
+    if (open != std::string::npos && open + 1 == before.size() &&
+        before.find('>', open) == std::string::npos) {
+        showList(editor, htmlElementList(editor), 0);
+        return true;
+    }
+
+    const nc::TagContext ctx = nc::tagContextAt(before);
+    const nc::LanguageId language = languageForEditor(editor);
+    std::vector<std::string> items;
+    switch (ctx.kind) {
+        case nc::TagContextKind::TagName:
+            items = htmlElementList(editor);
+            break;
+        case nc::TagContextKind::Attribute:
+            if (language == nc::LanguageId::Html) {
+                items = nc::htmlAttributes(ctx.tag);
+            } else {
+                items = nc::documentAttributes(editorText(editor));
+            }
+            break;
+        case nc::TagContextKind::AttributeValue:
+            if (language == nc::LanguageId::Html) {
+                items = nc::attributeValues(ctx.tag, ctx.attribute);
+            }
+            break;
+        case nc::TagContextKind::None:
+            return false;
+    }
+
+    showList(editor, items, ctx.prefix.size());
+    return true;
+}
+
+// VS Code's html.autoClosingTags: typing the '>' that ends an opening tag inserts
+// the matching closing tag and leaves the caret between the two ("<div>|</div>").
+// Only in HTML/XML, only with no selection, and never for void elements,
+// self-closing tags, comments/doctypes or an already-present closing tag.
+void autoCloseHtmlTag(HWND editor) {
+    if (!editor || !isHtmlLike(editor)) return;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return;
+
+    const Sci_Position selectionStart =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position selectionEnd =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0));
+    if (selectionStart != selectionEnd) return;
+
+    const nc::LanguageId language = languageForEditor(editor);
+    const std::string closing = nc::closingTagFor(textBeforeCaret(editor, 4096), language);
+    if (closing.empty()) return;
+    // Do not double-close when the user already typed/pasted the closing tag.
+    const std::string after = textAfterCaret(editor, closing.size());
+    if (after.size() >= closing.size() && after.compare(0, closing.size(), closing) == 0) return;
+
+    const Sci_Position caret = static_cast<Sci_Position>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
+    SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(caret),
+                 reinterpret_cast<LPARAM>(closing.c_str()));
+    SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(caret), 0);
+}
+
+// Typed quote inside a tag: pair it when it starts an attribute value, wrap a
+// selection, and step over the auto-inserted closing quote. Returns true when the
+// character was fully handled (the caller must not forward WM_CHAR).
+bool handleHtmlQuoteChar(HWND editor, WPARAM wParam) {
+    const char quote = static_cast<char>(wParam & 0x7F);
+    if (quote != '"' && quote != '\'') return false;
+    if (!editor || !isHtmlLike(editor)) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return false;
+
+    const nc::TagContext ctx = nc::tagContextAt(textBeforeCaret(editor, 8192));
+    if (ctx.kind == nc::TagContextKind::None) return false;
+
+    const Sci_Position selectionStart =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position selectionEnd =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0));
+
+    if (selectionStart != selectionEnd) {
+        // Wrap the selection: <div class=|foo|> + " => <div class="|foo|">
+        const std::string one(1, quote);
+        SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(selectionEnd),
+                     reinterpret_cast<LPARAM>(one.c_str()));
+        SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(selectionStart),
+                     reinterpret_cast<LPARAM>(one.c_str()));
+        SendMessageW(editor, SCI_SETSEL, static_cast<WPARAM>(selectionStart + 1),
+                     static_cast<LPARAM>(selectionEnd + 1));
+        return true;
+    }
+
+    const Sci_Position caret = static_cast<Sci_Position>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    const int next = static_cast<int>(SendMessageW(editor, SCI_GETCHARAT, static_cast<WPARAM>(caret), 0));
+    if (next == quote) {
+        // Caret sits before the quote we inserted; typing the closing quote
+        // should move past it instead of inserting a duplicate.
+        SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(caret + 1), 0);
+        return true;
+    }
+
+    if (ctx.kind == nc::TagContextKind::AttributeValue && ctx.quote == 0 && ctx.prefix.empty()) {
+        const std::string pair(2, quote);
+        SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(caret),
+                     reinterpret_cast<LPARAM>(pair.c_str()));
+        SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(caret + 1), 0);
+        showHtmlAutocomplete(editor);
+        return true;
+    }
+    return false;
+}
+
+// SCN_CHARADDED path: element/attribute/value suggestions and tag auto-close.
+void handleCharAdded(HWND editor, int ch) {
+    if (!editor || !isHtmlLike(editor)) return;
+    if (ch == '>') {
+        autoCloseHtmlTag(editor);
+        return;
+    }
+    const char c = static_cast<char>(ch & 0x7F);
+    if (ch == '<' || c == '/' || c == '=' || c == '"' || c == '\'' || c == ' ' ||
+        isWordChar(c)) {
+        showHtmlAutocomplete(editor);
+    }
 }
 
 // Line height note: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO (1.35 on
@@ -1934,10 +2317,28 @@ void paintStatusBar(const Layout &l) {
         items.push_back(L"\u26A0 " + std::to_wstring(g_diagnosticWarnings));
     }
     items.push_back(position);
+    if (activeEditorMode() == EditorHex) {
+        wchar_t size[64];
+        swprintf_s(size, L"%llu bytes", static_cast<unsigned long long>(g_hexViewer.fileSize()));
+        items.push_back(size);
+    } else if (activeEditorMode() == EditorImage && g_imageViewer.hasImage()) {
+        wchar_t size[64];
+        swprintf_s(size, L"%d × %d", g_imageViewer.imageWidth(), g_imageViewer.imageHeight());
+        items.push_back(size);
+    }
     items.push_back(L"Spaces: 4");
     items.push_back(L"UTF-8");
     items.push_back(L"LF");
-    items.push_back(L"C++");
+    // VS Code shows the active language mode; untitled buffers are Plain Text.
+    const nc::LanguageDef &activeDef = nc::language(activeLanguage());
+    std::wstring languageLabel = activeDef.display;
+    if (activeDef.id == nc::LanguageId::PlainText && nc::isChinese()) languageLabel = L"纯文本";
+    if (activeEditorMode() == EditorHex) {
+        languageLabel = L"Hex";
+    } else if (activeEditorMode() == EditorImage) {
+        languageLabel = nc::isChinese() ? L"图片" : L"Image";
+    }
+    items.push_back(languageLabel);
 
     const float pad = D(S(g_theme.statusBarItemPadding));
     float x = static_cast<float>(l.statusBar.right) - pad;
@@ -1990,6 +2391,16 @@ void paint() {
         HRGN previewRegion = CreateRectRgnIndirect(&g_markdownPreviewRect);
         CombineRgn(clip, clip, previewRegion, RGN_DIFF);
         DeleteObject(previewRegion);
+    }
+    if (g_hexViewer.visible() && g_hexViewerRect.right > g_hexViewerRect.left) {
+        HRGN viewerRegion = CreateRectRgnIndirect(&g_hexViewerRect);
+        CombineRgn(clip, clip, viewerRegion, RGN_DIFF);
+        DeleteObject(viewerRegion);
+    }
+    if (g_imageViewer.visible() && g_imageViewerRect.right > g_imageViewerRect.left) {
+        HRGN viewerRegion = CreateRectRgnIndirect(&g_imageViewerRect);
+        CombineRgn(clip, clip, viewerRegion, RGN_DIFF);
+        DeleteObject(viewerRegion);
     }
     SelectClipRgn(dc, clip);
     DeleteObject(clip);
@@ -2075,7 +2486,11 @@ void layoutChildren() {
     }
     if (!g_editor) {
         if (g_markdownPreview.hwnd()) g_markdownPreview.hide();
+        if (g_hexViewer.hwnd()) g_hexViewer.hide();
+        if (g_imageViewer.hwnd()) g_imageViewer.hide();
         g_markdownPreviewRect = RECT{};
+        g_hexViewerRect = RECT{};
+        g_imageViewerRect = RECT{};
         return;
     }
 
@@ -2108,7 +2523,19 @@ void layoutChildren() {
         activeEditorRect.right = l.scrollbar.right;
     }
     g_markdownPreviewRect = RECT{};
-    if (g_markdownPreview.hwnd() && editorMode == EditorMarkdownPreview) {
+    g_hexViewerRect = RECT{};
+    g_imageViewerRect = RECT{};
+    const auto placeOverlay = [&](HWND window, RECT &rect) {
+        if (!window) return;
+        SetWindowPos(window, HWND_TOP, activeEditorRect.left, activeEditorRect.top,
+                     activeEditorRect.right - activeEditorRect.left,
+                     activeEditorRect.bottom - activeEditorRect.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(window, nullptr, TRUE);
+        rect = activeEditorRect;
+        ShowWindow(g_editor, SW_HIDE);
+    };
+    if (editorMode == EditorMarkdownPreview && g_markdownPreview.hwnd()) {
         g_markdownPreview.reposition(activeEditorRect);
         g_markdownPreviewRect = activeEditorRect;
         g_markdownPreview.show();
@@ -2117,7 +2544,7 @@ void layoutChildren() {
                      activeEditorRect.bottom - activeEditorRect.top,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ShowWindow(g_editor, SW_HIDE);
-    } else if (g_markdownPreview.hwnd() && editorMode == EditorMarkdownEditor) {
+    } else if (editorMode == EditorMarkdownEditor && g_markdownPreview.hwnd()) {
         RECT source = baseEditorRect;
         RECT preview = activeEditorRect;
         const int middle = source.left + (source.right - source.left) / 2;
@@ -2132,9 +2559,18 @@ void layoutChildren() {
         SetWindowPos(g_markdownPreview.hwnd(), HWND_TOP, preview.left, preview.top,
                      preview.right - preview.left, preview.bottom - preview.top,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    } else if (g_markdownPreview.hwnd()) {
+    } else if (editorMode == EditorHex && g_hexViewer.hwnd()) {
+        placeOverlay(g_hexViewer.hwnd(), g_hexViewerRect);
+    } else if (editorMode == EditorImage && g_imageViewer.hwnd()) {
+        placeOverlay(g_imageViewer.hwnd(), g_imageViewerRect);
+    }
+
+    if (editorMode != EditorMarkdownPreview && editorMode != EditorMarkdownEditor &&
+        g_markdownPreview.hwnd()) {
         g_markdownPreview.hide();
     }
+    if (editorMode != EditorHex && g_hexViewer.hwnd()) g_hexViewer.hide();
+    if (editorMode != EditorImage && g_imageViewer.hwnd()) g_imageViewer.hide();
 
     // Keep the find widget anchored to the editor's top-right corner.
     g_findBar.setEditor(g_editor);
@@ -2254,9 +2690,11 @@ void activateTab(int index) {
     g_filePath = target.path;
     g_fileName = target.title;
     g_dirty = target.dirty;
+    syncLspToActiveTab();
 
     layoutChildren();
     updateMarkdownPreview(true);
+    updateActiveViewers();
 
     updateStatusFromCaret();
     updateTitle();
@@ -2345,33 +2783,111 @@ std::string lineUtf8(int line);
 void openFile(const std::wstring &path);
 int byteToUtf16(const std::string &utf8, int byteOffset);
 
-bool isCppPath(const std::wstring &path) {
-    const wchar_t *extension = PathFindExtensionW(path.c_str());
-    if (!extension) return false;
-    return _wcsicmp(extension, L".c") == 0 || _wcsicmp(extension, L".cc") == 0 ||
-           _wcsicmp(extension, L".cpp") == 0 || _wcsicmp(extension, L".cxx") == 0 ||
-           _wcsicmp(extension, L".h") == 0 || _wcsicmp(extension, L".hpp") == 0 ||
-           _wcsicmp(extension, L".hxx") == 0 || _wcsicmp(extension, L".hh") == 0;
-}
-
-bool findClangd(std::wstring &out) {
+// Finds an LSP executable on PATH, then in the usual per-user Node locations
+// (npm -g / pnpm / Node's own directory). npm shims are .cmd files, which is why
+// resolveLspCommand() wraps them in cmd.exe.
+bool findLspExecutable(const std::wstring &name, std::wstring *out) {
     wchar_t buffer[MAX_PATH]{};
-    if (SearchPathW(nullptr, L"clangd.exe", nullptr, MAX_PATH, buffer, nullptr) > 0) {
-        out = buffer;
-        return true;
+    const wchar_t *extensions[] = {L".exe", L".cmd", L".bat", nullptr};
+    for (const wchar_t *extension : extensions) {
+        if (SearchPathW(nullptr, name.c_str(), extension, MAX_PATH, buffer, nullptr) > 0) {
+            *out = buffer;
+            return true;
+        }
+    }
+
+    std::vector<std::wstring> directories;
+    auto envDir = [&](const wchar_t *variable, const wchar_t *suffix) {
+        wchar_t value[MAX_PATH]{};
+        if (GetEnvironmentVariableW(variable, value, MAX_PATH) > 0) {
+            directories.push_back(std::wstring(value) + suffix);
+        }
+    };
+    envDir(L"APPDATA", L"\\npm\\");
+    envDir(L"LOCALAPPDATA", L"\\pnpm\\");
+    envDir(L"ProgramFiles", L"\\nodejs\\");
+    envDir(L"LOCALAPPDATA", L"\\Programs\\");
+    for (const std::wstring &directory : directories) {
+        for (const wchar_t *extension : extensions) {
+            const std::wstring candidate =
+                directory + name + (extension ? extension : L"");
+            if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                *out = candidate;
+                return true;
+            }
+        }
     }
     return false;
 }
 
-void ensureLsp() {
-    if (g_lspStarted) return;
-    g_lspStarted = true;
-    g_lspReady = false;
-    std::wstring server;
-    if (!findClangd(server)) {
-        g_statusMessage = nc::isChinese() ? L"未找到 clangd，LSP 不可用" : L"clangd not found";
-        return;
+// "pyright-langserver --stdio" -> executable path + a CreateProcess-ready command
+// line. `.cmd`/`.bat` shims are launched through cmd.exe /c.
+bool resolveLspCommand(const char *command, std::wstring *serverPath,
+                       std::wstring *commandLine) {
+    if (!command || !*command) return false;
+    const std::wstring wide = widen(command);
+    const size_t space = wide.find(L' ');
+    const std::wstring name = wide.substr(0, space);
+    const std::wstring arguments = space == std::wstring::npos ? L"" : wide.substr(space + 1);
+
+    std::wstring path;
+    if (!findLspExecutable(name, &path)) return false;
+    *serverPath = path;
+
+    const wchar_t *extension = PathFindExtensionW(path.c_str());
+    if (extension && (_wcsicmp(extension, L".cmd") == 0 || _wcsicmp(extension, L".bat") == 0)) {
+        *commandLine = L"cmd.exe /d /s /c \"\"" + path + L"\"";
+        if (!arguments.empty()) *commandLine += L" " + arguments;
+        *commandLine += L"\"";
+    } else {
+        *commandLine = L"\"" + path + L"\"";
+        if (!arguments.empty()) *commandLine += L" " + arguments;
     }
+    return true;
+}
+
+// Starts the language's server if it is not already the running one. Only one
+// server process is kept: switching between a .py and a .cpp tab stops clangd and
+// starts pyright. Returning false leaves word/keyword completion in place.
+bool ensureLspFor(nc::LanguageId language) {
+    const nc::LanguageDef &def = nc::language(language);
+    if (!def.lspCommand) {
+        g_statusMessage = nc::isChinese()
+                              ? L"该语言没有配置语言服务器"
+                              : L"No language server configured for this language";
+        return false;
+    }
+    if (g_lspStarted && g_lspLanguage == language) return g_lsp.running();
+
+    if (g_lsp.running()) {
+        g_lsp.stop();
+        KillTimer(g_main, 9);
+    }
+    if (g_editor) {
+        // Drop squiggles from the previous server rather than showing stale ones.
+        const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+        for (int indicator : {8, 9}) {
+            SendMessageW(g_editor, SCI_SETINDICATORCURRENT, indicator, 0);
+            SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0,
+                         static_cast<LPARAM>(length));
+        }
+    }
+    g_diagnosticErrors = 0;
+    g_diagnosticWarnings = 0;
+    g_lspCompletionItems = 0;
+    g_lspStarted = false;
+    g_lspReady = false;
+    g_lspLanguage = language;
+
+    std::wstring commandLine;
+    std::wstring server;
+    if (!resolveLspCommand(def.lspCommand, &server, &commandLine)) {
+        g_statusMessage = (nc::isChinese() ? L"未找到语言服务器: " : L"Language server not found: ") +
+                          widen(def.lspCommand);
+        g_lspStarted = true;  // do not retry on every keystroke
+        return false;
+    }
+
     std::wstring root = g_rootDir;
     if (root.empty() && !g_filePath.empty()) {
         wchar_t directory[MAX_PATH]{};
@@ -2380,11 +2896,38 @@ void ensureLsp() {
         root = directory;
     }
     g_lspServer = server;
-    if (!g_lsp.start(root, server)) {
-        g_statusMessage = nc::isChinese() ? L"无法启动 clangd" : L"Failed to start clangd";
-        return;
+    if (!g_lsp.start(root, commandLine)) {
+        g_statusMessage = std::wstring(nc::isChinese() ? L"无法启动 " : L"Failed to start ") +
+                          def.display;
+        return false;
     }
+    g_lspStarted = true;
     SetTimer(g_main, 9, 40, nullptr);
+    return true;
+}
+
+void ensureLsp() { ensureLspFor(activeLanguage()); }
+
+// Restarts the server when the user switches to a tab of another language. Only
+// one server process is kept, so this is a stop/start, not a parallel fleet.
+void syncLspToActiveTab() {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (tab.path.empty()) return;
+    const nc::LanguageDef &def = nc::language(tab.language);
+    if (!def.lspCommand) return;
+    if (g_lspLanguage == tab.language && g_lsp.running()) return;
+    if (ensureLspFor(tab.language) && g_lsp.running()) {
+        g_lsp.didOpen(tab.path, def.vscodeId, documentText());
+    }
+}
+
+bool lspHandlesPath(const std::wstring &path) {
+    if (!g_lsp.running() || path.empty()) return false;
+    // The active tab may have a pinned language (Ctrl+K M) that differs from the
+    // extension; the tab's language is the authority for its own document.
+    if (path == g_filePath) return activeLanguage() == g_lspLanguage;
+    return nc::languageIdForPath(path) == g_lspLanguage;
 }
 
 // Paints clangd's diagnostics as squiggles through a Scintilla indicator, and
@@ -2481,6 +3024,25 @@ std::string lineUtf8(int line) {
     return text;
 }
 
+// Asks the language server for semantic completion at the caret. Results arrive
+// asynchronously through lspPump(), which replaces the word list with the server
+// labels. No-op when no server is running for the active language.
+void requestLspCompletion() {
+    if (!g_editor || !g_lsp.running() || !g_lspReady) return;
+    if (g_filePath.empty()) return;
+    if (activeLanguage() != g_lspLanguage) return;
+    const Sci_Position position = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position line = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (line < 0 || lineStart < 0) return;
+    const std::string lineText = lineUtf8(static_cast<int>(line));
+    g_lsp.requestCompletion(g_filePath, static_cast<int>(line),
+                            byteToUtf16(lineText, static_cast<int>(position - lineStart)));
+}
+
 // Applies the TextEdits from clangd in one undo group. Edits are sorted by
 // descending start so every earlier position stays valid while replacing.
 void applyFormatting(const nc::LspEvents &events) {
@@ -2544,12 +3106,13 @@ void applyFormatting(const nc::LspEvents &events) {
 
 void formatDocument() {
     const RECT statusRect = computeLayout(g_main).statusBar;
-    if (!g_editor || g_filePath.empty() || !isCppPath(g_filePath)) {
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!g_editor || g_filePath.empty() || !def.lspCommand) {
         g_statusMessage = nc::T(nc::Str::NoFormatter);
         InvalidateRect(g_main, &statusRect, FALSE);
         return;
     }
-    ensureLsp();
+    ensureLspFor(activeLanguage());
     if (!g_lsp.running() || !g_lspReady) {
         g_statusMessage = nc::T(nc::Str::NoFormatter);
         InvalidateRect(g_main, &statusRect, FALSE);
@@ -2586,21 +3149,40 @@ void lspPump() {
         }
     }
     if (!events.completion.empty()) {
-        std::string list;
-        for (const nc::LspCompletionItem &item : events.completion) {
-            if (!list.empty()) list.push_back(' ');
-            list += item.label;
+        g_lspCompletionItems = static_cast<int>(events.completion.size());
+        const Sci_Position pos = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+        const Sci_Position start = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(pos), 1));
+        const int prefix = static_cast<int>(pos - start);
+        std::string typed = textBeforeCaret(g_editor, 128);
+        if (prefix > 0 && static_cast<size_t>(prefix) <= typed.size()) {
+            typed = typed.substr(typed.size() - static_cast<size_t>(prefix));
+        } else {
+            typed.clear();
         }
-        if (!list.empty()) {
-            SendMessageW(g_editor, SCI_AUTOCSHOW, 0,
-                         reinterpret_cast<LPARAM>(list.c_str()));
+        // Scintilla cancels the widget when the list's first entries do not match
+        // the prefix (a server list usually starts with dunders/other names), so
+        // filter to the matching labels and pass the typed prefix for replacement.
+        std::string filtered;
+        for (const nc::LspCompletionItem &item : events.completion) {
+            if (typed.size() > item.label.size()) continue;
+            if (_strnicmp(item.label.c_str(), typed.c_str(), typed.size()) != 0) continue;
+            filtered += item.label;
+            filtered.push_back('\n');
+        }
+        if (!filtered.empty()) {
+            SendMessageW(g_editor, SCI_AUTOCSHOW, static_cast<WPARAM>(prefix),
+                         reinterpret_cast<LPARAM>(filtered.c_str()));
         }
     }
 }
 
 void requestDefinition() {
-    if (!g_editor || !isCppPath(g_filePath)) return;
-    ensureLsp();
+    if (!g_editor || g_filePath.empty()) return;
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!def.lspCommand) return;
+    ensureLspFor(activeLanguage());
     if (!g_lsp.running()) return;
     const Sci_Position position = static_cast<Sci_Position>(
         SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
@@ -2610,8 +3192,7 @@ void requestDefinition() {
         SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
     const std::string lineText = lineUtf8(static_cast<int>(line));
     g_lsp.requestDefinition(g_filePath, static_cast<int>(line),
-                            static_cast<int>(position - lineStart));
-    (void)lineText;
+                            byteToUtf16(lineText, static_cast<int>(position - lineStart)));
 }
 
 // Splits the editor area into two groups, or collapses it back. The active tab
@@ -2655,6 +3236,29 @@ void toggleSplit() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// Creates a tab whose content is painted by HexViewer/ImageViewer instead of
+// Scintilla. The Scintilla child still exists (tab model, close, layout) but the
+// document is empty and the child is hidden by layoutChildren().
+void openViewerTab(const std::wstring &path, int mode) {
+    HWND editor = createTabEditor();
+    if (!editor) return;
+    const wchar_t *base = PathFindFileNameW(path.c_str());
+    const std::wstring title = base ? base : L"untitled";
+    g_tabs.push_back({editor, path, title, false, g_activeGroup, mode,
+                      nc::languageIdForPath(path)});
+    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+    g_groupActive[g_activeGroup] = g_activeTab;
+    g_filePath = path;
+    g_fileName = title;
+    g_dirty = false;
+    g_showWelcome = false;
+    setEditorLanguage(editor, nc::LanguageId::PlainText);
+    updateActiveViewers();
+    layoutChildren();
+    updateTitle();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 void openFile(const std::wstring &path) {
     // Already open: just raise its tab.
     for (size_t i = 0; i < g_tabs.size(); ++i) {
@@ -2670,6 +3274,12 @@ void openFile(const std::wstring &path) {
 
     LARGE_INTEGER size{};
     GetFileSizeEx(file, &size);
+    if (isImageViewerPath(path)) {
+        // WIC decodes the file directly; do not load the bytes into Scintilla.
+        CloseHandle(file);
+        openViewerTab(path, EditorImage);
+        return;
+    }
     if (size.QuadPart <= 0) {
         CloseHandle(file);
         const wchar_t *base = PathFindFileNameW(path.c_str());
@@ -2704,6 +3314,14 @@ void openFile(const std::wstring &path) {
 
     const size_t length = static_cast<size_t>(size.QuadPart);
 
+    if (isBinaryExtension(path) || looksBinary(view, length)) {
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+        CloseHandle(file);
+        openViewerTab(path, EditorHex);
+        return;
+    }
+
     HWND editor = createTabEditor();
     if (!editor) {
         UnmapViewOfFile(view);
@@ -2714,7 +3332,8 @@ void openFile(const std::wstring &path) {
 
     const wchar_t *base = PathFindFileNameW(path.c_str());
     const std::wstring title = base ? base : L"untitled";
-    g_tabs.push_back({editor, path, title, false, g_activeGroup});
+    const nc::LanguageId language = nc::languageIdForPath(path);
+    g_tabs.push_back({editor, path, title, false, g_activeGroup, EditorText, language});
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
     g_groupActive[g_activeGroup] = g_activeTab;
 
@@ -2722,23 +3341,13 @@ void openFile(const std::wstring &path) {
     g_fileName = title;
 
     // Below the threshold the doc is tokenised; above it the tab runs without a
-    // lexer so the style array is never allocated. Only C/C++ has a lexer here —
-    // applying the cpp lexer to Python/JSON produced plausible-looking but wrong
-    // colours, so other files open as plain text until their lexer is wired up.
+    // lexer so the style array is never allocated (a huge file costs ~2x its size
+    // in style bytes otherwise). Unknown extensions resolve to PlainText, never
+    // to the lexer of whichever file happened to be open before.
     constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
     const bool largeFile = length > kStylingLimit;
-    if (largeFile || (!path.empty() && !isCppPath(path))) {
-        Scintilla::ILexer5 *nullLexer = ::CreateLexer("null");
-        if (nullLexer) {
-            SendMessageW(g_editor, SCI_SETILEXER, 0, reinterpret_cast<LPARAM>(nullLexer));
-        }
-        if (largeFile) SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
-    } else {
-        Scintilla::ILexer5 *cppLexer = ::CreateLexer("cpp");
-        if (cppLexer) {
-            SendMessageW(g_editor, SCI_SETILEXER, 0, reinterpret_cast<LPARAM>(cppLexer));
-        }
-    }
+    setEditorLanguage(editor, largeFile ? nc::LanguageId::PlainText : language);
+    if (largeFile) SendMessageW(editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
 
     size_t offset = 0;
     if (length >= 3 && static_cast<unsigned char>(view[0]) == 0xEF &&
@@ -2765,14 +3374,15 @@ void openFile(const std::wstring &path) {
     g_dirty = false;
     g_showWelcome = false;
 
-    // Hand the file to clangd once the document is loaded. Only C/C++ for now:
-    // that is what clangd speaks, and starting a server per language is a future
-    // step rather than something to fake here.
-    if (isCppPath(path)) {
-        ensureLsp();
+    // Hand the file to the language's LSP server (clangd for C/C++, pyright for
+    // Python, ...). Servers are optional: when the executable is missing the tab
+    // keeps word/keyword completion and the status bar says why.
+    const nc::LanguageDef &languageDef = nc::language(language);
+    if (languageDef.lspCommand) {
+        ensureLspFor(language);
         if (g_lsp.running()) {
             const std::string text(view + offset, length - offset);
-            g_lsp.didOpen(path, "cpp", text);
+            g_lsp.didOpen(path, languageDef.vscodeId, text);
         }
     }
 
@@ -2844,8 +3454,10 @@ void runFindInFilesWith(const std::string &query) {
 
     nc::SearchRequest request;
     request.query = query;
-    request.includeExtensions = {".cpp", ".h",   ".hpp", ".c",  ".cc",  ".cxx",
-                                 ".md",  ".txt", ".json", ".ps1", ".py", ".rs"};
+    // One list, derived from the language registry: a newly registered language
+    // is searchable without a second extension list to forget about.
+    request.includeExtensions = nc::sourceFileExtensions();
+    request.includeExtensions.push_back(".txt");
 
     if (!g_filePath.empty()) {
         wchar_t dir[MAX_PATH]{};
@@ -2940,6 +3552,15 @@ bool writeDocumentFor(HWND editor, const std::wstring &path) {
 bool saveTab(int index, bool saveAs) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return false;
     Tab &tab = g_tabs[static_cast<size_t>(index)];
+    // The custom viewers are read-only: their Scintilla document is empty, so a
+    // save would overwrite the image/binary with zero bytes.
+    if (tab.mode == EditorHex || tab.mode == EditorImage ||
+        isBinaryExtension(tab.path) || isImageViewerPath(tab.path)) {
+        g_statusMessage = nc::isChinese() ? L"查看器为只读" : L"Viewer is read-only";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return false;
+    }
+    const bool wasUnsaved = tab.path.empty();
     std::wstring target = tab.path;
     if (saveAs || target.empty()) {
         wchar_t buffer[MAX_PATH]{};
@@ -2960,11 +3581,33 @@ bool saveTab(int index, bool saveAs) {
     const wchar_t *base = PathFindFileNameW(target.c_str());
     tab.title = base ? base : L"untitled";
     tab.dirty = false;
+
+    // "Save As" is how an untitled buffer becomes a real language: re-attach the
+    // lexer when the new name changes the language (foo.txt -> foo.py).
+    // Save As re-detects the language only when the user never chose one with
+    // Ctrl+K M; a pinned mode survives the rename, exactly like VS Code.
+    const nc::LanguageId language =
+        tab.languagePinned ? tab.language : nc::languageIdForPath(target);
+    if (!tab.languagePinned && language != tab.language) {
+        tab.language = language;
+        setEditorLanguage(tab.editor, language);
+    }
     if (index == g_activeTab) {
         g_filePath = target;
         g_fileName = tab.title;
         g_dirty = false;
         updateTitle();
+        updateStatusFromCaret();
+        const nc::LanguageDef &def = nc::language(language);
+        if (def.lspCommand) {
+            if (ensureLspFor(language) && g_lsp.running()) {
+                if (wasUnsaved) {
+                    g_lsp.didOpen(target, def.vscodeId, documentText());
+                } else {
+                    g_lsp.didChange(target, documentText());
+                }
+            }
+        }
     }
     InvalidateRect(g_main, nullptr, FALSE);
     return true;
@@ -3029,6 +3672,8 @@ void newDocument() {
     tab.title = title;
     tab.dirty = false;
     tab.group = g_activeGroup;
+    tab.language = nc::LanguageId::PlainText;  // VS Code's default for untitled buffers
+    setEditorLanguage(editor, tab.language);
     g_tabs.push_back(tab);
 
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
@@ -3206,6 +3851,9 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
         }
+        if ((wParam == '"' || wParam == '\'') && handleHtmlQuoteChar(hwnd, wParam)) {
+            return 0;
+        }
         // Auto-pop the completion list after an identifier character, but only
         // once the user has typed two of them (avoids noise on every keystroke).
         if (isWordChar(static_cast<char>(wParam & 0x7F)) && !SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0)) {
@@ -3213,7 +3861,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             Sci_Position pos = static_cast<Sci_Position>(SendMessageW(hwnd, SCI_GETCURRENTPOS, 0, 0));
             Sci_Position start = static_cast<Sci_Position>(
                 SendMessageW(hwnd, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(pos), 1));
-            if (pos - start >= 2) showAutocomplete();
+            if (pos - start >= 2) {
+                showAutocomplete();
+                requestLspCompletion();
+            }
             return result;
         }
     }
@@ -3362,6 +4013,15 @@ void buildPalette() {
             items.push_back(item);
         }
     }
+
+    // Not a menu command: VS Code exposes language mode only through the palette
+    // and the Ctrl+K M chord, so it is appended here with a literal label.
+    nc::PaletteItem changeLanguage;
+    changeLanguage.command = CmdChangeLanguage;
+    changeLanguage.text = nc::isChinese() ? L"更改语言模式" : L"Change Language Mode";
+    changeLanguage.shortcut = L"Ctrl+K M";
+    items.push_back(changeLanguage);
+
     g_palette.setItems(std::move(items));
 }
 
@@ -3419,15 +4079,19 @@ void toggleTerminal() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
-void openPalette() {
+bool ensurePalette() {
     g_ghost.hide();
     if (!g_palette.created()) {
-        if (!g_palette.create(g_main, g_theme)) return;
+        if (!g_palette.create(g_main, g_theme)) return false;
         g_palette.setAcceptHandler([](int command) { executeCommand(command); });
         g_palette.setCloseHandler([] {
             if (g_editor) SetFocus(g_editor);
         });
     }
+    return true;
+}
+
+void showPalette() {
     const Layout layout = computeLayout(g_main);
     // The quick input hangs from the title bar, centred under the command
     // centre, not from the editor tab strip.
@@ -3436,7 +4100,78 @@ void openPalette() {
     g_palette.show();
 }
 
+void openPalette() {
+    if (!ensurePalette()) return;
+    // The same widget also hosts the language picker; rebuild the command list so
+    // Ctrl+Shift+P never reopens a list of languages.
+    buildPalette();
+    showPalette();
+}
+
+// Palette command ids above this dispatch to LanguageId instead of the command
+// enum. The palette only carries an int, so language entries get a private range.
+constexpr int kLanguageCommandBase = 10000;
+
+void buildLanguagePalette() {
+    std::vector<std::pair<std::wstring, nc::LanguageId>> languages;
+    languages.reserve(static_cast<size_t>(nc::LanguageId::Count));
+    for (int i = 0; i < static_cast<int>(nc::LanguageId::Count); ++i) {
+        const nc::LanguageId id = static_cast<nc::LanguageId>(i);
+        std::wstring name = nc::languageDisplayName(id);
+        if (id == nc::LanguageId::PlainText && nc::isChinese()) name = L"纯文本";
+        languages.emplace_back(std::move(name), id);
+    }
+    // VS Code lists languages alphabetically; Plain Text stays at the top because
+    // it is the "turn highlighting off" entry, not a language.
+    std::sort(languages.begin(), languages.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::stable_sort(languages.begin(), languages.end(),
+                     [](const auto &a, const auto &b) {
+                         return (a.second == nc::LanguageId::PlainText) >
+                                (b.second == nc::LanguageId::PlainText);
+                     });
+
+    std::vector<nc::PaletteItem> items;
+    items.reserve(languages.size());
+    for (const auto &entry : languages) {
+        nc::PaletteItem item;
+        item.command = kLanguageCommandBase + static_cast<int>(entry.second);
+        item.text = entry.first;
+        items.push_back(std::move(item));
+    }
+    g_palette.setItems(std::move(items));
+}
+
+void openLanguagePicker() {
+    if (!ensurePalette()) return;
+    buildLanguagePalette();
+    showPalette();
+}
+
+void applyLanguageToActiveTab(nc::LanguageId language) {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    tab.language = language;
+    tab.languagePinned = true;
+    setEditorLanguage(tab.editor, language);
+
+    // Switching modes must also switch servers; opening the document again is
+    // idempotent for the new server.
+    const nc::LanguageDef &def = nc::language(language);
+    if (def.lspCommand && !tab.path.empty()) {
+        if (ensureLspFor(language) && g_lsp.running()) {
+            g_lsp.didOpen(tab.path, def.vscodeId, documentText());
+        }
+    }
+    if (g_editor) SetFocus(g_editor);
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
 void executeCommand(int command) {
+    if (command >= kLanguageCommandBase) {
+        applyLanguageToActiveTab(static_cast<nc::LanguageId>(command - kLanguageCommandBase));
+        return;
+    }
     switch (command) {
         case CmdNew: newDocument(); break;
         case CmdOpenFile: openDocumentDialog(); break;
@@ -3458,6 +4193,8 @@ void executeCommand(int command) {
         case CmdReopenText: setActiveEditorMode(EditorText); break;
         case CmdReopenMarkdownPreview: setActiveEditorMode(EditorMarkdownPreview); break;
         case CmdReopenMarkdownEditor: setActiveEditorMode(EditorMarkdownEditor); break;
+        case CmdReopenHex: setActiveEditorMode(EditorHex); break;
+        case CmdReopenImage: setActiveEditorMode(EditorImage); break;
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;
@@ -3527,6 +4264,7 @@ void executeCommand(int command) {
             InvalidateRect(g_main, nullptr, TRUE);
             break;
         case CmdPalette: openPalette(); break;
+        case CmdChangeLanguage: openLanguagePicker(); break;
         case CmdInlineChat: showInlineChat(); break;
         case CmdGoToDefinition: requestDefinition(); break;
         case CmdFindNext: g_findBar.findAgain(true); break;
@@ -3641,7 +4379,7 @@ void replaceDocumentText(const std::wstring &path, const std::string &text) {
         updateTitle();
         updateMarkdownPreview(true);
     }
-    if (!path.empty() && isCppPath(path) && g_lsp.running()) g_lsp.didChange(path, text);
+    if (lspHandlesPath(path)) g_lsp.didChange(path, text);
 }
 
 class EditorAiHost : public nc::AiHost {
@@ -3947,6 +4685,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_inlineChat.setDpi(g_dpi);
             g_modelDialog.setDpi(g_dpi);
             g_markdownPreview.setDpi(g_dpi);
+            g_hexViewer.setDpi(g_dpi);
+            g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -4002,6 +4742,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     updateStatusFromCaret();
                     g_findBar.onEditorUpdate();
                     syncPreviewFromEditor();
+                } else if (nm->code == SCN_CHARADDED) {
+                    const auto *scn = reinterpret_cast<SCNotification *>(nm);
+                    handleCharAdded(nm->hwndFrom, scn->ch);
                 } else if (nm->code == SCN_MODIFIED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
@@ -4028,6 +4771,34 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER:
+            if (wParam == 24) {
+                // Ctrl+K chord timed out; the next key is an ordinary key again.
+                KillTimer(hwnd, 24);
+                g_pendingChord = 0;
+            }
+            if (wParam == 25) {
+                KillTimer(hwnd, 25);
+                openLanguagePicker();
+            }
+            if (wParam == 26) {
+                // Wait for initialize/initialized before asking; JDT LS needs
+                // noticeably longer than pyright to become ready.
+                static int attempts = 0;
+                if (!g_lspReady && ++attempts < 30) {
+                    SetTimer(hwnd, 26, 1000, nullptr);
+                } else {
+                    KillTimer(hwnd, 26);
+                    requestLspCompletion();
+                    SetTimer(hwnd, 27, 4000, nullptr);
+                }
+            }
+            if (wParam == 27) {
+                KillTimer(hwnd, 27);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
             if (wParam == 23) {
                 // --ai-hold: keep the finished AI window visible long enough to capture.
                 KillTimer(hwnd, 23);
@@ -4636,6 +5407,24 @@ bool handleShortcut(WPARAM key) {
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
+
+    // Chord prefix handling must come first: while Ctrl+K is pending, the next
+    // key belongs to the chord and must not also run its own shortcut.
+    if (g_pendingChord) {
+        const WPARAM pending = g_pendingChord;
+        g_pendingChord = 0;
+        KillTimer(g_main, 24);
+        if (pending == 'K' && key == 'M' && !alt && !shift) {
+            openLanguagePicker();
+        }
+        return true;
+    }
+    if (ctrl && !shift && !alt && key == 'K') {
+        g_pendingChord = 'K';
+        SetTimer(g_main, 24, 2000, nullptr);
+        return true;
+    }
+
     if (alt && !ctrl && !shift) {
         int menu = -1;
         switch (key) {
@@ -4686,6 +5475,10 @@ bool handleShortcut(WPARAM key) {
                 case 'D': executeCommand(CmdAddNext); return true;
                 case 'I': executeCommand(CmdInlineChat); return true;
                 case 'P': executeCommand(CmdPalette); return true;
+                case VK_SPACE:
+                    showAutocomplete();
+                    requestLspCompletion();
+                    return true;
                 case VK_TAB: executeCommand(CmdNextTab); return true;
                 case VK_OEM_5: executeCommand(CmdSplitEditor); return true;
                 case VK_OEM_3: executeCommand(CmdToggleTerminal); return true;
@@ -4746,18 +5539,23 @@ void writeDiagnostics(const std::wstring &path) {
     _wfopen_s(&f, path.c_str(), L"w");
     if (!f) return;
 
-    std::fprintf(f, "lexer=%lld language=%s\n",
+    const nc::LanguageDef &diagnosticLanguage = nc::language(activeLanguage());
+    std::fprintf(f, "lexer=%lld language=%s registered=%s\n",
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETLEXER, 0, 0)),
                  [&] {
                      static char buf[128]{};
                      SendMessageW(g_editor, SCI_GETLEXERLANGUAGE, 0,
                                   reinterpret_cast<LPARAM>(buf));
                      return buf;
-                 }());
+                 }(),
+                 diagnosticLanguage.vscodeId);
 
-    std::fprintf(f, "lsp started=%d running=%d errors=%d warnings=%d server=%ls root=%ls\n",
-                 g_lspStarted ? 1 : 0, g_lsp.running() ? 1 : 0, g_diagnosticErrors,
-                 g_diagnosticWarnings, g_lspServer.c_str(), g_rootDir.c_str());
+    std::fprintf(f,
+                 "lsp started=%d running=%d language=%s errors=%d warnings=%d completion=%d "
+                 "server=%ls root=%ls\n",
+                 g_lspStarted ? 1 : 0, g_lsp.running() ? 1 : 0,
+                 nc::language(g_lspLanguage).vscodeId, g_diagnosticErrors, g_diagnosticWarnings,
+                 g_lspCompletionItems, g_lspServer.c_str(), g_rootDir.c_str());
     std::fprintf(f, "lsp uri=%ls file=%ls\n", g_lspLastUri.c_str(), g_filePath.c_str());
     std::fprintf(f, "terminal_bytes=%zu terminal_input=%zu panel=%d\n",
                  g_terminal.receivedBytes(), g_terminal.writtenBytes(),
@@ -4827,7 +5625,7 @@ void writeDiagnostics(const std::wstring &path) {
                          SendMessageW(g_editor, SCI_STYLEGETFORE, style, 0)),
                      static_cast<unsigned long>(
                          SendMessageW(g_editor, SCI_STYLEGETBACK, style, 0)),
-                     static_cast<int>(nc::roleForCppStyle(style)));
+                     static_cast<int>(nc::roleForStyle(activeLanguage(), style)));
     }
 
     // First 12 lines: show the style id assigned to the first non-space char.
@@ -4982,6 +5780,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                      static_cast<WPARAM>(std::max<long long>(0, first)), 0);
         g_syncingPreviewScroll = false;
     });
+    if (g_hexViewer.create(g_main)) {
+        g_hexViewer.setTheme(g_theme);
+        g_hexViewer.setDpi(g_dpi);
+    }
+    if (g_imageViewer.create(g_main)) {
+        g_imageViewer.setTheme(g_theme);
+        g_imageViewer.setDpi(g_dpi);
+    }
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
 
     std::wstring directory;
@@ -5012,6 +5818,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoTerminalFind = true;
                 } else if (arg == L"--demo-palette") {
                     g_demoPalette = true;
+                } else if (arg == L"--demo-language") {
+                    g_demoLanguage = true;
+                } else if (arg == L"--tag-check") {
+                    g_tagCheck = true;
+                } else if (arg == L"--lsp-check") {
+                    g_lspCheck = true;
+                } else if (arg == L"--language") {
+                    if (k + 1 < argc) g_startupLanguage = narrow(argv[++k]);
                 } else if (arg == L"--demo-chat") {
                     g_demoChat = true;
                 } else if (arg == L"--demo-chat-welcome") {
@@ -5347,6 +6161,86 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_demoPalette) {
         SetTimer(g_main, 6, 500, nullptr);
+    }
+    if (!g_startupLanguage.empty()) {
+        applyLanguageToActiveTab(nc::languageIdFromName(g_startupLanguage));
+    }
+    if (g_tagCheck) {
+        // Deterministic probes for the whole tag path, driven through the real
+        // WM_CHAR/SCN_CHARADDED route rather than by calling the helpers.
+        auto type = [](const char *text) {
+            for (const char *ch = text; *ch; ++ch) {
+                SendMessageW(g_editor, WM_CHAR, static_cast<WPARAM>(*ch), 0);
+            }
+        };
+        auto reset = [](const char *text) {
+            SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text));
+            const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(length), 0);
+            SendMessageW(g_editor, SCI_AUTOCCANCEL, 0, 0);
+        };
+
+        std::string autoClose;
+        bool tagSuggestions = false;
+        bool attributeSuggestions = false;
+        std::string quotes;
+        std::string closing;
+        if (g_editor) {
+            reset("");
+            type("<div");
+            tagSuggestions = SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0) != 0;
+            type(">");
+            autoClose = editorText(g_editor);
+
+            reset("");
+            type("<div ");
+            attributeSuggestions = SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0) != 0;
+            type("class");
+            type("=");
+            type("\"");
+            type("x");
+            type("\"");
+            type(">");
+            quotes = editorText(g_editor);
+
+            reset("<div><span>");
+            type("<");
+            type("/");
+            const bool closingSuggestions =
+                SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0) != 0;
+            SendMessageW(g_editor, WM_KEYDOWN, VK_RETURN, 0);
+            SendMessageW(g_editor, WM_KEYUP, VK_RETURN, 0);
+            closing = editorText(g_editor);
+            if (!closingSuggestions) closing += " (no suggestions)";
+        }
+
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\tag-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "html=%s expected=<div></div> ok=%d autocomplete=%d\n"
+                         "attribute_autocomplete=%d\n"
+                         "quotes=%s expected=<div class=\"x\"></div> ok=%d\n"
+                         "closing=%s ok=%d\n",
+                         autoClose.c_str(), autoClose == "<div></div>" ? 1 : 0,
+                         tagSuggestions ? 1 : 0, attributeSuggestions ? 1 : 0,
+                         quotes.c_str(), quotes == "<div class=\"x\"></div>" ? 1 : 0,
+                         closing.c_str(),
+                         closing.compare(0, std::string("<div><span></span>").size(),
+                                         "<div><span></span>") == 0
+                             ? 1
+                             : 0);
+            std::fclose(file);
+        }
+    }
+    if (g_demoLanguage) {
+        SetTimer(g_main, 25, 700, nullptr);
+    }
+    if (g_lspCheck) {
+        SetTimer(g_main, 26, 3000, nullptr);  // poll readiness, then ask for completion
     }
     if (g_demoChat || g_demoChatWelcome) SetTimer(g_main, 18, 700, nullptr);
     if (g_demoInline) SetTimer(g_main, 20, 1000, nullptr);

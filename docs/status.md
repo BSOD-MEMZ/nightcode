@@ -14,7 +14,7 @@ DPI handling.
 | Area | State | How it is verified |
 |---|---|---|
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
-| Scintilla editor, Lexilla C/C++ highlighting (other files plain text) | ✅ | `--diag` style dump, `lexer=null` for README.md |
+| Scintilla editor, Lexilla highlighting for 30 languages + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake) | ✅ | `--diag` style dump; `--language python` proves the per-tab lexer switch; `tests/languages_test.cpp` |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
 | Design tokens from VS Code 1.104.0 + 1.148.0 chat/welcome overrides (`themes/tokens.json`) | ✅ 120 metrics / 81 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
@@ -23,8 +23,11 @@ DPI handling.
 | Split view, two groups, per-group tab strips (Ctrl+\\) | ✅ | two children visible; collapse verified |
 | Find / replace / goto overlay (all-match highlight, `1 of N`, replace one/all, Ctrl+F/H/G) | ✅ | `--demo-find`, end-to-end replace → `gamma beta gamma` |
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
-| Format Document (Shift+Alt+F via clangd, one undo step) | ✅ | `int main(){...}` → clangd-formatted, clipboard proof |
+| Format Document (Shift+Alt+F via the active language server, one undo step) | ✅ | clangd formatting proven; request path is generic |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
+| Autocomplete: semantic LSP labels when a server runs; otherwise document words + Lexilla keywords + standard-library vocabulary (Java JDK, Python stdlib, JS/Go/Rust/PHP APIs); HTML/XML element suggestions; `>` auto-closes tags | ✅ | Python popup with pyright (`active=1`); Java popup without jdtls via JDK vocabulary (`active=1`); `tests/autotag_test.cpp`; `--tag-check` |
+| Hex viewer: binary auto-detection, mmap, virtual rows, 16/8/4-byte adaptive columns, ASCII gutter, thin scrollbar, read-only | ✅ | opened `NightCode.exe` → `NC_HexViewer visible=True`; status shows byte count |
+| Image viewer: WIC decode (PNG/JPEG/GIF/BMP/ICO/TIFF/WebP), checkerboard, fit/actual, Ctrl+wheel and +/- zoom, drag pan | ✅ | opened `icon.png` → `NC_ImageViewer visible=True`, `256 × 256 100%`, status `Image` |
 | KanadeAI chat sidebar: view title, welcome, bubbles, markdown + code blocks, hover actions, live streaming + tool rows | ✅ real backend | `--ai-chat`, `--demo-chat`, diag `chat ... ai_history/last_len/last_tools` |
 | KanadeAI inline chat (`Ctrl+I`) zone: composer, attach/model, scrollable response, Accept applies edit | ✅ real backend | `--ai-inline`, diag `inline ... response=` |
 | KanadeAI ghost text at the caret | ✅ mock | `--demo-ghost` |
@@ -44,14 +47,14 @@ DPI handling.
 | Menu bar (VS Code 1.104 order + 35 px row + `文件(F)` mnemonics + command centre) | ✅ | screenshot, `NC_MenuPopup` PrintWindow |
 | **Bottom panel: 问题 / 输出 / 调试控制台 / 终端 / 端口** | ✅ | screenshot, `--demo-terminal` |
 | **Panel title bar metrics** (35 px, 11 px uppercase tabs, 10 px padding, 1 px inset active border, 22 px action icons, 1 px panel border) | ✅ | `themes/tokens.json` sources |
-| **Problems view** (clangd errors/warnings, icon colours, `Ln, Col`, click to jump) | ✅ | screenshot, 1 real error in `main.cpp` |
+| **Problems view** (language-server errors/warnings, icon colours, `Ln, Col`, click to jump) | ✅ | pyright: 2 errors on a bad Python file; clangd 1 error in `main.cpp` |
 | **Terminal sessions** (120 px tab list, 22 px rows, active left bar, kill/clear/new, Ctrl+PageUp/PageDown) | ✅ | `--demo-terminal`, diag `terminal_sessions` |
 | **Terminal scrollback** (1000 lines/session, wheel, scrollbar, stays put while output arrives) | ✅ | `for /l %i in (1,1,40) do @echo line-%i` + wheel |
 | **Terminal mouse** (click focus, drag select, double-click word, right-click copyPaste) | ✅ | selection screenshot + clipboard read |
 | **Terminal find** (Ctrl+F, 419 px widget, count `1 / 11`, prev/next, Aa/ab/.*, whole scrollback) | ✅ | `--demo-terminal-find`, screenshot |
 | **Panel maximise/restore and draggable 4 px sash** | ✅ | panel rect h 220 ↔ 474, drag to 300 |
 | UTF-8 terminal output and banner (nested cmd + `chcp 65001`) | ✅ | Chinese banner renders correctly |
-| LSP via clangd: diagnostics, completion, F12 definition | ✅ | `tests/lsp_test.cpp` |
+| LSP client: per-language server discovery/start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua/Ruby/PHP/CMake/TOML/HTML/CSS/JSON/YAML servers), diagnostics, Ctrl+Space completion, F12 definition, formatting; one server process at a time | ✅ servers optional | `tests/lsp_test.cpp`; `--lsp-check` with pyright → `language=python errors=2 completion=200` |
 | i18n (en / zh, follows Windows UI language) | ✅ | static_assert on table size |
 
 ## Editor find, command palette and menus (2026-11-29)
@@ -299,7 +302,7 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | Find | `std::wregex` ECMAScript; no preserve-case, no history, no "search selection" |
 | Right pane in the 1.147 UI | This build follows 1.104's 35 px flat panel title, not 1.147's rounded redesign |
 | Split sash (editor) | Still drawn but not draggable; split ratio fixed at 50% |
-| LSP completion | `SCI_AUTOCSHOW` over raw labels; no filtering, snippets, or detail column |
+| LSP completion | `SCI_AUTOCSHOW` over labels, filtered by the typed word prefix; no snippets or detail column |
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
 | Session restore / quick open | Not implemented |
