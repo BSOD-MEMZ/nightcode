@@ -1948,7 +1948,10 @@ void paintMenuBar(const Layout &l) {
                                         : blendColor(g_theme.toolbarHoverBackground,
                                                      g_theme.titleBarBackground));
         }
-        const int iconSize = S(10);
+        // VS Code's metric: titlebarpart.css `.window-icon { font-size: 16px }`
+        // with 46 px wide buttons. The old 10 px box stretched a 16 px PNG down to
+        // 10 px, which read as a tiny glyph against VS Code's 11-12 px ink.
+        const int iconSize = S(16);
         RECT icon{button.left + (button.right - button.left - iconSize) / 2,
                   button.top + (button.bottom - button.top - iconSize) / 2,
                   button.left + (button.right - button.left + iconSize) / 2,
@@ -1957,7 +1960,7 @@ void paintMenuBar(const Layout &l) {
                             : index == 1
                                 ? (IsZoomed(g_main) ? "caption-restore" : "caption-maximize")
                                 : "caption-close";
-        drawIconBitmap(name, icon, false, 10);
+        drawIconBitmap(name, icon, false, 16);
     }
 }
 
@@ -4699,10 +4702,75 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_ERASEBKGND:
             return 1;
+        // The window is created with WS_OVERLAPPEDWINDOW & ~WS_CAPTION, which still
+        // leaves WS_THICKFRAME and its frame: measured here as a 7 px band above the
+        // client that DWM painted black, and a maximised window whose rect ran from
+        // -7,-7 to 1447,907 (47 px past the work area, covering the taskbar).
+        // Handling the two messages below removes the band and keeps the maximised
+        // client exactly on the work area.
+        case WM_NCCALCSIZE: {
+            if (!wParam) break;
+            auto *params = reinterpret_cast<NCCALCSIZE_PARAMS *>(lParam);
+            WINDOWPLACEMENT placement{sizeof(placement)};
+            const bool maximized =
+                GetWindowPlacement(hwnd, &placement) && placement.showCmd == SW_SHOWMAXIMIZED;
+            if (maximized) {
+                MONITORINFO monitor{sizeof(monitor)};
+                if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                                    &monitor)) {
+                    // Windows inflates the maximised rect by the frame thickness;
+                    // the client is the work area, never the full monitor.
+                    params->rgrc[0] = monitor.rcWork;
+                    return 0;
+                }
+            }
+            // Non-maximised: on entry rgrc[0] already holds the proposed *window*
+            // rect; returning 0 without touching it makes the client cover the
+            // whole window, so there is no non-client band at all. (Assigning
+            // rgrc[2], the previous client rect, keeps the old size instead.)
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto *info = reinterpret_cast<MINMAXINFO *>(lParam);
+            MONITORINFO monitor{sizeof(monitor)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const int frameX = GetSystemMetricsForDpi(SM_CXSIZEFRAME, static_cast<UINT>(g_dpi)) +
+                                   GetSystemMetricsForDpi(SM_CXPADDEDBORDER,
+                                                          static_cast<UINT>(g_dpi));
+                const int frameY = GetSystemMetricsForDpi(SM_CYSIZEFRAME, static_cast<UINT>(g_dpi)) +
+                                   GetSystemMetricsForDpi(SM_CXPADDEDBORDER,
+                                                          static_cast<UINT>(g_dpi));
+                info->ptMaxPosition.x = monitor.rcWork.left - frameX;
+                info->ptMaxPosition.y = monitor.rcWork.top - frameY;
+                info->ptMaxSize.x = (monitor.rcWork.right - monitor.rcWork.left) + frameX * 2;
+                info->ptMaxSize.y = (monitor.rcWork.bottom - monitor.rcWork.top) + frameY * 2;
+            }
+            info->ptMinTrackSize.x = S(480);
+            info->ptMinTrackSize.y = S(320);
+            return 0;
+        }
         case WM_NCHITTEST: {
-            const LRESULT hit = DefWindowProcW(hwnd, msg, wParam, lParam);
-            if (hit != HTCLIENT) return hit;
-            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            // With the client covering the whole window there is no non-client
+            // border left for the default hit test to find, so the resize edges
+            // are reported explicitly. Maximised windows are not resizable.
+            POINT screen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            RECT window{};
+            if (GetWindowRect(hwnd, &window) && !IsZoomed(hwnd)) {
+                const int border = S(5);
+                const bool left = screen.x < window.left + border;
+                const bool right = screen.x >= window.right - border;
+                const bool top = screen.y < window.top + border;
+                const bool bottom = screen.y >= window.bottom - border;
+                if (top && left) return HTTOPLEFT;
+                if (top && right) return HTTOPRIGHT;
+                if (bottom && left) return HTBOTTOMLEFT;
+                if (bottom && right) return HTBOTTOMRIGHT;
+                if (left) return HTLEFT;
+                if (right) return HTRIGHT;
+                if (top) return HTTOP;
+                if (bottom) return HTBOTTOM;
+            }
+            POINT pt = screen;
             ScreenToClient(hwnd, &pt);
             const Layout layout = computeLayout(hwnd);
             if (!PtInRect(&layout.menuBar, pt)) return HTCLIENT;
