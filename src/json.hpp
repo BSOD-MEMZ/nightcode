@@ -190,7 +190,9 @@ private:
         }
 
         bool fail(const char *msg) {
-            if (error.empty()) error = msg;
+            // The offset turns "expected string" into something actionable when a
+            // real theme/settings file has a syntax error far from the file head.
+            if (error.empty()) error = std::string(msg) + " at offset " + std::to_string(i);
             return false;
         }
 
@@ -310,6 +312,14 @@ private:
                 skipSpace();
                 if (peek() == ',') {
                     ++i;
+                    // VS Code's own JSON files are JSONC: a trailing comma before
+                    // the closing bracket is legal there ("[\"a\",]"), so it is
+                    // accepted here too.
+                    skipSpace();
+                    if (peek() == ']') {
+                        ++i;
+                        return true;
+                    }
                     continue;
                 }
                 if (peek() == ']') {
@@ -341,6 +351,12 @@ private:
                 skipSpace();
                 if (peek() == ',') {
                     ++i;
+                    // JSONC trailing comma, see parseArray.
+                    skipSpace();
+                    if (peek() == '}') {
+                        ++i;
+                        return true;
+                    }
                     continue;
                 }
                 if (peek() == '}') {
