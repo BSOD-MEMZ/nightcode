@@ -35,6 +35,11 @@ CODICONS = {
     "chevron-right": 0xEAB6,
     "chevron-down": 0xEAB4,
     "close": 0xEA76,
+    # Pinned editor tabs (codiconsLibrary.ts:421 pinned 0xeba0, :440 pinned-dirty 0xebb2).
+    "pinned": 0xEBA0,
+    "pinned-dirty": 0xEBB2,
+    # Find widget: preserve case toggle (codiconsLibrary.ts:299).
+    "preserve-case": 0xEB2E,
     # Welcome page "Start" rows (gettingStartedContent.ts icons).
     "file-add": 0xEA7F,
     "go-to-file": 0xEA94,
@@ -70,6 +75,7 @@ CODICONS = {
     "arrow-down": 0xEA9A,
     "terminal-cmd": 0xEBC4,
     "terminal-powershell": 0xEBC7,
+    "terminal-bash": 0xEBCA,
     # Copilot shell: activity bar, chat header, send button.
     "chat-sparkle": 0xEC4F,
     "copilot": 0xEC1E,

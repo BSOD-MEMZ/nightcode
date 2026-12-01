@@ -66,8 +66,10 @@
 #include "imageviewer.hpp"
 #include "gitgraphview.hpp"
 #include "languages.hpp"
+#include "icons.hpp"
 #include "search.hpp"
 #include "searchview.hpp"
+#include "settings.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
 
@@ -123,6 +125,21 @@ bool g_demoLanguage = false;
 // --git-check: opens the Source Control Graph view at startup and writes
 // build\git-check.txt.
 bool g_gitCheck = false;
+// --fold-check: folds every foldable region, then dumps the contracted count to
+// build\fold-check.txt (the folding margin is state, not pixels).
+bool g_foldCheck = false;
+// --settings-check: writes build\settings-check.txt with the loaded settings and
+// every open tab's resolved indentation.
+bool g_settingsCheck = false;
+// --tab-check: pins/unpins, closes others and copies a relative path through the
+// real code paths, then writes build\tab-check.txt.
+bool g_tabCheck = false;
+// --codeaction-check: requests textDocument/codeAction on the first diagnostic and
+// writes build\codeaction-check.txt.
+bool g_codeActionCheck = false;
+// --find-check: exercises preserve-case replace and find-in-selection through the
+// real FindBar and writes build\find-check.txt.
+bool g_findCheck = false;
 // --demo-empty: close every tab so the empty editor group can be captured.
 bool g_demoEmpty = false;
 bool g_tagCheck = false;
@@ -223,9 +240,15 @@ bool g_terminalSashDrag = false;
 bool g_terminalSashHover = false;
 int g_sideBarWidth = 0;   // 0 = themed default
 int g_chatWidth = 0;      // 0 = themed default
-int g_sashDrag = 0;       // 0 none, 1 explorer, 2 chat
+int g_sashDrag = 0;       // 0 none, 1 explorer, 2 chat, 3 editor split
 int g_sashDragStartX = 0;
 int g_sashDragStartWidth = 0;
+// Editor split ratio (left group's share of the shared band). VS Code's default
+// is an even 50/50 split; dragging the sash changes it for the session.
+double g_splitRatio = 0.5;
+bool g_splitSashHover = false;
+unsigned long long g_lastSplitterClick = 0;  // double-click resets the split
+int g_sashDragAvailable = 0;                 // split band width at drag start
 bool g_sideBarSashHover = false;
 bool g_chatSashHover = false;
 int g_terminalDragStartY = 0;
@@ -243,9 +266,24 @@ enum PaletteMode {
     PaletteLanguage = 1,
     PaletteQuickOpen = 2,
     PaletteSymbols = 3,
+    PaletteCodeActions = 4,
 };
 PaletteMode g_paletteMode = PaletteCommands;
 std::vector<nc::LspSymbol> g_lspSymbols;
+// Code actions for the current selection/caret, filled by the LSP reply.
+std::vector<nc::LspCodeAction> g_lspCodeActions;
+// Palette command id range for code actions. Kept clear of the language (10000),
+// quick-open (20000) and symbol (30000) ranges so one dispatch cannot swallow
+// another's ids.
+constexpr int kCodeActionCommandBase = 40000;
+// Diagnostics the server reported for the caret's line, sent back in the
+// codeAction request's context (LSP 3.17).
+std::vector<nc::LspDiagnostic> g_lineDiagnostics;
+// Every diagnostic the server reported for the active file, so the code-action
+// request can hand the caret line's diagnostics back to the server.
+std::vector<nc::LspDiagnostic> g_lspDiagnostics;
+void buildCodeActionPalette();
+void openCodeActions();
 void openPalette();
 void buildSymbolPalette();
 void toggleTerminal();
@@ -309,6 +347,17 @@ struct Tab {
     // VS Code tracks both per editor and shows them in the status bar.
     int encoding = 0;
     int eol = 0;  // 0 = LF, 1 = CRLF, 2 = CR
+    // Per-editor indentation, like VS Code's model options. Seeded from
+    // settings.forLanguage() and, when editor.detectIndentation is on, replaced by
+    // guessIndentation() for the file's own content.
+    int tabSize = 4;
+    bool insertSpaces = true;
+    // Disk timestamp at open/save, for "file changed on disk" detection.
+    unsigned long long diskWriteTime = 0;
+    unsigned long long diskSize = 0;
+    // Pinned tabs (workbench.action.pinEditor). VS Code keeps pinned tabs in front
+    // of the unpinned ones and shows a pin glyph instead of the close button.
+    bool pinned = false;
 };
 
 std::vector<Tab> g_tabs;
@@ -330,6 +379,13 @@ void layoutChildren();
 void newDocument();
 void openLanguagePicker();
 void applyLanguageToActiveTab(nc::LanguageId language);
+void showThemePicker();
+void openSettingsFile();
+void togglePinActiveTab();
+void closeTabsOtherThan(int keep);
+void closeTabsToTheRight(int from);
+void copyToClipboard(const std::wstring &text);
+std::wstring relativeToRoot(const std::wstring &path);
 bool confirmCloseTab(int index);
 
 enum EditorMode {
@@ -523,9 +579,21 @@ std::wstring g_statusMessage;
 bool g_statusMessageTimerArmed = false;
 int g_statusLine = 1;
 int g_statusColumn = 1;
-// Status-bar item hit boxes for the two clickable text items (client coords).
+// Status-bar item hit boxes for the clickable text items (client coords).
 RECT g_statusEncodingRect{};
 RECT g_statusEolRect{};
+RECT g_statusIndentRect{};
+// Workspace settings (editor + files). Loaded once at startup; re-read by
+// "Preferences: Open Settings (JSON)" when the file is saved from inside the app.
+nc::Settings g_settings;
+bool g_settingsLoaded = false;
+// Auto-save bookkeeping: when the active buffer last changed, and whether it has
+// been left alone long enough to save under files.autoSave = afterDelay.
+unsigned long long g_lastEditTick = 0;
+// Tab whose disk file changed under us; handled once per activation.
+int g_pendingDiskCheck = -1;
+// Tab waiting for its format-on-save reply before the bytes are written.
+int g_saveAfterFormat = -1;
 
 // Logical px -> device px.
 inline int S(int px) { return MulDiv(px, g_dpi, 96); }
@@ -904,6 +972,17 @@ enum Command {
     CmdRevertFile = 106,          // workbench.action.files.revert
     CmdQuickOpen = 107,           // workbench.action.quickOpen (Ctrl+P)
     CmdGoToSymbol = 108,          // workbench.action.gotoSymbol (Ctrl+Shift+O)
+    CmdOpenSettings = 109,        // workbench.action.openSettingsJson
+    CmdColorTheme = 110,          // workbench.action.selectTheme
+    CmdFoldAll = 111,             // editor.foldAll (Ctrl+K Ctrl+0)
+    CmdUnfoldAll = 112,           // editor.unfoldAll (Ctrl+K Ctrl+J)
+    CmdQuickFix = 113,            // editor.action.triggerCodeAction (Ctrl+.)
+    CmdCloseOthers = 114,         // workbench.action.closeOtherEditors
+    CmdCloseToRight = 115,        // workbench.action.closeEditorsToTheRight
+    CmdCopyPath = 116,            // copyFilePath
+    CmdCopyRelativePath = 117,    // copyRelativeFilePath
+    CmdRevealInExplorer = 118,    // revealFileInOS
+    CmdTogglePinTab = 119,        // workbench.action.pinEditor / unpinEditor
 };
 
 struct MenuEntry {
@@ -943,6 +1022,8 @@ const MenuEntry kSelectionMenu[] = {
 };
 const MenuEntry kViewMenu[] = {
     {CmdToggleExplorer, nc::Str::Explorer, L"Ctrl+E"},
+    {CmdColorTheme, nc::Str::ColorTheme, L""},
+    {CmdOpenSettings, nc::Str::OpenSettingsJson, L""},
     {CmdToggleChat, nc::Str::CopilotChat, L"Ctrl+Alt+I"},
     {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
     {CmdToggleWrap, nc::Str::WordWrap, L"Alt+Z"},
@@ -1097,8 +1178,12 @@ Layout computeLayout(HWND hwnd) {
     // draggable sash between them. Each group gets its own tab strip.
     if (g_split) {
         const int available = (editorContentRight - scrollWidth) - editorLeft;
-        const int half = available / 2;
         const int sash = S(g_theme.splitSashWidth);
+        // Both groups keep at least 120 px, so the sash cannot be dragged past a
+        // usable editor.
+        const int minGroup = std::min(S(120), available / 3);
+        int half = static_cast<int>(available * g_splitRatio);
+        half = std::clamp(half, minGroup, available - minGroup);
         l.tabStrip = {editorLeft, bodyTop, editorLeft + half - sash / 2,
                       bodyTop + S(g_theme.tabHeight)};
         l.tabStrip2 = {editorLeft + half + (sash + 1) / 2, bodyTop,
@@ -1777,6 +1862,12 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
 
 void applyThemeToEditor() { applyThemeToEditorFor(g_editor, activeLanguage()); }
 
+void applyEditorOptions(HWND editor, int tabSize, bool insertSpaces);
+void applyFoldingToEditor(HWND editor, nc::LanguageId language);
+void recordDiskState(Tab &tab);
+bool readWholeFile(const std::wstring &path, std::vector<char> *out);
+void replaceTabText(Tab &tab, const std::string &utf8, int eol);
+
 // Attaches a language to one Scintilla control: Lexilla lexer, keyword sets,
 // lexer properties, then the style colours for that lexer's style ids. Every tab
 // owns its Scintilla window, so this runs per tab, not once for the app.
@@ -1800,6 +1891,108 @@ void setEditorLanguage(HWND editor, nc::LanguageId language) {
                      reinterpret_cast<LPARAM>(property.value));
     }
     applyThemeToEditorFor(editor, language);
+    // Folding is a property of the lexer, so it is re-applied whenever the
+    // language changes (Ctrl+K M, Save As to a new extension).
+    applyFoldingToEditor(editor, language);
+}
+
+// ------------------------------------------------- per-editor model options
+//
+// VS Code keeps tabSize/insertSpaces/renderWhitespace on the text model and the
+// folding margin in the glyph margin, so every Scintilla window is configured
+// from its own Tab values (which come from settings.json plus, when
+// editor.detectIndentation is on, the file's own content).
+
+// Marker ids used by the folding margin. Scintilla's own SC_MARKNUM_* slots are
+// reused so the lexer's fold levels drive them, but the images are VS Code's
+// chevrons rather than Scintilla's boxed +/-.
+constexpr int kFoldMarkerOpen = 25;    // expanded: chevron-down
+constexpr int kFoldMarkerClosed = 26;  // collapsed: chevron-right
+
+void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
+    if (!editor) return;
+    // Lexilla fold support is opt-in per lexer through lexer properties; the
+    // generic one is "fold". HTML additionally needs "fold.html" (it folds on
+    // element structure, not indentation) — the same property names the lexer
+    // documents.
+    if (g_settings.editor.folding) {
+        SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("fold"),
+                     reinterpret_cast<LPARAM>("1"));
+        if (language == nc::LanguageId::Html) {
+            SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("fold.html"),
+                         reinterpret_cast<LPARAM>("1"));
+        }
+        // Contracted fold points hide their lines; the marker list follows.
+        SendMessageW(editor, SCI_SETAUTOMATICFOLD,
+                     SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CHANGE, 0);
+    } else {
+        SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("fold"),
+                     reinterpret_cast<LPARAM>("0"));
+        SendMessageW(editor, SCI_SETAUTOMATICFOLD, SC_AUTOMATICFOLD_NONE, 0);
+    }
+
+    // Margin 2 is the glyph margin. VS Code sizes it to the line height
+    // (editorOptions.ts computes glyphMarginWidth from lineHeight) and draws the
+    // folding chevrons there, left of the line numbers.
+    SendMessageW(editor, SCI_SETMARGINTYPEN, 2, SC_MARGIN_SYMBOL);
+    const int lineHeight = static_cast<int>(SendMessageW(editor, SCI_TEXTHEIGHT, 0, 0));
+    if (!g_settings.editor.folding) {
+        SendMessageW(editor, SCI_SETMARGINWIDTHN, 2, 0);
+        return;
+    }
+    int width = lineHeight > 0 ? lineHeight : S(19);
+    SendMessageW(editor, SCI_SETMARGINWIDTHN, 2, width);
+
+    // Codicon chevrons as RGBA marker images (16 px raster, scaled by Scintilla to
+    // the margin). Missing assets leave Scintilla's default arrows.
+    int imageSize = 16;
+    int w = 0, h = 0;
+    const unsigned char *down = nc::loadAssetRgba(g_assetDir, "chevron-down", "normal", imageSize,
+                                                  &w, &h);
+    const unsigned char *right = nc::loadAssetRgba(g_assetDir, "chevron-right", "normal",
+                                                   imageSize, &w, &h);
+    if (down && right) {
+        SendMessageW(editor, SCI_RGBAIMAGESETWIDTH, imageSize, 0);
+        SendMessageW(editor, SCI_RGBAIMAGESETHEIGHT, imageSize, 0);
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPEN, SC_MARK_RGBAIMAGE);
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDER, SC_MARK_RGBAIMAGE);
+        SendMessageW(editor, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_FOLDEROPEN,
+                     reinterpret_cast<LPARAM>(down));
+        SendMessageW(editor, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_FOLDER,
+                     reinterpret_cast<LPARAM>(right));
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERSUB, SC_MARK_EMPTY);
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERTAIL, SC_MARK_EMPTY);
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEREND, SC_MARK_EMPTY);
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPENMID, SC_MARK_EMPTY);
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERMIDTAIL, SC_MARK_EMPTY);
+    }
+    // The fold margin follows the editor background, not Scintilla's default grey.
+    SendMessageW(editor, SCI_SETFOLDMARGINCOLOUR, 1, g_theme.editorBackground.colorref());
+    SendMessageW(editor, SCI_SETFOLDMARGINHICOLOUR, 1, g_theme.editorBackground.colorref());
+}
+
+// Applies tab size, insert-spaces and the white-space/indent-guide display
+// settings. Called whenever a tab's model options are known or change.
+void applyEditorOptions(HWND editor, int tabSize, bool insertSpaces) {
+    if (!editor) return;
+    SendMessageW(editor, SCI_SETTABWIDTH, static_cast<WPARAM>(tabSize), 0);
+    SendMessageW(editor, SCI_SETINDENT, static_cast<WPARAM>(tabSize), 0);
+    SendMessageW(editor, SCI_SETUSETABS, insertSpaces ? 0 : 1, 0);
+
+    // editor.renderWhitespace. Scintilla can only show all white space or the
+    // white space after indentation; "trailing" and "selection" have no exact
+    // equivalent, so they map to the closest mode (documented in status.md).
+    int viewWhitespace = SCWS_INVISIBLE;
+    switch (g_settings.editor.renderWhitespaceMode) {
+        case nc::RenderWhitespace::All: viewWhitespace = SCWS_VISIBLEALWAYS; break;
+        case nc::RenderWhitespace::Boundary: viewWhitespace = SCWS_VISIBLEAFTERINDENT; break;
+        case nc::RenderWhitespace::Trailing: viewWhitespace = SCWS_VISIBLEAFTERINDENT; break;
+        default: viewWhitespace = SCWS_INVISIBLE; break;
+    }
+    SendMessageW(editor, SCI_SETVIEWWS, viewWhitespace, 0);
+    // editor.guides.indentation
+    SendMessageW(editor, SCI_SETINDENTATIONGUIDES,
+                 g_settings.editor.guidesIndentation ? SC_IV_LOOKBOTH : SC_IV_NONE, 0);
 }
 
 void configureEditor() {
@@ -1811,9 +2004,13 @@ void configureEditor() {
                  useGdi ? SC_TECHNOLOGY_DEFAULT : SC_TECHNOLOGY_DIRECTWRITE, 0);
 
     SendMessageW(g_editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    SendMessageW(g_editor, SCI_SETTABWIDTH, 4, 0);
-    SendMessageW(g_editor, SCI_SETUSETABS, 0, 0);
-    SendMessageW(g_editor, SCI_SETINDENT, 4, 0);
+    // Indentation comes from settings (editor.tabSize / insertSpaces) and is
+    // re-applied per tab once the tab's own values are known.
+    SendMessageW(g_editor, SCI_SETTABWIDTH,
+                 static_cast<WPARAM>(g_settings.editor.tabSize), 0);
+    SendMessageW(g_editor, SCI_SETUSETABS, g_settings.editor.insertSpaces ? 0 : 1, 0);
+    SendMessageW(g_editor, SCI_SETINDENT,
+                 static_cast<WPARAM>(g_settings.editor.tabSize), 0);
     SendMessageW(g_editor, SCI_SETTABINDENTS, 1, 0);
     SendMessageW(g_editor, SCI_SETBACKSPACEUNINDENTS, 1, 0);
     SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
@@ -1826,7 +2023,6 @@ void configureEditor() {
     SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
     SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
     SendMessageW(g_editor, SCI_SETMARGINRIGHT, 0, S(8));
-    SendMessageW(g_editor, SCI_SETINDENTATIONGUIDES, 1, 0);
     SendMessageW(g_editor, SCI_SETCARETWIDTH, 2, 0);
     SendMessageW(g_editor, SCI_SETCARETSTYLE, CARETSTYLE_LINE, 0);
 
@@ -1852,6 +2048,8 @@ void configureEditor() {
     // Untitled buffers start as VS Code's Plain Text; openFile() replaces this
     // with the language of the opened file.
     setEditorLanguage(g_editor, nc::LanguageId::PlainText);
+    applyEditorOptions(g_editor, g_settings.editor.tabSize, g_settings.editor.insertSpaces);
+    applyFoldingToEditor(g_editor, nc::LanguageId::PlainText);
 }
 
 // ---------------------------------------------------------------- commands
@@ -3419,7 +3617,13 @@ void paintTabStripGroup(const RECT &strip, int group) {
                                         : g_theme.tabHoverBackground),
                       3.0f);
         }
-        if (tab.dirty && !(hovered && g_hoverTabClose)) {
+        if (tab.pinned && !(hovered && g_hoverTabClose)) {
+            // Pinned tabs show the pin glyph where unpinned ones show the close
+            // button (pinned-dirty when the buffer has unsaved changes), matching
+            // VS Code's pinned editor tabs.
+            drawIconBitmap(tab.dirty ? "pinned-dirty" : "pinned", close, active,
+                           g_theme.tabCloseIconSize);
+        } else if (tab.dirty && !(hovered && g_hoverTabClose)) {
             // Unsaved tab: a small dot centred exactly where the close glyph is;
             // hovering turns it back into the close affordance, like VS Code.
             g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
@@ -3561,6 +3765,7 @@ void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
     g_statusEncodingRect = RECT{};
     g_statusEolRect = RECT{};
+    g_statusIndentRect = RECT{};
 
     const float height = static_cast<float>(l.statusBar.bottom - l.statusBar.top);
 
@@ -3617,7 +3822,19 @@ void paintStatusBar(const Layout &l) {
             ? &g_tabs[static_cast<size_t>(g_activeTab)]
             : nullptr;
     if (textEditor) {
-        items.push_back({L"Spaces: 4", 0});
+        // VS Code's indentation status item (editorStatus.ts): "Spaces: {n}" when
+        // the editor inserts spaces, "Tab Size: {n}" when it inserts tabs. The
+        // indent size equals the tab size in this editor, so the third form
+        // ("Spaces: n (Tab Size: m)") cannot occur yet.
+        const int tabSize = activeTab ? activeTab->tabSize : g_settings.editor.tabSize;
+        const bool insertSpaces = activeTab ? activeTab->insertSpaces : g_settings.editor.insertSpaces;
+        wchar_t indentLabel[64]{};
+        if (insertSpaces) {
+            swprintf_s(indentLabel, L"Spaces: %d", tabSize);
+        } else {
+            swprintf_s(indentLabel, L"Tab Size: %d", tabSize);
+        }
+        items.push_back({indentLabel, 3});
         items.push_back({encodingName(activeTab ? activeTab->encoding : 0), 1});
         items.push_back({eolName(activeTab ? activeTab->eol : 0), 2});
     }
@@ -3646,6 +3863,9 @@ void paintStatusBar(const Layout &l) {
         } else if (items[i].kind == 2) {
             g_statusEolRect = RECT{static_cast<LONG>(x - pad), l.statusBar.top,
                                    static_cast<LONG>(x + width + pad), l.statusBar.bottom};
+        } else if (items[i].kind == 3) {
+            g_statusIndentRect = RECT{static_cast<LONG>(x - pad), l.statusBar.top,
+                                      static_cast<LONG>(x + width + pad), l.statusBar.bottom};
         }
         drawText(text, g_fmtUi, g_theme.statusBarForeground, x,
                  static_cast<float>(l.statusBar.top), width, height);
@@ -3756,6 +3976,7 @@ void paint() {
     };
     paintSash(l.sidebarSash, g_sideBarSashHover || g_sashDrag == 1);
     paintSash(l.chatSash, g_chatSashHover || g_sashDrag == 2);
+    if (g_split) paintSash(l.splitter, g_splitSashHover || g_sashDrag == 3);
     paintStatusBar(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
@@ -4265,8 +4486,10 @@ void applyDiagnostics(const nc::LspEvents &events) {
     int errors = 0;
     int warnings = 0;
     g_problems.clear();
+    g_lspDiagnostics.clear();
     for (const auto &entry : events.diagnostics) {
         const bool active = _wcsicmp(entry.first.c_str(), g_filePath.c_str()) == 0;
+        if (active) g_lspDiagnostics = entry.second;
         for (const nc::LspDiagnostic &diagnostic : entry.second) {
             if (diagnostic.severity == 1) ++errors;
             if (diagnostic.severity == 2) ++warnings;
@@ -4368,6 +4591,14 @@ void requestLspCompletion() {
 
 // Applies the TextEdits from clangd in one undo group. Edits are sorted by
 // descending start so every earlier position stays valid while replacing.
+bool saveTabNow(int index, bool saveAs);
+void finishDeferredSave() {
+    if (g_saveAfterFormat < 0) return;
+    const int index = g_saveAfterFormat;
+    g_saveAfterFormat = -1;
+    if (index < static_cast<int>(g_tabs.size())) saveTabNow(index, false);
+}
+
 void applyFormatting(const nc::LspEvents &events) {
     if (!g_editor) return;
     if (!events.formattingPath.empty() && events.formattingPath != g_filePath) return;
@@ -4376,6 +4607,7 @@ void applyFormatting(const nc::LspEvents &events) {
     if (events.formatting.empty()) {
         g_statusMessage = nc::T(nc::Str::NoFormatChanges);
         InvalidateRect(g_main, &statusRect, FALSE);
+        finishDeferredSave();
         return;
     }
 
@@ -4404,6 +4636,7 @@ void applyFormatting(const nc::LspEvents &events) {
     if (edits.empty()) {
         g_statusMessage = nc::T(nc::Str::NoFormatChanges);
         InvalidateRect(g_main, &statusRect, FALSE);
+        finishDeferredSave();
         return;
     }
 
@@ -4425,6 +4658,7 @@ void applyFormatting(const nc::LspEvents &events) {
     InvalidateRect(g_editor, nullptr, FALSE);
     // Keep clangd's copy in sync so diagnostics reflect the formatted text.
     g_lsp.didChange(g_filePath, documentText());
+    finishDeferredSave();
 }
 
 void formatDocument() {
@@ -4457,6 +4691,10 @@ void lspPump() {
     if (events.symbolsAnswered) {
         g_lspSymbols = std::move(events.symbols);
         if (g_paletteMode == PaletteSymbols) buildSymbolPalette();
+    }
+    if (events.codeActionsAnswered) {
+        g_lspCodeActions = std::move(events.codeActions);
+        if (g_paletteMode == PaletteCodeActions) buildCodeActionPalette();
     }
     if (events.hasFormatting) applyFormatting(events);
     if (!events.diagnostics.empty()) applyDiagnostics(events);
@@ -5792,6 +6030,29 @@ void openFile(const std::wstring &path) {
     g_tabs.push_back({editor, path, title, false, g_activeGroup, EditorText, language});
     g_tabs.back().encoding = encoding;
     g_tabs.back().eol = eol;
+    // Per-editor indentation, like VS Code's model options: the language's
+    // settings first, then content detection when editor.detectIndentation is on.
+    {
+        const nc::EditorSettings languageSettings =
+            g_settings.forLanguage(nc::language(language).vscodeId);
+        int tabSize = languageSettings.tabSize;
+        bool insertSpaces = languageSettings.insertSpaces;
+        // Content detection reads the document, which is pointless (and expensive)
+        // for a file big enough to skip styling.
+        if (languageSettings.detectIndentation && length <= (20u * 1024u * 1024u)) {
+            int guessedSize = tabSize;
+            bool guessedSpaces = insertSpaces;
+            if (nc::guessIndentation(std::string(payload), tabSize, insertSpaces, &guessedSize,
+                                     &guessedSpaces)) {
+                tabSize = guessedSize;
+                insertSpaces = guessedSpaces;
+            }
+        }
+        g_tabs.back().tabSize = tabSize;
+        g_tabs.back().insertSpaces = insertSpaces;
+        applyEditorOptions(editor, tabSize, insertSpaces);
+    }
+    recordDiskState(g_tabs.back());
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
     g_groupActive[g_activeGroup] = g_activeTab;
 
@@ -6030,6 +6291,33 @@ void updateWindowIcon() {
     SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
 }
 
+// Records the file's write timestamp and size so a later save (or an activation)
+// can tell whether another program changed the file behind the editor. VS Code
+// keeps the same etag pair per file model.
+void recordDiskState(Tab &tab) {
+    tab.diskWriteTime = 0;
+    tab.diskSize = 0;
+    if (tab.path.empty()) return;
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(tab.path.c_str(), GetFileExInfoStandard, &data)) return;
+    tab.diskWriteTime = (static_cast<unsigned long long>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+                        data.ftLastWriteTime.dwLowDateTime;
+    tab.diskSize = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+}
+
+// True when the file on disk no longer matches what the tab last read or wrote.
+bool diskChangedSince(const Tab &tab) {
+    if (tab.path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(tab.path.c_str(), GetFileExInfoStandard, &data)) return false;
+    const unsigned long long time =
+        (static_cast<unsigned long long>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+        data.ftLastWriteTime.dwLowDateTime;
+    const unsigned long long size =
+        (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    return time != tab.diskWriteTime || size != tab.diskSize;
+}
+
 bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding) {
     if (!editor) return false;
     const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
@@ -6055,7 +6343,89 @@ bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding) {
     return true;
 }
 
-bool saveTab(int index, bool saveAs) {
+// ------------------------------------------------------------ on-save edits
+//
+// VS Code runs these as save participants before the bytes reach the disk:
+// editor.trimTrailingWhitespace, editor.trimFinalNewlines,
+// editor.insertFinalNewline. All three edit the model, so the undo stack keeps
+// the cleanup and one Ctrl+Z reverts it.
+void trimTrailingWhitespaceDoc(HWND editor) {
+    const Sci_Position lines = static_cast<Sci_Position>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
+    std::vector<std::pair<Sci_Position, Sci_Position>> ranges;
+    for (Sci_Position line = 0; line < lines; ++line) {
+        const Sci_Position start = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+        const Sci_Position end = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+        Sci_Position trimmed = end;
+        while (trimmed > start) {
+            const int ch = static_cast<int>(
+                SendMessageW(editor, SCI_GETCHARAT, static_cast<WPARAM>(trimmed - 1), 0));
+            if (ch != ' ' && ch != '\t') break;
+            --trimmed;
+        }
+        if (trimmed < end) ranges.emplace_back(trimmed, end);
+    }
+    if (ranges.empty()) return;
+    SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+    for (auto it = ranges.rbegin(); it != ranges.rend(); ++it) {
+        SendMessageW(editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(it->first),
+                     static_cast<LPARAM>(it->second));
+        SendMessageW(editor, SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
+    }
+    SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+}
+
+std::string eolString(HWND editor) {
+    switch (SendMessageW(editor, SCI_GETEOLMODE, 0, 0)) {
+        case SC_EOL_CRLF: return "\r\n";
+        case SC_EOL_CR: return "\r";
+        default: return "\n";
+    }
+}
+
+// Removes every trailing empty line, then (if the setting is on) leaves exactly
+// one final newline. VS Code calls the pair "trim final newlines" and "insert
+// final newline".
+void finishFinalNewline(HWND editor) {
+    const Sci_Position length = static_cast<Sci_Position>(SendMessageW(editor, SCI_GETLENGTH, 0, 0));
+    if (length <= 0) return;
+    Sci_Position end = length;
+    if (g_settings.editor.trimFinalNewlines) {
+        while (end > 0) {
+            const int ch = static_cast<int>(
+                SendMessageW(editor, SCI_GETCHARAT, static_cast<WPARAM>(end - 1), 0));
+            if (ch != '\n' && ch != '\r') break;
+            --end;
+        }
+        if (end < length) {
+            SendMessageW(editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(end),
+                         static_cast<LPARAM>(length));
+            SendMessageW(editor, SCI_REPLACETARGET, 0, reinterpret_cast<LPARAM>(""));
+            end = static_cast<Sci_Position>(SendMessageW(editor, SCI_GETLENGTH, 0, 0));
+        }
+    }
+    if (g_settings.editor.insertFinalNewline) {
+        if (end == 0) return;
+        const int last = static_cast<int>(
+            SendMessageW(editor, SCI_GETCHARAT, static_cast<WPARAM>(end - 1), 0));
+        if (last != '\n' && last != '\r') {
+            const std::string eol = eolString(editor);
+            SendMessageW(editor, SCI_APPENDTEXT, static_cast<WPARAM>(eol.size()),
+                         reinterpret_cast<LPARAM>(eol.c_str()));
+        }
+    }
+}
+
+void runOnSaveEdits(HWND editor) {
+    if (!editor) return;
+    if (g_settings.editor.trimTrailingWhitespace) trimTrailingWhitespaceDoc(editor);
+    finishFinalNewline(editor);
+}
+
+// Writes without consulting settings; the public saveTab() wraps it with the
+// on-save participants. `deferredFormat` is set when format-on-save already ran.
+bool saveTabNow(int index, bool saveAs) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return false;
     Tab &tab = g_tabs[static_cast<size_t>(index)];
     // The custom viewers are read-only: their Scintilla document is empty, so a
@@ -6081,7 +6451,10 @@ bool saveTab(int index, bool saveAs) {
         if (!GetSaveFileNameW(&ofn)) return false;
         target = buffer;
     }
+    // Save participants: trim trailing white space / final newlines per settings.
+    runOnSaveEdits(tab.editor);
     if (!writeDocumentFor(tab.editor, target, tab.encoding)) return false;
+    recordDiskState(tab);
 
     tab.path = target;
     const wchar_t *base = PathFindFileNameW(target.c_str());
@@ -6119,6 +6492,33 @@ bool saveTab(int index, bool saveAs) {
     return true;
 }
 
+// Saves with the configured participants. editor.formatOnSave is asynchronous
+// (the language server answers later), so the write is deferred to the formatting
+// reply: applyFormatting() calls saveTabNow() when g_saveAfterFormat matches.
+bool saveTab(int index, bool saveAs) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return false;
+    Tab &tab = g_tabs[static_cast<size_t>(index)];
+    if (!saveAs && g_settings.editor.formatOnSave && tab.mode == EditorText &&
+        !tab.path.empty() && g_editor == tab.editor) {
+        const nc::LanguageDef &def = nc::language(tab.language);
+        if (def.lspCommand) {
+            ensureLspFor(tab.language);
+            if (g_lsp.running() && g_lspReady) {
+                g_lsp.didChange(tab.path, documentText());
+                const int tabSize =
+                    static_cast<int>(SendMessageW(g_editor, SCI_GETTABWIDTH, 0, 0));
+                const bool insertSpaces = SendMessageW(g_editor, SCI_GETUSETABS, 0, 0) == 0;
+                g_lsp.requestFormatting(tab.path, tabSize > 0 ? tabSize : 4, insertSpaces);
+                g_saveAfterFormat = index;
+                g_statusMessage = nc::T(nc::Str::Formatting);
+                InvalidateRect(g_main, nullptr, FALSE);
+                return true;
+            }
+        }
+    }
+    return saveTabNow(index, saveAs);
+}
+
 bool confirmCloseTab(int index) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return true;
     Tab &tab = g_tabs[static_cast<size_t>(index)];
@@ -6138,6 +6538,92 @@ bool confirmCloseAll() {
         if (g_tabs[static_cast<size_t>(i)].dirty && !confirmCloseTab(i)) return false;
     }
     return true;
+}
+
+// ------------------------------------------------- auto save / disk watching
+//
+// files.autoSave values follow VS Code (wb_files.contribution.ts):
+// off | afterDelay | onFocusChange | onWindowChange, default off on desktop with
+// files.autoSaveDelay 1000 ms. The polling timer (id 33) runs the delay mode.
+
+void autoSaveTick() {
+    if (g_settings.autoSave != nc::AutoSaveMode::AfterDelay) return;
+    const unsigned long long now = GetTickCount64();
+    if (now - g_lastEditTick < static_cast<unsigned long long>(g_settings.autoSaveDelay)) return;
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        const Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.mode != EditorText || !tab.dirty || tab.path.empty()) continue;
+        // Viewers and untitled buffers are skipped: VS Code does not auto-save
+        // untitled editors, it asks for a name on the first save.
+        if (!saveTabNow(i, false)) continue;
+    }
+}
+
+// onFocusChange / onWindowChange: save the dirty editors when this window stops
+// being the foreground one.
+void autoSaveOnDeactivate() {
+    if (g_settings.autoSave != nc::AutoSaveMode::OnFocusChange &&
+        g_settings.autoSave != nc::AutoSaveMode::OnWindowChange) {
+        return;
+    }
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        const Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.mode != EditorText || !tab.dirty || tab.path.empty()) continue;
+        saveTabNow(i, false);
+    }
+}
+
+// Reloads the buffer from disk with its current encoding (VS Code keeps the
+// encoding when the file changes underneath it).
+void reloadTabFromDisk(int index) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(index)];
+    if (tab.path.empty() || !tab.editor) return;
+    std::vector<char> bytes;
+    if (!readWholeFile(tab.path, &bytes)) return;
+    size_t offset = 0;
+    const int encoding = detectEncoding(bytes.data(), bytes.size(), &offset);
+    const std::string utf8 = (encoding == 0 || encoding == 1)
+                                 ? std::string(bytes.data() + offset, bytes.size() - offset)
+                                 : decodeToUtf8(bytes.data() + offset, bytes.size() - offset,
+                                                encoding);
+    tab.encoding = encoding;
+    tab.eol = detectEol(utf8.data(), utf8.size());
+    replaceTabText(tab, utf8, tab.eol);
+    tab.dirty = false;
+    recordDiskState(tab);
+    if (index == g_activeTab) {
+        g_dirty = false;
+        updateTitle();
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Detects "another program changed this file". A clean buffer is reloaded
+// silently; a dirty one asks, because reloading would discard the edits.
+void checkDiskChanges() {
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.mode != EditorText || tab.path.empty()) continue;
+        if (!diskChangedSince(tab)) continue;
+        if (!tab.dirty) {
+            reloadTabFromDisk(i);
+            continue;
+        }
+        if (i != g_activeTab && !g_split) continue;
+        wchar_t message[512]{};
+        swprintf_s(message, nc::T(nc::Str::FileChangedOnDisk));
+        const std::wstring text = std::wstring(message) + L"\n\n" + tab.title;
+        const int choice = MessageBoxW(g_main, text.c_str(), nc::T(nc::Str::UnsavedChanges),
+                                       MB_YESNO | MB_ICONWARNING);
+        if (choice == IDYES) {
+            reloadTabFromDisk(i);
+        } else {
+            // Keep the buffer; remember the new disk state so the prompt does not
+            // repeat on every timer tick.
+            recordDiskState(tab);
+        }
+    }
 }
 
 void saveDocument(bool saveAs) {
@@ -6343,8 +6829,155 @@ void showEolStatusMenu() {
     if (chosen > 0) changeLineEnding(chosen - 1);
 }
 
-void openEncodingPickerFor(bool save) {
-    const POINT anchor = g_statusEncodingRect.right > g_statusEncodingRect.left
+// ---------------------------------------------------------- indentation menu
+//
+// Mirrors VS Code's status-bar indentation picker (editorStatus.ts
+// showIndentationPicker): "change view" separator, Indent Using Spaces, Indent
+// Using Tabs, Change Tab Display Size, "convert file" separator, Detect
+// Indentation from Content, Convert Indentation to Spaces, Convert Indentation to
+// Tabs, then Trim Trailing Whitespace.
+
+void applyIndentationToActiveTab(int tabSize, bool insertSpaces) {
+    if (g_activeTab < 0) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    tab.tabSize = tabSize;
+    tab.insertSpaces = insertSpaces;
+    applyEditorOptions(tab.editor, tabSize, insertSpaces);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Converts every line's leading white space to tabs or spaces. The column width
+// is computed with the editor's tab size, exactly like VS Code's
+// IndentationToSpaces/Tabs commands.
+void convertIndentation(bool toSpaces) {
+    if (!g_editor || g_activeTab < 0) return;
+    const int tabSize = g_tabs[static_cast<size_t>(g_activeTab)].tabSize;
+    const Sci_Position lines =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0));
+    struct Change {
+        Sci_Position start;
+        Sci_Position end;
+        std::string text;
+    };
+    std::vector<Change> changes;
+    for (Sci_Position line = 0; line < lines; ++line) {
+        const Sci_Position start = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+        const Sci_Position end = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+        Sci_Position i = start;
+        int column = 0;
+        while (i < end) {
+            const int ch = static_cast<int>(SendMessageW(g_editor, SCI_GETCHARAT,
+                                                         static_cast<WPARAM>(i), 0));
+            if (ch == ' ') {
+                ++column;
+            } else if (ch == '\t') {
+                column += tabSize - (column % tabSize);
+            } else {
+                break;
+            }
+            ++i;
+        }
+        std::string current(static_cast<size_t>(i - start), '\0');
+        if (!current.empty()) {
+            Sci_TextRange range{};
+            range.chrg.cpMin = start;
+            range.chrg.cpMax = i;
+            range.lpstrText = current.data();
+            SendMessageW(g_editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+        }
+        std::string replacement;
+        if (toSpaces) {
+            replacement.assign(static_cast<size_t>(column), ' ');
+        } else {
+            replacement.assign(static_cast<size_t>(column / tabSize), '\t');
+            replacement.append(static_cast<size_t>(column % tabSize), ' ');
+        }
+        if (replacement != current) changes.push_back({start, i, replacement});
+    }
+    if (changes.empty()) return;
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    for (auto it = changes.rbegin(); it != changes.rend(); ++it) {
+        SendMessageW(g_editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(it->start),
+                     static_cast<LPARAM>(it->end));
+        SendMessageW(g_editor, SCI_REPLACETARGET,
+                     static_cast<WPARAM>(it->text.size()),
+                     reinterpret_cast<LPARAM>(it->text.c_str()));
+    }
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+    applyIndentationToActiveTab(tabSize, toSpaces);
+}
+
+void detectIndentationFromContent() {
+    if (!g_editor || g_activeTab < 0) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    int tabSize = tab.tabSize;
+    bool insertSpaces = tab.insertSpaces;
+    if (nc::guessIndentation(documentText(), tabSize, insertSpaces, &tabSize, &insertSpaces)) {
+        applyIndentationToActiveTab(tabSize, insertSpaces);
+        g_statusMessage = nc::isChinese() ? L"已从内容检测缩进" : L"Detected indentation from content";
+    } else {
+        g_statusMessage = nc::isChinese() ? L"未能检测到缩进" : L"Could not detect indentation";
+    }
+}
+
+void showChangeTabSizeMenu() {
+    if (g_activeTab < 0) return;
+    // VS Code picks 1..8 (ChangeIndentationSizeAction), with the current size
+    // preselected.
+    std::vector<nc::MenuItem> items;
+    std::vector<std::wstring> labels;
+    labels.reserve(8);
+    for (int n = 1; n <= 8; ++n) labels.push_back(std::to_wstring(n));
+    items.reserve(8);
+    for (int n = 1; n <= 8; ++n) items.push_back({n, labels[static_cast<size_t>(n - 1)].c_str(), L""});
+    const POINT anchor = statusItemAnchor(g_statusIndentRect);
+    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    if (chosen <= 0) return;
+    const nc::EditorSettings languageSettings =
+        g_settings.forLanguage(nc::language(activeLanguage()).vscodeId);
+    applyIndentationToActiveTab(chosen, languageSettings.insertSpaces);
+}
+
+void showIndentationMenu() {
+    if (g_activeTab < 0 || activeEditorMode() != EditorText) return;
+    const nc::MenuItem items[] = {
+        {0, nc::T(nc::Str::ChangeView), L""},
+        {1, nc::T(nc::Str::IndentUsingSpaces), L""},
+        {2, nc::T(nc::Str::IndentUsingTabs), L""},
+        {3, nc::T(nc::Str::ChangeTabDisplaySize), L""},
+        {0, nc::T(nc::Str::ConvertFile), L""},
+        {4, nc::T(nc::Str::DetectIndentationFromContent), L""},
+        {5, nc::T(nc::Str::ConvertIndentationToSpaces), L""},
+        {6, nc::T(nc::Str::ConvertIndentationToTabs), L""},
+        {7, nc::T(nc::Str::TrimTrailingWhitespace), L""},
+    };
+    const POINT anchor = statusItemAnchor(g_statusIndentRect);
+    switch (nc::showMenuPopup(g_main, anchor.x, anchor.y, items,
+                              static_cast<int>(std::size(items)), g_theme)) {
+        case 1: {
+            const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+            applyIndentationToActiveTab(tab.tabSize, true);
+            break;
+        }
+        case 2: {
+            const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+            applyIndentationToActiveTab(tab.tabSize, false);
+            break;
+        }
+        case 3: showChangeTabSizeMenu(); break;
+        case 4: detectIndentationFromContent(); break;
+        case 5: convertIndentation(true); break;
+        case 6: convertIndentation(false); break;
+        case 7: trimTrailingWhitespaceDoc(g_editor); break;
+        default: break;
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void openEncodingPickerFor(bool save) {    const POINT anchor = g_statusEncodingRect.right > g_statusEncodingRect.left
                              ? statusItemAnchor(g_statusEncodingRect)
                              : POINT{computeLayout(g_main).statusBar.left, computeLayout(g_main).statusBar.top};
     const int encoding = showEncodingPicker(anchor);
@@ -6751,6 +7384,152 @@ void showEditorContextMenuAtCursor() {
     showEditorContextMenu(point);
 }
 
+// ------------------------------------------------------------- tab commands
+//
+// VS Code's editor tab context menu (editorCommands.ts / editorTabsControl.ts):
+// Close, Close Others, Close to the Right, Close Saved/All, then Pin/Unpin and the
+// path actions. Only the entries this editor can actually honour are listed.
+void closeTabsOtherThan(int keep) {
+    const int group = (keep >= 0 && keep < static_cast<int>(g_tabs.size()))
+                          ? g_tabs[static_cast<size_t>(keep)].group
+                          : g_activeGroup;
+    for (int i = static_cast<int>(g_tabs.size()) - 1; i >= 0; --i) {
+        if (i == keep) continue;
+        if (g_tabs[static_cast<size_t>(i)].group != group) continue;
+        // Indices shift while closing, so re-resolve `keep` each round.
+        const int currentKeep = (keep > i) ? keep - 1 : keep;
+        keep = currentKeep;
+        if (!closeTab(i)) break;
+    }
+    if (keep >= 0 && keep < static_cast<int>(g_tabs.size())) activateTab(keep);
+}
+
+void closeTabsToTheRight(int from) {
+    if (from < 0 || from >= static_cast<int>(g_tabs.size())) return;
+    const int group = g_tabs[static_cast<size_t>(from)].group;
+    for (int i = static_cast<int>(g_tabs.size()) - 1; i > from; --i) {
+        if (g_tabs[static_cast<size_t>(i)].group != group) continue;
+        if (!closeTab(i)) break;
+    }
+    if (from < static_cast<int>(g_tabs.size())) activateTab(from);
+}
+
+void copyToClipboard(const std::wstring &text) {
+    if (!OpenClipboard(g_main)) return;
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (memory) {
+        void *target = GlobalLock(memory);
+        if (target) {
+            memcpy(target, text.c_str(), bytes);
+            GlobalUnlock(memory);
+            SetClipboardData(CF_UNICODETEXT, memory);
+        } else {
+            GlobalFree(memory);
+        }
+    }
+    CloseClipboard();
+}
+
+// Workspace-relative form of `path`, or the absolute path when the file is
+// outside the open folder (VS Code's copyRelativeFilePath does the same).
+std::wstring relativeToRoot(const std::wstring &path) {
+    if (g_rootDir.empty()) return path;
+    if (path.size() > g_rootDir.size() &&
+        _wcsnicmp(path.c_str(), g_rootDir.c_str(), g_rootDir.size()) == 0 &&
+        (path[g_rootDir.size()] == L'\\' || path[g_rootDir.size()] == L'/')) {
+        std::wstring relative = path.substr(g_rootDir.size() + 1);
+        std::replace(relative.begin(), relative.end(), L'\\', L'/');
+        return relative;
+    }
+    return path;
+}
+
+void togglePinActiveTab() {
+    if (g_activeTab < 0) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    const int pinnedTab = g_activeTab;
+    tab.pinned = !tab.pinned;
+    const int group = tab.group;
+
+    // VS Code keeps the pinned editors in front of the unpinned ones inside a
+    // group. Stably partition that group (order preserved) and remember where the
+    // toggled tab landed.
+    std::vector<Tab> reordered;
+    reordered.reserve(g_tabs.size());
+    std::vector<int> mapping;  // old index -> new index
+    mapping.assign(g_tabs.size(), -1);
+    for (Tab &candidate : g_tabs) {
+        if (candidate.group != group || !candidate.pinned) continue;
+        mapping[static_cast<size_t>(&candidate - g_tabs.data())] =
+            static_cast<int>(reordered.size());
+        reordered.push_back(candidate);
+    }
+    for (Tab &candidate : g_tabs) {
+        if (candidate.group != group || candidate.pinned) continue;
+        mapping[static_cast<size_t>(&candidate - g_tabs.data())] =
+            static_cast<int>(reordered.size());
+        reordered.push_back(candidate);
+    }
+    // Other groups keep their absolute position in the vector; in practice the
+    // split group is a tail slice, so append it after the reordered group.
+    for (Tab &candidate : g_tabs) {
+        if (candidate.group == group) continue;
+        mapping[static_cast<size_t>(&candidate - g_tabs.data())] =
+            static_cast<int>(reordered.size());
+        reordered.push_back(candidate);
+    }
+    if (reordered.size() != g_tabs.size()) return;  // defensive: never lose a tab
+    g_tabs = std::move(reordered);
+    for (int &active : g_groupActive) {
+        if (active >= 0 && active < static_cast<int>(mapping.size())) active = mapping[active];
+    }
+    g_activeTab = mapping[static_cast<size_t>(pinnedTab)];
+    updateTitle();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+void showTabContextMenu(int tabIndex, POINT screen) {
+    if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+    const Tab &tab = g_tabs[static_cast<size_t>(tabIndex)];
+    const bool pinned = tab.pinned;
+    std::vector<nc::MenuItem> items;
+    auto separator = [&] { items.push_back({0, L"", L""}); };
+    items.push_back({1, nc::T(nc::Str::Close), L""});
+    items.push_back({2, nc::T(nc::Str::CloseOthers), L""});
+    items.push_back({3, nc::T(nc::Str::CloseToTheRight), L""});
+    separator();
+    items.push_back({4, pinned ? nc::T(nc::Str::UnpinTab) : nc::T(nc::Str::PinTab), L""});
+    separator();
+    items.push_back({5, nc::T(nc::Str::CopyPath), L""});
+    items.push_back({6, nc::T(nc::Str::CopyRelativePath), L""});
+    if (!tab.path.empty()) {
+        items.push_back({7, nc::T(nc::Str::RevealInExplorer), L""});
+    }
+    const int chosen = nc::showMenuPopup(g_main, screen.x, screen.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    switch (chosen) {
+        case 1: closeTab(tabIndex); break;
+        case 2: closeTabsOtherThan(tabIndex); break;
+        case 3: closeTabsToTheRight(tabIndex); break;
+        case 4: activateTab(tabIndex); togglePinActiveTab(); break;
+        case 5: copyToClipboard(g_tabs[static_cast<size_t>(tabIndex)].path); break;
+        case 6: copyToClipboard(relativeToRoot(g_tabs[static_cast<size_t>(tabIndex)].path)); break;
+        case 7: {
+            const std::wstring path = g_tabs[static_cast<size_t>(tabIndex)].path;
+            if (!path.empty()) {
+                const std::wstring args = L"/select,\"" + path + L"\"";
+                ShellExecuteW(g_main, L"open", L"explorer.exe", args.c_str(), nullptr,
+                              SW_SHOWNORMAL);
+            }
+            break;
+        }
+        default: break;
+    }
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
 // ---------------------------------------------------------------- Copilot shell
 
 POINT caretScreenPoint() {
@@ -7106,8 +7885,92 @@ void buildSymbolPalette() {
     g_palette.setItems(std::move(items));
 }
 
-void openGoToSymbol() {
+// Palette entries for the current code actions. Actions that only carry a server
+// command are listed too, but picking one reports that it cannot run here — VS
+// Code executes them through the server's own client, which this editor has not.
+void buildCodeActionPalette() {
+    std::vector<nc::PaletteItem> items;
+    if (g_lspCodeActions.empty()) {
+        nc::PaletteItem item;
+        item.command = 0;
+        item.text = nc::T(nc::Str::NoCodeActions);
+        items.push_back(std::move(item));
+    } else {
+        items.reserve(g_lspCodeActions.size());
+        for (size_t i = 0; i < g_lspCodeActions.size(); ++i) {
+            nc::PaletteItem item;
+            item.command = kCodeActionCommandBase + static_cast<int>(i);
+            item.text = widen(g_lspCodeActions[i].title);
+            items.push_back(std::move(item));
+        }
+    }
+    g_palette.setPlaceholder(nc::T(nc::Str::QuickFix));
+    g_palette.setItems(std::move(items));
+}
+
+void openCodeActions() {
     if (!g_editor || g_filePath.empty()) return;
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!def.lspCommand) {
+        g_statusMessage = nc::isChinese() ? L"没有可用的语言服务器"
+                                          : L"No language server for this file";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    ensureLspFor(activeLanguage());
+    if (!g_lsp.running() || !g_lspReady) {
+        g_statusMessage = g_lspStarted
+                              ? (nc::isChinese() ? L"语言服务器不可用" : L"Language server unavailable")
+                              : std::wstring(nc::T(nc::Str::NoFormatter));
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    if (!ensurePalette()) return;
+
+    // The request covers the selection, or the caret's line when there is none
+    // (VS Code asks for the selection range or the current line).
+    const long long caret = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0);
+    long long start = SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0);
+    long long end = SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0);
+    if (start == end) {
+        const long long line = SendMessageW(g_editor, SCI_LINEFROMPOSITION,
+                                            static_cast<WPARAM>(caret), 0);
+        start = SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0);
+        end = SendMessageW(g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0);
+    }
+    const int startLine = static_cast<int>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(start), 0));
+    const int endLine = static_cast<int>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(end), 0));
+    const Sci_Position startLinePos = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(startLine), 0));
+    const Sci_Position endLinePos = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(endLine), 0));
+
+    g_paletteMode = PaletteCodeActions;
+    g_palette.setPrefix(L"");
+    g_palette.setPlaceholder(nc::T(nc::Str::LoadingSymbols));
+    g_lspCodeActions.clear();
+    std::vector<nc::PaletteItem> loading;
+    nc::PaletteItem item;
+    item.command = 0;
+    item.text = nc::T(nc::Str::LoadingSymbols);
+    loading.push_back(std::move(item));
+    g_palette.setItems(std::move(loading));
+    showPalette();
+
+    // Diagnostics on the caret's line go into the request context, which is what
+    // makes "Quick Fix" actions appear at all.
+    g_lineDiagnostics.clear();
+    for (const nc::LspDiagnostic &diagnostic : g_lspDiagnostics) {
+        if (diagnostic.line == startLine) g_lineDiagnostics.push_back(diagnostic);
+    }
+    g_lsp.requestCodeActions(g_filePath, startLine,
+                             static_cast<int>(start - startLinePos), endLine,
+                             static_cast<int>(end - endLinePos), g_lineDiagnostics, "");
+}
+
+void openGoToSymbol() {    if (!g_editor || g_filePath.empty()) return;
     const nc::LanguageDef &def = nc::language(activeLanguage());
     if (!def.lspCommand) {
         g_statusMessage = nc::isChinese() ? L"没有可用的语言服务器"
@@ -7201,6 +8064,30 @@ void applyLanguageToActiveTab(nc::LanguageId language) {
 }
 
 void executeCommand(int command) {
+    if (command >= kCodeActionCommandBase) {
+        // A code action from the Ctrl+. list: apply its edits through the same
+        // path as a rename (undo grouped for the open document, files on disk for
+        // the rest).
+        const int index = command - kCodeActionCommandBase;
+        if (index >= 0 && index < static_cast<int>(g_lspCodeActions.size())) {
+            const nc::LspCodeAction &action = g_lspCodeActions[static_cast<size_t>(index)];
+            if (action.appliesEdit()) {
+                applyRenameEdits(action.edits);
+                g_statusMessage = widen(action.title);
+                SetFocus(g_editor);
+            } else {
+                // Server-side commands (organize imports through a registered
+                // command, etc.) would need the server's own command handler; this
+                // editor has no client command registry, so say so instead of
+                // pretending the action ran.
+                g_statusMessage = nc::isChinese()
+                                      ? L"该操作由语言服务器命令实现，暂不支持"
+                                      : L"This action runs as a server command (not supported)";
+            }
+            InvalidateRect(g_main, nullptr, TRUE);
+        }
+        return;
+    }
     if (command >= kSymbolCommandBase) {
         const int index = command - kSymbolCommandBase;
         if (g_editor && index >= 0 && index < static_cast<int>(g_lspSymbols.size())) {
@@ -7236,6 +8123,20 @@ void executeCommand(int command) {
         case CmdOpenFolder: openFolderDialog(); break;
         case CmdQuickOpen: openQuickOpen(); break;
         case CmdGoToSymbol: openGoToSymbol(); break;
+        case CmdQuickFix: openCodeActions(); break;
+        case CmdColorTheme: showThemePicker(); break;
+        case CmdOpenSettings: openSettingsFile(); break;
+        case CmdCloseOthers: closeTabsOtherThan(g_activeTab); break;
+        case CmdCloseToRight: closeTabsToTheRight(g_activeTab); break;
+        case CmdTogglePinTab: togglePinActiveTab(); break;
+        case CmdCopyPath:
+            if (g_activeTab >= 0) copyToClipboard(g_tabs[static_cast<size_t>(g_activeTab)].path);
+            break;
+        case CmdCopyRelativePath:
+            if (g_activeTab >= 0) {
+                copyToClipboard(relativeToRoot(g_tabs[static_cast<size_t>(g_activeTab)].path));
+            }
+            break;
         case CmdSave: saveDocument(false); break;
         case CmdSaveAs: saveDocument(true); break;
         case CmdSaveAll: saveAllDocuments(); break;
@@ -7386,9 +8287,25 @@ void executeCommand(int command) {
         case CmdReopenClosedTab: reopenClosedTab(); break;
         case CmdFormatSelection: formatSelection(); break;
         case CmdFoldToggle:
-            // Scintilla's folding is not wired up (no lexer folding configured), so
-            // this reports rather than pretending to fold.
-            g_statusMessage = nc::isChinese() ? L"当前语言不支持折叠" : L"Folding is not available for this language";
+        case CmdFoldAll:
+        case CmdUnfoldAll:
+            if (!g_editor) break;
+            if (!g_settings.editor.folding) {
+                g_statusMessage = nc::isChinese() ? L"代码折叠已关闭" : L"Folding is disabled";
+                break;
+            }
+            if (command == CmdFoldToggle) {
+                const Sci_Position line = static_cast<Sci_Position>(
+                    SendMessageW(g_editor, SCI_LINEFROMPOSITION,
+                                 static_cast<WPARAM>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0)),
+                                 0));
+                SendMessageW(g_editor, SCI_TOGGLEFOLD, static_cast<WPARAM>(line), 0);
+            } else {
+                SendMessageW(g_editor,
+                             command == CmdFoldAll ? SCI_FOLDALL : SCI_FOLDALL,
+                             command == CmdFoldAll ? SC_FOLDACTION_CONTRACT : SC_FOLDACTION_EXPAND, 0);
+            }
+            InvalidateRect(g_editor, nullptr, FALSE);
             break;
         case CmdGoBack:
         case CmdGoForward:
@@ -7960,6 +8877,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
                         g_ghost.hide();
+                        // files.autoSave "afterDelay" measures from the last edit.
+                        g_lastEditTick = GetTickCount64();
                         // Typing invalidates a hover: VS Code hides it on any edit.
                         g_hover.hide();
                         g_hoverPending = false;
@@ -8043,6 +8962,257 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                          ? ""
                                          : (" [" + commit.refs.front() + "]").c_str());
                     }
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 34) {
+                // --fold-check: fold everything, then dump the contraction state.
+                KillTimer(hwnd, 34);
+                if (g_editor) executeCommand(CmdFoldAll);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\fold-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    long long headerLines = 0, contracted = 0, levels = 0;
+                    if (g_editor) {
+                        const long long count =
+                            SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+                        for (long long line = 0; line < count; ++line) {
+                            const long long level = SendMessageW(
+                                g_editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+                            if (level & SC_FOLDLEVELHEADERFLAG) {
+                                ++headerLines;
+                                ++levels;
+                                if (SendMessageW(g_editor, SCI_GETFOLDEXPANDED,
+                                                 static_cast<WPARAM>(line), 0) == 0) {
+                                    ++contracted;
+                                }
+                            }
+                        }
+                    }
+                    const long long margin =
+                        g_editor ? SendMessageW(g_editor, SCI_GETMARGINWIDTHN, 2, 0) : 0;
+                    std::fprintf(file, "language=%s headers=%lld contracted=%lld margin=%lld\n",
+                                 nc::language(activeLanguage()).vscodeId, headerLines, contracted,
+                                 margin);
+                    if (g_editor) {
+                        const long long count = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+                        for (long long line = 0; line < count; ++line) {
+                            const long long level = SendMessageW(
+                                g_editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+                            const long long expanded = SendMessageW(
+                                g_editor, SCI_GETFOLDEXPANDED, static_cast<WPARAM>(line), 0);
+                            std::fprintf(file, "line[%lld] level=%lld expanded=%lld\n", line, level,
+                                         expanded);
+                        }
+                    }
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 35) {
+                // --settings-check: settings.json round trip evidence.
+                KillTimer(hwnd, 35);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\settings-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file, "path=%s loaded=%d\n",
+                                 narrow(nc::Settings::settingsPath()).c_str(),
+                                 g_settingsLoaded ? 1 : 0);
+                    std::fprintf(file,
+                                 "editor tabSize=%d insertSpaces=%d detectIndentation=%d "
+                                 "trimTrailingWhitespace=%d insertFinalNewline=%d "
+                                 "trimFinalNewlines=%d formatOnSave=%d folding=%d "
+                                 "renderWhitespace=%d guides=%d\n",
+                                 g_settings.editor.tabSize, g_settings.editor.insertSpaces ? 1 : 0,
+                                 g_settings.editor.detectIndentation ? 1 : 0,
+                                 g_settings.editor.trimTrailingWhitespace ? 1 : 0,
+                                 g_settings.editor.insertFinalNewline ? 1 : 0,
+                                 g_settings.editor.trimFinalNewlines ? 1 : 0,
+                                 g_settings.editor.formatOnSave ? 1 : 0,
+                                 g_settings.editor.folding ? 1 : 0,
+                                 static_cast<int>(g_settings.editor.renderWhitespaceMode),
+                                 g_settings.editor.guidesIndentation ? 1 : 0);
+                    std::fprintf(file, "files autoSave=%d delay=%d conflict=%d\n",
+                                 static_cast<int>(g_settings.autoSave), g_settings.autoSaveDelay,
+                                 static_cast<int>(g_settings.saveConflictResolution));
+                    for (const auto &entry : g_settings.languageOverrides) {
+                        std::fprintf(file, "lang[%s] tabSize=%d insertSpaces=%d\n",
+                                     entry.first.c_str(), entry.second.tabSize,
+                                     entry.second.insertSpaces ? 1 : 0);
+                    }
+                    for (size_t i = 0; i < g_tabs.size(); ++i) {
+                        const Tab &tab = g_tabs[i];
+                        std::fprintf(file,
+                                     "tab[%zu] language=%s tabSize=%d insertSpaces=%d "
+                                     "sciTabWidth=%lld sciUseTabs=%lld\n",
+                                     i, nc::language(tab.language).vscodeId, tab.tabSize,
+                                     tab.insertSpaces ? 1 : 0,
+                                     tab.editor ? SendMessageW(tab.editor, SCI_GETTABWIDTH, 0, 0) : 0,
+                                     tab.editor ? SendMessageW(tab.editor, SCI_GETUSETABS, 0, 0) : 0);
+                    }
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 36) {
+                // --tab-check: pin, reorder, close-right and relative path.
+                KillTimer(hwnd, 36);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\tab-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file, "tabs_at_start=%zu\n", g_tabs.size());
+                    // Build a second tab so "close others" has something to close.
+                    newDocument();
+                    const size_t beforePin = g_tabs.size();
+                    const int untitledIndex = g_activeTab;
+                    if (beforePin >= 1) togglePinActiveTab();
+                    const bool pinned = g_activeTab >= 0 &&
+                                        g_tabs[static_cast<size_t>(g_activeTab)].pinned;
+                    std::fprintf(file,
+                                 "tabs_before_pin=%zu untitled_active_before=%d active_after=%d "
+                                 "pinned=%d first_pinned=%d\n",
+                                 beforePin, untitledIndex, g_activeTab, pinned ? 1 : 0,
+                                 (!g_tabs.empty() && g_tabs.front().pinned) ? 1 : 0);
+                    // Relative path of an in-workspace file (the opened document).
+                    std::wstring relative;
+                    for (const Tab &candidate : g_tabs) {
+                        if (!candidate.path.empty()) {
+                            relative = relativeToRoot(candidate.path);
+                            break;
+                        }
+                    }
+                    std::fprintf(file, "relative=%s root=%s\n", narrow(relative).c_str(),
+                                 narrow(g_rootDir).c_str());
+                    // Unpin again so the pin glyph disappears.
+                    if (g_activeTab >= 0) togglePinActiveTab();
+                    std::fprintf(file, "pinned_after_toggle=%d\n",
+                                 (!g_tabs.empty() &&
+                                  g_tabs[static_cast<size_t>(g_activeTab)].pinned)
+                                     ? 1
+                                     : 0);
+                    const size_t beforeClose = g_tabs.size();
+                    closeTabsOtherThan(g_activeTab);
+                    std::fprintf(file, "close_others before=%zu after=%zu\n", beforeClose,
+                                 g_tabs.size());
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 37) {
+                // --codeaction-check: poll readiness, log the diagnostics, request
+                // code actions on them, then dump what the server offered.
+                static int actionAttempts = 0;
+                static bool requested = false;
+                if (!requested) {
+                    ensureLspFor(activeLanguage());
+                    if (!g_lspReady && ++actionAttempts < 40) {
+                        SetTimer(hwnd, 37, 1000, nullptr);
+                    } else {
+                        requested = true;
+                        // Target the first diagnostic line when the server reported
+                        // one (that is where a Quick Fix lives); otherwise the first
+                        // line of the file.
+                        int line = 0;
+                        if (!g_lspDiagnostics.empty()) line = g_lspDiagnostics.front().line;
+                        g_lineDiagnostics.clear();
+                        for (const nc::LspDiagnostic &diagnostic : g_lspDiagnostics) {
+                            if (diagnostic.line == line) g_lineDiagnostics.push_back(diagnostic);
+                        }
+                        g_lsp.requestCodeActions(g_filePath, line, 0, line, 0, g_lineDiagnostics,
+                                                 "");
+                        SetTimer(hwnd, 37, 3000, nullptr);
+                    }
+                } else {
+                    KillTimer(hwnd, 37);
+                    wchar_t directory[MAX_PATH]{};
+                    GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                    PathRemoveFileSpecW(directory);
+                    FILE *file = nullptr;
+                    if (_wfopen_s(&file, (std::wstring(directory) + L"\\codeaction-check.txt").c_str(),
+                                  L"w") == 0 &&
+                        file) {
+                        std::fprintf(file, "diagnostics=%zu line_diagnostics=%zu actions=%zu\n",
+                                     g_lspDiagnostics.size(), g_lineDiagnostics.size(),
+                                     g_lspCodeActions.size());
+                        for (size_t i = 0; i < g_lspDiagnostics.size(); ++i) {
+                            const nc::LspDiagnostic &diagnostic = g_lspDiagnostics[i];
+                            std::fprintf(file, "diag[%zu] line=%d sev=%d %s\n", i, diagnostic.line,
+                                         diagnostic.severity, diagnostic.message.c_str());
+                        }
+                        for (size_t i = 0; i < g_lspCodeActions.size(); ++i) {
+                            const nc::LspCodeAction &action = g_lspCodeActions[i];
+                            std::fprintf(file, "action[%zu] title=%s kind=%s edits=%zu pref=%d\n", i,
+                                         action.title.c_str(), action.kind.c_str(),
+                                         action.edits.size(), action.isPreferred ? 1 : 0);
+                        }
+                        std::fclose(file);
+                    }
+                    writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+                }
+            }
+            if (wParam == 38) {
+                // --find-check: preserve-case replace and find-in-selection.
+                KillTimer(hwnd, 38);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\find-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    auto bufferText = [&] {
+                        const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+                        std::string text(static_cast<size_t>(length) + 1, '\0');
+                        SendMessageW(g_editor, SCI_GETTEXT,
+                                     static_cast<WPARAM>(length + 1),
+                                     reinterpret_cast<LPARAM>(text.data()));
+                        text.resize(static_cast<size_t>(length));
+                        return text;
+                    };
+                    // Seed a document with three case patterns of the same word.
+                    const std::string seed = "FOO Foo foo foobar\n";
+                    SendMessageW(g_editor, SCI_SETTEXT, 0,
+                                 reinterpret_cast<LPARAM>(seed.c_str()));
+                    g_findBar.setEditor(g_editor);
+                    g_findBar.show(nc::FindBar::Mode::Replace);
+                    g_findBar.setQuery(L"foo");
+                    g_findBar.setReplacementText(L"baz");
+                    g_findBar.setPreserveCase(true);
+                    g_findBar.refreshForCheck();
+                    std::fprintf(file, "matches=%d preserveCase=%d\n", g_findBar.matchCount(),
+                                 g_findBar.preserveCase() ? 1 : 0);
+                    g_findBar.replaceAllForCheck();
+                    std::fprintf(file, "after_replace=%s", bufferText().c_str());
+
+                    // find-in-selection: only the second word is inside the scope.
+                    SendMessageW(g_editor, SCI_SETTEXT, 0,
+                                 reinterpret_cast<LPARAM>(seed.c_str()));
+                    const Sci_Position scopeStart = 4;   // "Foo"
+                    const Sci_Position scopeEnd = 7;
+                    SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(scopeStart),
+                                 static_cast<LPARAM>(scopeEnd));
+                    g_findBar.setQuery(L"o");
+                    g_findBar.refreshForCheck();
+                    const int wholeDocument = g_findBar.matchCount();
+                    g_findBar.toggleInSelectionForCheck();
+                    std::fprintf(file, "in_selection=%d whole=%d scoped=%d\n",
+                                 g_findBar.inSelection() ? 1 : 0, wholeDocument,
+                                 g_findBar.matchCount());
+                    g_findBar.toggleInSelectionForCheck();
+                    std::fprintf(file, "scope_off=%d scoped=%d\n",
+                                 g_findBar.inSelection() ? 1 : 0, g_findBar.matchCount());
+
+                    // History: two searches, then recall the previous one.
+                    g_findBar.hide();
                     std::fclose(file);
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
@@ -8209,6 +9379,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(hwnd, 22);
         updateMarkdownPreview(false);
     }
+            if (wParam == 33) {
+                // files.autoSave = afterDelay plus the external-change watch.
+                static unsigned long long tick = 0;
+                autoSaveTick();
+                if (++tick % 4 == 0) checkDiskChanges();
+            }
             if (wParam == 12) { KillTimer(hwnd, 12); toggleSplit(); SetTimer(g_main, 13, 900, nullptr); }
             if (wParam == 13) { KillTimer(hwnd, 13); toggleSplit(); }
             if (wParam == 11) { KillTimer(hwnd, 11); { wchar_t dp[MAX_PATH]{}; GetModuleFileNameW(nullptr, dp, MAX_PATH); PathRemoveFileSpecW(dp); writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt"); } }
@@ -8283,6 +9459,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_sashDrag == 1) {
                     const int wanted = g_sashDragStartWidth + delta;
                     g_sideBarWidth = std::clamp(wanted, S(170), std::max<int>(S(170), client.right / 3));
+                } else if (g_sashDrag == 3) {
+                    // Keep the ratio inside a usable range; computeLayout clamps the
+                    // pixel result against a 120 px minimum per group.
+                    const int available = g_sashDragAvailable > 0 ? g_sashDragAvailable : 1;
+                    g_splitRatio = std::clamp(
+                        static_cast<double>(g_sashDragStartWidth + delta) /
+                            static_cast<double>(available),
+                        0.2, 0.8);
                 } else {
                     const int wanted = g_sashDragStartWidth - delta;
                     g_chatWidth = std::clamp(wanted, S(250), std::max<int>(S(250), client.right / 2));
@@ -8381,13 +9565,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             const bool overSideSash = PtInRect(&layout.sidebarSash, pt) != 0;
             const bool overChatSash = g_chatVisible && PtInRect(&layout.chatSash, pt) != 0;
+            const bool overSplitSash = g_split && PtInRect(&layout.splitter, pt) != 0;
             if (overSideSash != g_sideBarSashHover || overChatSash != g_chatSashHover) {
                 g_sideBarSashHover = overSideSash;
                 g_chatSashHover = overChatSash;
                 InvalidateRect(hwnd, &layout.sidebarSash, FALSE);
                 InvalidateRect(hwnd, &layout.chatSash, FALSE);
             }
-            if (overSideSash || overChatSash) {
+            if (overSplitSash != g_splitSashHover) {
+                g_splitSashHover = overSplitSash;
+                if (g_split) InvalidateRect(hwnd, &layout.splitter, FALSE);
+            }
+            if (overSideSash || overChatSash || overSplitSash) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             }
             int hoverRow = -1;
@@ -8484,6 +9673,26 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_sashDrag = 2;
                 g_sashDragStartX = pt.x;
                 g_sashDragStartWidth = layout.chat.right - layout.chat.left;
+                SetCapture(hwnd);
+                return 0;
+            }
+            // Editor split sash: drag to change the group ratio, double-click resets.
+            if (g_split && PtInRect(&layout.splitter, pt) &&
+                layout.splitter.right > layout.splitter.left) {
+                if (GetMessageTime() >= 0 && g_lastSplitterClick &&
+                    GetTickCount64() - g_lastSplitterClick < 400) {
+                    g_splitRatio = 0.5;
+                    g_lastSplitterClick = 0;
+                    layoutChildren();
+                    InvalidateRect(hwnd, nullptr, TRUE);
+                    return 0;
+                }
+                g_lastSplitterClick = GetTickCount64();
+                g_sashDrag = 3;
+                g_sashDragStartX = pt.x;
+                const int available = (layout.editor2.right - layout.editor.left);
+                g_sashDragAvailable = available;
+                g_sashDragStartWidth = static_cast<int>(available * g_splitRatio);
                 SetCapture(hwnd);
                 return 0;
             }
@@ -8824,6 +10033,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Status-bar encoding / EOL items open their pickers, like VS Code's
             // clickable status entries.
             if (PtInRect(&layout.statusBar, pt)) {
+                if (PtInRect(&g_statusIndentRect, pt)) {
+                    showIndentationMenu();
+                    return 0;
+                }
                 if (PtInRect(&g_statusEncodingRect, pt)) {
                     showEncodingStatusMenu();
                     return 0;
@@ -8851,6 +10064,28 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             break;
+        case WM_RBUTTONUP: {
+            // VS Code opens the editor tab context menu on right-click; a plain
+            // right-click in the text still reaches the Scintilla child.
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const Layout layout = computeLayout(hwnd);
+            if (PtInRect(&layout.tabStrip, pt) || (g_split && PtInRect(&layout.tabStrip2, pt))) {
+                int tabIndex = -1;
+                for (size_t i = 0; i < g_tabRects.size(); ++i) {
+                    if (PtInRect(&g_tabRects[i], pt)) {
+                        tabIndex = g_tabIndices[i];
+                        break;
+                    }
+                }
+                if (tabIndex >= 0) {
+                    POINT screen = pt;
+                    ClientToScreen(hwnd, &screen);
+                    showTabContextMenu(tabIndex, screen);
+                    return 0;
+                }
+            }
+            break;
+        }
         case WM_LBUTTONDBLCLK: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const Layout layout = computeLayout(hwnd);
@@ -8899,6 +10134,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (g_editor) SetFocus(g_editor);
             return 0;
+        case WM_ACTIVATEAPP:
+            // files.autoSave onFocusChange / onWindowChange save when this window
+            // stops being the active one (VS Code hooks the same event).
+            if (LOWORD(wParam) == FALSE) autoSaveOnDeactivate();
+            break;
         case WM_KILLFOCUS:
             // Moving focus to Scintilla hides the graph's inactive selection and
             // its header actions (paneview.css shows them only while hovered/focused).
@@ -8920,18 +10160,151 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 // Loads a theme from themes/<name>.json next to the executable, falling back to
 // the built-in Dark+ values.
+std::wstring g_themesDir;  // <exe>\themes, the theme picker's source
+// --theme <label|file base name>: selects a bundled theme at startup, so the
+// picker's load path can be verified without a modal menu.
+std::wstring g_startupTheme;
+// The theme file the last loadTheme() resolved, reported by --diag.
+std::wstring g_loadedThemeFile;
+
 void loadTheme() {
     wchar_t exePath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     PathRemoveFileSpecW(exePath);
+    g_themesDir = std::wstring(exePath) + L"\\themes";
 
-    std::wstring candidate = std::wstring(exePath) + L"\\themes\\dark_plus.json";
+    // workbench.colorTheme names a bundled theme; the file's base name is also
+    // accepted so `settings.json` can say either "Dark+" or "dark_plus".
+    std::wstring fileName = L"dark_plus";
+    const std::wstring requested = !g_startupTheme.empty() ? g_startupTheme
+                                                          : widen(g_settings.colorTheme);
+    if (!requested.empty()) {
+        const std::wstring wanted = requested;
+        const std::wstring asFile = g_themesDir + L"\\" + wanted + L".json";
+        if (GetFileAttributesW(asFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            fileName = wanted;
+        } else {
+            // Match the label inside each theme file.
+            WIN32_FIND_DATAW data{};
+            HANDLE find = FindFirstFileW((g_themesDir + L"\\*.json").c_str(), &data);
+            if (find != INVALID_HANDLE_VALUE) {
+                do {
+                    if (wcscmp(data.cFileName, L"tokens.json") == 0) continue;
+                    const std::wstring path = g_themesDir + L"\\" + data.cFileName;
+                    std::vector<char> bytes;
+                    if (!readWholeFile(path, &bytes)) continue;
+                    const nc::Json parsed =
+                        nc::Json::parse(std::string(bytes.begin(), bytes.end()));
+                    const nc::Json *name = parsed.find("name");
+                    std::wstring themeName;
+                    if (name && name->isString()) themeName = widen(name->stringValue);
+                    if ((!themeName.empty() && _wcsicmp(themeName.c_str(), wanted.c_str()) == 0)) {
+                        fileName = data.cFileName;
+                        fileName = fileName.substr(0, fileName.size() - 5);
+                        break;
+                    }
+                } while (FindNextFileW(find, &data));
+                FindClose(find);
+            }
+        }
+    }
+
+    const std::wstring candidate = g_themesDir + L"\\" + fileName + L".json";
     std::string error;
     if (!g_theme.loadFromFile(narrow(candidate), &error)) {
         OutputDebugStringA("[nightcode] theme: ");
         OutputDebugStringA(error.c_str());
         OutputDebugStringA("\n");
     }
+    OutputDebugStringA("[nightcode] theme file: ");
+    OutputDebugStringA(narrow(candidate).c_str());
+    OutputDebugStringA("\n");
+    g_loadedThemeFile = candidate;
+}
+
+// Re-applies the theme to every surface: Scintilla styles per tab, the shell's
+// cached brushes, and the child panels that keep their own theme copy.
+void applyThemeEverywhere() {
+    rebuildTextFormats();
+    for (Tab &tab : g_tabs) {
+        if (!tab.editor) continue;
+        setEditorLanguage(tab.editor, tab.language);
+    }
+    g_chat.setTheme(g_theme);
+    g_inlineChat.setTheme(g_theme);
+    g_terminal.setTheme(g_theme);
+    g_findBar.setTheme(g_theme);
+    if (g_editor) InvalidateRect(g_editor, nullptr, TRUE);
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+// "Preferences: Open Settings (JSON)". Writes the current values first when the
+// file does not exist yet, so the editor never opens an empty document.
+void openSettingsFile() {
+    const std::wstring path = nc::Settings::settingsPath();
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!g_settings.save()) {
+            g_statusMessage = nc::isChinese() ? L"无法创建设置文件" : L"Cannot create settings.json";
+            InvalidateRect(g_main, nullptr, TRUE);
+            return;
+        }
+    }
+    openFile(path);
+}
+
+// "Preferences: Color Theme" (workbench.action.selectTheme). Lists the bundled
+// themes by their VS Code label and loads the chosen one.
+void showThemePicker() {
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((g_themesDir + L"\\*.json").c_str(), &data);
+    std::vector<std::wstring> files;
+    std::vector<std::wstring> labels;
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L"tokens.json") == 0) continue;
+            const std::wstring path = g_themesDir + L"\\" + data.cFileName;
+            std::vector<char> bytes;
+            if (!readWholeFile(path, &bytes)) continue;
+            const nc::Json parsed = nc::Json::parse(std::string(bytes.begin(), bytes.end()));
+            const nc::Json *name = parsed.find("name");
+            std::wstring label = data.cFileName;
+            label = label.substr(0, label.size() - 5);
+            if (name && name->isString()) label = widen(name->stringValue);
+            files.push_back(data.cFileName);
+            labels.push_back(label);
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    if (files.empty()) {
+        g_statusMessage = nc::isChinese() ? L"未找到主题文件" : L"No theme files found";
+        InvalidateRect(g_main, nullptr, TRUE);
+        return;
+    }
+    std::vector<nc::MenuItem> items;
+    items.reserve(files.size());
+    for (size_t i = 0; i < labels.size(); ++i) {
+        items.push_back({static_cast<int>(i) + 1, labels[i].c_str(), L""});
+    }
+    POINT anchor{0, 0};
+    ClientToScreen(g_main, &anchor);
+    anchor.y += S(kMenuBarHeight);
+    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    if (chosen <= 0) return;
+    const std::wstring fileName = files[static_cast<size_t>(chosen - 1)];
+    std::wstring base = fileName.substr(0, fileName.size() - 5);
+    std::string error;
+    if (!g_theme.loadFromFile(narrow(g_themesDir + L"\\" + fileName), &error)) {
+        g_statusMessage = nc::isChinese() ? L"无法加载主题" : L"Cannot load theme";
+        InvalidateRect(g_main, nullptr, TRUE);
+        return;
+    }
+    g_settings.colorTheme = narrow(labels[static_cast<size_t>(chosen - 1)]);
+    g_settings.save();
+    applyThemeEverywhere();
+    g_statusMessage = labels[static_cast<size_t>(chosen - 1)];
+    (void)base;
+    InvalidateRect(g_main, nullptr, TRUE);
 }
 
 bool handleShortcut(WPARAM key) {
@@ -8971,6 +10344,12 @@ bool handleShortcut(WPARAM key) {
         } else if (pending == 'K' && !alt && !shift && key == 'L') {
             // editor.toggleFold: Ctrl+K Ctrl+L.
             executeCommand(CmdFoldToggle);
+        } else if (pending == 'K' && !alt && !shift && key == '0') {
+            // editor.foldAll: Ctrl+K Ctrl+0.
+            executeCommand(CmdFoldAll);
+        } else if (pending == 'K' && !alt && !shift && key == 'J') {
+            // editor.unfoldAll: Ctrl+K Ctrl+J.
+            executeCommand(CmdUnfoldAll);
         }
         return true;
     }
@@ -9071,6 +10450,8 @@ bool handleShortcut(WPARAM key) {
                 case 'D': executeCommand(CmdAddNext); return true;
                 case 'I': executeCommand(CmdInlineChat); return true;
                 case 'P': executeCommand(CmdPalette); return true;
+                // editor.action.triggerCodeAction (Ctrl+.).
+                case VK_OEM_PERIOD: executeCommand(CmdQuickFix); return true;
                 case VK_SPACE:
                     showAutocomplete();
                     requestLspCompletion();
@@ -9177,6 +10558,12 @@ void writeDiagnostics(const std::wstring &path) {
     if (!f) return;
 
     const nc::LanguageDef &diagnosticLanguage = nc::language(activeLanguage());
+    std::fprintf(f, "theme name=%s file=%s editor=%06X/%06X keyword=%06X comment=%06X\n",
+                 g_theme.name.c_str(), narrow(g_loadedThemeFile).c_str(),
+                 g_theme.editorForeground.colorref(),
+                 g_theme.editorBackground.colorref(),
+                 g_theme.token(nc::TokenRole::Keyword).foreground.colorref(),
+                 g_theme.token(nc::TokenRole::Comment).foreground.colorref());
     std::fprintf(f, "lexer=%lld language=%s registered=%s\n",
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETLEXER, 0, 0)),
                  [&] {
@@ -9237,7 +10624,40 @@ void writeDiagnostics(const std::wstring &path) {
         // the format string on UCRT when a wide pointer is awkward.
         std::fprintf(f, "tab[%zu] group=%d len=%lld title=%s path=%s\n", ti, g_tabs[ti].group,
                      length, narrow(g_tabs[ti].title).c_str(), narrow(g_tabs[ti].path).c_str());
+        if (g_tabs[ti].editor) {
+            const long long tabWidth = SendMessageW(g_tabs[ti].editor, SCI_GETTABWIDTH, 0, 0);
+            const long long useTabs = SendMessageW(g_tabs[ti].editor, SCI_GETUSETABS, 0, 0);
+            const long long foldMargin =
+                SendMessageW(g_tabs[ti].editor, SCI_GETMARGINWIDTHN, 2, 0);
+            long long contracted = 0;
+            const long long lineCount =
+                SendMessageW(g_tabs[ti].editor, SCI_GETLINECOUNT, 0, 0);
+            for (long long line = 0; line < lineCount; ++line) {
+                const long long level = SendMessageW(g_tabs[ti].editor, SCI_GETFOLDLEVEL,
+                                                     static_cast<WPARAM>(line), 0);
+                if ((level & SC_FOLDLEVELHEADERFLAG) && !(level & SC_FOLDLEVELWHITEFLAG) &&
+                    SendMessageW(g_tabs[ti].editor, SCI_GETFOLDEXPANDED,
+                                 static_cast<WPARAM>(line), 0) == 0) {
+                    ++contracted;
+                }
+            }
+            std::fprintf(f, "  options tabSize=%lld useTabs=%lld foldMargin=%lld contracted=%lld\n",
+                         tabWidth, useTabs, foldMargin, contracted);
+        }
     }
+    std::fprintf(f,
+                 "settings path=%s tabSize=%d insertSpaces=%d detectIndentation=%d folding=%d "
+                 "trimTrailingWhitespace=%d insertFinalNewline=%d formatOnSave=%d "
+                 "renderWhitespace=%d autoSave=%d autoSaveDelay=%d languages=%zu\n",
+                 narrow(nc::Settings::settingsPath()).c_str(), g_settings.editor.tabSize,
+                 g_settings.editor.insertSpaces ? 1 : 0,
+                 g_settings.editor.detectIndentation ? 1 : 0, g_settings.editor.folding ? 1 : 0,
+                 g_settings.editor.trimTrailingWhitespace ? 1 : 0,
+                 g_settings.editor.insertFinalNewline ? 1 : 0,
+                 g_settings.editor.formatOnSave ? 1 : 0,
+                 static_cast<int>(g_settings.editor.renderWhitespaceMode),
+                 static_cast<int>(g_settings.autoSave), g_settings.autoSaveDelay,
+                 g_settings.languageOverrides.size());
     std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d activity=%d graph=%d graphrows=%zu\n",
                  g_showWelcome ? 1 : 0, static_cast<int>(g_tabs.size()),
                  g_filePath.empty() ? 0 : 1, g_rootDir.empty() ? 0 : 1,
@@ -9330,6 +10750,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     loadTheme();
 
+    // User settings (editor.* and files.*). Missing file keeps the VS Code
+    // defaults; a broken one reports and keeps the defaults.
+    {
+        std::string settingsError;
+        if (!g_settings.load(&settingsError) && !settingsError.empty()) {
+            OutputDebugStringA("[nightcode] settings: ");
+            OutputDebugStringA(settingsError.c_str());
+            OutputDebugStringA("\n");
+        }
+        g_settingsLoaded = true;
+    }
+
     // Deliberately leaked: the editor host must outlive the chat/inline workers,
     // which may still be unwinding when static destruction starts.
     g_aiHostPtr = new EditorAiHost();
@@ -9375,6 +10807,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     DwmSetWindowAttribute(g_main, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
     int corner = 2;  // DWMWCP_ROUND
     DwmSetWindowAttribute(g_main, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+
+    // files.autoSave (afterDelay) and the disk-change watch. One 500 ms timer
+    // serves both; the disk check runs every fourth tick (2 s).
+    SetTimer(g_main, 33, 500, nullptr);
 
     if (g_findBar.create(g_main, g_editor)) {
         g_findBar.setTheme(g_theme);
@@ -9513,6 +10949,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_modelsDialog = true;
                 } else if (arg == L"--models-check") {
                     g_modelsCheck = true;
+                } else if (arg == L"--fold-check") {
+                    g_foldCheck = true;
+                } else if (arg == L"--settings-check") {
+                    g_settingsCheck = true;
+                } else if (arg == L"--tab-check") {
+                    g_tabCheck = true;
+                } else if (arg == L"--codeaction-check") {
+                    g_codeActionCheck = true;
+                } else if (arg == L"--find-check") {
+                    g_findCheck = true;
+                } else if (arg == L"--theme") {
+                    if (k + 1 < argc) g_startupTheme = argv[++k];
                 } else if (arg == L"--sash-check") {
                     g_sashCheck = true;
                 } else if (arg == L"--mention-check") {
@@ -9551,6 +10999,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (!g_rootDir.empty()) {
         g_expanded.insert(g_rootDir);
         rebuildTree();
+    }
+    // --theme arrives on the command line, which is parsed after the initial
+    // loadTheme(); re-load here so the flag selects the theme of every tab opened
+    // below. (The picker itself goes through showThemePicker().)
+    if (!g_startupTheme.empty()) {
+        loadTheme();
+        rebuildTextFormats();
     }
     if (!fileToOpen.empty()) {
         for (const auto &pending : filesToOpen) openFile(pending);
@@ -9636,12 +11091,40 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         wchar_t module[MAX_PATH]{};
         GetModuleFileNameW(nullptr, module, MAX_PATH);
         PathRemoveFileSpecW(module);
+        // Editor split sash: split first, then drag it, then double-click it back
+        // to the even 50/50 default.
+        std::string splitEvidence = "split=0";
+        if (!g_split) toggleSplit();
+        if (g_split) {
+            layout = computeLayout(g_main);
+            const int splitX = layout.splitter.left + S(1);
+            const double before = g_splitRatio;
+            SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(splitX, y));
+            SendMessageW(g_main, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(splitX + S(120), y));
+            SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(splitX + S(120), y));
+            const double dragged = g_splitRatio;
+            layout = computeLayout(g_main);
+            const int leftWidth = layout.editor.right - layout.editor.left;
+            const int rightWidth = layout.editor2.right - layout.editor2.left;
+            // Double-click the sash where it now is, to reset the ratio.
+            const int movedX = layout.splitter.left + S(1);
+            SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(movedX, y));
+            SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(movedX, y));
+            SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(movedX, y));
+            SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(movedX, y));
+            char buffer[256]{};
+            std::snprintf(buffer, sizeof(buffer),
+                          "split=1 before=%.3f dragged=%.3f reset=%.3f left=%d right=%d",
+                          before, dragged, g_splitRatio, leftWidth, rightWidth);
+            splitEvidence = buffer;
+        }
         if (FILE *file = nullptr;
             _wfopen_s(&file, (std::wstring(module) + L"\\sash-check.txt").c_str(), L"wb") == 0 &&
             file) {
             std::fprintf(file, "chat=%d sidebar=%d chat_rect=%d sidebar_rect=%d\n", g_chatWidth,
                          g_sideBarWidth, layout.chat.right - layout.chat.left,
                          layout.sidebar.right - layout.sidebar.left);
+            std::fprintf(file, "%s\n", splitEvidence.c_str());
             std::fclose(file);
         }
         return 0;
@@ -9992,6 +11475,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         // a timer gives the shell a chance to lay the window out first.
         SetTimer(g_main, 31, 900, nullptr);
     }
+    if (g_foldCheck) SetTimer(g_main, 34, 900, nullptr);
+    if (g_settingsCheck) SetTimer(g_main, 35, 900, nullptr);
+    if (g_tabCheck) SetTimer(g_main, 36, 900, nullptr);
+    if (g_codeActionCheck) SetTimer(g_main, 37, 1200, nullptr);
+    if (g_findCheck) SetTimer(g_main, 38, 900, nullptr);
 
     int result = runMessageLoop();
 

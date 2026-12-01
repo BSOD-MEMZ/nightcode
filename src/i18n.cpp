@@ -235,6 +235,48 @@ constexpr Entry kStrings[] = {
     {L"Loading symbols...", L"正在加载符号..."},                              // LoadingSymbols
     {L"Save All", L"全部保存"},                                             // SaveAll
     {L"Revert File", L"还原文件"},                                          // RevertFile
+    {L"Split Terminal", L"拆分终端"},                                       // SplitTerminal
+    {L"%s (Default)", L"%s（默认）"},                                       // DefaultProfileName
+    {L"Command Prompt", L"命令提示符"},                                     // ProfileCommandPrompt
+    {L"Windows PowerShell", L"Windows PowerShell"},                        // ProfileWindowsPowerShell
+    {L"PowerShell 7", L"PowerShell 7"},                                    // ProfilePowerShell7
+    {L"Git Bash", L"Git Bash"},                                            // ProfileGitBash
+    {L"Select Action", L"选择操作"},                                        // SelectAction
+    {L"change view", L"更改视图"},                                          // ChangeView
+    {L"convert file", L"转换文件"},                                         // ConvertFile
+    {L"Indent Using Spaces", L"使用空格缩进"},                              // IndentUsingSpaces
+    {L"Indent Using Tabs", L"使用制表符缩进"},                              // IndentUsingTabs
+    {L"Change Tab Display Size", L"更改制表符显示大小"},                    // ChangeTabDisplaySize
+    {L"Detect Indentation from Content", L"从内容检测缩进"},                 // DetectIndentationFromContent
+    {L"Convert Indentation to Spaces", L"将缩进转换为空格"},                // ConvertIndentationToSpaces
+    {L"Convert Indentation to Tabs", L"将缩进转换为制表符"},                // ConvertIndentationToTabs
+    {L"Preferences: Open Settings (JSON)", L"首选项：打开设置(JSON)"},       // OpenSettingsJson
+    {L"Settings saved", L"设置已保存"},                                     // SettingsSaved
+    {L"The file has changed on disk.", L"文件已在磁盘上更改。"},             // FileChangedOnDisk
+    {L"Reload from Disk", L"从磁盘重新加载"},                               // ReloadFromDisk
+    {L"Keep Changes", L"保留更改"},                                        // KeepChanges
+    {L"Fold", L"折叠"},                                                    // Fold
+    {L"Unfold", L"展开"},                                                  // Unfold
+    {L"Toggle Fold", L"切换折叠"},                                         // ToggleFold
+    {L"Fold All", L"全部折叠"},                                            // FoldAll
+    {L"Unfold All", L"全部展开"},                                          // UnfoldAll
+    {L"Close", L"关闭"},                                                   // Close
+    {L"Close Others", L"关闭其他"},                                        // CloseOthers
+    {L"Close to the Right", L"关闭右侧"},                                   // CloseToTheRight
+    {L"Pin", L"固定"},                                                     // PinTab
+    {L"Unpin", L"取消固定"},                                               // UnpinTab
+    {L"Copy Path", L"复制路径"},                                           // CopyPath
+    {L"Copy Relative Path", L"复制相对路径"},                               // CopyRelativePath
+    {L"Reveal in Explorer", L"在资源管理器中显示"},                         // RevealInExplorer
+    {L"Color Theme", L"颜色主题"},                                          // ColorTheme
+    {L"Select Color Theme", L"选择颜色主题"},                               // SelectColorTheme
+    {L"Preserve Case", L"保留大小写"},                                      // PreserveCase
+    {L"Find in Selection", L"在选定内容中查找"},                             // FindInSelection
+    {L"Previous Match", L"上一个匹配项"},                                   // PreviousMatch
+    {L"Next Match", L"下一个匹配项"},                                       // NextMatch
+    {L"Quick Fix...", L"快速修复..."},                                     // QuickFix
+    {L"Code Actions", L"代码操作"},                                        // CodeActions
+    {L"No code actions available", L"没有可用的代码操作"},                  // NoCodeActions
 };
 
 bool g_chinese = false;

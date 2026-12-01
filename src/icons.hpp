@@ -17,4 +17,11 @@ namespace nc {
 void drawAssetIcon(HDC dc, const std::wstring &assetDir, const char *name, const char *variant,
                    const RECT &box, int sizePx, int dpi);
 
+// Decodes the same asset into a cached RGBA buffer (R, G, B, A order, not
+// premultiplied). Scintilla's SCI_MARKERDEFINERGBAIMAGE takes exactly that
+// layout, which is how the folding margin gets codicon chevrons. Returns null
+// when the asset is missing; `width`/`height` are 0 in that case.
+const unsigned char *loadAssetRgba(const std::wstring &assetDir, const char *name,
+                                   const char *variant, int size, int *width, int *height);
+
 }  // namespace nc

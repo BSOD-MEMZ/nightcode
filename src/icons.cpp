@@ -5,6 +5,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 namespace nc {
 namespace {
@@ -12,33 +13,46 @@ namespace {
 IWICImagingFactory *g_wic = nullptr;
 std::map<std::string, HBITMAP> g_cache;
 
+struct RgbaImage {
+    std::vector<unsigned char> pixels;
+    int width = 0;
+    int height = 0;
+};
+std::map<std::string, RgbaImage> g_rgbaCache;
+
+std::wstring toWideText(const std::string &text) {
+    if (text.empty()) return std::wstring();
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                           nullptr, 0);
+    std::wstring wide(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
+    return wide;
+}
+
+bool ensureWic() {
+    if (g_wic) return true;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(&g_wic));
+    return g_wic != nullptr;
+}
+
+std::wstring assetPath(const std::wstring &assetDir, const std::string &name,
+                       const std::string &variant, int size) {
+    return assetDir + L"\\icons\\" + toWideText(name) + L"-" + toWideText(variant) + L"-" +
+           std::to_wstring(size) + L".png";
+}
+
 HBITMAP loadIcon(const std::wstring &assetDir, const std::string &name,
                  const std::string &variant, int size) {
     const std::string key = name + "-" + variant + "-" + std::to_string(size);
     auto found = g_cache.find(key);
     if (found != g_cache.end()) return found->second;
-
-    if (!g_wic) {
-        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                         IID_PPV_ARGS(&g_wic));
-        if (!g_wic) {
-            g_cache[key] = nullptr;
-            return nullptr;
-        }
+    if (!ensureWic()) {
+        g_cache[key] = nullptr;
+        return nullptr;
     }
 
-    auto toWide = [](const std::string &text) {
-        if (text.empty()) return std::wstring();
-        const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                               static_cast<int>(text.size()), nullptr, 0);
-        std::wstring wide(static_cast<size_t>(length), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(),
-                            length);
-        return wide;
-    };
-    const std::wstring path = assetDir + L"\\icons\\" + toWide(name) + L"-" +
-                              toWide(variant) + L"-" + std::to_wstring(size) + L".png";
-
+    const std::wstring path = assetPath(assetDir, name, variant, size);
     HBITMAP bitmap = nullptr;
     IWICBitmapDecoder *decoder = nullptr;
     if (SUCCEEDED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
@@ -96,6 +110,56 @@ void drawAssetIcon(HDC dc, const std::wstring &assetDir, const char *name, const
     AlphaBlend(dc, x, y, size, size, source, 0, 0, preferred, preferred, blend);
     SelectObject(source, previous);
     DeleteDC(source);
+}
+
+const unsigned char *loadAssetRgba(const std::wstring &assetDir, const char *name,
+                                   const char *variant, int size, int *width, int *height) {
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (!name || size <= 0) return nullptr;
+    const std::string key = std::string(name) + "-" + (variant ? variant : "normal") + "-" +
+                            std::to_string(size);
+    auto found = g_rgbaCache.find(key);
+    if (found == g_rgbaCache.end()) {
+        RgbaImage image;
+        if (ensureWic()) {
+            const std::wstring path = assetPath(assetDir, name, variant ? variant : "normal", size);
+            IWICBitmapDecoder *decoder = nullptr;
+            if (SUCCEEDED(g_wic->CreateDecoderFromFilename(
+                    path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                    &decoder))) {
+                IWICBitmapFrameDecode *frame = nullptr;
+                decoder->GetFrame(0, &frame);
+                IWICFormatConverter *converter = nullptr;
+                if (frame && SUCCEEDED(g_wic->CreateFormatConverter(&converter))) {
+                    // Scintilla wants R,G,B,A in that byte order, not premultiplied.
+                    if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppRGBA,
+                                                        WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                        WICBitmapPaletteTypeCustom))) {
+                        UINT w = 0, h = 0;
+                        if (SUCCEEDED(converter->GetSize(&w, &h)) && w == static_cast<UINT>(size) &&
+                            h == static_cast<UINT>(size)) {
+                            image.pixels.resize(static_cast<size_t>(size) * size * 4);
+                            if (SUCCEEDED(converter->CopyPixels(nullptr, static_cast<UINT>(size) * 4,
+                                                                static_cast<UINT>(image.pixels.size()),
+                                                                image.pixels.data()))) {
+                                image.width = size;
+                                image.height = size;
+                            }
+                        }
+                    }
+                    converter->Release();
+                }
+                if (frame) frame->Release();
+                decoder->Release();
+            }
+        }
+        found = g_rgbaCache.emplace(key, std::move(image)).first;
+    }
+    if (found->second.pixels.empty()) return nullptr;
+    if (width) *width = found->second.width;
+    if (height) *height = found->second.height;
+    return found->second.pixels.data();
 }
 
 }  // namespace nc
