@@ -67,6 +67,9 @@
 #include "gitgraphview.hpp"
 #include "languages.hpp"
 #include "icons.hpp"
+#include "diffview.hpp"
+#include "scm.hpp"
+#include "scmview.hpp"
 #include "search.hpp"
 #include "searchview.hpp"
 #include "settings.hpp"
@@ -140,6 +143,9 @@ bool g_codeActionCheck = false;
 // --find-check: exercises preserve-case replace and find-in-selection through the
 // real FindBar and writes build\find-check.txt.
 bool g_findCheck = false;
+// --scm-check: drives the Source Control view against the opened folder (which the
+// test harness points at a throwaway repository) and writes build\scm-check.txt.
+bool g_scmCheckFlag = false;
 // --demo-empty: close every tab so the empty editor group can be captured.
 bool g_demoEmpty = false;
 bool g_tagCheck = false;
@@ -191,9 +197,11 @@ nc::MarkdownPreview g_markdownPreview;
 RECT g_markdownPreviewRect{};
 nc::HexViewer g_hexViewer;
 nc::ImageViewer g_imageViewer;
+nc::DiffViewer g_diffViewer;
 nc::GitGraphView g_gitGraph;
 RECT g_hexViewerRect{};
 RECT g_imageViewerRect{};
+RECT g_diffViewerRect{};
 bool g_syncingPreviewScroll = false;
 // The Source Control Graph is a view of the left sidebar (VS Code's Source
 // Control container), selected with the activity-bar item and Ctrl+Shift+G.
@@ -358,6 +366,8 @@ struct Tab {
     // Pinned tabs (workbench.action.pinEditor). VS Code keeps pinned tabs in front
     // of the unpinned ones and shows a pin glyph instead of the close button.
     bool pinned = false;
+    // Diff tabs only: which side pair is shown (HEAD↔index or index↔worktree).
+    bool diffStaged = false;
 };
 
 std::vector<Tab> g_tabs;
@@ -381,6 +391,15 @@ void openLanguagePicker();
 void applyLanguageToActiveTab(nc::LanguageId language);
 void showThemePicker();
 void openSettingsFile();
+void scmReload();
+void scmCommit();
+void scmStageAll();
+void scmUnstageAll();
+void scmPush();
+void scmPull();
+void scmShowBranchMenu();
+void scmShowRowMenu(const nc::ScmRow &row, POINT screen);
+void scmApplyThemeToEdit();
 void togglePinActiveTab();
 void closeTabsOtherThan(int keep);
 void closeTabsToTheRight(int from);
@@ -394,6 +413,7 @@ enum EditorMode {
     EditorMarkdownEditor = 2,
     EditorHex = 3,
     EditorImage = 4,
+    EditorDiff = 5,
 };
 
 std::wstring widen(const std::string &s);
@@ -454,7 +474,7 @@ bool looksBinary(const char *data, size_t length) {
 int activeEditorMode() {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return EditorText;
     const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
-    if (tab.mode == EditorHex || tab.mode == EditorImage) return tab.mode;
+    if (tab.mode == EditorHex || tab.mode == EditorImage || tab.mode == EditorDiff) return tab.mode;
     if (!isMarkdownPath(tab.path)) return EditorText;
     return std::clamp(tab.mode, static_cast<int>(EditorText),
                       static_cast<int>(EditorMarkdownEditor));
@@ -493,7 +513,103 @@ void scheduleMarkdownPreview() {
 
 // Loads the active file into whichever custom viewer the tab is using. The
 // viewer windows are shared (one hex, one image), like MarkdownPreview.
+// ------------------------------------------------------------ diff editor tab
+//
+// VS Code opens a changed file in a diff editor: the index against the working
+// tree for an unstaged change (`git diff`), HEAD against the index for a staged one
+// (`git diff --cached`). Untracked files have no left side at all.
+
+// Defined further down; declared here because the diff tab is opened from the
+// Source Control view, which is wired up before the tab helpers.
+HWND createTabEditor();
+void setEditorLanguage(HWND editor, nc::LanguageId language);
+void activateTab(int index);
+void updateActiveViewers();
+bool readWholeFile(const std::wstring &path, std::vector<char> *out);
+int detectEncoding(const char *data, size_t length, size_t *header);
+std::string decodeToUtf8(const char *data, size_t length, int encoding);
+extern std::wstring g_fileName;
+extern bool g_showWelcome;
+
+// Reads the file's blob from `rev`; an empty `rev` means the index (`git show :path`).
+bool gitBlobText(const std::wstring &repo, const std::wstring &rev, const std::wstring &path,
+                 std::string *out) {
+    if (rev.empty()) {
+        nc::GitResult result = nc::gitRun(repo, {L"show", L":" + path});
+        if (!result.ok) return false;
+        *out = std::move(result.output);
+        return true;
+    }
+    return nc::gitShowFile(repo, rev, path, out);
+}
+
+std::string readTextFileUtf8(const std::wstring &path) {
+    std::vector<char> bytes;
+    if (!readWholeFile(path, &bytes)) return {};
+    size_t offset = 0;
+    const int encoding = detectEncoding(bytes.data(), bytes.size(), &offset);
+    if (encoding == 0 || encoding == 1) {
+        return std::string(bytes.data() + offset, bytes.size() - offset);
+    }
+    return decodeToUtf8(bytes.data() + offset, bytes.size() - offset, encoding);
+}
+
+// Opens (or re-uses) the diff tab for one changed file. `staged` picks which pair of
+// sides to compare, exactly like clicking the file in the two SCM groups.
+void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged) {
+    const std::wstring fullPath = repo + L"\\" + path;
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        Tab &tab = g_tabs[i];
+        if (tab.mode == EditorDiff && _wcsicmp(tab.path.c_str(), fullPath.c_str()) == 0 &&
+            tab.diffStaged == staged) {
+            activateTab(static_cast<int>(i));
+            return;
+        }
+    }
+
+    std::string original;
+    std::string modified;
+    if (staged) {
+        gitBlobText(repo, L"HEAD", path, &original);
+        gitBlobText(repo, L"", path, &modified);
+    } else {
+        gitBlobText(repo, L"", path, &original);  // index side; empty for an untracked file
+        modified = readTextFileUtf8(fullPath);
+    }
+    const nc::DiffResult diff = nc::diffLines(original, modified);
+
+    HWND editor = createTabEditor();
+    if (!editor) return;
+    g_tabs.push_back({editor, fullPath, PathFindFileNameW(fullPath.c_str()), false,
+                      g_activeGroup, EditorDiff, nc::LanguageId::PlainText});
+    Tab &tab = g_tabs.back();
+    tab.diffStaged = staged;
+    // A diff tab has no document of its own; its Scintilla window stays empty, which
+    // is also why saveTab() refuses it.
+    setEditorLanguage(editor, nc::LanguageId::PlainText);
+    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+    g_groupActive[g_activeGroup] = g_activeTab;
+    g_filePath = fullPath;
+    g_fileName = tab.title;
+    g_dirty = false;
+    g_showWelcome = false;
+
+    std::wstring subtitle = staged ? L"HEAD \u2194 Index" : L"Index \u2194 Working Tree";
+    if (!staged && original.empty()) subtitle = nc::isChinese() ? L"新文件" : L"New file";
+    if (staged) subtitle = L"HEAD \u2194 " + std::wstring(nc::isChinese() ? L"暂存区" : L"Index");
+    g_diffViewer.open(tab.title, subtitle, diff);
+    updateActiveViewers();
+    layoutChildren();
+    updateTitle();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 void updateActiveViewers() {
+    if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size()) &&
+        g_tabs[static_cast<size_t>(g_activeTab)].mode == EditorDiff) {
+        // The diff viewer keeps its content; nothing to re-read on activation.
+        return;
+    }
     if (!g_hexViewer.hwnd() || g_filePath.empty()) return;
     const int mode = activeEditorMode();
     if (mode == EditorHex) {
@@ -983,6 +1099,14 @@ enum Command {
     CmdCopyRelativePath = 117,    // copyRelativeFilePath
     CmdRevealInExplorer = 118,    // revealFileInOS
     CmdTogglePinTab = 119,        // workbench.action.pinEditor / unpinEditor
+    // Source Control (the SCM view's own actions).
+    CmdScmCommit = 120,           // git.commit
+    CmdScmStageAll = 121,         // git.stageAll
+    CmdScmUnstageAll = 122,       // git.unstageAll
+    CmdScmPush = 123,             // git.push
+    CmdScmPull = 124,             // git.pull
+    CmdScmBranches = 125,         // git.checkout (branch picker)
+    CmdScmRefresh = 126,          // git.refresh
 };
 
 struct MenuEntry {
@@ -1203,6 +1327,7 @@ Layout computeLayout(HWND hwnd) {
 }
 
 // ------------------------------------------------------ source control geometry
+
 //
 // The graph occupies the pane body below the 22 px "GRAPH" header, like VS Code's
 // view pane. Scroll offsets are in device pixels, matching the explorer list.
@@ -3318,6 +3443,452 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
     }
 }
 
+// ------------------------------------------------------- Source Control view
+//
+// The left sidebar's Source Control container: a commit message input, a Commit
+// button, the "Staged Changes" / "Changes" groups and, below them, the commit
+// graph that already existed. VS Code puts the input and the change list in the
+// SCM view (scmViewPane.ts) and the graph in a second view of the same container,
+// which is the order painted here.
+nc::ScmView g_scm;
+HWND g_scmMessageEdit = nullptr;
+WNDPROC g_scmMessageProc = nullptr;
+int g_scmHoverRow = -1;
+int g_scmScroll = 0;
+// Hit boxes in client coordinates, refreshed on every paint.
+RECT g_scmInputRect{};
+RECT g_scmCommitButtonRect{};
+RECT g_scmListRect{};
+std::vector<RECT> g_scmRowRects;
+std::vector<int> g_scmRowIndices;  // index into g_scm.rows() for each row rect
+bool g_scmCheck = false;
+
+int scmRowHeight() { return S(g_theme.listRowHeight); }
+int scmInputHeight() { return S(g_theme.quickInputInputHeight); }
+
+// Height of everything above the first change row: the 4 px gap, the message
+// input, the 4 px gap and the Commit button, then two 4 px gaps before the list.
+// The paint code and the hit-testing share this so a click can never land one row
+// off from what is drawn.
+int scmFixedHeight() {
+    const int gap = S(g_theme.spacingUnit);
+    return S(4) + scmInputHeight() + gap + scmInputHeight() + gap * 2;
+}
+
+// The row rectangle of `rowIndex`, in client coordinates.
+RECT scmRowRect(const Layout &l, int rowIndex) {
+    const int top = l.sidebar.top + S(g_theme.paneHeaderHeight) + scmFixedHeight();
+    const int y = top + rowIndex * scmRowHeight();
+    return RECT{l.sidebar.left, y, l.sidebar.right - 1, y + scmRowHeight()};
+}
+
+// First y of the graph section (its 22 px header), i.e. the bottom of the SCM block.
+int scmSectionEnd(const Layout &l) {
+    const int rows = static_cast<int>(g_scm.rows().size());
+    return l.sidebar.top + S(g_theme.paneHeaderHeight) + scmFixedHeight() +
+           rows * scmRowHeight() + S(g_theme.spacingUnit);
+}
+
+// Index into g_scm.rows() under `pt`, or -1.
+int scmRowAt(const Layout &l, POINT pt) {
+    for (size_t i = 0; i < g_scm.rows().size(); ++i) {
+        const RECT rect = scmRowRect(l, static_cast<int>(i));
+        if (pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::wstring scmRepositoryRoot() {
+    if (g_rootDir.empty()) return {};
+    return nc::gitRepositoryRoot(g_rootDir);
+}
+
+// The commit input is a real EDIT control: it gives IME, caret, selection and
+// clipboard for free, and it is a child of the shell inside the sidebar band the
+// Direct2D clip never paints (the same trick as the terminal panel's find field).
+void scmEnsureMessageEdit() {
+    if (g_scmMessageEdit) return;
+    g_scmMessageEdit = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10, g_main,
+        nullptr, g_instance, nullptr);
+    if (!g_scmMessageEdit) return;
+    SendMessageW(g_scmMessageEdit, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    g_scmMessageProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        g_scmMessageEdit, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            if (msg == WM_KEYDOWN) {
+                // Ctrl+Enter commits, exactly like VS Code's SCM input box.
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (ctrl && wParam == VK_RETURN) {
+                    executeCommand(CmdScmCommit);
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE) {
+                    SetFocus(g_editor);
+                    return 0;
+                }
+            }
+            if (msg == WM_KILLFOCUS) {
+                // Push the text back into the model so a commit from anywhere uses it.
+                wchar_t buffer[4096]{};
+                const int length =
+                    GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
+                g_scm.setMessage(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
+                                            : std::wstring());
+                InvalidateRect(g_main, nullptr, FALSE);
+            }
+            return CallWindowProcW(g_scmMessageProc ? g_scmMessageProc : DefWindowProcW, hwnd, msg,
+                                   wParam, lParam);
+        })));
+}
+
+// Copies the model's message into the EDIT when the view loads (a refresh must not
+// fight the user's typing, so this only runs when the text really differs).
+void scmSyncMessageEdit() {
+    scmEnsureMessageEdit();
+    if (!g_scmMessageEdit) return;
+    wchar_t buffer[4096]{};
+    const int length = GetWindowTextW(g_scmMessageEdit, buffer, static_cast<int>(std::size(buffer)));
+    const std::wstring current(buffer, static_cast<size_t>(length > 0 ? length : 0));
+    if (current != g_scm.message()) {
+        SetWindowTextW(g_scmMessageEdit, g_scm.message().c_str());
+    }
+}
+
+void scmApplyThemeToEdit() {
+    if (!g_scmMessageEdit) return;
+    SendMessageW(g_scmMessageEdit, WM_SETFONT,
+                 reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    InvalidateRect(g_scmMessageEdit, nullptr, TRUE);
+}
+
+// Reloads the repository and the change list. Cheap enough to call on every view
+// activation (git status is a single process spawn).
+void scmReload() {
+    const std::wstring root = scmRepositoryRoot();
+    g_scm.setRepository(root);
+    if (!root.empty()) g_scm.refresh();
+    scmSyncMessageEdit();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Runs a git mutation, then reloads and reports whatever git said on failure.
+void scmRunAndReload(const nc::GitResult &result, const wchar_t *successMessage) {
+    if (!result.ok) {
+        std::wstring message = result.error;
+        if (message.empty()) message = widen(result.output);
+        // Git's own words are more useful than a generic failure.
+        std::wstring first = message;
+        const size_t newline = first.find_first_of(L"\r\n");
+        if (newline != std::wstring::npos) first = first.substr(0, newline);
+        if (first.empty()) first = nc::T(nc::Str::CommitFailed);
+        g_statusMessage = first;
+    } else if (successMessage) {
+        g_statusMessage = successMessage;
+    }
+    scmReload();
+    updateTitle();
+}
+
+std::vector<std::wstring> scmSelectedPaths(const nc::ScmRow &row) {
+    std::vector<std::wstring> paths;
+    if (row.change >= 0 && row.change < static_cast<int>(g_scm.changes().size())) {
+        paths.push_back(g_scm.changes()[static_cast<size_t>(row.change)].path);
+    }
+    return paths;
+}
+
+void scmStageAll() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    scmRunAndReload(nc::gitStage(root, {}), nc::T(nc::Str::Staged));
+}
+
+void scmUnstageAll() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    scmRunAndReload(nc::gitUnstage(root, {}), nc::T(nc::Str::Unstaged));
+}
+
+void scmCommit() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    scmSyncMessageEdit();
+    if (!g_scm.canCommit()) {
+        g_statusMessage = g_scm.stagedCount() == 0 ? nc::T(nc::Str::NothingToCommit)
+                                                   : nc::T(nc::Str::CommitMessage);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    const nc::GitResult result = nc::gitCommit(root, g_scm.trimmedMessage());
+    if (result.ok) {
+        g_scm.setMessage(L"");
+        if (g_scmMessageEdit) SetWindowTextW(g_scmMessageEdit, L"");
+        scmRunAndReload(result, nc::T(nc::Str::Committed));
+        // The graph shows the new commit immediately.
+        refreshSourceControlView();
+    } else {
+        scmRunAndReload(result, nullptr);
+    }
+}
+
+void scmPush() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    const std::wstring branch = nc::gitCurrentBranch(root);
+    // "Publish" when the branch has no upstream yet, like VS Code's Publish Branch.
+    const bool needsUpstream = nc::gitRun(root, {L"rev-parse", L"--abbrev-ref",
+                                                 L"@{upstream}"}, 10000).ok == false;
+    scmRunAndReload(nc::gitPush(root, needsUpstream),
+                    nc::isChinese() ? L"已推送" : L"Pushed");
+    (void)branch;
+}
+
+void scmPull() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    scmRunAndReload(nc::gitPull(root), nc::isChinese() ? L"已拉取" : L"Pulled");
+}
+
+void scmShowBranchMenu() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    std::vector<nc::GitBranch> branches = nc::gitBranches(root);
+    if (branches.empty()) return;
+    std::vector<nc::MenuItem> items;
+    std::vector<std::wstring> labels;
+    labels.reserve(branches.size());
+    for (const nc::GitBranch &branch : branches) {
+        labels.push_back(branch.current ? L"\u2713 " + branch.name : branch.name);
+    }
+    items.reserve(branches.size());
+    for (size_t i = 0; i < labels.size(); ++i) {
+        items.push_back({static_cast<int>(i) + 1, labels[i].c_str(), L""});
+    }
+    POINT anchor{0, 0};
+    ClientToScreen(g_main, &anchor);
+    anchor.y += S(kMenuBarHeight);
+    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    if (chosen <= 0) return;
+    const nc::GitBranch &picked = branches[static_cast<size_t>(chosen - 1)];
+    if (picked.current) return;
+    scmRunAndReload(nc::gitCheckout(root, picked.name), picked.name.c_str());
+    refreshSourceControlView();
+}
+
+// Right-click on a change row: stage/unstage, discard, open the diff.
+void scmShowRowMenu(const nc::ScmRow &row, POINT screen) {
+    if (row.change < 0 || row.change >= static_cast<int>(g_scm.changes().size())) return;
+    const nc::ScmChange &change = g_scm.changes()[static_cast<size_t>(row.change)];
+    std::vector<nc::MenuItem> items;
+    items.push_back({1, nc::T(nc::Str::OpenChanges), L""});
+    items.push_back({0, L"", L""});
+    items.push_back({2, row.stagedGroup ? nc::T(nc::Str::Unstage) : nc::T(nc::Str::Stage), L""});
+    items.push_back({0, L"", L""});
+    items.push_back({3, nc::T(nc::Str::DiscardChanges), L""});
+    items.push_back({0, L"", L""});
+    items.push_back({4, nc::T(nc::Str::CopyPath), L""});
+    const int chosen = nc::showMenuPopup(g_main, screen.x, screen.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    const std::vector<std::wstring> paths{change.path};
+    switch (chosen) {
+        case 1: openDiffTab(root, change.path, row.stagedGroup); break;
+        case 2:
+            if (row.stagedGroup) {
+                scmRunAndReload(nc::gitUnstage(root, paths), nc::T(nc::Str::Unstaged));
+            } else {
+                scmRunAndReload(nc::gitStage(root, paths), nc::T(nc::Str::Staged));
+            }
+            break;
+        case 3: {
+            wchar_t question[512]{};
+            swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), change.path.c_str());
+            if (MessageBoxW(g_main, question, nc::T(nc::Str::DiscardChanges),
+                            MB_YESNO | MB_ICONWARNING) != IDYES) {
+                break;
+            }
+            scmRunAndReload(nc::gitDiscard(root, paths), nc::T(nc::Str::Discarded));
+            break;
+        }
+        case 4: copyToClipboard(root + L"\\" + change.path); break;
+        default: break;
+    }
+}
+
+// Click (or right-click) inside the SCM block. Returns true when the click was
+// consumed, so the caller does not fall through to the graph/explorer handling.
+bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
+    if (g_activityIndex != 2) return false;
+    // The message input itself is a real EDIT; clicks on it are its own.
+    if (g_scmMessageEdit && PtInRect(&g_scmInputRect, pt)) return false;
+
+    if (!rightClick && PtInRect(&g_scmCommitButtonRect, pt)) {
+        scmCommit();
+        return true;
+    }
+
+    const int rowIndex = scmRowAt(l, pt);
+    if (rowIndex < 0) return false;
+    const nc::ScmRow &row = g_scm.rows()[static_cast<size_t>(rowIndex)];
+    if (row.kind == nc::ScmRow::Kind::GroupHeader) {
+        if (rightClick) return false;
+        // The whole header row toggles its group, like VS Code's twisty.
+        if (row.stagedGroup) {
+            g_scm.setStagedCollapsed(!g_scm.stagedCollapsed());
+        } else {
+            g_scm.setChangesCollapsed(!g_scm.changesCollapsed());
+        }
+        InvalidateRect(g_main, nullptr, FALSE);
+        return true;
+    }
+    if (row.kind != nc::ScmRow::Kind::File) return false;
+    if (rightClick) {
+        POINT screen = pt;
+        ClientToScreen(g_main, &screen);
+        scmShowRowMenu(row, screen);
+        return true;
+    }
+    // Left click opens the diff for that side, like clicking the file in VS Code.
+    const std::wstring root = g_scm.repository();
+    if (root.empty() || row.change < 0 ||
+        row.change >= static_cast<int>(g_scm.changes().size())) {
+        return true;
+    }
+    openDiffTab(root, g_scm.changes()[static_cast<size_t>(row.change)].path, row.stagedGroup);
+    return true;
+}
+
+// Paints the SCM block (input, button, groups) into the sidebar and returns the
+// bottom of what it used, so the graph below knows where to start.
+int paintScmSection(const Layout &l, int top) {
+    const int sidebarWidth = l.sidebar.right - l.sidebar.left;
+    const int margin = S(12);
+    const int inputHeight = scmInputHeight();
+    const int buttonHeight = inputHeight;  // the same 26 px control height
+    const int gap = S(g_theme.spacingUnit);
+
+    g_scmInputRect = RECT{l.sidebar.left + margin, top, l.sidebar.right - margin,
+                          top + inputHeight};
+    RECT button{g_scmInputRect.left, g_scmInputRect.bottom + gap, g_scmInputRect.right,
+                g_scmInputRect.bottom + gap + buttonHeight};
+    g_scmCommitButtonRect = button;
+
+    // Input frame: 1 px input border, focusBorder when the EDIT has focus.
+    const bool focused = g_scmMessageEdit && GetFocus() == g_scmMessageEdit;
+    fillRect(g_scmInputRect, g_theme.inputBackground);
+    g_brush->SetColor(toD2D(focused ? g_theme.focusBorder : g_theme.widgetBorder));
+    g_renderTarget->DrawRectangle(
+        D2D1::RectF(static_cast<float>(g_scmInputRect.left),
+                    static_cast<float>(g_scmInputRect.top),
+                    static_cast<float>(g_scmInputRect.right - 1),
+                    static_cast<float>(g_scmInputRect.bottom - 1)),
+        g_brush, 1.0f);
+
+    // Commit button: enabled only with a message and a staged change.
+    const bool enabled = g_scm.canCommit();
+    fillRect(button, enabled ? g_theme.buttonBackground : g_theme.buttonSecondaryBackground);
+    const std::wstring label = nc::T(nc::Str::Commit);
+    const float labelWidth = measureText(g_fmtUi, label);
+    drawText(label, g_fmtUi,
+             enabled ? g_theme.buttonForeground : g_theme.buttonSecondaryForeground,
+             static_cast<float>(button.left) +
+                 ((button.right - button.left) - labelWidth) / 2.0f,
+             static_cast<float>(button.top), labelWidth,
+             static_cast<float>(button.bottom - button.top));
+
+    // Group rows.
+    int y = button.bottom + gap * 2;
+    const int rowHeight = scmRowHeight();
+    g_scmRowRects.clear();
+    g_scmRowIndices.clear();
+    const int listTop = y;
+    for (size_t i = 0; i < g_scm.rows().size(); ++i) {
+        const nc::ScmRow &row = g_scm.rows()[i];
+        if (y + rowHeight > l.sidebar.bottom) break;
+        const RECT rowRect{l.sidebar.left, y, l.sidebar.right - 1, y + rowHeight};
+        g_scmRowRects.push_back(rowRect);
+        g_scmRowIndices.push_back(static_cast<int>(i));
+        const bool hovered = static_cast<int>(i) == g_scmHoverRow;
+        if (hovered) fillRect(rowRect, g_theme.listHoverBackground);
+
+        if (row.kind == nc::ScmRow::Kind::GroupHeader) {
+            // Twisty + 11 px uppercase title, like the pane header rows.
+            const bool collapsed = row.stagedGroup ? g_scm.stagedCollapsed()
+                                                   : g_scm.changesCollapsed();
+            RECT chevron{rowRect.left + S(2), y + (rowHeight - S(16)) / 2,
+                         rowRect.left + S(2) + S(16), y + (rowHeight - S(16)) / 2 + S(16)};
+            drawIconVariant(collapsed ? "chevron-right" : "chevron-down", chevron, "muted");
+            std::wstring title = row.label;
+            CharUpperBuffW(title.data(), static_cast<DWORD>(title.size()));
+            drawText(title, g_fmtUi, g_theme.foreground,
+                     static_cast<float>(rowRect.left + S(g_theme.graphHeaderTitleInset)),
+                     static_cast<float>(y),
+                     static_cast<float>(sidebarWidth - S(g_theme.graphHeaderTitleInset)),
+                     static_cast<float>(rowHeight));
+        } else if (row.kind == nc::ScmRow::Kind::Welcome) {
+            drawText(nc::isChinese() ? L"没有源代码管理存储库" : L"No source control repository",
+                     g_fmtUi, g_theme.descriptionForeground,
+                     static_cast<float>(rowRect.left + S(20)), static_cast<float>(y),
+                     static_cast<float>(sidebarWidth - S(20)),
+                     static_cast<float>(rowHeight));
+        } else {
+            const nc::ScmChange &change = g_scm.changes()[static_cast<size_t>(row.change)];
+            const wchar_t decoration = nc::scmDecoration(change);
+            // Decoration letter: green added/modified, red deleted, grey untracked.
+            nc::Rgba colour = g_theme.foreground;
+            if (decoration == L'D' || decoration == L'!') colour = g_theme.editorErrorForeground;
+            else if (decoration == L'U' || decoration == L'?') colour = g_theme.descriptionForeground;
+            else colour = g_theme.editorInfoForeground;
+            const std::wstring letter(1, decoration);
+            drawText(letter, g_fmtUi, colour, static_cast<float>(rowRect.left + S(20)),
+                     static_cast<float>(y), static_cast<float>(S(14)),
+                     static_cast<float>(rowHeight));
+            // File name, then the dimmed directory.
+            const float nameX = static_cast<float>(rowRect.left + S(36));
+            const std::wstring &name = row.label;
+            drawText(name, g_fmtUi, g_theme.foreground, nameX, static_cast<float>(y),
+                     static_cast<float>(sidebarWidth - S(60)), static_cast<float>(rowHeight));
+            if (!row.description.empty()) {
+                const float nameWidth = measureText(g_fmtUi, name);
+                drawText(row.description, g_fmtUi, g_theme.descriptionForeground,
+                         nameX + nameWidth + S(4), static_cast<float>(y),
+                         static_cast<float>(sidebarWidth - S(60) - nameWidth),
+                         static_cast<float>(rowHeight));
+            }
+            // +N −M on the right, the way VS Code's SCM file row shows it.
+            if (change.added > 0 || change.removed > 0) {
+                wchar_t counts[32]{};
+                swprintf_s(counts, L"+%d \u2212%d", change.added, change.removed);
+                const float width = measureText(g_fmtUi, counts);
+                drawText(counts, g_fmtUi, g_theme.descriptionForeground,
+                         static_cast<float>(rowRect.right - S(12)) - width,
+                         static_cast<float>(y), width, static_cast<float>(rowHeight));
+            }
+        }
+        y += rowHeight;
+    }
+    g_scmListRect = RECT{l.sidebar.left, listTop, l.sidebar.right - 1, y};
+
+    // Place the message EDIT over the input frame.
+    scmEnsureMessageEdit();
+    if (g_scmMessageEdit) {
+        const int inset = S(4);
+        SetWindowPos(g_scmMessageEdit, HWND_TOP, g_scmInputRect.left + inset,
+                     g_scmInputRect.top + inset,
+                     (g_scmInputRect.right - g_scmInputRect.left) - inset * 2,
+                     (g_scmInputRect.bottom - g_scmInputRect.top) - inset * 2,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    return y + gap;
+}
+
 void paintSourceControlSidebar(const Layout &l) {
     const int headerHeight = S(g_theme.paneHeaderHeight);
     const RECT header{l.sidebar.left, l.sidebar.top, l.sidebar.right,
@@ -3348,10 +3919,32 @@ void paintSourceControlSidebar(const Layout &l) {
         }
     }
 
+    // The SCM view owns the space between this header and the graph: the commit
+    // input, the Commit button and the two change groups (scmViewPane.ts).
+    const int scmBottom = paintScmSection(l, l.sidebar.top + headerHeight + S(4));
+    const int graphHeaderTop = scmBottom;
+    if (graphHeaderTop + headerHeight >= l.sidebar.bottom) return;
+
+    // A second 22 px pane header, "GRAPH", for the history below.
+    RECT graphChevron{l.sidebar.left + S(2), graphHeaderTop + (headerHeight - S(16)) / 2,
+                      l.sidebar.left + S(2) + S(16),
+                      graphHeaderTop + (headerHeight - S(16)) / 2 + S(16)};
+    drawIconVariant(g_graphCollapsed ? "chevron-right" : "chevron-down", graphChevron, "muted");
+    RECT separator{l.sidebar.left, graphHeaderTop - 1, l.sidebar.right, graphHeaderTop};
+    fillRect(separator, g_theme.border);
+    std::wstring graphTitle = nc::T(nc::Str::Graph);
+    if (!graphTitle.empty()) CharUpperBuffW(graphTitle.data(), static_cast<DWORD>(graphTitle.size()));
+    drawText(graphTitle, g_fmtSection, g_theme.sideBarTitleForeground,
+             static_cast<float>(l.sidebar.left + S(g_theme.graphHeaderTitleInset)),
+             static_cast<float>(graphHeaderTop),
+             static_cast<float>(l.sidebar.right - l.sidebar.left -
+                                S(g_theme.graphHeaderTitleInset)), static_cast<float>(headerHeight));
+
     if (g_graphCollapsed) return;
 
-    const RECT body{l.sidebar.left, l.sidebar.top + headerHeight, l.sidebar.right,
+    const RECT body{l.sidebar.left, graphHeaderTop + headerHeight, l.sidebar.right,
                     l.sidebar.bottom};
+    (void)header;
     g_renderTarget->PushAxisAlignedClip(
         D2D1::RectF(static_cast<float>(body.left), static_cast<float>(body.top),
                     static_cast<float>(body.right), static_cast<float>(body.bottom)),
@@ -3417,6 +4010,8 @@ void paintSidebar(const Layout &l) {
         fillRect(sep, g_theme.border);
         return;
     }
+    // The SCM message input is a child EDIT; keep it hidden outside the SCM view.
+    if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
 
     RECT header = {l.sidebar.left + S(g_theme.partTitlePaddingX), l.sidebar.top, l.sidebar.right,
                     l.sidebar.top + S(g_theme.paneHeaderHeight)};
@@ -3911,6 +4506,11 @@ void paint() {
         CombineRgn(clip, clip, previewRegion, RGN_DIFF);
         DeleteObject(previewRegion);
     }
+    if (g_diffViewer.visible() && g_diffViewerRect.right > g_diffViewerRect.left) {
+        HRGN diffRegion = CreateRectRgnIndirect(&g_diffViewerRect);
+        CombineRgn(clip, clip, diffRegion, RGN_DIFF);
+        DeleteObject(diffRegion);
+    }
     if (g_hexViewer.visible() && g_hexViewerRect.right > g_hexViewerRect.left) {
         HRGN viewerRegion = CreateRectRgnIndirect(&g_hexViewerRect);
         CombineRgn(clip, clip, viewerRegion, RGN_DIFF);
@@ -4014,9 +4614,11 @@ void layoutChildren() {
         if (g_markdownPreview.hwnd()) g_markdownPreview.hide();
         if (g_hexViewer.hwnd()) g_hexViewer.hide();
         if (g_imageViewer.hwnd()) g_imageViewer.hide();
+        if (g_diffViewer.hwnd()) g_diffViewer.hide();
         g_markdownPreviewRect = RECT{};
         g_hexViewerRect = RECT{};
         g_imageViewerRect = RECT{};
+        g_diffViewerRect = RECT{};
         return;
     }
 
@@ -4051,6 +4653,7 @@ void layoutChildren() {
     g_markdownPreviewRect = RECT{};
     g_hexViewerRect = RECT{};
     g_imageViewerRect = RECT{};
+    g_diffViewerRect = RECT{};
     const auto placeOverlay = [&](HWND window, RECT &rect) {
         if (!window) return;
         SetWindowPos(window, HWND_TOP, activeEditorRect.left, activeEditorRect.top,
@@ -4089,6 +4692,11 @@ void layoutChildren() {
         placeOverlay(g_hexViewer.hwnd(), g_hexViewerRect);
     } else if (editorMode == EditorImage && g_imageViewer.hwnd()) {
         placeOverlay(g_imageViewer.hwnd(), g_imageViewerRect);
+    } else if (editorMode == EditorDiff && g_diffViewer.hwnd()) {
+        g_diffViewer.layout(activeEditorRect);
+        g_diffViewer.show();
+        g_diffViewerRect = activeEditorRect;
+        ShowWindow(g_editor, SW_HIDE);
     }
 
     if (editorMode != EditorMarkdownPreview && editorMode != EditorMarkdownEditor &&
@@ -4097,6 +4705,7 @@ void layoutChildren() {
     }
     if (editorMode != EditorHex && g_hexViewer.hwnd()) g_hexViewer.hide();
     if (editorMode != EditorImage && g_imageViewer.hwnd()) g_imageViewer.hide();
+    if (editorMode != EditorDiff && g_diffViewer.hwnd()) g_diffViewer.hide();
 
     // Keep the find widget anchored to the editor's top-right corner.
     g_findBar.setEditor(g_editor);
@@ -5932,8 +6541,11 @@ void openViewerTab(const std::wstring &path, int mode) {
 }
 
 void openFile(const std::wstring &path) {
-    // Already open: just raise its tab.
+    // Already open: just raise its tab. A diff tab shares the path but holds no
+    // document, so it is skipped here (opening the file from the explorer must still
+    // give a text editor).
     for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (g_tabs[i].mode == EditorDiff) continue;
         if (g_tabs[i].path == path) {
             activateTab(static_cast<int>(i));
             return;
@@ -6430,7 +7042,7 @@ bool saveTabNow(int index, bool saveAs) {
     Tab &tab = g_tabs[static_cast<size_t>(index)];
     // The custom viewers are read-only: their Scintilla document is empty, so a
     // save would overwrite the image/binary with zero bytes.
-    if (tab.mode == EditorHex || tab.mode == EditorImage ||
+    if (tab.mode == EditorHex || tab.mode == EditorImage || tab.mode == EditorDiff ||
         isBinaryExtension(tab.path) || isImageViewerPath(tab.path)) {
         g_statusMessage = nc::isChinese() ? L"查看器为只读" : L"Viewer is read-only";
         InvalidateRect(g_main, nullptr, FALSE);
@@ -7588,6 +8200,9 @@ void showSourceControlView(bool reload) {
 
     if (g_gitGraph.rows().empty()) g_gitGraph.select(-1);
     clampGraphScroll();
+    // The SCM view's change list comes from `git status`; reading it here keeps the
+    // two views of the same repository in step.
+    scmReload();
     layoutChildren();
     InvalidateRect(g_main, nullptr, TRUE);
 }
@@ -7683,6 +8298,32 @@ void buildPalette() {
     changeLanguage.text = nc::isChinese() ? L"更改语言模式" : L"Change Language Mode";
     changeLanguage.shortcut = L"Ctrl+K M";
     items.push_back(changeLanguage);
+
+    // Source Control actions. VS Code contributes these from the git extension, so
+    // they are not menu entries either; they belong in the palette and on the SCM
+    // view's own buttons.
+    struct ScmPaletteEntry {
+        int command;
+        nc::Str label;
+        const wchar_t *shortcut;
+    };
+    const ScmPaletteEntry scmEntries[] = {
+        {CmdScmCommit, nc::Str::Commit, L""},
+        {CmdScmStageAll, nc::Str::StageAll, L""},
+        {CmdScmUnstageAll, nc::Str::UnstageAll, L""},
+        {CmdScmPush, nc::Str::Push, L""},
+        {CmdScmPull, nc::Str::Pull, L""},
+        {CmdScmBranches, nc::Str::Branches, L""},
+        {CmdScmRefresh, nc::Str::RefreshSourceControl, L""},
+    };
+    for (const ScmPaletteEntry &entry : scmEntries) {
+        nc::PaletteItem item;
+        item.command = entry.command;
+        item.label = entry.label;
+        item.category = nc::Str::SourceControlGraph;
+        item.shortcut = entry.shortcut;
+        items.push_back(std::move(item));
+    }
 
     g_palette.setItems(std::move(items));
 }
@@ -8123,6 +8764,13 @@ void executeCommand(int command) {
         case CmdOpenFolder: openFolderDialog(); break;
         case CmdQuickOpen: openQuickOpen(); break;
         case CmdGoToSymbol: openGoToSymbol(); break;
+        case CmdScmCommit: scmCommit(); break;
+        case CmdScmStageAll: scmStageAll(); break;
+        case CmdScmUnstageAll: scmUnstageAll(); break;
+        case CmdScmPush: scmPush(); break;
+        case CmdScmPull: scmPull(); break;
+        case CmdScmBranches: scmShowBranchMenu(); break;
+        case CmdScmRefresh: scmReload(); refreshSourceControlView(); break;
         case CmdQuickFix: openCodeActions(); break;
         case CmdColorTheme: showThemePicker(); break;
         case CmdOpenSettings: openSettingsFile(); break;
@@ -9217,6 +9865,61 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
             }
+            if (wParam == 39) {
+                // --scm-check: exercises the Source Control view against the opened
+                // folder (the harness points it at a throwaway repository).
+                KillTimer(hwnd, 39);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\scm-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    showSourceControlView(true);
+                    scmReload();
+                    std::fprintf(file, "repo=%s root=%s\n",
+                                 narrow(g_scm.repository()).c_str(),
+                                 narrow(g_rootDir).c_str());
+                    std::fprintf(file, "rows=%zu changes=%zu staged=%d unstaged=%d\n",
+                                 g_scm.rows().size(), g_scm.changes().size(),
+                                 g_scm.stagedCount(), g_scm.unstagedCount());
+                    for (const nc::ScmRow &row : g_scm.rows()) {
+                        std::fprintf(file, "row kind=%d label=%s desc=%s\n",
+                                     static_cast<int>(row.kind), narrow(row.label).c_str(),
+                                     narrow(row.description).c_str());
+                    }
+                    // The diff of the first unstaged file, through the real tab.
+                    for (size_t i = 0; i < g_scm.changes().size(); ++i) {
+                        const nc::ScmChange &change = g_scm.changes()[i];
+                        if (change.staged()) continue;
+                        openDiffTab(g_scm.repository(), change.path, false);
+                        std::fprintf(file,
+                                     "diff file=%s rows=%d added=%d removed=%d approx=%d "
+                                     "title=%s\n",
+                                     narrow(change.path).c_str(), g_diffViewer.rowCount(),
+                                     g_diffViewer.addedLines(), g_diffViewer.removedLines(),
+                                     g_diffViewer.approximate() ? 1 : 0,
+                                     narrow(g_diffViewer.title()).c_str());
+                        break;
+                    }
+                    // Stage everything, then commit through the view's own path.
+                    scmStageAll();
+                    std::fprintf(file, "after_stage staged=%d unstaged=%d\n", g_scm.stagedCount(),
+                                 g_scm.unstagedCount());
+                    g_scm.setMessage(L"scm check: automated commit");
+                    if (g_scmMessageEdit) {
+                        SetWindowTextW(g_scmMessageEdit, g_scm.message().c_str());
+                    }
+                    std::fprintf(file, "can_commit=%d\n", g_scm.canCommit() ? 1 : 0);
+                    scmCommit();
+                    std::fprintf(file, "after_commit changes=%zu staged=%d\n",
+                                 g_scm.changes().size(), g_scm.stagedCount());
+                    const std::vector<nc::GitBranch> branches = nc::gitBranches(g_scm.repository());
+                    std::fprintf(file, "branches=%zu\n", branches.size());
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
             if (wParam == 26) {
                 // Wait for initialize/initialized before asking; JDT LS needs
                 // noticeably longer than pyright to become ready.
@@ -9593,9 +10296,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             }
                         }
                     }
-                    if (!g_graphCollapsed && hoverGraphAction < 0) {
-                        const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
-                        const int index = (pt.y - top + g_graphScroll) / graphRowHeight();
+                    const int scmRowHover = scmRowAt(layout, pt);
+                    if (scmRowHover >= 0) {
+                        hoverRow = -1;
+                        g_scmHoverRow = scmRowHover;
+                    } else if (g_scmHoverRow != -1) {
+                        g_scmHoverRow = -1;
+                        InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    }
+                    // Graph rows start below the SCM block, not below the pane header.
+                    const int graphTop = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
+                    if (!g_graphCollapsed && hoverGraphAction < 0 && scmRowHover < 0 &&
+                        pt.y >= graphTop) {
+                        const int index = (pt.y - graphTop + g_graphScroll) / graphRowHeight();
                         if (index >= 0 &&
                             index < static_cast<int>(g_gitGraph.rows().size())) {
                             hoverRow = index;
@@ -9937,6 +10650,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Source Control Graph: pane header actions, collapse, then rows.
             if (g_activityIndex == 2 && PtInRect(&layout.sidebar, pt)) {
+                // The SCM block (commit input, button, change groups) sits above the
+                // graph and consumes its own clicks.
+                if (scmHandleClick(layout, pt, false)) return 0;
                 const RECT header{layout.sidebar.left, layout.sidebar.top, layout.sidebar.right,
                                   layout.sidebar.top + S(g_theme.paneHeaderHeight)};
                 if (PtInRect(&header, pt)) {
@@ -9966,7 +10682,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 if (!g_graphCollapsed) {
                     const int rowHeight = graphRowHeight();
-                    const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                    const int top =
+                        scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
                     const int index = (pt.y - top + g_graphScroll) / rowHeight;
                     if (index >= 0 && index < static_cast<int>(g_gitGraph.rows().size())) {
                         g_gitGraph.select(index);
@@ -10069,6 +10786,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // right-click in the text still reaches the Scintilla child.
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const Layout layout = computeLayout(hwnd);
+            if (g_activityIndex == 2 && PtInRect(&layout.sidebar, pt) &&
+                scmHandleClick(layout, pt, true)) {
+                return 0;
+            }
             if (PtInRect(&layout.tabStrip, pt) || (g_split && PtInRect(&layout.tabStrip2, pt))) {
                 int tabIndex = -1;
                 for (size_t i = 0; i < g_tabRects.size(); ++i) {
@@ -10708,6 +11429,19 @@ void writeDiagnostics(const std::wstring &path) {
 
 }  // namespace
 
+// Diagnostics helper for the automated --*-check flags: appends a marker to
+// build/trace.txt when NIGHTCODE_TRACE is set, so a crash during startup can be
+// narrowed to the step that did not run.
+void startupTrace(const char *what) {
+    static const bool enabled = std::getenv("NIGHTCODE_TRACE") != nullptr;
+    if (!enabled) return;
+    FILE *file = nullptr;
+    if (fopen_s(&file, "D:\\Dev\\nightcode\\build\\trace.txt", "a") == 0 && file) {
+        std::fprintf(file, "%s\n", what);
+        std::fclose(file);
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {    g_instance = instance;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -10773,6 +11507,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     rebuildTextFormats();
 
+    startupTrace("scintilla-registered");
     if (!Scintilla_RegisterClasses(instance)) return 1;
 
     WNDCLASSEXW wc{};
@@ -10787,6 +11522,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     wc.lpszClassName = L"NightCodeMain";
     RegisterClassExW(&wc);
 
+    startupTrace("creating-main-window");
     g_main = CreateWindowExW(WS_EX_APPWINDOW | WS_CLIPCHILDREN, L"NightCodeMain",
                              L"NightCode", (WS_OVERLAPPEDWINDOW & ~WS_CAPTION),
                              CW_USEDEFAULT, CW_USEDEFAULT, S(1180), S(760), nullptr, nullptr,
@@ -10815,6 +11551,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_findBar.create(g_main, g_editor)) {
         g_findBar.setTheme(g_theme);
     }
+    startupTrace("creating-chat");
     if (g_chat.create(g_main, g_assetDir)) {
         g_chat.setTheme(g_theme);
         g_chat.setAiHost(g_aiHostPtr);
@@ -10862,6 +11599,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_imageViewer.create(g_main)) {
         g_imageViewer.setTheme(g_theme);
         g_imageViewer.setDpi(g_dpi);
+    }
+    startupTrace("creating-diffviewer");
+    if (g_diffViewer.create(g_main, g_assetDir)) {
+        g_diffViewer.setTheme(g_theme);
+        g_diffViewer.setDpi(g_dpi);
+        g_diffViewer.setCloseHandler([] {
+            // The close button on the diff header closes its tab, like VS Code's
+            // diff editor tab.
+            if (g_activeTab >= 0 &&
+                g_tabs[static_cast<size_t>(g_activeTab)].mode == EditorDiff) {
+                closeTab(g_activeTab);
+            }
+        });
     }
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
     if (g_hover.create(g_main)) {
@@ -10959,6 +11709,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_codeActionCheck = true;
                 } else if (arg == L"--find-check") {
                     g_findCheck = true;
+                } else if (arg == L"--scm-check") {
+                    g_scmCheckFlag = true;
                 } else if (arg == L"--theme") {
                     if (k + 1 < argc) g_startupTheme = argv[++k];
                 } else if (arg == L"--sash-check") {
@@ -11032,6 +11784,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         setActiveEditorMode(startupEditorMode);
     }
 
+    startupTrace("show-window");
     ShowWindow(g_main, SW_SHOW);
 
     // Keep the window inside the work area: a prototype should never open
@@ -11480,7 +12233,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_tabCheck) SetTimer(g_main, 36, 900, nullptr);
     if (g_codeActionCheck) SetTimer(g_main, 37, 1200, nullptr);
     if (g_findCheck) SetTimer(g_main, 38, 900, nullptr);
+    if (g_scmCheckFlag) SetTimer(g_main, 39, 900, nullptr);
 
+    startupTrace("message-loop");
     int result = runMessageLoop();
 
     Scintilla_ReleaseResources();

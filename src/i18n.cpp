@@ -277,6 +277,29 @@ constexpr Entry kStrings[] = {
     {L"Quick Fix...", L"快速修复..."},                                     // QuickFix
     {L"Code Actions", L"代码操作"},                                        // CodeActions
     {L"No code actions available", L"没有可用的代码操作"},                  // NoCodeActions
+    {L"Staged Changes", L"暂存的更改"},                                     // StagedChanges
+    {L"Commit", L"提交"},                                                  // Commit
+    {L"Message ({0})", L"消息（{0}）"},                                     // CommitMessage
+    {L"Stage All Changes", L"暂存所有更改"},                                // StageAll
+    {L"Unstage All Changes", L"取消暂存所有更改"},                          // UnstageAll
+    {L"Stage Changes", L"暂存更改"},                                        // Stage
+    {L"Unstage Changes", L"取消暂存更改"},                                  // Unstage
+    {L"Discard Changes", L"放弃更改"},                                      // DiscardChanges
+    {L"Discard the changes to %s?", L"要放弃 %s 的更改吗？"},                // ConfirmDiscard
+    {L"Push", L"推送"},                                                    // Push
+    {L"Pull", L"拉取"},                                                    // Pull
+    {L"Branches", L"分支"},                                                // Branches
+    {L"Select Branch", L"选择分支"},                                        // SelectBranch
+    {L"Nothing to commit", L"没有可提交的更改"},                            // NothingToCommit
+    {L"Commit failed", L"提交失败"},                                        // CommitFailed
+    {L"Changes discarded", L"已放弃更改"},                                  // Discarded
+    {L"Staged", L"已暂存"},                                                // Staged
+    {L"Unstaged", L"未暂存"},                                              // Unstaged
+    {L"Working Tree", L"工作区"},                                          // WorkingTree
+    {L"Index", L"暂存区"},                                                 // Index
+    {L"Open Changes", L"打开更改"},                                        // OpenChanges
+    {L"Committed", L"已提交"},                                             // Committed
+    {L"Refresh Source Control", L"刷新源代码管理"},                         // RefreshSourceControl
 };
 
 bool g_chinese = false;
