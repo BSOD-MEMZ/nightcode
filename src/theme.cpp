@@ -350,15 +350,91 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
     return true;
 }
 
-bool Theme::loadFromFile(const std::string &path, std::string *error) {
+namespace {
+
+bool readTextFile(const std::string &path, std::string *out) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    if (!in) return false;
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    *out = buffer.str();
+    return true;
+}
+
+std::string directoryOf(const std::string &path) {
+    const size_t slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+}
+
+// VS Code theme files may chain through `include`. The child's `colors` object
+// overrides the parent's key by key, and `tokenColors` is the parent's array
+// followed by the child's (colorThemeData.ts does exactly that when it resolves
+// `include`). `depth` caps the chain so a cyclic include cannot recurse forever.
+bool loadMergedTheme(const std::string &path, Json *merged, std::string *error, int depth) {
+    if (depth > 8) {
+        if (error) *error = "theme include chain is too deep";
+        return false;
+    }
+    std::string text;
+    if (!readTextFile(path, &text)) {
         if (error) *error = "cannot open " + path;
         return false;
     }
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    return loadFromVsCodeTheme(buffer.str(), error);
+    std::string parseError;
+    Json root = Json::parse(text, &parseError);
+    if (!root.isObject()) {
+        if (error) *error = parseError.empty() ? "theme root is not an object" : parseError;
+        return false;
+    }
+
+    Json result = Json::makeObject();
+    const Json *include = root.find("include");
+    if (include && include->isString() && !include->stringValue.empty()) {
+        // `include` is relative to the including file (VSCode resolves it against
+        // the theme's own directory).
+        Json parent = Json::makeObject();
+        if (!loadMergedTheme(directoryOf(path) + include->stringValue, &parent, error, depth + 1)) {
+            return false;
+        }
+        result = std::move(parent);
+    }
+
+    if (const Json *name = root.find("name"); name && name->isString()) {
+        result.set("name", *name);
+    }
+    if (const Json *type = root.find("type"); type && type->isString()) {
+        result.set("type", *type);
+    }
+    if (const Json *colors = root.find("colors"); colors && colors->isObject()) {
+        Json mergedColors = Json::makeObject();
+        if (const Json *parentColors = result.find("colors"); parentColors && parentColors->isObject()) {
+            mergedColors = *parentColors;
+        }
+        for (const auto &entry : colors->objectValue) mergedColors.set(entry.first, entry.second);
+        result.set("colors", mergedColors);
+    }
+    if (const Json *tokens = root.find("tokenColors"); tokens && tokens->isArray()) {
+        Json mergedTokens = Json::makeArray();
+        if (const Json *parentTokens = result.find("tokenColors");
+            parentTokens && parentTokens->isArray()) {
+            mergedTokens = *parentTokens;
+        }
+        for (const Json &token : tokens->arrayValue) mergedTokens.push(token);
+        result.set("tokenColors", mergedTokens);
+    }
+    if (!result.find("colors") && root.find("colors")) {
+        result.set("colors", *root.find("colors"));
+    }
+    *merged = std::move(result);
+    return true;
+}
+
+}  // namespace
+
+bool Theme::loadFromFile(const std::string &path, std::string *error) {
+    Json merged = Json::makeObject();
+    if (!loadMergedTheme(path, &merged, error, 0)) return false;
+    return loadFromVsCodeTheme(merged.dump(), error);
 }
 
 bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
