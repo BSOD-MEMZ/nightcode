@@ -81,6 +81,47 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | Colour theme picker (View → Colour Theme) over the bundled 1.104 themes (`dark_plus`, `dark_modern`, `dark_vs`), `include` chains resolved, choice stored in `workbench.colorTheme` | ✅ | `--theme dark_vs` / `--theme "Default Dark Modern"` → diag `theme name=… file=…` |
 | Code actions (`Ctrl+.`): `textDocument/codeAction` with the caret line's diagnostics as context, results in the command palette, `WorkspaceEdit.changes` / `documentChanges` applied through the rename path | ✅ parse+apply | `tests/lsp_test.cpp` (shapes), `--codeaction-check` |
 | Find: preserve case (`Alt+P` + the replace-row toggle), query history (`Alt+Up/Down`), find in selection (`Alt+L`) | ✅ | `--find-check` → `FOO Foo foo` → `BAZ Baz baz`, `whole=8 scoped=1` |
+| Source Control view: commit message input + Commit button, "Staged Changes" / "Changes" groups with counts, status letters, `+N −M`, stage / unstage / discard per file and for everything | ✅ | `--scm-check` (throwaway repo), `tests/scmview_test.cpp`, `tests/scm_test.cpp` |
+| Side-by-side diff editor tab (HEAD↔index or index↔worktree), line backgrounds from `diffEditor.*LineBackground`, 1:1 synchronised scrolling | ✅ | `--scm-check` → `diff file=a.txt rows=5 added=2 removed=1`; `tests/diff_test.cpp` |
+| Git remote/branch actions: Push (with `--set-upstream` when the branch has none), Pull, branch picker | ✅ code | committed to no CI; `git push`/`pull` go through the user's credential helper |
+
+## Source Control: staging, commit box and diff editor (2026-12-02)
+
+`docs/vscode-feature-gaps.md` §6 asked for a staging list, a commit box and a diff
+editor. All three are in, plus push/pull and a branch picker.
+
+- **`src/scm.*`** is the write side of the git front end (`src/gitgraph.*` is the read
+  side). It runs `git.exe` **directly** — resolved from `PATH` with Git for Windows'
+  install locations as a fallback — rather than through `cmd.exe`, so a path with
+  `&`, `%` or a quote cannot be reinterpreted by the shell. Arguments are quoted
+  with the `CommandLineToArgvW` rules and every path is passed after `--`.
+  stdout and stderr share one pipe (git reports failures on stderr), and a reader
+  thread keeps a full pipe from blocking while the timeout is enforced.
+- **Credentials are never handled here.** `git push` / `git pull` run with the
+  user's configured credential helper, which on Windows is Git Credential Manager:
+  it opens the browser for the GitHub sign-in and stores the token in Windows
+  Credential Manager. NightCode does not see, store or forward a token, and it does
+  **not** ship an OAuth client id (VS Code's belongs to Microsoft, and reusing it
+  would be impersonation).
+- **`src/scmview.*`** is the view state: the staged/unstaged split, the collapsible
+  groups, the flattened row list and the commit-message state (`canCommit()` needs
+  both a non-blank message and at least one staged file). It has no Win32
+  dependency and is unit tested.
+- **`src/diff.*`** is the line diff: a longest-common-subsequence over line hashes
+  after the common prefix and suffix are stripped, then removals and additions are
+  paired into "changed" rows. A diff whose middle would need more than 4 M table
+  cells falls back to "all removed, then all added" and says so.
+- **`src/diffview.*`** is the diff tab: two read-only Scintilla panes, each fed a
+  display text built from the diff rows (one line per row on both sides, so the
+  panes are 1:1 and the scroll offset can simply be copied). Line backgrounds use
+  `diffEditor.insertedLineBackground` / `removedLineBackground`, blended over the
+  editor background because Scintilla markers take an opaque `COLORREF`.
+- **Side pairs** follow the git extension: an unstaged change compares the index
+  against the working tree, a staged one compares HEAD against the index, and an
+  untracked file has an empty left side.
+- **GitHub sign-in**: no UI. Push/Pull delegate to git; if GCM has never seen the
+  host, its own window/browser flow appears. A token in `settings.json` is not a
+  supported feature (and not needed).
 
 ## Settings, folding, themes and code actions (2026-12-01)
 
@@ -389,7 +430,8 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | Session restore | Not implemented |
 | Quick Open | Workspace file scan (max 5 000 files, skips `.git`, `node_modules`, `build`, `out`, `third_party`, `refs`, …); no file watcher/index, so a huge tree costs a scan on each Ctrl+P. |
 | Encoding | Per-tab detection and Reopen/Save with Encoding are implemented. No auto-guess setting, no UTF-32, no per-language default; characters the target code page cannot represent become `?` without a warning. UTF-16 without a BOM is still classified as binary. |
-| Source Control Graph | Sidebar only and read-only: no Changes group, no staging/commit/diff, no branch operations, no tree/list toggle, no ref filter, no commit detail/file list, no hover actions. At most 300 commits from the open folder. |
+| Source Control Graph | Read-only history in the left sidebar (the change list, staging, commit, diff and branch actions live in the SCM view above it): no tree/list toggle, no ref filter, no commit detail/file list, no hover actions, at most 300 commits from the open folder. |
+| Source Control polish | The commit input is a plain `EDIT` (no reference completion, no preview). File rows carry the status letter and `+N −M`; per-file actions live in the right-click menu instead of a hover icon row. No folder tree, no incoming/outgoing counts, no conflict resolution, no stash, no blame, no timeline. The diff viewer has no intra-line (word level) highlighting and no "ignore whitespace". `--scm-check` **commits** to the folder it is given, so only point it at a throwaway repository. |
 | Comment toggling | Fixed: `lineCommentToken()` / `blockCommentOpen()` return `nullptr` for languages without that comment form; the old code built `std::string(nullptr)` and crashed in ucrtbase. |
 | KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. **No ACP/DSH subprocess, no parallel tool calls, no retry, no diff preview/checkpoints, no image input.** |
 | KanadeAI approvals | **View Only** refuses writes; **Workspace Edit** opens a modal `MessageBox` for every edit/write/command; **Full Access** does not ask. No "always allow in this workspace", no command allow-list. |

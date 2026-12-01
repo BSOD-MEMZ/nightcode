@@ -46,6 +46,15 @@ src/hoverpanel.*      Editor hover widget (VS Code's Quick Info); markdown conte
                       laid out by chatmarkdown
 src/gitgraph.*        Git model: `git log` parsing, lane assignment for the commit
                       graph, status and diff (lane assignment unit tested)
+src/scm.*             Git write side: stage/unstage/discard/commit/push/pull/branches,
+                      `git.exe` invoked directly with CommandLineToArgvW quoting
+                      (never through cmd.exe); unit tested against a temp repository
+src/scmview.*         Source Control view state: staged/unstaged groups, rows, commit
+                      message (no Win32; unit tested)
+src/diff.*            Line diff (LCS on line hashes, prefix/suffix stripped, coarse
+                      fallback past a cell budget); unit tested
+src/diffview.*        Side-by-side diff editor tab: two read-only Scintilla panes,
+                      one display line per diff row, synced scroll, marker backgrounds
 src/gitgraphview.*    Source Control Graph view state for the left sidebar (VS Code
                       scmGraph swimlanes; painted by the shell, no child window)
 src/welcomepage.*     Welcome page + empty-editor-group content and recent folders
@@ -114,7 +123,9 @@ winget install MartinStorsjo.LLVM-MinGW.UCRT   # clang + UCRT, no MSVC required
 `NIGHTCODE_FRAME_BENCH=1` measures one chrome paint (currently ~7 ms, see below).
 
 Tests are plain `main()` programs returning non-zero on failure; the runner also links
-`src/i18n.cpp` automatically because everything may call `T(Str)`.
+`src/i18n.cpp` automatically because everything may call `T(Str)`. A test whose module
+depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp` in
+`tests/scm_test.cpp`), which keeps the runner free of a per-test table.
 
 ## How to verify UI work (this has cost hours — read it)
 
@@ -174,7 +185,10 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   `build\tab-check.txt`; `--find-check` runs preserve-case replace and find-in-selection
   through the real `FindBar` and writes `build\find-check.txt`; `--codeaction-check` requests
   `textDocument/codeAction` on the first diagnostic and writes `build\codeaction-check.txt`
-  (counts only — most clangd diagnostics have no fix without a compile database).
+  (counts only — most clangd diagnostics have no fix without a compile database);
+  `--scm-check` drives the Source Control view against the **opened folder** — it stages,
+  commits and opens a diff, then writes `build\scm-check.txt`. Because it commits, only ever
+  point it at a throwaway repository.
   Add a flag whenever you add a feature that is otherwise hard to reach without keyboard
   input (synthetic keys need a foreground window, which the test environment rarely has).
 
@@ -191,6 +205,28 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   files (`caption-close-16.png`, `letterpress-dark-normal-260.png`) exist in git from an older
   layout and are **not** produced by it, so a regeneration deletes them. Restore them with
   `git checkout -- assets/icons/caption-*.png assets/icons/letterpress-*.png`.
+
+**Git / Source Control**
+- **Invoke `git.exe` directly, never through `cmd.exe`.** A path containing `&`, `%`,
+  `^` or a quote is reinterpreted by `cmd`, which turned a file name into a shell
+  command in an early version. `src/scm.cpp` resolves the executable (PATH, then Git
+  for Windows' install locations), quotes each argument with the `CommandLineToArgvW`
+  rules and passes paths after `--`.
+- **Capture stderr as well as stdout.** Git reports every failure on stderr, so a
+  stdout-only pipe turns "Author identity unknown" into a bare exit code. `scm.cpp`
+  points both handles at one pipe and reads it on a separate thread, so a full pipe
+  cannot deadlock the timeout.
+- **Never handle GitHub credentials.** Push/pull go through the user's credential
+  helper (GCM). Do not add a token field to `settings.json`, and never copy VS Code's
+  OAuth `client_id`.
+- **A child window's `GWLP_USERDATA` is null during `WM_CREATE`.** `DiffViewer::create`
+  stores `this` *after* `CreateWindowExW` returns, so `windowProc` must fall through to
+  `DefWindowProcW` when the pointer is null — dereferencing it crashed the whole app on
+  startup with `0xC000041D` (an exception inside a user callback). The same pattern
+  applies to every child window this codebase creates.
+- **Scintilla markers take an opaque `COLORREF`.** The `diffEditor.*LineBackground`
+  colours are translucent in VS Code, so `diffview.cpp` blends them over the editor
+  background before handing them to `SCI_MARKERSETBACK`.
 
 **Settings and JSON**
 - **VS Code's own JSON is JSONC.** Its theme files contain `//` comments *and* trailing
@@ -421,7 +457,7 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   28/29 `--hover-check` request and dump, 30 `--demo-empty`, 31 `--git-check`,
   32 transient status-message timeout, 33 auto-save + disk-change watch (500 ms),
   34 `--fold-check`, 35 `--settings-check`, 36 `--tab-check`, 37 `--codeaction-check`,
-  38 `--find-check`.
+  38 `--find-check`, 39 `--scm-check`.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -466,13 +502,20 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   flat list: no Outline view, no breadcrumbs, no kind icons/nesting.
 - Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
   not appear; a hover taller than 340 DIP scrolls rather than growing.
-- Git: **read-only Source Control Graph in the left sidebar only** (the Source Control
-  activity item / Ctrl+Shift+G; VS Code's scmHistoryViewPane layout). There is no staging
-  view, no commit box, no diff editor and no branch operations; `git status` / `git diff` are
-  implemented in `src/gitgraph.*` but not yet surfaced. The graph shows at most 300 commits
-  and only from the open folder; it has no tree/list toggle, no ref filter, no commit
-  detail/file list, no hover actions and no "Outdated" badge, and selecting a commit does not
-  expand its changes.
+- Git: the Source Control view (**Ctrl+Shift+G**) has a commit input, a Commit button,
+  "Staged Changes" / "Changes" groups with stage / unstage / discard, a side-by-side
+  read-only diff editor tab, and Push / Pull / branch checkout. Below the change list,
+  the read-only **Source Control Graph** (VS Code's scmHistoryViewPane swimlanes) shows
+  at most 300 commits from the open folder, with no tree/list toggle, no ref filter, no
+  commit detail/file list, no hover actions and no "Outdated" badge; selecting a commit
+  does not expand its changes. No folder tree in the change list, no conflict-resolution
+  UI, no stash/blame/timeline, no incoming/outgoing counts, and the diff editor has no
+  intra-line (word level) highlighting.
+- **GitHub sign-in is deliberately not implemented.** `git push`/`git pull` run through
+  the user's credential helper (Git Credential Manager on Windows), which opens the
+  browser and keeps the token in Windows Credential Manager. NightCode must never store
+  a token, and must never ship or reuse an OAuth `client_id` — VS Code's belongs to
+  Microsoft and reusing it is impersonation.
 - Encoding / line endings: the status bar shows the real per-tab encoding and EOL, and both
   are clickable (Reopen with Encoding / Save with Encoding, LF/CRLF/CR). Supported encodings:
   UTF-8, UTF-8 with BOM, UTF-16 LE/BE, GBK, GB18030, Big5, Shift-JIS, EUC-KR, Windows-1252 and

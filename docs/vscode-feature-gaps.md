@@ -29,7 +29,9 @@ P1 的本轮进度（2026-12-01，详见 `docs/status.md` 同名小节）：
 | Code Actions / Quick Fix（`Ctrl+.`） | **已补**：`textDocument/codeAction`，带光标行诊断作为 context；结果进命令面板；`changes`/`documentChanges` 都会应用。仅 command 的动作会提示不支持 |
 | 当前文件查找：preserve case / 搜索历史 / 在选区中查找 | **已补**：`Alt+P`、`Alt+Up/Down`、`Alt+L`，`--find-check` 验证 |
 
-仍属 P1 未做：搜索视图真实输入框与替换、Signature Help、补全文档/图标、SCM 暂存与提交与 diff、AI diff 预览、标签拖拽重排与拖放打开。
+仍属 P1 未做：搜索视图真实输入框与替换、Signature Help、补全文档/图标、AI diff 预览、标签拖拽重排与拖放打开。SCM（暂存/提交/diff/分支/推送）已在 2026-12-02 补上。
+
+GitHub 登录：**不做 UI**。推送/拉取直接调 git，凭据由 Git Credential Manager 保管（浏览器登录 + Windows 凭据管理器）。不复用 VS Code 的 OAuth client_id（那是微软的 App），也不把 token 存进 settings.json。
 
 上一轮已经补上的：
 
@@ -125,10 +127,10 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
-| Source Control Graph | 已有（侧边栏只读） | 没有 Changes 分组、仓库选择、引用过滤、提交详情/文件列表、hover 操作、Outdated 徽章 | P1 |
-| 暂存 / 取消暂存 / 提交框 / 提交 | 没有 | `git add` / `git commit` / 输入框 | **P1** |
-| 更改列表与 diff 编辑器 | 模型有 `gitStatus`/`gitDiffFile`，没有 UI | 需要 diff 视图（可先做并排只读 diff） | **P1** |
-| 分支操作、stash、同步、blame | 没有 | 逐个补 | P2 |
+| Source Control Graph | 已有（侧边栏只读），下面新增了 SCM 变更/提交区 | 没有仓库选择、引用过滤、提交详情/文件列表、hover 操作、Outdated 徽章 | P2 |
+| 暂存 / 取消暂存 / 提交框 / 提交 | **已有**：侧边栏 SCM 视图的输入框 + Commit 按钮，逐文件与全部暂存/取消暂存，Ctrl+Enter 提交 | 输入框是普通 EDIT，没有引用补全 | — |
+| 更改列表与 diff 编辑器 | **已有**：Staged Changes / Changes 两组 + 并排只读 diff 编辑器（行背景、同步滚动） | 没有行内（词级）高亮、没有忽略空白 | — |
+| 分支操作、stash、同步、blame | **分支切换 / 推送 / 拉取已有**（凭据交给 Git Credential Manager） | 没有 stash、blame、时间线、冲突解决 UI | P2 |
 | 时间线（文件历史） | 没有 | 需要 per-file log | P2 |
 
 ## 7. 终端 / 调试 / 任务
