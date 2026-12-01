@@ -85,6 +85,16 @@ struct Theme {
     Rgba descriptionForeground{156, 156, 156, 255};  // VS Code: descriptionForeground
     Rgba editorErrorForeground{241, 76, 76, 255};      // VS Code: editorError.foreground
     Rgba editorWarningForeground{204, 167, 0, 255};    // VS Code: editorWarning.foreground
+    // Diff editor. The line colours are the defaults from
+    // src/vs/platform/theme/common/colors/editorColors.ts (defaultInsertColor
+    // RGBA(155,185,85,.2) and defaultRemoveColor RGBA(255,0,0,.2)); the text
+    // colours are the registered dark values #9ccc2c33 / #ff000033. All four are
+    // translucent in VS Code, so anything that draws them must blend them over the
+    // editor background first.
+    Rgba diffInsertedLineBackground{155, 185, 85, 51};
+    Rgba diffRemovedLineBackground{255, 0, 0, 51};
+    Rgba diffInsertedTextBackground{156, 204, 44, 51};
+    Rgba diffRemovedTextBackground{255, 0, 0, 51};
     Rgba editorInfoForeground{55, 148, 255, 255};      // VS Code: editorInfo.foreground
     Rgba scrollbarSlider{121, 121, 121, 102};
     Rgba scrollbarSliderHover{121, 121, 121, 170};

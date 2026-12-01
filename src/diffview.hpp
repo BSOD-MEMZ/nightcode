@@ -1,0 +1,95 @@
+// NightCode - side-by-side diff editor.
+//
+// VS Code's diff editor is two text models in one editor widget: the original on
+// the left, the modified text on the right, aligned row by row, with a line
+// background for inserted/removed lines and one shared scroll position. NightCode
+// has no document model to decorate, so it hosts two read-only Scintilla panes and
+// feeds each one a *display text* built from the diff rows: every row contributes
+// exactly one line to each side (an empty line where that side has nothing), which
+// makes the panes 1:1 and lets the scroll position be copied straight across.
+//
+// The line backgrounds use `diffEditor.insertedLineBackground` /
+// `removedLineBackground` from the theme. Intra-line (word level) highlighting is
+// not drawn yet; see docs/status.md.
+#pragma once
+
+#include <windows.h>
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "diff.hpp"
+#include "theme.hpp"
+
+namespace nc {
+
+class DiffViewer {
+public:
+    DiffViewer() = default;
+    ~DiffViewer();
+
+    bool create(HWND parent, const std::wstring &assetDir);
+    void setTheme(const Theme &theme);
+    void setDpi(int dpi);
+    void setCloseHandler(std::function<void()> handler);
+
+    // Fills the viewer with one diff. `title` is the file name shown in the header,
+    // and `subtitle` the two sides' labels ("HEAD" and "Working Tree", say).
+    void open(const std::wstring &title, const std::wstring &subtitle, const DiffResult &diff);
+
+    void layout(const RECT &area);
+    void show();
+    void hide();
+    bool visible() const;
+
+    HWND hwnd() const { return window_; }
+
+    // State for the automated checks (no pixels involved).
+    int addedLines() const { return added_; }
+    int removedLines() const { return removed_; }
+    int rowCount() const { return static_cast<int>(diff_.rows.size()); }
+    bool approximate() const { return diff_.approximate; }
+    const std::wstring &title() const { return title_; }
+
+private:
+    struct Pane {
+        HWND editor = nullptr;
+        std::wstring label;
+    };
+
+    static LRESULT CALLBACK windowProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK paneProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    LRESULT handle(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void createPane(Pane &pane);
+    void applyPaneConfig(Pane &pane, bool modified);
+    void fillPane(Pane &pane, bool modified);
+    void paintHeader(HDC dc);
+    void syncScrollFrom(HWND source);
+    RECT headerRect() const;
+    RECT paneRect(int index) const;
+
+    HWND parent_ = nullptr;
+    HWND window_ = nullptr;
+    std::wstring assetDir_;
+    std::wstring title_;
+    std::wstring subtitle_;
+
+    Pane left_;
+    Pane right_;
+
+    DiffResult diff_;
+    int added_ = 0;
+    int removed_ = 0;
+
+    Theme theme_{};
+    int dpi_ = 96;
+    RECT area_{};
+    bool syncing_ = false;
+    std::function<void()> closeHandler_;
+    bool hoverClose_ = false;
+    RECT closeRect_{};
+};
+
+}  // namespace nc

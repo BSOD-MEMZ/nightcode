@@ -182,6 +182,12 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "editorErrorForeground", &editorErrorForeground);
         applyColor(*colors, "editorWarningForeground", &editorWarningForeground);
         applyColor(*colors, "editorInfoForeground", &editorInfoForeground);
+        // Diff editor line/text backgrounds (VS Code registers them with alpha, so
+        // the theme file's 8-digit form is what carries the transparency).
+        applyColor(*colors, "diffEditor.insertedLineBackground", &diffInsertedLineBackground);
+        applyColor(*colors, "diffEditor.removedLineBackground", &diffRemovedLineBackground);
+        applyColor(*colors, "diffEditor.insertedTextBackground", &diffInsertedTextBackground);
+        applyColor(*colors, "diffEditor.removedTextBackground", &diffRemovedTextBackground);
         applyColor(*colors, "editor.background", &editorBackground);
         applyColor(*colors, "editor.foreground", &editorForeground);
         applyColor(*colors, "foreground", &foreground);
