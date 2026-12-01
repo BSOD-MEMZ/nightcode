@@ -443,8 +443,9 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   under the caret and the results tree has no replace, no include/exclude UI (the model
   supports both) and no grouping by folder.
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
-- No editor session restore, no quick-open (Ctrl+P); KanadeAI **chat** sessions are the
-  exception and are persisted/restored.
+- No editor session restore. Quick Open (Ctrl+P) scans the workspace on each open
+  (5 000-file cap, heavy directories skipped); there is no file watcher or persistent
+  index, and open files outside the folder are appended to the list.
 - Menus: the **Run menu is omitted** (there is no debugger/task runner to back it), so the
   title bar shows 文件/编辑/选择/视图/转到/终端/帮助 rather than VS Code's eight menus. The
   command centre is a static search box plus the current file name, not the full command

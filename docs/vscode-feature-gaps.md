@@ -26,7 +26,7 @@
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
-| Quick Open（Ctrl+P，按文件名模糊搜索） | **没有**，Ctrl+P 未绑定 | 需要工作区文件索引 + quick pick；命令面板已有可复用的模糊匹配模型 | **P0** |
+| Ctrl+P Quick Open（按文件名模糊搜索） | **已有**：扫描工作区（5 000 文件上限，跳过 `.git`/`node_modules`/`build` 等），复用命令面板的模糊匹配；Go 菜单 / Ctrl+P | 无文件监视和持久索引，大仓库每次打开都重新扫描 | — |
 | Go to Symbol（Ctrl+Shift+O，文件内符号） | 没有（LSP 只做了 definition/hover/completion/rename/format/diagnostics） | 需要 `textDocument/documentSymbol` + 符号列表 UI | **P0** |
 | Save All / Revert File / Save As | 已有（本次补齐） | — | — |
 | Auto Save（afterDelay/onFocusChange） | 没有 | 设置 + 定时器 + 文件监听；先做 afterDelay 即可 | P1 |

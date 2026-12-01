@@ -36,6 +36,7 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | Text encoding: detect UTF-8/UTF-8 BOM/UTF-16 LE/BE/ANSI; Reopen with Encoding / Save with Encoding (UTF-8, UTF-8 BOM, UTF-16 LE/BE, GBK, GB18030, Big5, Shift-JIS, EUC-KR, Windows-1252, System ANSI); status-bar picker | ✅ | GBK/UTF-16 test files open correctly and round-trip through Save with Encoding |
 | Line endings: detect LF/CRLF/CR; status-bar LF/CRLF/CR picker (`SCI_CONVERTEOLS`, marks dirty) | ✅ | CRLF test file shows CRLF and converts without changing the text |
 | Save All (Ctrl+K S) / Revert File | ✅ | File menu, command palette, Ctrl+K S |
+| Quick Open (Ctrl+P): workspace-relative file list in the quick input, fuzzy filtered, opens the chosen file; Go menu entry "Go to File..." | ✅ | typed query filters to `src\main.cpp` and opens it; 5 000-file scan cap |
 | Format Document (Shift+Alt+F via the active language server, one undo step) | ✅ | clangd formatting proven; request path is generic |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
 | Autocomplete: semantic LSP labels when a server runs; otherwise document words + Lexilla keywords + standard-library vocabulary (Java JDK, Python stdlib, JS/Go/Rust/PHP APIs); HTML/XML element suggestions; `>` auto-closes tags | ✅ | Python popup with pyright (`active=1`); Java popup without jdtls via JDK vocabulary (`active=1`); `tests/autotag_test.cpp`; `--tag-check` |
@@ -318,7 +319,8 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | LSP completion | `SCI_AUTOCSHOW` over labels, filtered by the typed word prefix; no snippets or detail column |
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
-| Session restore / quick open | Not implemented (Ctrl+P is unbound) |
+| Session restore | Not implemented |
+| Quick Open | Workspace file scan (max 5 000 files, skips `.git`, `node_modules`, `build`, `out`, `third_party`, `refs`, …); no file watcher/index, so a huge tree costs a scan on each Ctrl+P. |
 | Encoding | Per-tab detection and Reopen/Save with Encoding are implemented. No auto-guess setting, no UTF-32, no per-language default; characters the target code page cannot represent become `?` without a warning. UTF-16 without a BOM is still classified as binary. |
 | Source Control Graph | Sidebar only and read-only: no Changes group, no staging/commit/diff, no branch operations, no tree/list toggle, no ref filter, no commit detail/file list, no hover actions. At most 300 commits from the open folder. |
 | Comment toggling | Fixed: `lineCommentToken()` / `blockCommentOpen()` return `nullptr` for languages without that comment form; the old code built `std::string(nullptr)` and crashed in ucrtbase. |

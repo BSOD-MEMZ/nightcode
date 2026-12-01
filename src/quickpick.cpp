@@ -168,6 +168,22 @@ void CommandPalette::setQuery(const std::wstring &query) {
     SendMessageW(edit_, EM_SETSEL, 0, -1);
 }
 
+void CommandPalette::setPrefix(const std::wstring &prefix) {
+    prefix_ = prefix;
+    if (window_) {
+        relayout();
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void CommandPalette::setPlaceholder(const std::wstring &placeholder) {
+    placeholder_ = placeholder;
+    if (edit_) {
+        SendMessageW(edit_, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(placeholder_.c_str()));
+    }
+}
+
 void CommandPalette::reposition(const RECT &editorRect) {
     if (!window_ || !owner_) return;
     // The caller passes client coordinates of the main window; this is a popup,
@@ -204,7 +220,8 @@ void CommandPalette::relayout() {
     ensureSelectionVisible();
 
     if (edit_) {
-        SetWindowPos(edit_, nullptr, px(24), px(3), width - px(24) - px(10),
+        const int inputLeft = prefix_.empty() ? px(8) : px(24);
+        SetWindowPos(edit_, nullptr, inputLeft, px(3), width - inputLeft - px(10),
                      px(kInputHeightDip) - px(4), SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
@@ -295,8 +312,11 @@ void CommandPalette::paint(HDC dc) {
     SetBkMode(target, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(target, uiFont_);
     SetTextColor(target, toColor(theme_.descriptionForeground));
-    RECT prefix{px(10), px(1), px(22), px(1) + inputHeight};
-    DrawTextW(target, L">", -1, &prefix, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (!prefix_.empty()) {
+        RECT prefix{px(10), px(1), px(22), px(1) + inputHeight};
+        DrawTextW(target, prefix_.c_str(), -1, &prefix,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
 
     const auto &results = model_.results();
     const int rows = visibleRows();

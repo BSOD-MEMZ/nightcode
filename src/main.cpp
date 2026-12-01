@@ -891,6 +891,7 @@ enum Command {
     CmdChangeEol = 104,           // workbench.action.editor.changeEOL
     CmdSaveAll = 105,             // workbench.action.files.saveAll
     CmdRevertFile = 106,          // workbench.action.files.revert
+    CmdQuickOpen = 107,           // workbench.action.quickOpen (Ctrl+P)
 };
 
 struct MenuEntry {
@@ -946,6 +947,7 @@ const MenuEntry kViewMenu[] = {
     {CmdToggleGitGraph, nc::Str::SourceControlGraph, L"Ctrl+Shift+G"},
 };
 const MenuEntry kGoMenu[] = {
+    {CmdQuickOpen, nc::Str::GoToFile, L"Ctrl+P"},
     {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
     {CmdFindInFiles, nc::Str::SearchInFiles, L"Ctrl+Shift+F"},
 };
@@ -6968,7 +6970,96 @@ void openPalette() {
     if (!ensurePalette()) return;
     // The same widget also hosts the language picker; rebuild the command list so
     // Ctrl+Shift+P never reopens a list of languages.
+    g_palette.setPrefix(L">");
+    g_palette.setPlaceholder(L"");
     buildPalette();
+    showPalette();
+}
+
+// ---------------------------------------------------------------- quick open
+//
+// Ctrl+P: the workspace file list scored by the palette's fuzzy matcher. The scan
+// is deliberately shallow/heavy-directory-free; VS Code's quick open uses a file
+// watcher and an index, which this build does not have yet.
+constexpr int kQuickOpenFileBase = 20000;
+std::vector<std::wstring> g_quickOpenPaths;
+
+bool skipQuickOpenDirectory(const wchar_t *name) {
+    static const wchar_t *kSkipped[] = {
+        L".git",    L".svn",      L".hg",       L".vs",       L".vscode",
+        L"node_modules", L"bower_components", L"third_party", L"refs",
+        L"build",   L"out",       L"dist",     L"obj",       L"__pycache__",
+    };
+    for (const wchar_t *skip : kSkipped) {
+        if (_wcsicmp(name, skip) == 0) return true;
+    }
+    return false;
+}
+
+void collectQuickOpenFiles(const std::wstring &directory, int depth) {
+    if (depth > 24 || g_quickOpenPaths.size() >= 5000) return;
+    std::wstring pattern = directory + L"\\*";
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+        const std::wstring path = directory + L"\\" + data.cFileName;
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (skipQuickOpenDirectory(data.cFileName)) continue;
+            collectQuickOpenFiles(path, depth + 1);
+            if (g_quickOpenPaths.size() >= 5000) break;
+        } else {
+            g_quickOpenPaths.push_back(path);
+            if (g_quickOpenPaths.size() >= 5000) break;
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+}
+
+std::wstring quickOpenLabel(const std::wstring &path) {
+    if (!g_rootDir.empty() && path.size() > g_rootDir.size() + 1 &&
+        _wcsnicmp(path.c_str(), g_rootDir.c_str(), g_rootDir.size()) == 0 &&
+        path[g_rootDir.size()] == L'\\') {
+        return path.substr(g_rootDir.size() + 1);
+    }
+    return path;
+}
+
+void buildQuickOpenPalette() {
+    g_quickOpenPaths.clear();
+    if (!g_rootDir.empty()) collectQuickOpenFiles(g_rootDir, 0);
+    // Open files outside the workspace stay reachable (the user opened them
+    // explicitly, and VS Code's quick open also lists them).
+    for (const Tab &tab : g_tabs) {
+        if (tab.path.empty()) continue;
+        if (std::find(g_quickOpenPaths.begin(), g_quickOpenPaths.end(), tab.path) ==
+            g_quickOpenPaths.end()) {
+            g_quickOpenPaths.push_back(tab.path);
+        }
+    }
+    std::sort(g_quickOpenPaths.begin(), g_quickOpenPaths.end(),
+              [](const std::wstring &a, const std::wstring &b) {
+                  return _wcsicmp(quickOpenLabel(a).c_str(),
+                                  quickOpenLabel(b).c_str()) < 0;
+              });
+
+    std::vector<nc::PaletteItem> items;
+    items.reserve(g_quickOpenPaths.size());
+    for (size_t i = 0; i < g_quickOpenPaths.size(); ++i) {
+        nc::PaletteItem item;
+        item.command = kQuickOpenFileBase + static_cast<int>(i);
+        item.text = quickOpenLabel(g_quickOpenPaths[i]);
+        items.push_back(std::move(item));
+    }
+    g_palette.setItems(std::move(items));
+}
+
+void openQuickOpen() {
+    if (!ensurePalette()) return;
+    g_palette.setPrefix(L"");
+    g_palette.setPlaceholder(nc::T(nc::Str::QuickOpenPlaceholder));
+    buildQuickOpenPalette();
     showPalette();
 }
 
@@ -7008,6 +7099,8 @@ void buildLanguagePalette() {
 
 void openLanguagePicker() {
     if (!ensurePalette()) return;
+    g_palette.setPrefix(L">");
+    g_palette.setPlaceholder(L"");
     buildLanguagePalette();
     showPalette();
 }
@@ -7032,6 +7125,13 @@ void applyLanguageToActiveTab(nc::LanguageId language) {
 }
 
 void executeCommand(int command) {
+    if (command >= kQuickOpenFileBase) {
+        const int index = command - kQuickOpenFileBase;
+        if (index >= 0 && index < static_cast<int>(g_quickOpenPaths.size())) {
+            openFile(g_quickOpenPaths[static_cast<size_t>(index)]);
+        }
+        return;
+    }
     if (command >= kLanguageCommandBase) {
         applyLanguageToActiveTab(static_cast<nc::LanguageId>(command - kLanguageCommandBase));
         return;
@@ -7040,6 +7140,7 @@ void executeCommand(int command) {
         case CmdNew: newDocument(); break;
         case CmdOpenFile: openDocumentDialog(); break;
         case CmdOpenFolder: openFolderDialog(); break;
+        case CmdQuickOpen: openQuickOpen(); break;
         case CmdSave: saveDocument(false); break;
         case CmdSaveAs: saveDocument(true); break;
         case CmdSaveAll: saveAllDocuments(); break;
@@ -8781,6 +8882,13 @@ bool handleShortcut(WPARAM key) {
     if (ctrl && !shift && !alt && key == 'K') {
         g_pendingChord = 'K';
         SetTimer(g_main, 24, 2000, nullptr);
+        return true;
+    }
+
+    // Ctrl+P: Quick Open. Do not steal it while the palette itself is open (the
+    // EDIT field owns the keystroke then).
+    if (ctrl && !shift && !alt && key == 'P' && !g_palette.visible()) {
+        openQuickOpen();
         return true;
     }
 

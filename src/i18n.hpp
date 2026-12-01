@@ -163,6 +163,7 @@ enum class Str {
     SaveFileFirst,
     EncodingSaveFailed,
     GoToFile,
+    QuickOpenPlaceholder,
     SaveAll,
     RevertFile,
     Count

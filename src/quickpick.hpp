@@ -40,6 +40,12 @@ public:
     HWND hwnd() const { return window_; }
     void setQuery(const std::wstring &query);
 
+    // The command palette prefixes its input with ">"; Quick Open has no prefix
+    // and shows a placeholder inside the empty input instead. Both reset when the
+    // next palette is opened by the shell.
+    void setPrefix(const std::wstring &prefix);
+    void setPlaceholder(const std::wstring &placeholder);
+
     // Re-anchors the palette inside the editor area (client coordinates of the
     // main window).
     void reposition(const RECT &editorRect);
@@ -71,6 +77,8 @@ private:
     int dpi_ = 96;
     int scroll_ = 0;
     int hover_ = -1;
+    std::wstring prefix_ = L">";
+    std::wstring placeholder_;
     HFONT uiFont_ = nullptr;
     HFONT smallFont_ = nullptr;
     HBRUSH editBrush_ = nullptr;
