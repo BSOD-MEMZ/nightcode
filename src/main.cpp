@@ -236,7 +236,18 @@ int g_terminalDragStartHeight = 0;
 // option: the Scintilla child covers the parent's surface and the D2D DC target
 // resets the GDI clip, so the palette would never be visible.
 nc::CommandPalette g_palette;
+// The palette hosts four lists; the mode keeps a late LSP reply from replacing
+// whichever palette the user opened in the meantime.
+enum PaletteMode {
+    PaletteCommands = 0,
+    PaletteLanguage = 1,
+    PaletteQuickOpen = 2,
+    PaletteSymbols = 3,
+};
+PaletteMode g_paletteMode = PaletteCommands;
+std::vector<nc::LspSymbol> g_lspSymbols;
 void openPalette();
+void buildSymbolPalette();
 void toggleTerminal();
 void executeCommand(int command);
 void layoutChildren();
@@ -892,6 +903,7 @@ enum Command {
     CmdSaveAll = 105,             // workbench.action.files.saveAll
     CmdRevertFile = 106,          // workbench.action.files.revert
     CmdQuickOpen = 107,           // workbench.action.quickOpen (Ctrl+P)
+    CmdGoToSymbol = 108,          // workbench.action.gotoSymbol (Ctrl+Shift+O)
 };
 
 struct MenuEntry {
@@ -948,6 +960,7 @@ const MenuEntry kViewMenu[] = {
 };
 const MenuEntry kGoMenu[] = {
     {CmdQuickOpen, nc::Str::GoToFile, L"Ctrl+P"},
+    {CmdGoToSymbol, nc::Str::GoToSymbol, L"Ctrl+Shift+O"},
     {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
     {CmdFindInFiles, nc::Str::SearchInFiles, L"Ctrl+Shift+F"},
 };
@@ -4439,8 +4452,12 @@ void formatDocument() {
 
 void lspPump() {
     if (!g_lsp.running()) return;
-    const nc::LspEvents events = g_lsp.pump();
+    nc::LspEvents events = g_lsp.pump();
     if (events.serverReady) g_lspReady = true;
+    if (events.symbolsAnswered) {
+        g_lspSymbols = std::move(events.symbols);
+        if (g_paletteMode == PaletteSymbols) buildSymbolPalette();
+    }
     if (events.hasFormatting) applyFormatting(events);
     if (!events.diagnostics.empty()) applyDiagnostics(events);
     if (events.hasDefinition) {
@@ -6970,6 +6987,7 @@ void openPalette() {
     if (!ensurePalette()) return;
     // The same widget also hosts the language picker; rebuild the command list so
     // Ctrl+Shift+P never reopens a list of languages.
+    g_paletteMode = PaletteCommands;
     g_palette.setPrefix(L">");
     g_palette.setPlaceholder(L"");
     buildPalette();
@@ -7057,10 +7075,67 @@ void buildQuickOpenPalette() {
 
 void openQuickOpen() {
     if (!ensurePalette()) return;
+    g_paletteMode = PaletteQuickOpen;
     g_palette.setPrefix(L"");
     g_palette.setPlaceholder(nc::T(nc::Str::QuickOpenPlaceholder));
     buildQuickOpenPalette();
     showPalette();
+}
+
+// Ctrl+Shift+O: textDocument/documentSymbol for the active file. The quick input
+// shows the symbols (nested entries flattened) and jumps to the selection start.
+constexpr int kSymbolCommandBase = 30000;
+
+void buildSymbolPalette() {
+    std::vector<nc::PaletteItem> items;
+    if (g_lspSymbols.empty()) {
+        nc::PaletteItem item;
+        item.command = 0;
+        item.text = nc::T(nc::Str::NoSymbolsFound);
+        items.push_back(std::move(item));
+    } else {
+        items.reserve(g_lspSymbols.size());
+        for (size_t i = 0; i < g_lspSymbols.size(); ++i) {
+            nc::PaletteItem item;
+            item.command = kSymbolCommandBase + static_cast<int>(i);
+            item.text = widen(g_lspSymbols[i].name);
+            items.push_back(std::move(item));
+        }
+    }
+    g_palette.setPlaceholder(nc::T(nc::Str::GoToSymbol));
+    g_palette.setItems(std::move(items));
+}
+
+void openGoToSymbol() {
+    if (!g_editor || g_filePath.empty()) return;
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!def.lspCommand) {
+        g_statusMessage = nc::isChinese() ? L"没有可用的语言服务器"
+                                          : L"No language server for this file";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    ensureLspFor(activeLanguage());
+    if (!g_lsp.running() || !g_lspReady) {
+        g_statusMessage = g_lspStarted
+                              ? (nc::isChinese() ? L"语言服务器不可用" : L"Language server unavailable")
+                              : std::wstring(nc::T(nc::Str::NoFormatter));
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    if (!ensurePalette()) return;
+    g_paletteMode = PaletteSymbols;
+    g_palette.setPrefix(L"");
+    g_palette.setPlaceholder(nc::T(nc::Str::LoadingSymbols));
+    g_lspSymbols.clear();
+    std::vector<nc::PaletteItem> loading;
+    nc::PaletteItem item;
+    item.command = 0;
+    item.text = nc::T(nc::Str::LoadingSymbols);
+    loading.push_back(std::move(item));
+    g_palette.setItems(std::move(loading));
+    showPalette();
+    g_lsp.requestDocumentSymbols(g_filePath);
 }
 
 // Palette command ids above this dispatch to LanguageId instead of the command
@@ -7099,6 +7174,7 @@ void buildLanguagePalette() {
 
 void openLanguagePicker() {
     if (!ensurePalette()) return;
+    g_paletteMode = PaletteLanguage;
     g_palette.setPrefix(L">");
     g_palette.setPlaceholder(L"");
     buildLanguagePalette();
@@ -7125,6 +7201,24 @@ void applyLanguageToActiveTab(nc::LanguageId language) {
 }
 
 void executeCommand(int command) {
+    if (command >= kSymbolCommandBase) {
+        const int index = command - kSymbolCommandBase;
+        if (g_editor && index >= 0 && index < static_cast<int>(g_lspSymbols.size())) {
+            const nc::LspSymbol &symbol = g_lspSymbols[static_cast<size_t>(index)];
+            const Sci_Position lineStart = static_cast<Sci_Position>(
+                SendMessageW(g_editor, SCI_POSITIONFROMLINE,
+                             static_cast<WPARAM>(symbol.line), 0));
+            if (lineStart >= 0) {
+                const int byte = nc::LspClient::utf16ToByteOffset(
+                    lineUtf8(symbol.line), symbol.character);
+                SendMessageW(g_editor, SCI_GOTOPOS,
+                             static_cast<WPARAM>(lineStart + byte), 0);
+                SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+                SetFocus(g_editor);
+            }
+        }
+        return;
+    }
     if (command >= kQuickOpenFileBase) {
         const int index = command - kQuickOpenFileBase;
         if (index >= 0 && index < static_cast<int>(g_quickOpenPaths.size())) {
@@ -7141,6 +7235,7 @@ void executeCommand(int command) {
         case CmdOpenFile: openDocumentDialog(); break;
         case CmdOpenFolder: openFolderDialog(); break;
         case CmdQuickOpen: openQuickOpen(); break;
+        case CmdGoToSymbol: openGoToSymbol(); break;
         case CmdSave: saveDocument(false); break;
         case CmdSaveAs: saveDocument(true); break;
         case CmdSaveAll: saveAllDocuments(); break;
@@ -8889,6 +8984,10 @@ bool handleShortcut(WPARAM key) {
     // EDIT field owns the keystroke then).
     if (ctrl && !shift && !alt && key == 'P' && !g_palette.visible()) {
         openQuickOpen();
+        return true;
+    }
+    if (ctrl && shift && !alt && key == 'O' && !g_palette.visible()) {
+        openGoToSymbol();
         return true;
     }
 

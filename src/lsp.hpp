@@ -82,6 +82,16 @@ struct LspRenameEdit {
     std::string newText;
 };
 
+// One `DocumentSymbol` / `SymbolInformation` from textDocument/documentSymbol.
+// `depth` is the nesting level so the picker can indent children later.
+struct LspSymbol {
+    std::string name;
+    int kind = 0;
+    int line = 0;
+    int character = 0;
+    int depth = 0;
+};
+
 struct LspEvents {
     // Diagnostics keyed by the file URI the server reported.
     std::vector<std::pair<std::wstring, std::vector<LspDiagnostic>>> diagnostics;
@@ -108,6 +118,10 @@ struct LspEvents {
     bool renameAnswered = false;
     std::string renameError;
     std::vector<LspRenameEdit> renameEdits;
+    // textDocument/documentSymbol. `symbolsAnswered` is true even for an empty
+    // result, so the picker can show "No symbols found" instead of staying empty.
+    bool symbolsAnswered = false;
+    std::vector<LspSymbol> symbols;
     bool serverReady = false;
     bool serverExited = false;
 };
@@ -140,6 +154,8 @@ public:
                        const std::string &newName);
     // textDocument/hover. The reply arrives through LspEvents::hover in pump().
     void requestHover(const std::wstring &path, int line, int character);
+    // textDocument/documentSymbol; the flattened tree arrives in LspEvents::symbols.
+    void requestDocumentSymbols(const std::wstring &path);
     // `options` mirror LSP FormattingOptions; clangd still prefers .clang-format.
     void requestFormatting(const std::wstring &path, int tabSize, bool insertSpaces);
 
@@ -181,6 +197,7 @@ private:
     int pendingRename_ = -1;
     int pendingNavigationKind_ = 0;
     int pendingFormatting_ = -1;
+    int pendingSymbols_ = -1;
     std::wstring pendingFormattingPath_;
 };
 

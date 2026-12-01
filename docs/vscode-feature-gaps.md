@@ -27,7 +27,7 @@
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
 | Ctrl+P Quick Open（按文件名模糊搜索） | **已有**：扫描工作区（5 000 文件上限，跳过 `.git`/`node_modules`/`build` 等），复用命令面板的模糊匹配；Go 菜单 / Ctrl+P | 无文件监视和持久索引，大仓库每次打开都重新扫描 | — |
-| Go to Symbol（Ctrl+Shift+O，文件内符号） | 没有（LSP 只做了 definition/hover/completion/rename/format/diagnostics） | 需要 `textDocument/documentSymbol` + 符号列表 UI | **P0** |
+| Ctrl+Shift+O Go to Symbol（文件内符号） | **已有**：`textDocument/documentSymbol`（DocumentSymbol/SymbolInformation 都支持，children 已展平）→ quick input → 跳到 selectionRange.start | 没有 Outline 视图和 breadcrumbs；符号列表是平铺的，不显示嵌套层级/kind 图标 | — |
 | Save All / Revert File / Save As | 已有（本次补齐） | — | — |
 | Auto Save（afterDelay/onFocusChange） | 没有 | 设置 + 定时器 + 文件监听；先做 afterDelay 即可 | P1 |
 | 外部修改检测（文件被别的程序改了） | 没有；再次保存会直接覆盖 | `ReadDirectoryChangesW` 或保存前 mtime 检查 + 冲突提示 | P1 |
@@ -76,7 +76,7 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 |---|---|---|
 | Code Actions / Quick Fix（灯泡、Ctrl+.） | 没有 `textDocument/codeAction` | **P1** |
 | Signature Help（参数提示） | 没有 | P1 |
-| Document Symbols / Outline | 没有（也影响 Go to Symbol 和 breadcrumbs） | **P1** |
+| Document Symbols / Outline | `textDocument/documentSymbol` 已用于 Ctrl+Shift+O；还没有 Outline 视图、breadcrumbs，列表也不显示 kind/嵌套 | P1 |
 | Folding Ranges | 没有 | P1 |
 | Semantic Tokens / Inlay Hints | 没有 | P2 |
 | Call Hierarchy / Type Hierarchy | 没有 | P2 |

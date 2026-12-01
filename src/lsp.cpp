@@ -366,6 +366,46 @@ void readWorkspaceEdit(const Json &edit, std::vector<LspRenameEdit> *out) {
     }
 }
 
+// Reads a DocumentSymbol (nested `children`, `selectionRange`) or a flat
+// SymbolInformation (`location.range`) tree into a flat list. The picker shows the
+// nesting with `depth`; positions are the selection start, which is where VS Code
+// puts the caret.
+void readDocumentSymbols(const Json &item, int depth, std::vector<LspSymbol> *out) {
+    if (!item.isObject()) return;
+    const Json *name = item.find("name");
+    if (!name || !name->isString() || name->stringValue.empty()) return;
+
+    LspSymbol symbol;
+    symbol.name = name->stringValue;
+    symbol.depth = depth;
+    if (const Json *kind = item.find("kind")) symbol.kind = static_cast<int>(kind->numberValue);
+
+    const Json *range = item.find("selectionRange");
+    if (!range) {
+        if (const Json *location = item.find("location")) range = location->find("range");
+    }
+    if (!range) range = item.find("range");
+    if (range) {
+        if (const Json *start = range->find("start")) {
+            if (const Json *line = start->find("line")) {
+                symbol.line = static_cast<int>(line->numberValue);
+            }
+            if (const Json *character = start->find("character")) {
+                symbol.character = static_cast<int>(character->numberValue);
+            }
+        }
+    }
+    out->push_back(std::move(symbol));
+
+    if (const Json *children = item.find("children")) {
+        if (children->isArray()) {
+            for (const Json &child : children->arrayValue) {
+                readDocumentSymbols(child, depth + 1, out);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void LspClient::didOpen(const std::wstring &path, const std::string &languageId,
@@ -429,6 +469,20 @@ void LspClient::requestHover(const std::wstring &path, int line, int character) 
     request.set("method", Json::makeString("textDocument/hover"));
     request.set("params", positionParams(path, line, character));
     pendingHover_ = id;
+    send(frame(request.dump()));
+}
+
+void LspClient::requestDocumentSymbols(const std::wstring &path) {
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/documentSymbol"));
+    Json params = Json::makeObject();
+    params.set("textDocument",
+               Json::makeObject().set("uri", Json::makeString(toUri(path))));
+    request.set("params", params);
+    pendingSymbols_ = id;
     send(frame(request.dump()));
 }
 
@@ -664,6 +718,14 @@ LspEvents LspClient::pump() {
             // skipped by the caller instead of replacing text with nothing.
             events.renameAnswered = true;
             events.renameEdits = std::move(edits);
+        } else if (responseId == pendingSymbols_ && pendingSymbols_ != -1) {
+            pendingSymbols_ = -1;
+            events.symbolsAnswered = true;
+            const Json *result = message.find("result");
+            if (!result || !result->isArray()) continue;
+            for (const Json &item : result->arrayValue) {
+                readDocumentSymbols(item, 0, &events.symbols);
+            }
         } else if (responseId == pendingHover_ && pendingHover_ != -1) {
             pendingHover_ = -1;
             events.hoverAnswered = true;

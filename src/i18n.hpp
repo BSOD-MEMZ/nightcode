@@ -164,6 +164,9 @@ enum class Str {
     EncodingSaveFailed,
     GoToFile,
     QuickOpenPlaceholder,
+    GoToSymbol,
+    NoSymbolsFound,
+    LoadingSymbols,
     SaveAll,
     RevertFile,
     Count

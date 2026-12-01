@@ -37,6 +37,7 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | Line endings: detect LF/CRLF/CR; status-bar LF/CRLF/CR picker (`SCI_CONVERTEOLS`, marks dirty) | ✅ | CRLF test file shows CRLF and converts without changing the text |
 | Save All (Ctrl+K S) / Revert File | ✅ | File menu, command palette, Ctrl+K S |
 | Quick Open (Ctrl+P): workspace-relative file list in the quick input, fuzzy filtered, opens the chosen file; Go menu entry "Go to File..." | ✅ | typed query filters to `src\main.cpp` and opens it; 5 000-file scan cap |
+| Go to Symbol (Ctrl+Shift+O): `textDocument/documentSymbol` flattened into the quick input, jumps to the selection start; Go menu entry | ✅ | pyright on a Python class/def file → Greeter/__init__/greet/main, choosing `main` lands on `def main()` |
 | Format Document (Shift+Alt+F via the active language server, one undo step) | ✅ | clangd formatting proven; request path is generic |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
 | Autocomplete: semantic LSP labels when a server runs; otherwise document words + Lexilla keywords + standard-library vocabulary (Java JDK, Python stdlib, JS/Go/Rust/PHP APIs); HTML/XML element suggestions; `>` auto-closes tags | ✅ | Python popup with pyright (`active=1`); Java popup without jdtls via JDK vocabulary (`active=1`); `tests/autotag_test.cpp`; `--tag-check` |

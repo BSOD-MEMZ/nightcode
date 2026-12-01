@@ -230,6 +230,9 @@ constexpr Entry kStrings[] = {
     {L"Could not save the file with this encoding", L"无法使用此编码保存文件"},  // EncodingSaveFailed
     {L"Go to File...", L"转到文件..."},                                       // GoToFile
     {L"Search files by name", L"按文件名搜索文件"},                          // QuickOpenPlaceholder
+    {L"Go to Symbol...", L"转到符号..."},                                    // GoToSymbol
+    {L"No symbols found", L"未找到符号"},                                    // NoSymbolsFound
+    {L"Loading symbols...", L"正在加载符号..."},                              // LoadingSymbols
     {L"Save All", L"全部保存"},                                             // SaveAll
     {L"Revert File", L"还原文件"},                                          // RevertFile
 };

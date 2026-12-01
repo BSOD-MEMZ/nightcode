@@ -422,7 +422,8 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 - LSP completion shows the server's `detail` through `SCI_AUTOCSETTYPESEPARATOR`; snippets,
   documentation previews and kind icons are still not rendered. Diagnostics are tracked for
   the reported file, not per tab. Servers are not bundled, and only one runs at a time (tab
-  switches restart it).
+  switches restart it). Ctrl+Shift+O uses `textDocument/documentSymbol`, but the picker is a
+  flat list: no Outline view, no breadcrumbs, no kind icons/nesting.
 - Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
   not appear; a hover taller than 340 DIP scrolls rather than growing.
 - Git: **read-only Source Control Graph in the left sidebar only** (the Source Control
