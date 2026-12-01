@@ -550,6 +550,147 @@ void LspClient::requestFormatting(const std::wstring &path, int tabSize, bool in
     send(frame(request.dump()));
 }
 
+void LspClient::requestCodeActions(const std::wstring &path, int startLine, int startChar,
+                                   int endLine, int endChar,
+                                   const std::vector<LspDiagnostic> &diagnostics,
+                                   const std::string &only) {
+    // textDocument/codeAction params (LSP 3.17): range + context.triggerKind.
+    // TriggerKind 1 = Invoked (Ctrl+.), 2 = Automatic.
+    Json range = Json::makeObject();
+    range.set("start", Json::makeObject()
+                           .set("line", Json::makeNumber(startLine))
+                           .set("character", Json::makeNumber(startChar)));
+    range.set("end", Json::makeObject()
+                         .set("line", Json::makeNumber(endLine))
+                         .set("character", Json::makeNumber(endChar)));
+
+    Json diagnosticList = Json::makeArray();
+    for (const LspDiagnostic &diagnostic : diagnostics) {
+        Json item = Json::makeObject();
+        Json diagnosticRange = Json::makeObject();
+        diagnosticRange.set("start", Json::makeObject()
+                                        .set("line", Json::makeNumber(diagnostic.line))
+                                        .set("character", Json::makeNumber(diagnostic.startChar)));
+        diagnosticRange.set("end", Json::makeObject()
+                                      .set("line", Json::makeNumber(diagnostic.line))
+                                      .set("character", Json::makeNumber(diagnostic.endChar)));
+        item.set("range", diagnosticRange);
+        item.set("severity", Json::makeNumber(diagnostic.severity));
+        item.set("message", Json::makeString(diagnostic.message));
+        diagnosticList.push(std::move(item));
+    }
+
+    Json context = Json::makeObject();
+    context.set("triggerKind", Json::makeNumber(1));
+    context.set("diagnostics", std::move(diagnosticList));
+
+    Json params = Json::makeObject();
+    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(toUri(path))));
+    params.set("range", std::move(range));
+    params.set("context", std::move(context));
+    if (!only.empty()) params.set("only", Json::makeArray().push(Json::makeString(only)));
+
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/codeAction"));
+    request.set("params", params);
+    pendingCodeActions_ = id;
+    send(frame(request.dump()));
+}
+
+std::vector<LspCodeAction> LspClient::parseCodeActions(const std::string &resultJson) {
+    std::vector<LspCodeAction> actions;
+    std::string error;
+    const Json result = Json::parse(resultJson, &error);
+    if (!result.isArray()) return actions;
+
+    // A TextEdit array inside a WorkspaceEdit. `changes` is
+    // { uri: TextEdit[] }; `documentChanges` is
+    // [{ textDocument: { uri }, edits: TextEdit[] }]. Both shapes occur:
+    // clangd/pyright use `changes`, servers that support versioned edits use
+    // `documentChanges`.
+    auto appendEditsForUri = [](const std::string &uri, const Json &list, LspCodeAction *action) {
+        if (!list.isArray()) return;
+        const std::wstring path = fromUri(uri);
+        for (const Json &editItem : list.arrayValue) {
+            const Json *range = editItem.find("range");
+            const Json *newText = editItem.find("newText");
+            if (!range || !newText) continue;
+            LspRenameEdit edit;
+            edit.path = path;
+            edit.newText = newText->stringValue;
+            if (const Json *start = range->find("start")) {
+                if (const Json *line = start->find("line"))
+                    edit.startLine = static_cast<int>(line->numberValue);
+                if (const Json *character = start->find("character"))
+                    edit.startChar = static_cast<int>(character->numberValue);
+            }
+            if (const Json *end = range->find("end")) {
+                if (const Json *line = end->find("line"))
+                    edit.endLine = static_cast<int>(line->numberValue);
+                if (const Json *character = end->find("character"))
+                    edit.endChar = static_cast<int>(character->numberValue);
+            }
+            action->edits.push_back(std::move(edit));
+        }
+    };
+
+    for (const Json &item : result.arrayValue) {
+        if (!item.isObject()) continue;
+        LspCodeAction action;
+        if (const Json *title = item.find("title"); title && title->isString()) {
+            action.title = title->stringValue;
+        }
+        if (action.title.empty()) continue;
+        if (const Json *kind = item.find("kind"); kind && kind->isString()) {
+            action.kind = kind->stringValue;
+        }
+        if (const Json *preferred = item.find("isPreferred");
+            preferred && preferred->type == Json::Type::Bool) {
+            action.isPreferred = preferred->boolValue;
+        }
+        // A plain Command result carries `command` and no `edit`.
+        if (const Json *edit = item.find("edit"); edit && edit->isObject()) {
+            if (const Json *changes = edit->find("changes"); changes && changes->isObject()) {
+                for (const auto &entry : changes->objectValue) {
+                    appendEditsForUri(entry.first, entry.second, &action);
+                }
+            }
+            if (const Json *documentChanges = edit->find("documentChanges");
+                documentChanges && documentChanges->isArray()) {
+                for (const Json &change : documentChanges->arrayValue) {
+                    const Json *document = change.find("textDocument");
+                    const Json *edits = change.find("edits");
+                    if (!document || !edits) continue;
+                    const Json *uri = document->find("uri");
+                    if (!uri || !uri->isString()) continue;
+                    appendEditsForUri(uri->stringValue, *edits, &action);
+                }
+            }
+        }
+        const Json *command = item.find("command");
+        if (command) {
+            if (command->isString()) {
+                action.command = command->stringValue;
+            } else if (command->isObject()) {
+                if (const Json *id = command->find("command"); id && id->isString()) {
+                    action.command = id->stringValue;
+                }
+            }
+        }
+        actions.push_back(std::move(action));
+    }
+    // LSP says the client may return actions in any order. VS Code puts the
+    // preferred action first and otherwise keeps the server order.
+    std::stable_sort(actions.begin(), actions.end(),
+                     [](const LspCodeAction &a, const LspCodeAction &b) {
+                         return a.isPreferred && !b.isPreferred;
+                     });
+    return actions;
+}
+
 void LspClient::readerLoop() {
     char buffer[8192];
     while (running_.load()) {
@@ -796,6 +937,20 @@ LspEvents LspClient::pump() {
                 }
                 events.formatting.push_back(std::move(edit));
             }
+        } else if (responseId == pendingCodeActions_ && pendingCodeActions_ != -1) {
+            pendingCodeActions_ = -1;
+            if (std::getenv("NIGHTCODE_LSP_TRACE")) {
+                FILE *trace = nullptr;
+                fopen_s(&trace, "D:\\\\Dev\\\\nightcode\\\\build\\\\lsp-codeactions.txt", "a");
+                if (trace) {
+                    std::fprintf(trace, "RESP %s\n", raw.c_str());
+                    std::fclose(trace);
+                }
+            }
+            events.codeActionsAnswered = true;
+            const Json *result = message.find("result");
+            if (!result || !result->isArray()) continue;
+            events.codeActions = parseCodeActions(result->dump());
         } else if (responseId == 1) {
             // Response to `initialize`: announce that we are ready.
             sendNotification("initialized", Json::makeObject());

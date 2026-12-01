@@ -96,6 +96,83 @@ int main() {
         check(LspClient::utf16ToByteOffset(emoji, 1) == 4, "astral character advances 4 bytes");
     }
 
+    {
+        // textDocument/codeAction results: a CodeAction with `changes`, one with
+        // `documentChanges`, a command-only Command, and a preferred action that
+        // must sort first.
+        const std::string result = R"([
+            {
+                "title": "Add #include <string>",
+                "kind": "quickfix",
+                "edit": {
+                    "changes": {
+                        "file:///D:/proj/main.cpp": [
+                            {
+                                "range": {
+                                    "start": {"line": 0, "character": 0},
+                                    "end": {"line": 0, "character": 0}
+                                },
+                                "newText": "#include <string>\n"
+                            }
+                        ]
+                    }
+                }
+            },
+            {
+                "title": "Remove unused variable",
+                "kind": "quickfix",
+                "isPreferred": true,
+                "edit": {
+                    "documentChanges": [
+                        {
+                            "textDocument": {"uri": "file:///D:/proj/main.cpp", "version": 3},
+                            "edits": [
+                                {
+                                    "range": {
+                                        "start": {"line": 4, "character": 2},
+                                        "end": {"line": 5, "character": 0}
+                                    },
+                                    "newText": ""
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            {"title": "Organize Imports", "command": "clangd.organizeImports", "arguments": []},
+            {"title": "No payload at all"}
+        ])";
+        const std::vector<nc::LspCodeAction> actions = LspClient::parseCodeActions(result);
+        check(actions.size() == 4, "code actions: every entry is parsed");
+        if (actions.size() == 4) {
+            // The preferred action sorts first.
+            check(actions[0].title == "Remove unused variable", "code actions: preferred sorts first");
+            check(actions[0].isPreferred, "code actions: preferred flag is read");
+            check(actions[0].edits.size() == 1, "code actions: documentChanges yields edits");
+            check(actions[0].edits[0].startLine == 4 && actions[0].edits[0].startChar == 2,
+                  "code actions: edit range start is read");
+            check(actions[0].edits[0].endLine == 5 && actions[0].edits[0].endChar == 0,
+                  "code actions: edit range end is read");
+            check(actions[0].edits[0].path == L"D:\\proj\\main.cpp",
+                  "code actions: uri becomes a Windows path");
+            check(actions[0].appliesEdit(), "code actions: an action with edits applies");
+
+            check(actions[1].title == "Add #include <string>", "code actions: server order is kept");
+            check(actions[1].kind == "quickfix", "code actions: kind is read");
+            check(actions[1].edits.size() == 1, "code actions: changes yields edits");
+            check(actions[1].edits[0].newText == "#include <string>\n",
+                  "code actions: newText is read verbatim");
+
+            check(actions[2].command == "clangd.organizeImports",
+                  "code actions: a command-only action keeps its command");
+            check(!actions[2].appliesEdit(), "code actions: a command-only action has no edits");
+            check(!actions[3].appliesEdit(), "code actions: an empty action has no edits");
+        }
+        check(LspClient::parseCodeActions("[]").empty(), "code actions: empty array");
+        check(LspClient::parseCodeActions("null").empty(), "code actions: null result");
+        check(LspClient::parseCodeActions("{}").empty(), "code actions: object result is ignored");
+    }
+
     if (failures == 0) {
         std::printf("all lsp tests passed\n");
         return 0;

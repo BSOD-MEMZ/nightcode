@@ -92,6 +92,20 @@ struct LspSymbol {
     int depth = 0;
 };
 
+// One `CodeAction` from textDocument/codeAction. `edits` is flattened from
+// `edit.changes` (uri -> TextEdit[]) so it can be applied by the same code path as
+// a rename. An action with no edits but a `command` cannot be executed natively
+// (the command runs inside the server's own client), so it is reported and shown
+// but not applied — VS Code shows such an action only when its command resolves.
+struct LspCodeAction {
+    std::string title;
+    std::string kind;
+    bool isPreferred = false;
+    std::vector<LspRenameEdit> edits;
+    std::string command;
+    bool appliesEdit() const { return !edits.empty(); }
+};
+
 struct LspEvents {
     // Diagnostics keyed by the file URI the server reported.
     std::vector<std::pair<std::wstring, std::vector<LspDiagnostic>>> diagnostics;
@@ -122,6 +136,10 @@ struct LspEvents {
     // result, so the picker can show "No symbols found" instead of staying empty.
     bool symbolsAnswered = false;
     std::vector<LspSymbol> symbols;
+    // textDocument/codeAction. `codeActionsAnswered` is true even for an empty
+    // list, so the picker can say "no code actions available".
+    bool codeActionsAnswered = false;
+    std::vector<LspCodeAction> codeActions;
     bool serverReady = false;
     bool serverExited = false;
 };
@@ -158,6 +176,13 @@ public:
     void requestDocumentSymbols(const std::wstring &path);
     // `options` mirror LSP FormattingOptions; clangd still prefers .clang-format.
     void requestFormatting(const std::wstring &path, int tabSize, bool insertSpaces);
+    // textDocument/codeAction. `diagnostics` are the squiggles the server itself
+    // reported for the current line (LSP `context.diagnostics`); `only` is the
+    // requested CodeActionKind filter ("" = all). The reply lands in
+    // LspEvents::codeActions.
+    void requestCodeActions(const std::wstring &path, int startLine, int startChar, int endLine,
+                            int endChar, const std::vector<LspDiagnostic> &diagnostics,
+                            const std::string &only);
 
     // Moves whatever arrived on the wire into `events` (call from the UI thread).
     LspEvents pump();
@@ -166,6 +191,10 @@ public:
     static std::string frame(const std::string &body);
     // Parses as many complete frames as `buffer` holds, erasing them from it.
     static bool parseFrames(std::string &buffer, std::vector<std::string> &messages);
+    // The `result` array of a textDocument/codeAction response -> actions. Pure,
+    // so tests/lsp_test.cpp can cover the CodeAction/Command shapes (changes,
+    // documentChanges, command-only) without a language server.
+    static std::vector<LspCodeAction> parseCodeActions(const std::string &resultJson);
     // file:///D:/path with forward slashes and percent-encoding of the essentials.
     static std::string toUri(const std::wstring &path);
     static std::wstring fromUri(const std::string &uri);
@@ -198,6 +227,7 @@ private:
     int pendingNavigationKind_ = 0;
     int pendingFormatting_ = -1;
     int pendingSymbols_ = -1;
+    int pendingCodeActions_ = -1;
     std::wstring pendingFormattingPath_;
 };
 
