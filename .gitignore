@@ -22,6 +22,9 @@
 Thumbs.db
 desktop.ini
 
+# Python bytecode from tools/*.py
+__pycache__/
+
 # Large benchmark fixtures are generated, never committed
 /bench/data/
 /acl-recovery/
