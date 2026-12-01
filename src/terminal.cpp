@@ -214,6 +214,16 @@ void VtScreen::putCodepoint(uint32_t cp) {
     }
     if (cp < 0x20) return;  // other control characters are ignored
 
+    // The conhost erase repaint paints a single space at the line origin.
+    if (eraseArmed_ && erase_.active) {
+        if (!erase_.wroteSpace && cp == L' ' && cursorRow_ == erase_.row &&
+            cursorColumn_ == erase_.column) {
+            erase_.wroteSpace = true;
+        } else {
+            cancelCookedErase();
+        }
+    }
+
     if (cursorColumn_ >= columns_) {
         cursorColumn_ = 0;
         newline();
@@ -233,13 +243,29 @@ void VtScreen::newline() {
     }
 }
 
-void VtScreen::carriageReturn() { cursorColumn_ = 0; }
+void VtScreen::carriageReturn() {
+    if (eraseArmed_) {
+        if (erase_.active && erase_.wroteSpace && erase_.row == cursorRow_ &&
+            erase_.column == 0) {
+            completeCookedErase();
+            return;
+        }
+        if (!erase_.active) {
+            beginCookedErase(cursorRow_, 0);
+        } else {
+            cancelCookedErase();
+        }
+    }
+    cursorColumn_ = 0;
+}
 
 void VtScreen::backspace() {
+    if (eraseArmed_ && erase_.active) cancelCookedErase();
     if (cursorColumn_ > 0) --cursorColumn_;
 }
 
 void VtScreen::tab() {
+    if (eraseArmed_ && erase_.active) cancelCookedErase();
     const int next = ((cursorColumn_ / 8) + 1) * 8;
     cursorColumn_ = std::min(next, columns_ - 1);
 }
@@ -309,8 +335,71 @@ void VtScreen::eraseInLine(int mode) {
 }
 
 void VtScreen::moveCursor(int row, int column) {
-    cursorRow_ = std::max(0, std::min(row, rows_ - 1));
-    cursorColumn_ = std::max(0, std::min(column, columns_ - 1));
+    row = std::max(0, std::min(row, rows_ - 1));
+    column = std::max(0, std::min(column, columns_ - 1));
+
+    if (eraseArmed_) {
+        if (erase_.active && erase_.wroteSpace && row == erase_.row && column == erase_.column) {
+            completeCookedErase();
+            return;
+        }
+        if (!erase_.active && column == 0) {
+            beginCookedErase(row, column);
+        } else if (erase_.active) {
+            cancelCookedErase();
+        } else {
+            eraseArmed_ = false;
+        }
+    }
+
+    cursorRow_ = row;
+    cursorColumn_ = column;
+}
+
+// Called when an armed backspace repaint moves the caret to column 0. The
+// cell at that origin is saved so the space conhost paints there can be
+// undone when the pattern completes; the real caret position is kept so the
+// deletion can be applied where the user typed.
+void VtScreen::beginCookedErase(int row, int column) {
+    erase_.active = true;
+    erase_.wroteSpace = false;
+    erase_.row = row;
+    erase_.column = column;
+    erase_.saved = cells_[static_cast<size_t>(row) * columns_ + column];
+    erase_.saveRow = cursorRow_;
+    erase_.saveColumn = cursorColumn_;
+}
+
+void VtScreen::completeCookedErase() {
+    // Undo the space painted at the line origin (it overwrote the prompt or an
+    // earlier screen line there).
+    cells_[static_cast<size_t>(erase_.row) * columns_ + erase_.column] = erase_.saved;
+
+    const int row = erase_.saveRow;
+    const int column = std::max(0, erase_.saveColumn - 1);
+    if (erase_.saveColumn > 0) {
+        cells_[static_cast<size_t>(row) * columns_ + column] = blankCell();
+    }
+    cursorRow_ = row;
+    cursorColumn_ = column;
+    dirty_ = true;
+    erase_ = CookedErase{};
+    eraseArmed_ = false;
+}
+
+void VtScreen::cancelCookedErase() {
+    erase_ = CookedErase{};
+    eraseArmed_ = false;
+}
+
+void VtScreen::armCookedErase() {
+    erase_ = CookedErase{};
+    eraseArmed_ = true;
+}
+
+void VtScreen::disarmCookedErase() {
+    erase_ = CookedErase{};
+    eraseArmed_ = false;
 }
 
 void VtScreen::sgr(const std::vector<int> &params) {
@@ -437,6 +526,15 @@ void VtScreen::feed(const char *data, size_t length) {
             } else if (byte == ']') {
                 state_ = State::Osc;
                 osc_.clear();
+                ++i;
+            } else if (byte == '7') {
+                savedRow_ = cursorRow_;
+                savedColumn_ = cursorColumn_;
+                state_ = State::Ground;
+                ++i;
+            } else if (byte == '8') {
+                moveCursor(savedRow_, savedColumn_);
+                state_ = State::Ground;
                 ++i;
             } else {
                 state_ = State::Ground;  // two-byte escape, ignore
@@ -680,6 +778,14 @@ void Terminal::resize(int columns, int rows) {
 
 void Terminal::write(const std::string &text) {
     if (!inputWrite_ || text.empty()) return;
+    // A cooked-read Backspace on Windows 10 is the only thing that can trigger
+    // the origin-erase repaint this interpreter rewrites, so only arm the
+    // workaround for an actual backspace byte. The window is short: the echo
+    // comes back on the next 30 ms pump.
+    if (text.size() == 1 && (text[0] == '\x7f' || text[0] == '\x08')) {
+        screen_.armCookedErase();
+        cookedEraseDeadline_ = GetTickCount64() + 1000;
+    }
     DWORD written = 0;
     if (WriteFile(inputWrite_, text.data(), static_cast<DWORD>(text.size()), &written, nullptr)) {
         written_.fetch_add(written);
@@ -706,6 +812,14 @@ void Terminal::readerLoop() {
 }
 
 void Terminal::pump() {
+    if (cookedEraseDeadline_ != 0) {
+        if (GetTickCount64() > cookedEraseDeadline_) {
+            screen_.disarmCookedErase();
+            cookedEraseDeadline_ = 0;
+        } else if (!screen_.cookedEraseArmed()) {
+            cookedEraseDeadline_ = 0;  // the rewrite completed (or was cancelled)
+        }
+    }
     std::string chunk;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);

@@ -87,6 +87,18 @@ public:
     bool bell() const { return bell_; }
     void clearBell() { bell_ = false; }
 
+    // ---- Windows 10 ConPTY cooked-read erase workaround -------------------
+    // When the last character of a cooked input line is deleted, the inbox
+    // conhost on Windows 10 repaints the erase at the line origin (column 0,
+    // or 1;1 for the very first prompt) instead of at the caret, leaving the
+    // caret at column 0. The shell's own line buffer is correct; only the VT
+    // output is wrong. The panel arms this right before writing a Backspace
+    // byte so the interpreter can turn that repaint back into "erase the cell
+    // left of the caret and stay". Measured on 10.0.19045.6466.
+    void armCookedErase();
+    void disarmCookedErase();
+    bool cookedEraseArmed() const { return eraseArmed_; }
+
 private:
     void parse();
     void putCodepoint(uint32_t cp);
@@ -103,6 +115,25 @@ private:
     void resetAttributes();
     void pushHistoryLine(const TermCell *line);
     void finishOsc();
+    void beginCookedErase(int row, int column);
+    void completeCookedErase();
+    void cancelCookedErase();
+
+    // State for the cooked-read erase workaround. `active` is set when the
+    // conhost repaint starts moving to column 0; `wroteSpace` is set when the
+    // space it paints there arrives. A second move to the same cell completes
+    // the pattern.
+    struct CookedErase {
+        bool active = false;
+        bool wroteSpace = false;
+        int row = 0;
+        int column = 0;
+        TermCell saved{};
+        int saveRow = 0;
+        int saveColumn = 0;
+    };
+    CookedErase erase_;
+    bool eraseArmed_ = false;
 
     std::vector<TermCell> cells_;
     std::deque<std::vector<TermCell>> history_;
@@ -111,6 +142,10 @@ private:
     int rows_ = 24;
     int cursorRow_ = 0;
     int cursorColumn_ = 0;
+    // DECSC/DECRC (ESC 7 / ESC 8). ConPTY's startup repaint saves and restores
+    // the cursor this way, and applications use it to redraw in place.
+    int savedRow_ = 0;
+    int savedColumn_ = 0;
     bool cursorVisible_ = true;
     bool scrolled_ = false;
     int scrolledLines_ = 0;
@@ -193,6 +228,8 @@ private:
     // ResizePseudoConsole; keeping our grid and cursor is the only way to stay
     // consistent with the shell's own cursor.
     unsigned long long suppressUntil_ = 0;
+    // Expiry for the cooked-read erase guess armed by Terminal::write().
+    unsigned long long cookedEraseDeadline_ = 0;
 };
 
 }  // namespace nc

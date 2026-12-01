@@ -22,11 +22,17 @@
 #include <regex>
 
 #include "i18n.hpp"
+#include "menupopup.hpp"
 
 namespace nc {
 namespace {
 
 constexpr wchar_t kClassName[] = L"NightCodeTerminalPanel";
+
+// Commands returned by the "+" chevron menu.
+constexpr int kMenuNewTerminal = 1;
+constexpr int kMenuSplitTerminal = 2;
+constexpr int kMenuProfileBase = 100;
 
 // The 16 ANSI colours, VS Code's terminal.ansi* dark defaults.
 constexpr COLORREF kPalette[16] = {
@@ -114,6 +120,60 @@ std::wstring trimTitle(const std::wstring &title) {
     const size_t dash = result.find(L" - ");
     if (dash != std::wstring::npos) result = result.substr(0, dash);
     return result;
+}
+
+// ---- shell profile discovery (VS Code's Windows defaults) ----------------
+bool fileExists(const std::wstring &path) {
+    if (path.empty()) return false;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::wstring searchExecutable(const wchar_t *name) {
+    wchar_t found[MAX_PATH * 2]{};
+    const DWORD length = SearchPathW(nullptr, name, nullptr,
+                                     static_cast<DWORD>(std::size(found)), found, nullptr);
+    return length > 0 && length < std::size(found) ? std::wstring(found) : std::wstring();
+}
+
+std::wstring comspecPath() {
+    wchar_t comspec[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"COMSPEC", comspec, MAX_PATH);
+    return length > 0 ? std::wstring(comspec) : std::wstring(L"cmd.exe");
+}
+
+// Starts `exe` from a cmd that switches the console to UTF-8 first. The outer
+// cmd is what makes the profile's output UTF-8 without a re-render (see the
+// comment in Terminal::start).
+std::wstring profileCommandLine(const std::wstring &exe, const std::wstring &args) {
+    std::wstring inner = exe;
+    if (inner.find(L' ') != std::wstring::npos) inner = L"\"" + inner + L"\"";
+    if (!args.empty()) inner += L" " + args;
+    return comspecPath() + L" /k \"chcp 65001>nul & " + inner + L"\"";
+}
+
+std::wstring findGitBash() {
+    const wchar_t *roots[] = {L"ProgramFiles", L"ProgramFiles(x86)", L"GIT_INSTALL_ROOT"};
+    for (const wchar_t *root : roots) {
+        wchar_t value[MAX_PATH]{};
+        const DWORD length = GetEnvironmentVariableW(root, value, MAX_PATH);
+        if (length == 0) continue;
+        const std::wstring path = std::wstring(value) + L"\\bin\\bash.exe";
+        if (fileExists(path)) return path;
+    }
+    wchar_t local[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) {
+        const std::wstring path = std::wstring(local) + L"\\Programs\\Git\\bin\\bash.exe";
+        if (fileExists(path)) return path;
+    }
+    // PATH fallbacks must not pick up WSL's System32\bash.exe.
+    const std::wstring found = searchExecutable(L"bash.exe");
+    if (!found.empty()) {
+        std::wstring lower = found;
+        for (wchar_t &c : lower) c = static_cast<wchar_t>(towlower(c));
+        if (lower.find(L"\\git\\") != std::wstring::npos) return found;
+    }
+    return {};
 }
 
 COLORREF color256(int index) {
@@ -445,6 +505,7 @@ void TerminalPanel::composeBounds(Bounds *b) const {
     b->actionClose = RECT{};
     b->actionMaximize = RECT{};
     b->actionNew = RECT{};
+    b->actionNewDropdown = RECT{};
     b->actionKill = RECT{};
     b->actionClear = RECT{};
     b->sessionPill = RECT{};
@@ -454,6 +515,12 @@ void TerminalPanel::composeBounds(Bounds *b) const {
         right -= px(12);  // global-actions separator (1 px line, 4 + 8 px margins)
         place(b->actionClear);
         place(b->actionKill);
+        // VS Code's New Terminal is a split button: the primary "+" plus a
+        // chevron segment for the profile dropdown.
+        const int dropdownWidth = px(theme_.panelActionDropdownWidth);
+        const int top = (header - action) / 2;
+        b->actionNewDropdown = RECT{right - dropdownWidth, top, right, top + action};
+        right -= dropdownWidth;
         place(b->actionNew);
         // With one session the tabs list is hidden; the title shows that single
         // terminal instead, exactly like VS Code's single-tab title item.
@@ -578,6 +645,7 @@ TerminalPanel::Hit TerminalPanel::hitTest(int x, int y) {
         for (int i = 0; i < 5; ++i) {
             if (hit(b.viewTab[i])) return Hit{Target::ViewTab, i};
         }
+        if (hit(b.actionNewDropdown)) return Hit{Target::ActionNewDropdown, 0};
         if (hit(b.actionNew)) return Hit{Target::ActionNew, 0};
         if (hit(b.actionKill)) return Hit{Target::ActionKill, 0};
         if (hit(b.actionClear)) return Hit{Target::ActionClear, 0};
@@ -629,17 +697,72 @@ std::wstring TerminalPanel::processTitle() const {
     return trimTitle(command);
 }
 
+void TerminalPanel::ensureProfiles() {
+    if (!profiles_.empty()) return;
+    profiles_.clear();
+
+    // VS Code's default Windows profile is PowerShell, but NightCode has always
+    // opened the Windows command prompt, and the panel's tab title, the
+    // `Ctrl+Shift+\`` binding and the docs all assume it. Keep cmd as the
+    // default and list it first, like VS Code lists the default profile first.
+    Profile commandPrompt;
+    commandPrompt.name = T(Str::ProfileCommandPrompt);
+    commandPrompt.icon = "terminal-cmd";
+    profiles_.push_back(commandPrompt);
+
+    wchar_t systemRoot[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"SystemRoot", systemRoot, MAX_PATH) > 0) {
+        const std::wstring powershell =
+            std::wstring(systemRoot) +
+            L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        if (fileExists(powershell)) {
+            profiles_.push_back(Profile{T(Str::ProfileWindowsPowerShell),
+                                        profileCommandLine(powershell, L""),
+                                        "terminal-powershell"});
+        }
+    }
+
+    std::wstring pwsh = searchExecutable(L"pwsh.exe");
+    if (pwsh.empty()) {
+        wchar_t programFiles[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"ProgramFiles", programFiles, MAX_PATH) > 0) {
+            const std::wstring candidate =
+                std::wstring(programFiles) + L"\\PowerShell\\7\\pwsh.exe";
+            if (fileExists(candidate)) pwsh = candidate;
+        }
+    }
+    if (!pwsh.empty()) {
+        profiles_.push_back(
+            Profile{T(Str::ProfilePowerShell7), profileCommandLine(pwsh, L""),
+                    "terminal-powershell"});
+    }
+
+    const std::wstring bash = findGitBash();
+    if (!bash.empty()) {
+        profiles_.push_back(Profile{T(Str::ProfileGitBash),
+                                    profileCommandLine(bash, L"--login -i"),
+                                    "terminal-bash"});
+    }
+    defaultProfile_ = 0;
+}
+
 void TerminalPanel::startSession(Session &session) {
+    ensureProfiles();
+    if (!profiles_.empty()) startSession(session, profiles_[static_cast<size_t>(defaultProfile_)]);
+}
+
+void TerminalPanel::startSession(Session &session, const Profile &profile) {
     session.terminal = std::make_unique<Terminal>();
+    session.title = profile.name;
+    session.icon = profile.icon;
     if (!Terminal::available()) {
         session.started = false;
         return;
     }
     const int columns = std::max(20, gridColumns_);
     const int rows = std::max(5, gridRows_);
-    session.started = session.terminal->start(columns, rows);
+    session.started = session.terminal->start(columns, rows, profile.command);
     session.viewOffset = 0;
-    session.title = processTitle();
     session.bytesAtStart = 0;
     session.hasSelection = false;
 }
@@ -663,7 +786,15 @@ void TerminalPanel::ensureSession() {
 }
 
 void TerminalPanel::newSession() {
+    ensureProfiles();
+    newSessionWithProfile(defaultProfile_);
+}
+
+void TerminalPanel::newSessionWithProfile(int profileIndex) {
     if (!window_) return;
+    ensureProfiles();
+    if (profiles_.empty()) return;
+    profileIndex = std::clamp(profileIndex, 0, static_cast<int>(profiles_.size()) - 1);
     view_ = View::Terminal;
     // Insert the session first and recompute the layout so the shell starts at
     // its final grid size. Resizing a ConPTY immediately after CreateProcess
@@ -673,12 +804,57 @@ void TerminalPanel::newSession() {
     activeSession_ = static_cast<int>(sessions_.size()) - 1;
     tabListOffset_ = std::max(0, activeSession_ - 15);
     ensureSize();
-    startSession(*sessions_[static_cast<size_t>(activeSession_)]);
+    startSession(*sessions_[static_cast<size_t>(activeSession_)],
+                 profiles_[static_cast<size_t>(profileIndex)]);
     ensureSize();
     updateFindGeometry();
     if (findOpen_) refreshFindMatches();
     SetFocus(window_);
     InvalidateRect(window_, nullptr, TRUE);
+}
+
+void TerminalPanel::showNewTerminalMenu() {
+    if (!window_) return;
+    ensureProfiles();
+    if (profiles_.empty()) return;
+
+    // The menu stores pointers, so build the default-decorated labels first
+    // and reserve before taking c_str().
+    std::vector<std::wstring> labels;
+    labels.reserve(profiles_.size());
+    for (size_t i = 0; i < profiles_.size(); ++i) {
+        if (static_cast<int>(i) == defaultProfile_) {
+            // VS Code marks the default profile: "Command Prompt (Default)".
+            wchar_t buffer[256]{};
+            _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, T(Str::DefaultProfileName),
+                         profiles_[i].name.c_str());
+            labels.emplace_back(buffer);
+        } else {
+            labels.push_back(profiles_[i].name);
+        }
+    }
+
+    std::vector<MenuItem> items;
+    items.reserve(profiles_.size() + 3);
+    items.push_back(MenuItem{kMenuNewTerminal, T(Str::NewTerminal), L"Ctrl+Shift+`"});
+    items.push_back(MenuItem{0, nullptr, nullptr});
+    for (size_t i = 0; i < profiles_.size(); ++i) {
+        items.push_back(MenuItem{kMenuProfileBase + static_cast<int>(i), labels[i].c_str(),
+                                 nullptr});
+    }
+
+    Bounds bounds{};
+    composeBounds(&bounds);
+    POINT anchor{bounds.actionNewDropdown.left, bounds.header.bottom};
+    ClientToScreen(window_, &anchor);
+    const int chosen =
+        showMenuPopup(window_, anchor.x, anchor.y, items.data(),
+                      static_cast<int>(items.size()), theme_);
+    if (chosen >= kMenuProfileBase) {
+        newSessionWithProfile(chosen - kMenuProfileBase);
+    } else if (chosen == kMenuNewTerminal) {
+        newSession();
+    }
 }
 
 void TerminalPanel::stopSession(Session &session) {
@@ -1083,6 +1259,19 @@ void TerminalPanel::paintHeader(HDC dc, const Bounds &bounds) {
         drawIcon(dc, action.icon, "muted", action.rect, theme_.panelActionIconSize);
     }
 
+    // Chevron half of the New Terminal split button (profile dropdown).
+    if (bounds.actionNewDropdown.right > bounds.actionNewDropdown.left) {
+        if (hoverTarget_ == static_cast<int>(Target::ActionNewDropdown)) {
+            RECT box = bounds.actionNewDropdown;
+            InflateRect(&box, -px(1), -px(1));
+            fillRounded(dc, box,
+                        toColor(blendOver(theme_.toolbarHoverBackground, theme_.panelBackground)),
+                        px(5));
+        }
+        const int chevron = theme_.panelActionDropdownWidth;
+        drawIcon(dc, "chevron-down", "muted", bounds.actionNewDropdown, chevron);
+    }
+
     // Separator between view actions and the panel's global actions.
     if (bounds.actionMaximize.right > 0) {
         const int x = bounds.actionMaximize.left - px(6);
@@ -1106,7 +1295,7 @@ void TerminalPanel::paintHeader(HDC dc, const Bounds &bounds) {
         }
         RECT iconBox{bounds.sessionPill.left + px(4), 0, bounds.sessionPill.left + px(20),
                      headerHeight};
-        drawIcon(dc, "terminal", "muted", iconBox, 16);
+        drawIcon(dc, sessions_.empty() ? "terminal" : sessions_[0]->icon, "muted", iconBox, 16);
         RECT text{bounds.sessionPill.left + px(24), 0, bounds.sessionPill.right - px(6),
                   headerHeight};
         HGDIOBJ oldFont = SelectObject(dc, uiFont_);
@@ -1397,7 +1586,8 @@ void TerminalPanel::paintSessionList(HDC dc, const Bounds &bounds) {
         }
 
         RECT iconBox{row.left + px(8), row.top, row.left + px(8) + px(16), row.bottom};
-        drawIcon(dc, "terminal", activeRow ? "active" : "muted", iconBox, 16);
+        drawIcon(dc, sessions_[static_cast<size_t>(index)]->icon,
+                 activeRow ? "active" : "muted", iconBox, 16);
         RECT text{iconBox.right + px(4), row.top, row.right - px(4), row.bottom};
         HGDIOBJ oldFont = SelectObject(dc, uiFont_);
         SetTextColor(dc, toColor(activeRow ? theme_.listActiveSelectionForeground
@@ -2074,6 +2264,7 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             switch (hit.target) {
                 case Target::ViewTab: setView(static_cast<View>(hit.index)); break;
                 case Target::ActionNew: newSession(); break;
+                case Target::ActionNewDropdown: showNewTerminalMenu(); break;
                 case Target::ActionKill: killActiveSession(); break;
                 case Target::ActionClear: clearActiveSession(); break;
                 case Target::ActionMaximize:

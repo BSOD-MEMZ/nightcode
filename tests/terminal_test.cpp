@@ -137,6 +137,71 @@ int main() {
         check(screen.cell(0, 8).codepoint == L'c', "tab advances to the next 8-column stop");
     }
 
+    // ---- DECSC / DECRC (ESC 7 / ESC 8) ----------------------------------
+    {
+        nc::VtScreen saved(10, 2);
+        // ESC 7 / ESC 8 must be written as separate literals, otherwise the
+        // hex escape swallows the "7"/"8" digit.
+        feed(saved, "ab\x1b" "7" "cd\x1b" "8X");
+        check(saved.cell(0, 0).codepoint == L'a', "DECSC keeps text before the save");
+        check(saved.cell(0, 2).codepoint == L'X', "DECRC restores the saved cursor");
+        check(saved.cursorColumn() == 3, "text after DECRC advances from the saved column");
+    }
+
+    // ---- cooked-read erase workaround (Windows 10 ConPTY) ----------------
+    {
+        // The relative form conhost emits at a later prompt: CR SP CR.
+        nc::VtScreen screen(20, 4);
+        feed(screen, "P> a");
+        check(screen.cursorColumn() == 4, "caret sits after the typed character");
+        screen.armCookedErase();
+        feed(screen, "\r \r");
+        check(screen.cell(0, 0).codepoint == L'P', "the origin cell is restored");
+        check(screen.cell(0, 3).codepoint == L' ', "the typed character is erased");
+        check(screen.cursorRow() == 0 && screen.cursorColumn() == 3,
+              "the caret stays where the erased character was");
+        check(!screen.cookedEraseArmed(), "a completed rewrite disarms the guess");
+        feed(screen, "Z");
+        check(screen.lineText(0) == L"P> Z", "the next echo lands after the prompt");
+        check(screen.cursorColumn() == 4, "the echo advances the caret");
+    }
+
+    {
+        // The absolute form used for the first prompt: ESC[?25l ESC[H SP ESC[H ESC[?25h.
+        nc::VtScreen screen(20, 4);
+        feed(screen, "M\r\n\r\n\r\nP>a");
+        check(screen.cursorRow() == 3 && screen.cursorColumn() == 3,
+              "prompt and typed character are on row 3");
+        screen.armCookedErase();
+        feed(screen, "\x1b[?25l\x1b[H \x1b[H\x1b[?25h");
+        check(screen.cell(0, 0).codepoint == L'M',
+              "the banner character the redraw overwrote is restored");
+        check(screen.lineText(3) == L"P>", "the typed character is erased on its own row");
+        check(screen.cursorRow() == 3 && screen.cursorColumn() == 2,
+              "the caret is back on the prompt row");
+        check(screen.cursorVisible(), "the DECTCEM show is honoured");
+        feed(screen, "Z");
+        check(screen.lineText(3) == L"P>Z", "the echo lands on the prompt row");
+    }
+
+    {
+        // Without an armed backspace the sequences keep their literal meaning,
+        // so characters are not eaten by a spinner that blanks column 0.
+        nc::VtScreen screen(20, 4);
+        feed(screen, "ABCDE");
+        feed(screen, "\r \rX");
+        check(screen.lineText(0) == L"XBCDE", "CR SP CR is literal without an armed backspace");
+    }
+
+    {
+        // A normal destructive-backspace echo on a longer line still works.
+        nc::VtScreen screen(20, 4);
+        feed(screen, "P> ab");
+        screen.armCookedErase();
+        feed(screen, "\b \b");
+        check(screen.lineText(0) == L"P> a", "ordinary backspace echo still erases one cell");
+    }
+
     // ---- scrollback ------------------------------------------------------
     {
         nc::VtScreen screen(10, 3);

@@ -292,6 +292,9 @@ struct Theme {
     int panelActionSize = 22;         // actionbar.css:48-53 (16px icon + 3px padding)
     int panelActionIconSize = 16;
     int panelActionGap = 4;           // paneCompositePart.css:20-23
+    // Width of the chevron segment in the terminal "+" split button. VS Code's
+    // dropdown label is a 12 px codicon with -3 px margin; inferred.
+    int panelActionDropdownWidth = 12;
     int panelTitlePaddingX = 8;       // part.css:38-41
     int terminalTabListWidth = 120;   // terminalTabsList.ts:62-69 DefaultWidth
     int terminalTabHeight = 22;       // terminalTabsList.ts:62 TabHeight

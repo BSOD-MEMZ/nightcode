@@ -81,6 +81,8 @@ public:
 
     void focusTerminal();
     void newSession();
+    // Starts a session for one of the detected shells (see profiles()).
+    void newSessionWithProfile(int profileIndex);
     void nextSession();
     void previousSession();
     void killActiveSession();
@@ -110,6 +112,7 @@ private:
         None,
         ViewTab,
         ActionNew,
+        ActionNewDropdown,
         ActionKill,
         ActionClear,
         ActionMaximize,
@@ -130,9 +133,19 @@ private:
         Target target = Target::None;
         int index = 0;
     };
+    // A shell the "+" dropdown can start. `command` is the finished command
+    // line; empty means Terminal::start()'s default (the nested cmd with
+    // chcp 65001). Icon names are codicon assets ("terminal-cmd", ...).
+    struct Profile {
+        std::wstring name;
+        std::wstring command;
+        const char *icon = "terminal";
+    };
+
     struct Session {
         std::unique_ptr<Terminal> terminal;
         std::wstring title;
+        const char *icon = "terminal";
         bool started = false;
         int viewOffset = 0;  // lines scrolled up from the live end
         // Selection in absolute line/column coordinates.
@@ -164,6 +177,7 @@ private:
         RECT viewTab[5]{};
         RECT viewTabLabel[5]{}; // text box, for hit-testing without padding
         RECT actionNew{};
+        RECT actionNewDropdown{};
         RECT actionKill{};
         RECT actionClear{};
         RECT actionMaximize{};
@@ -201,7 +215,10 @@ private:
     HBITMAP memoryBitmap(HDC dc, int width, int height);
 
     void ensureSession();
+    void ensureProfiles();
     void startSession(Session &session);
+    void startSession(Session &session, const Profile &profile);
+    void showNewTerminalMenu();
     void stopSession(Session &session);
     void setActiveSession(int index);
     void scrollBy(int lines);
@@ -261,6 +278,10 @@ private:
     int hoverIndex_ = -1;
 
     std::vector<std::unique_ptr<Session>> sessions_;
+    // Profiles are resolved once (lazily) from the environment, in VS Code's
+    // default Windows order. The first one is the default target of "+".
+    std::vector<Profile> profiles_;
+    int defaultProfile_ = 0;
     int activeSession_ = -1;
     int tabListOffset_ = 0;
     int gridColumns_ = 0;

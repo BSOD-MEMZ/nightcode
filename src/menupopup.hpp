@@ -6,6 +6,8 @@
 
 #include <windows.h>
 
+#include <string>
+
 #include "theme.hpp"
 
 namespace nc {
