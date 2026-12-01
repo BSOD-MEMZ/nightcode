@@ -13,6 +13,26 @@
 
 ## 0. 本次已经补上的
 
+P1 的本轮进度（2026-12-01，详见 `docs/status.md` 同名小节）：
+
+| 能力 | 状态 |
+|---|---|
+| 设置模型 + `settings.json`（`editor.*` / `files.*` / `workbench.colorTheme` / `[language]` 覆盖，JSONC） | **已补**：`src/settings.*`，`--settings-check`，`tests/settings_test.cpp` |
+| Tab size / Insert spaces / Detect indentation 状态栏菜单（含 Change Tab Display Size、Detect from Content、Convert to Spaces/Tabs、Trim Trailing Whitespace） | **已补**：状态栏可点击，`--diag` 可见每标签 `tabSize` |
+| Trim trailing whitespace / Insert final newline / Trim final newlines / Format on save | **已补**：保存参与者，format-on-save 走 LSP 后再写盘 |
+| Auto Save（afterDelay / onFocusChange / onWindowChange） | **已补**：timer 33 + `files.autoSaveDelay` |
+| 外部修改检测 | **已补**：2 s 轮询 mtime+size；干净缓冲区静默重载，脏缓冲区询问 |
+| 折叠（Folding） | **已补**：Lexilla fold 属性 + 行高宽度的字形边栏 + codicon 箭头，`Ctrl+K Ctrl+L/0/J` |
+| 分屏 sash 可拖 + 比例可调 | **已补**：`--sash-check` 证明 0.5→0.8→双击回 0.5 |
+| 编辑器标签右键菜单（关闭其他/右侧、固定、复制路径/相对路径、在资源管理器中显示） | **已补**：`--tab-check`；固定标签排在前面并显示 pin 图标 |
+| 主题选择器 | **已补**：View → 颜色主题，三个 1.104 深色主题，`include` 链已解析，选择写入设置 |
+| Code Actions / Quick Fix（`Ctrl+.`） | **已补**：`textDocument/codeAction`，带光标行诊断作为 context；结果进命令面板；`changes`/`documentChanges` 都会应用。仅 command 的动作会提示不支持 |
+| 当前文件查找：preserve case / 搜索历史 / 在选区中查找 | **已补**：`Alt+P`、`Alt+Up/Down`、`Alt+L`，`--find-check` 验证 |
+
+仍属 P1 未做：搜索视图真实输入框与替换、Signature Help、补全文档/图标、SCM 暂存与提交与 diff、AI diff 预览、标签拖拽重排与拖放打开。
+
+上一轮已经补上的：
+
 | 能力 | 状态 |
 |---|---|
 | 右键 → Toggle Line Comment / Toggle Block Comment 在无行注释语言（Plain Text、HTML、CSS、Markdown…）上崩溃 | **已修**：`lineCommentToken()` / `blockCommentOpen()` 返回 `nullptr` 时先判空，不再构造 `std::string(nullptr)`（崩溃点在 ucrtbase 的 `strlen`）。状态栏显示 "No line comment for this language"，C++ 文件会插入 `// `。 |
@@ -29,8 +49,8 @@
 | Ctrl+P Quick Open（按文件名模糊搜索） | **已有**：扫描工作区（5 000 文件上限，跳过 `.git`/`node_modules`/`build` 等），复用命令面板的模糊匹配；Go 菜单 / Ctrl+P | 无文件监视和持久索引，大仓库每次打开都重新扫描 | — |
 | Ctrl+Shift+O Go to Symbol（文件内符号） | **已有**：`textDocument/documentSymbol`（DocumentSymbol/SymbolInformation 都支持，children 已展平）→ quick input → 跳到 selectionRange.start | 没有 Outline 视图和 breadcrumbs；符号列表是平铺的，不显示嵌套层级/kind 图标 | — |
 | Save All / Revert File / Save As | 已有（本次补齐） | — | — |
-| Auto Save（afterDelay/onFocusChange） | 没有 | 设置 + 定时器 + 文件监听；先做 afterDelay 即可 | P1 |
-| 外部修改检测（文件被别的程序改了） | 没有；再次保存会直接覆盖 | `ReadDirectoryChangesW` 或保存前 mtime 检查 + 冲突提示 | P1 |
+| Auto Save（afterDelay/onFocusChange） | **已有**（`files.autoSave` + `files.autoSaveDelay`，timer 33） | — | — |
+| 外部修改检测（文件被别的程序改了） | **已有**：2 s 轮询 mtime+size；干净缓冲区自动重载，脏缓冲区询问 | 未用 `ReadDirectoryChangesW`，同尺寸同时间戳的改动可能漏检 | — |
 | 编辑会话恢复（重启后恢复标签、光标、折叠） | 没有（只有 KanadeAI 聊天会话持久化） | 需要按工作区写 session JSON | P1 |
 | 拖放文件到窗口 / 标签拖拽重排 / 拆分标签组 | 只能通过打开对话框；标签固定顺序；最多两组 | 标签拖拽 + 组间移动是较大的 UI 工作 | P1 |
 | 最近文件、快速切换（Ctrl+Tab MRU） | Ctrl+Tab 只按数组顺序切换 | MRU 栈 | P2 |
@@ -45,15 +65,15 @@ VS Code 的"基本文本编辑器"体验很大一部分来自这些设置项。N
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
 | Settings UI（Ctrl+,） / `settings.json` | 没有 | 需要设置模型、JSON 读写、设置页或至少 settings.json 编辑器 | **P1** |
-| Tab size / Insert spaces / Detect indentation / Convert indentation | 状态栏固定 "Spaces: 4" | 每语言默认 + 每文件检测 + 状态栏点击切换 | **P1** |
-| Trim trailing whitespace / Insert final newline / Trim final newlines | 没有 | 保存时处理，设置项控制 | P1 |
-| Format on save / format on type | 没有 | 保存时调用现有 LSP formatting | P1 |
+| Tab size / Insert spaces / Detect indentation / Convert indentation | **已有**：每标签 tabSize/insertSpaces、内容检测、状态栏菜单 | 检测算法不是 VS Code 的逐字节移植（见 status.md） | — |
+| Trim trailing whitespace / Insert final newline / Trim final newlines | **已有**：保存参与者，受设置控制 | — | — |
+| Format on save / format on type | **format on save 已有**（保存等到 LSP 回复后再写盘）；format on type 仍无 | 语言服务器必须实现 `textDocument/formatting` | P2 |
 | Render whitespace / render control characters | 没有 | Scintilla 可用 `SCI_SETVIEWWS` / `SCI_SETVIEWEOL` | P2 |
 | Bracket pair colorization / indent guides | 无括号着色；indent guide 颜色在主题里但未绘制 | Scintilla 的 brace highlight 可以接近，但不是 VS Code 的彩色括号 | P2 |
 | Minimap | 没有 | 自绘缩略图 + 视口滑块；内存/性能要评估 | P2 |
 | Sticky scroll | 没有 | 需要行高缓存和滚动锚点 | P2 |
 | Breadcrumbs | 没有 | 需要符号/路径栏 | P2 |
-| Folding（代码折叠） | 只有 Ctrl+K Ctrl+L 命令入口，没有折叠边栏 | Scintilla 有 folding API；需要 lexer 属性 + 边栏标记 | P1 |
+| Folding（代码折叠） | **已有**：Lexista fold 属性、字形边栏（行高宽度）、codicon 箭头、Ctrl+K Ctrl+L/0/J | `editor.foldingStrategy` 未实现（没有 LSP foldingRange），折叠区间来自 lexer | — |
 | Word wrap / 列选择 / 多光标 | wrap、Ctrl+D、Ctrl+Shift+L、Alt+Shift+上下 | 缺 Alt+Click 加光标、Ctrl+Alt+上下（部分已有）、列选择模式 | P2 |
 | 缩进参考线 | 没有绘制 | 可以用 `SCI_SETINDENTATIONGUIDES` | P2 |
 | 行高比例设置 | `lineHeightRatio` 在 tokens 里但未应用 | Scintilla 行高限制，见 AGENTS | P2 |
@@ -62,7 +82,7 @@ VS Code 的"基本文本编辑器"体验很大一部分来自这些设置项。N
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
-| 当前文件查找/替换（正则、大小写、整词、选区、保留大小写、历史） | 已有查找/替换/跳转、全匹配高亮、`1 of N`、替换一个/全部、Scintilla 正则 | 缺 preserve case、搜索历史、Search selection、查找范围内的“在选区中查找” | P1 |
+| 当前文件查找/替换（正则、大小写、整词、选区、保留大小写、历史） | **全部已有**：查找/替换/跳转、全匹配高亮、`1 of N`、替换一个/全部、Scintilla 正则、preserve case（Alt+P）、历史（Alt+Up/Down）、在选区中查找（Alt+L） | — | — |
 | 在文件中查找/替换（Ctrl+Shift+F） | 有工作区搜索和结果树；查询框不是真实 EDIT；模型有 include/exclude 但无 UI；没有替换 | 需要真实输入框、替换、include/exclude 控件、按文件夹分组 | **P1** |
 | 搜索结果的多选/批量替换/预览 | 没有 | 需要结果模型扩展 | P2 |
 | 搜索编辑器的“搜索编辑器” | 没有 | 非必要 | P2 |
@@ -74,7 +94,7 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 
 | VS Code 能力 | 差距 | 优先级 |
 |---|---|---|
-| Code Actions / Quick Fix（灯泡、Ctrl+.） | 没有 `textDocument/codeAction` | **P1** |
+| Code Actions / Quick Fix（灯泡、Ctrl+.） | **Ctrl+. 已有**：请求 + 命令面板选择 + `WorkspaceEdit` 应用 | 没有灯泡图标、没有 only 过滤、没有自动触发、仅 command 的动作不支持 | — |
 | Signature Help（参数提示） | 没有 | P1 |
 | Document Symbols / Outline | `textDocument/documentSymbol` 已用于 Ctrl+Shift+O；还没有 Outline 视图、breadcrumbs，列表也不显示 kind/嵌套 | P1 |
 | Folding Ranges | 没有 | P1 |
@@ -89,13 +109,13 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
-| 主题选择器 | 只从 `themes/dark_plus.json` 加载 | 需要主题列表 + 热切换 | P1 |
+| 主题选择器 | **已有**：View → 颜色主题（dark_plus / dark_modern / dark_vs，含 include 链） | 没有浅色主题，没有主题预览缩略图 | — |
 | 快捷键编辑器 | 没有 | 需要 keybindings 模型和 UI | P2 |
 | 扩展 / 插件 | 没有（插件架构只有文档） | 与原生/低内存目标冲突，需要单独设计 | 超出范围/后续 |
 | Zen mode / 全屏 / 居中布局 | 没有 | 可以后做 | P2 |
 | 面板：Problems 真实；Output/Debug Console/Ports 是占位 | 占位 | Output 可以接命令输出；Debug Console 需要调试器 | P2 |
-| 编辑器标签：关闭其他/关闭右侧/固定/预览标签 | 只能逐个关闭、Ctrl+K Ctrl+W 关闭全部 | 标签右键菜单 | P1 |
-| 分屏：只能两组、比例固定 50%、sash 不可拖 | 两组固定 50% | 可拖 sash、更多组 | P1 |
+| 编辑器标签：关闭其他/关闭右侧/固定/预览标签 | **右键菜单已有**：关闭/关闭其他/关闭右侧/固定/复制路径/在资源管理器中显示 | 没有"预览标签"（单击预览、双击常驻）和拖拽重排 | P2 |
+| 分屏：只能两组、比例固定 50%、sash 不可拖 | **sash 已可拖**，双击回 50% | 仍只有两组 | — |
 | 状态栏：分支、同步、错误/警告可点击 | 有文件、问题数、行列、缩进、编码、EOL、语言 | 缺少分支/同步状态；问题项不可点击 | P2 |
 | 命令中心（完整版） | 静态搜索框 + 文件名 | 需要最近文件/命令建议 | P2 |
 | Welcome / 空编辑器组 | 已有 | — | — |
@@ -141,15 +161,17 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 
 ## 10. 建议的推进顺序
 
-1. **Quick Open（Ctrl+P）+ Go to Symbol（Ctrl+Shift+O）**：这两个是"基本编辑器"最刺眼的缺口，
-   而且复用现有命令面板/模糊匹配的成本可控。
-2. **设置模型 + Settings UI（哪怕是 settings.json）+ 缩进/自动保存/trim/final newline**：
-   把写死的行为变成可配置，是后面所有功能的地基。
-3. **文件操作与标签管理**：新建/重命名/删除/在资源管理器中显示、关闭其他/右侧、标签拖拽。
-4. **折叠 + Outline/Breadcrumbs**：同一套 documentSymbol/foldingRange 数据可以服务三个 UI。
-5. **语言功能**：Code Actions、Signature Help、补全文档/图标。
-6. **源代码管理**：暂存/提交/diff 视图。
+1. ~~Quick Open（Ctrl+P）+ Go to Symbol（Ctrl+Shift+O）~~：已完成（见 `docs/status.md`）。
+2. ~~设置模型 + `settings.json` + 缩进/自动保存/trim/final newline~~：已完成。剩下的
+   Settings **UI**（Ctrl+, 的可视化设置页）仍未做——现在只有 JSON 编辑器。
+3. **文件操作与标签管理**：新建/重命名/删除已可从资源管理器？否——仍缺文件操作；
+   关闭其他/关闭右侧/固定已完成，**标签拖拽重排**与**拖放打开**仍未做。
+4. ~~折叠~~（已完成）+ **Outline/Breadcrumbs**（仍未做，需要 documentSymbol 的嵌套 UI）。
+5. **语言功能**：~~Code Actions~~（已完成）；**Signature Help**、**补全文档/图标** 仍未做。
+6. **源代码管理**：暂存/提交/diff 视图——仍未做，是剩下的最大一块 P1。
 7. **调试器/扩展/远程**：与"原生、低内存、不嵌入 Chromium"的硬约束冲突最大，放在最后单独设计。
+8. **AI diff 预览**：Workspace Edit 现在直接写盘（可确认），没有 diff 模型。
+9. **搜索视图的真实输入框 + 替换 + include/exclude UI**：模型已支持，UI 未接。
 
 ## 11. 如何验证本清单
 

@@ -34,6 +34,8 @@ src/autotag.*         HTML/XML tag rules: closing tag for a typed '>', tag-name 
                       document/HTML tag lists (no Win32; unit tested)
 src/syntax.hpp        C/C++ style id -> TokenRole mapping (reused by languages.cpp)
 src/i18n.*            String table (en/zh), follows the Windows UI language
+src/settings.*        VS Code settings model: editor.* / files.* / workbench.colorTheme,
+                      [language] overrides, JSONC read/write, guessIndentation (tested)
 src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* helpers)
 src/search.*          Multithreaded "find in files" engine
 src/searchview.*      Search view model: include/exclude globs, results grouped by
@@ -163,6 +165,16 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   `build\git-check.txt` (commit count, current/selected row, and the first rows'
   swimlane lanes).
   `--demo-empty` closes every tab so the empty editor group can be captured.
+  `--settings-check` writes `build\settings-check.txt` (resolved settings, every tab's
+  tabSize/insertSpaces and what Scintilla actually received); `--fold-check` folds everything
+  and writes `build\fold-check.txt` (`headers=N contracted=M margin=<line height>`) plus a
+  per-line fold-level dump; `--theme <label|file>` selects a bundled theme at startup so the
+  picker's load path is verifiable (`--diag` then reports `theme name=… file=…`);
+  `--tab-check` pins/unpins, closes others and copies a relative path, writing
+  `build\tab-check.txt`; `--find-check` runs preserve-case replace and find-in-selection
+  through the real `FindBar` and writes `build\find-check.txt`; `--codeaction-check` requests
+  `textDocument/codeAction` on the first diagnostic and writes `build\codeaction-check.txt`
+  (counts only — most clangd diagnostics have no fix without a compile database).
   Add a flag whenever you add a feature that is otherwise hard to reach without keyboard
   input (synthetic keys need a foreground window, which the test environment rarely has).
 
@@ -174,6 +186,23 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   once truncated `README.md` to 0 bytes (because the read returned empty and the write
   persisted it). Use the `edit` tool, which errors when the old text is absent. After any
   scripted write, check the file size.
+- **Run `python tools/make-icons.py` after adding a codicon, and check `git status assets/`.**
+  The generator only writes `<name>-<variant>-<size>.png`; a handful of legacy variant-less
+  files (`caption-close-16.png`, `letterpress-dark-normal-260.png`) exist in git from an older
+  layout and are **not** produced by it, so a regeneration deletes them. Restore them with
+  `git checkout -- assets/icons/caption-*.png assets/icons/letterpress-*.png`.
+
+**Settings and JSON**
+- **VS Code's own JSON is JSONC.** Its theme files contain `//` comments *and* trailing
+  commas; `json.hpp` accepts both (a strict parser silently failed on every bundled theme
+  until the trailing-comma case was added). Its error strings now carry a byte offset —
+  `expected string at offset 7922` was what located the real bug.
+- **`Json::find()` is const-only.** Build nested objects with a mutable lookup
+  (`mutableFind`/`ensureObject` in `settings.cpp`); assigning `Json *p = obj.find(k)` does not
+  compile, and working around it by re-parsing broke the `[python]` section once.
+- **Never re-indent JSON by scanning characters.** `"[python]"` contains brackets: a naive
+  pretty-printer split the key across three lines and the settings file stopped loading.
+  `prettyPrintJson()` tracks string state.
 
 **Colour and text**
 - **`#RRGGBB` has three channels, not four.** Reading `h[6]`/`h[7]` off a 6-digit colour made
@@ -366,6 +395,13 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
 - **Completion is requested, not pushed**: typing two identifier characters or Ctrl+Space
   calls `requestLspCompletion()`; the result arrives through `lspPump()` and replaces the
   word list. `SCI_AUTOCSETSEPARATOR` is `\n`, so the label list must be newline-separated.
+- **Code actions need the caret line's diagnostics in the request context.** `Ctrl+.` sends
+  `textDocument/codeAction` with `context.triggerKind = 1` and the diagnostics
+  `applyDiagnostics()` last stored for that line (`g_lspDiagnostics`); without them servers
+  answer `[]`. The response parser is the pure `LspClient::parseCodeActions()` (unit tested)
+  because a server only offers fixes when it has a compile database —
+  `--codeaction-check` against clangd without one returns an empty array, which proves the
+  plumbing but not the parsing.
 
 ## State that is easy to get wrong when resuming
 
@@ -383,7 +419,9 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   23 `--ai-hold` exit timer, 24 Ctrl+K chord timeout, 25 `--demo-language` picker,
   26 `--lsp-check` completion request, 27 `--lsp-check` diagnostic dump,
   28/29 `--hover-check` request and dump, 30 `--demo-empty`, 31 `--git-check`,
-  32 transient status-message timeout.
+  32 transient status-message timeout, 33 auto-save + disk-change watch (500 ms),
+  34 `--fold-check`, 35 `--settings-check`, 36 `--tab-check`, 37 `--codeaction-check`,
+  38 `--find-check`.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -405,15 +443,17 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 
 ## Known limitations (do not pretend these work)
 
-- Split sash is drawn but **not draggable** (editor split; the explorer↔editor and
-  editor↔chat sashes **are** draggable, with double-click reset); split ratio is fixed at 50%.
+- Split sash **is** draggable now (`g_splitRatio`, 120 px minimum per group, double-click
+  resets to 50 %); there are still only two groups.
 - Terminal: **no split panes** (`Split Terminal` is not implemented; `+` creates a new
   session instead), **no shell integration** (title is always `cmd`), **no sixel/alt-screen
   mouse reporting**, and **no session restore**. Scrollback is 1000 lines per session and is
   not reflowed when the panel narrows (history is truncated to the new column count).
 - Panel: **Output / Debug Console / Ports are empty placeholders** (Problems is real, backed by
-  the active language server's diagnostics). The find widget searches with `std::wregex`
-  ECMAScript; there is no preserve-case, no search history and no "search selection".
+  the active language server's diagnostics). The *terminal* find widget searches with
+  `std::wregex` ECMAScript and has no preserve-case/history; the *editor* find widget
+  (`src/findbar.*`) does have preserve case (Alt+P), query history (Alt+Up/Down) and
+  find-in-selection (Alt+L).
 - Right-click opens VS Code's editor context menu (Go to Definition / Declaration /
   Type Definition / Implementations / References / Peek, Rename Symbol, Change All
   Occurrences, Format Document / Selection, Cut/Copy/Paste, Command Palette). Items whose

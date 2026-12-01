@@ -71,6 +71,63 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | UTF-8 terminal output and banner (nested cmd + `chcp 65001`) | ✅ | Chinese banner renders correctly |
 | LSP client: per-language server discovery/start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua/Ruby/PHP/CMake/TOML/HTML/CSS/JSON/YAML servers), diagnostics, Ctrl+Space completion, F12 definition, formatting; one server process at a time | ✅ servers optional | `tests/lsp_test.cpp`; `--lsp-check` with pyright → `language=python errors=2 completion=200` |
 | i18n (en / zh, follows Windows UI language) | ✅ | static_assert on table size |
+| Settings model (`%APPDATA%\NightCode\settings.json`): `editor.*` + `files.*` + `workbench.colorTheme`, `[language]` overrides, JSONC (comments, trailing commas) | ✅ | `tests/settings_test.cpp`, `--settings-check` |
+| Indentation: per-editor `tabSize`/`insertSpaces`, `editor.detectIndentation` (content sniffing), status-bar picker (Indent Using Spaces/Tabs, Change Tab Display Size, Detect from Content, Convert to Spaces/Tabs, Trim Trailing Whitespace) | ✅ | `--diag` `options tabSize=2 useTabs=0` on a 2-space file; `--settings-check` |
+| Save participants: trim trailing whitespace, insert final newline, trim final newlines; `editor.formatOnSave` (LSP formatting before the write) | ✅ | `tests/settings_test.cpp`, `--settings-check` |
+| Auto save (`files.autoSave` off/afterDelay/onFocusChange/onWindowChange + delay) and external-change detection (clean → silent reload, dirty → prompt) | ✅ | timer 33; `--diag` `settings autoSave=` |
+| Folding: Lexilla fold properties, 4 px glyph margin at the line height, codicon chevrons, `Ctrl+K Ctrl+L` / `Ctrl+K Ctrl+0` / `Ctrl+K Ctrl+J` | ✅ | `--fold-check` → `headers=6 contracted=2` |
+| Editor split sash is draggable (`g_splitRatio`, 120 px minimum per group, double-click resets to 50 %) | ✅ | `--sash-check` → `before=0.500 dragged=0.800 reset=0.500` |
+| Editor tab context menu (Close / Close Others / Close to the Right / Pin-Unpin / Copy Path / Copy Relative Path / Reveal in Explorer); pinned tabs sort first and show the pin glyph | ✅ | `--tab-check` → `active_after=0 pinned=1`, `close_others before=2 after=1` |
+| Colour theme picker (View → Colour Theme) over the bundled 1.104 themes (`dark_plus`, `dark_modern`, `dark_vs`), `include` chains resolved, choice stored in `workbench.colorTheme` | ✅ | `--theme dark_vs` / `--theme "Default Dark Modern"` → diag `theme name=… file=…` |
+| Code actions (`Ctrl+.`): `textDocument/codeAction` with the caret line's diagnostics as context, results in the command palette, `WorkspaceEdit.changes` / `documentChanges` applied through the rename path | ✅ parse+apply | `tests/lsp_test.cpp` (shapes), `--codeaction-check` |
+| Find: preserve case (`Alt+P` + the replace-row toggle), query history (`Alt+Up/Down`), find in selection (`Alt+L`) | ✅ | `--find-check` → `FOO Foo foo` → `BAZ Baz baz`, `whole=8 scoped=1` |
+
+## Settings, folding, themes and code actions (2026-12-01)
+
+This round closed the P1 items in `docs/vscode-feature-gaps.md` that do not need a
+new subsystem. Values and behaviour come from the 1.104 sources, not from
+invention; the few that could not be read locally are marked.
+
+- **`src/settings.*`** is the new VS Code settings model. `Settings` holds an
+  `EditorSettings` (tabSize 4, insertSpaces true, detectIndentation true,
+  trimAutoWhitespace true, trimTrailingWhitespace false, insertFinalNewline false,
+  trimFinalNewlines false, formatOnSave false, folding true, foldingHighlight true,
+  guides.indentation true, bracketPairColorization true,
+  showFoldingControls "mouseover", renderWhitespace "selection"), the `files.*`
+  trio (autoSave off on desktop with 1000 ms delay, saveConflictResolution
+  "askUser") and `workbench.colorTheme`. Defaults are the 1.104 values from
+  `src/vs/editor/common/config/editorOptions.ts` and
+  `contrib/files/browser/files.contribution.ts`. The file lives at
+  `%APPDATA%\NightCode\settings.json` with the same `<exe>` / cwd fallback chain as
+  `models.json`, and `[python]`-style language sections override the base.
+- **JSONC**: `json.hpp` now accepts trailing commas (it already accepted `//` and
+  `/* */`). VS Code's own theme files use both, so this was required to load them.
+  The parser's error strings now carry a byte offset.
+- **Indentation** is per tab, seeded from the language's settings and replaced by
+  `nc::guessIndentation()` when `editor.detectIndentation` is on. That function is
+  the documented subset of VS Code's `guessIndentation`: first 1000 lines, leading
+  whitespace runs, tabs-vs-spaces by line count, tab size from the GCD of the space
+  runs. `src/vs/editor/common/model/indentation.ts` is not in the local reference
+  tree and the network was unavailable, so this is **not** a byte-for-byte port —
+  it is marked as such here and in the code.
+- **Save participants** run in `saveTab`, not in the writer: trailing whitespace,
+  final newline, and `editor.formatOnSave` (which defers the write to the
+  formatting reply through `g_saveAfterFormat`).
+- **Folding** uses the Lexilla `fold` / `fold.html` lexer properties and Scintilla's
+  `SC_MARKNUM_*` slots with codicon chevrons decoded as RGBA images
+  (`nc::loadAssetRgba` + `SCI_MARKERDEFINERGBAIMAGE`). The glyph margin (margin 2)
+  is sized to `SCI_TEXTHEIGHT`, which is what VS Code computes for its glyph margin.
+- **Themes**: `Theme::loadFromFile` resolves `include` the way
+  `colorThemeData.ts` does (child `colors` override key by key, `tokenColors`
+  concatenate parent-then-child). `themes/dark_vs.json` and
+  `themes/dark_modern.json` are the unmodified 1.104 files; `dark_modern` therefore
+  pulls in our `dark_plus.json`.
+- **Code actions** go through the command palette (`PaletteCodeActions`, ids from
+  `kCodeActionCommandBase` = 40000) because that overlay is already a real list with
+  a filter box. Actions carrying only a server `command` are listed but report that
+  they cannot run: there is no client command registry to execute them.
+- **Find** gained `preserveCaseFor()` (all-caps → caps, Capitalised → capitalised,
+  else lower case), Alt+P / Alt+L toggles and Alt+Up/Down history.
 
 ## Editor find, command palette and menus (2026-11-29)
 
@@ -309,6 +366,15 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 
 | Item | Detail |
 |---|---|
+| Settings are a file, not a UI | `settings.json` is read at startup and can be edited through View → Preferences: Open Settings (JSON); there is no settings *page*, and a change made outside NightCode needs a restart (the file is not watched). |
+| `renderWhitespace` | Scintilla can only show all white space or the white space after indentation, so "trailing" and "selection" both map to `SCWS_VISIBLEAFTERINDENT`. |
+| Indentation guessing | Not a port of VS Code's `guessIndentation` (source not available locally); the GCD-of-space-runs heuristic is documented in `settings.hpp`. |
+| Folding strategy | `editor.foldingStrategy` is ignored: fold ranges come from Lexilla ("auto" would need LSP folding ranges). `editor.foldingHighlight` has no equivalent (Scintilla colours the margin, not the collapsed lines). |
+| Code actions | Only actions with a `WorkspaceEdit` are applied. Actions that are just a server `command` (e.g. some organize-imports) are listed and refused. No lightbulb, no `only` filters, no automatic (on-cursor-move) triggering, no resolve round-trip. |
+| Theme picker | Lists whatever `themes\*.json` exists; only the three dark 1.104 themes are bundled (no light themes), and the label is the theme file's `name`. The shell chrome is repainted in place, but child windows that cached a palette (terminal, chat, hover) refresh on their next paint. |
+| Tab drag / drop | Tabs cannot be reordered by dragging, and files cannot be dropped on the window: the context menu covers close/pin/paths only. |
+| Auto save | `files.autoSave` cannot save untitled buffers (VS Code asks for a name first); `onWindowChange` behaves like `onFocusChange` because there is one window. |
+| External change | Detected with a 2 s `GetFileAttributesEx` poll (timestamp + size), not `ReadDirectoryChangesW`, so a change with an identical size and timestamp within the same 2 s window can be missed. |
 | No terminal split panes | `+` creates a new session (new tab), not a side-by-side split; VS Code's Ctrl+Shift+5 is not implemented |
 | No shell integration | Tab title is always `cmd`; no cwd/command decorations, no task detection |
 | Output / Debug Console / Ports | Empty placeholder bodies; only Problems and Terminal have content |
