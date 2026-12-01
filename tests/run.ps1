@@ -29,6 +29,18 @@ foreach ($test in $tests) {
     # <area>_test.cpp links src\<area>.cpp when it exists.
     $impl = Join-Path $root ("src\" + ($test.BaseName -replace '_test$', '') + '.cpp')
     if (Test-Path $impl) { $sources += $impl }
+    # A test whose module depends on another one declares it on a `// deps:` line,
+    # e.g. `// deps: gitgraph.cpp` for tests/scm_test.cpp. That keeps the runner
+    # free of a hardcoded per-test table.
+    foreach ($line in (Get-Content $test.FullName -TotalCount 20)) {
+        if ($line -match '^\s*//\s*deps:\s*(.+)$') {
+            foreach ($name in ($matches[1] -split '[, ]+')) {
+                if (-not $name) { continue }
+                $extra = Join-Path $root ("src\" + $name)
+                if ((Test-Path $extra) -and ($sources -notcontains $extra)) { $sources += $extra }
+            }
+        }
+    }
     # Every module may call T(Str), so the string table is always linked.
     $i18n = Join-Path $root 'src\i18n.cpp'
     if ((Test-Path $i18n) -and ($sources -notcontains $i18n)) { $sources += $i18n }

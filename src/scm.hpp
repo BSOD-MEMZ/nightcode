@@ -1,0 +1,121 @@
+// NightCode - Source Control operations.
+//
+// `src/gitgraph.*` reads the repository (log, status, diff). This module changes it:
+// staging, committing, discarding, pushing, pulling and branch switching. All of it
+// shells out to `git.exe`, like the read side, so the binary stays ~2 MB lighter
+// than bundling libgit2 and the user's own git config (credential helpers, hooks,
+// autocrlf, .gitignore) applies unchanged.
+//
+// Credentials are deliberately **not** handled here. `git push`/`git pull` run with
+// the user's configured credential helper, which on Windows is Git Credential
+// Manager: it opens the browser for a GitHub sign-in and stores the token in
+// Windows Credential Manager. NightCode never sees, stores or forwards a token.
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace nc {
+
+// Result of one git invocation. Git writes failures to stderr, so both streams are
+// captured into `output` and the caller shows it verbatim ("nothing to commit",
+// "Author identity unknown", "Authentication failed", ...).
+struct GitResult {
+    bool ok = false;
+    int exitCode = 0;
+    std::string output;   // stdout followed by stderr
+    std::wstring error;   // short message when git could not run at all
+    bool timedOut = false;
+
+    // True when git ran and returned success.
+    bool ran() const { return error.empty() && !timedOut; }
+};
+
+// Absolute path to git.exe, resolved once from PATH. Empty when git is missing.
+std::wstring gitExecutable();
+
+// Runs git with `args` in `repo`. Arguments are already split words; each one is
+// quoted by this function when it contains a space or quote. `timeoutMs` caps the
+// wait (push over a slow link needs more than a status call).
+GitResult gitRun(const std::wstring &repo, const std::vector<std::wstring> &args,
+                 unsigned long timeoutMs = 20000);
+
+// ---- staging --------------------------------------------------------------
+
+// `git add -- <paths>`; an empty list stages everything (`git add -A`).
+GitResult gitStage(const std::wstring &repo, const std::vector<std::wstring> &paths);
+// `git restore --staged -- <paths>` (falls back to `reset` on old git).
+GitResult gitUnstage(const std::wstring &repo, const std::vector<std::wstring> &paths);
+// Throws the working-tree changes away: `git restore --worktree --` for tracked
+// files, `git clean -f --` for untracked ones.
+GitResult gitDiscard(const std::wstring &repo, const std::vector<std::wstring> &paths);
+
+// ---- committing -----------------------------------------------------------
+
+struct GitCommitOptions {
+    bool amend = false;
+    bool signOff = false;
+};
+// `git commit -m <message>`; the message is passed as a single argument, so no
+// quoting of its newlines is needed.
+GitResult gitCommit(const std::wstring &repo, const std::wstring &message,
+                    const GitCommitOptions &options = {});
+
+// ---- remote ---------------------------------------------------------------
+
+// `git push`; `setUpstream` adds `--set-upstream origin <branch>` for a branch that
+// has no upstream yet (VS Code's "Publish Branch").
+GitResult gitPush(const std::wstring &repo, bool setUpstream);
+GitResult gitPull(const std::wstring &repo);
+// `git fetch --all --prune`
+GitResult gitFetch(const std::wstring &repo);
+
+// ---- branches -------------------------------------------------------------
+
+struct GitBranch {
+    std::wstring name;
+    bool current = false;
+    bool remote = false;
+};
+
+// `git branch --format=...` for local branches plus `git branch -r` for remotes.
+std::vector<GitBranch> gitBranches(const std::wstring &repo, std::wstring *error = nullptr);
+std::wstring gitCurrentBranch(const std::wstring &repo);
+// `git switch <name>` (falls back to `git checkout <name>`).
+GitResult gitCheckout(const std::wstring &repo, const std::wstring &branch);
+
+// ---- diff contents --------------------------------------------------------
+
+// `git show <rev>:<path>` — the committed side of a diff. Returns false when the
+// file is not in that revision (a newly staged file, for instance).
+bool gitShowFile(const std::wstring &repo, const std::wstring &rev, const std::wstring &path,
+                 std::string *out);
+
+// One changed file, as the Source Control view groups it.
+struct ScmChange {
+    std::wstring path;      // relative to the repository root
+    wchar_t index = ' ';    // staged column of `git status --porcelain`
+    wchar_t worktree = ' '; // unstaged column
+    int added = 0;          // from --numstat, 0 when binary or unknown
+    int removed = 0;
+    bool binary = false;
+
+    bool staged() const { return index != ' ' && index != '?'; }
+    bool unstaged() const { return worktree != ' '; }
+    bool untracked() const { return index == '?' && worktree == '?'; }
+    bool conflict() const {
+        // Unmerged combinations from git-status(1): DD AU UD UA DU AA UU.
+        const std::wstring pair = {index, worktree};
+        return pair == L"DD" || pair == L"AU" || pair == L"UD" || pair == L"UA" ||
+               pair == L"DU" || pair == L"AA" || pair == L"UU";
+    }
+};
+
+// Reads status plus numstat and returns every change, in git's order.
+std::vector<ScmChange> scmChanges(const std::wstring &repo, std::wstring *error = nullptr);
+
+// The single-character status letter VS Code shows in the file row ("M", "A", "D",
+// "R", "U"?), preferring the staged column when both are set.
+wchar_t scmDecoration(const ScmChange &change);
+
+}  // namespace nc

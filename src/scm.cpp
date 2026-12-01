@@ -1,0 +1,370 @@
+// NightCode - Source Control operations (see scm.hpp).
+#include "scm.hpp"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <thread>
+
+#include "gitgraph.hpp"
+
+namespace nc {
+namespace {
+
+std::wstring toUtf8Narrow(const std::string &text) {
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                           nullptr, 0);
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
+                        needed);
+    return out;
+}
+
+std::string fromUtf8Wide(const std::wstring &text) {
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                                           nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
+                        needed, nullptr, nullptr);
+    return out;
+}
+
+// Quotes one argument the way CommandLineToArgvW splits them, which is what git's
+// own main() does: wrap in double quotes when the argument is empty or contains
+// white space/a quote, and backslash-escape the run of backslashes before a quote.
+std::wstring quoteArgument(const std::wstring &argument) {
+    const bool needsQuotes =
+        argument.empty() ||
+        argument.find_first_of(L" \t\n\v\"") != std::wstring::npos;
+    if (!needsQuotes) return argument;
+    std::wstring out;
+    out.push_back(L'"');
+    for (size_t i = 0; i < argument.size(); ++i) {
+        size_t backslashes = 0;
+        while (i < argument.size() && argument[i] == L'\\') {
+            ++backslashes;
+            ++i;
+        }
+        if (i == argument.size()) {
+            out.append(backslashes * 2, L'\\');
+            break;
+        }
+        if (argument[i] == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(argument[i]);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+std::wstring buildCommandLine(const std::wstring &gitExe,
+                              const std::vector<std::wstring> &args) {
+    std::wstring line = quoteArgument(gitExe);
+    for (const std::wstring &argument : args) {
+        line.push_back(L' ');
+        line += quoteArgument(argument);
+    }
+    return line;
+}
+
+}  // namespace
+
+std::wstring gitExecutable() {
+    static std::wstring resolved;
+    static bool searched = false;
+    if (searched) return resolved;
+    searched = true;
+    wchar_t buffer[MAX_PATH * 2]{};
+    const DWORD length = SearchPathW(nullptr, L"git.exe", nullptr,
+                                     static_cast<DWORD>(std::size(buffer)), buffer, nullptr);
+    if (length > 0 && length < std::size(buffer)) {
+        resolved = buffer;
+    } else {
+        // Git for Windows' default install locations, used when PATH is minimal
+        // (Explorer-launched processes inherit the machine PATH, but a stripped
+        // environment in a test harness may not have git at all).
+        const wchar_t *candidates[] = {
+            L"%ProgramFiles%\\Git\\cmd\\git.exe",
+            L"%ProgramFiles%\\Git\\bin\\git.exe",
+            L"%ProgramFiles(x86)%\\Git\\cmd\\git.exe",
+            L"%LOCALAPPDATA%\\Programs\\Git\\cmd\\git.exe",
+        };
+        for (const wchar_t *candidate : candidates) {
+            wchar_t expanded[MAX_PATH * 2]{};
+            if (ExpandEnvironmentStringsW(candidate, expanded,
+                                          static_cast<DWORD>(std::size(expanded))) == 0) {
+                continue;
+            }
+            if (GetFileAttributesW(expanded) != INVALID_FILE_ATTRIBUTES) {
+                resolved = expanded;
+                break;
+            }
+        }
+    }
+    return resolved;
+}
+
+GitResult gitRun(const std::wstring &repo, const std::vector<std::wstring> &args,
+                 unsigned long timeoutMs) {
+    GitResult result;
+    const std::wstring gitExe = gitExecutable();
+    if (gitExe.empty()) {
+        result.error = L"git.exe was not found on PATH";
+        return result;
+    }
+
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    if (!CreatePipe(&readPipe, &writePipe, &security, 256 * 1024)) {
+        result.error = L"CreatePipe failed";
+        return result;
+    }
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+    startup.hStdInput = nullptr;
+    // stdout and stderr share one pipe so the output reads in the order git wrote
+    // it ("Everything up-to-date" and "fatal: ..." both come out coherently).
+    startup.hStdOutput = writePipe;
+    startup.hStdError = writePipe;
+
+    std::wstring commandLine = buildCommandLine(gitExe, args);
+    std::vector<wchar_t> writable(commandLine.begin(), commandLine.end());
+    writable.push_back(L'\0');
+
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(nullptr, writable.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW, nullptr,
+                                        repo.empty() ? nullptr : repo.c_str(), &startup, &process);
+    CloseHandle(writePipe);
+    if (!created) {
+        CloseHandle(readPipe);
+        result.error = L"could not start git.exe (error " +
+                       std::to_wstring(static_cast<unsigned long>(GetLastError())) + L")";
+        return result;
+    }
+
+    // A reader thread keeps git from blocking on a full pipe while this thread
+    // enforces the timeout (push can wait for a credential helper for minutes).
+    std::string text;
+    std::thread reader([&text, readPipe] {
+        char buffer[16384];
+        DWORD read = 0;
+        for (;;) {
+            if (!ReadFile(readPipe, buffer, sizeof(buffer), &read, nullptr) || read == 0) break;
+            text.append(buffer, read);
+            if (text.size() > 8 * 1024 * 1024) break;
+        }
+    });
+
+    const DWORD wait = WaitForSingleObject(process.hProcess, timeoutMs);
+    if (wait == WAIT_TIMEOUT) {
+        TerminateProcess(process.hProcess, 1);
+        result.timedOut = true;
+    }
+    WaitForSingleObject(process.hProcess, 5000);
+    DWORD exitCode = 0;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hProcess);
+    CloseHandle(process.hThread);
+    reader.join();
+    CloseHandle(readPipe);
+
+    result.exitCode = static_cast<int>(exitCode);
+    result.output = std::move(text);
+    result.ok = !result.timedOut && exitCode == 0;
+    if (result.timedOut) result.error = L"git timed out";
+    return result;
+}
+
+namespace {
+
+// Passes paths as a pathspec after `--`, so a file named "-x" cannot be read as an
+// option and a directory name does not expand into its children by accident.
+std::vector<std::wstring> gitPathArgs(const std::vector<std::wstring> &paths) {
+    std::vector<std::wstring> args;
+    args.push_back(L"--");
+    for (const std::wstring &path : paths) {
+        std::wstring normalized = path;
+        // git accepts both separators on Windows, but forward slashes keep a path
+        // from being read as a revspec escape in `git show REV:path`.
+        std::replace(normalized.begin(), normalized.end(), L'\\', L'/');
+        args.push_back(std::move(normalized));
+    }
+    return args;
+}
+
+GitResult runWithPaths(const std::wstring &repo, std::vector<std::wstring> prefix,
+                       const std::vector<std::wstring> &paths,
+                       unsigned long timeoutMs = 20000) {
+    for (std::wstring &argument : gitPathArgs(paths)) {
+        prefix.push_back(std::move(argument));
+    }
+    return gitRun(repo, prefix, timeoutMs);
+}
+
+}  // namespace
+
+GitResult gitStage(const std::wstring &repo, const std::vector<std::wstring> &paths) {
+    if (paths.empty()) return gitRun(repo, {L"add", L"-A"});
+    return runWithPaths(repo, {L"add"}, paths);
+}
+
+GitResult gitUnstage(const std::wstring &repo, const std::vector<std::wstring> &paths) {
+    // `git restore --staged` needs git 2.23; the fallback keeps older installs
+    // working (and is what VS Code's git extension also does).
+    GitResult result = paths.empty() ? gitRun(repo, {L"restore", L"--staged", L"."  /* all */}, 20000)
+                                     : runWithPaths(repo, {L"restore", L"--staged"}, paths);
+    if (result.ok) return result;
+    if (paths.empty()) return gitRun(repo, {L"reset", L"HEAD"});
+    return runWithPaths(repo, {L"reset", L"HEAD"}, paths);
+}
+
+GitResult gitDiscard(const std::wstring &repo, const std::vector<std::wstring> &paths) {
+    if (paths.empty()) return gitRun(repo, {L"checkout", L"--", L"."});
+    // Tracked files are restored; untracked ones are removed by `clean`. A path can
+    // be either, and running both is harmless (each ignores what the other handles).
+    GitResult restore = runWithPaths(repo, {L"restore", L"--worktree"}, paths);
+    if (!restore.ok) restore = runWithPaths(repo, {L"checkout", L"--"}, paths);
+    GitResult clean = runWithPaths(repo, {L"clean", L"-f"}, paths);
+    return restore.ok ? clean : restore;
+}
+
+GitResult gitCommit(const std::wstring &repo, const std::wstring &message,
+                    const GitCommitOptions &options) {
+    if (message.empty()) {
+        GitResult result;
+        result.error = L"the commit message is empty";
+        return result;
+    }
+    std::vector<std::wstring> args{L"commit", L"-m", message};
+    if (options.amend) args.push_back(L"--amend");
+    if (options.signOff) args.push_back(L"--signoff");
+    // Committing runs hooks, which can be slow but should never hang forever.
+    return gitRun(repo, args, 120000);
+}
+
+GitResult gitPush(const std::wstring &repo, bool setUpstream) {
+    std::vector<std::wstring> args{L"push"};
+    if (setUpstream) args.push_back(L"--set-upstream");
+    // A push may wait for Git Credential Manager's browser sign-in, so this uses
+    // the longest timeout of the module.
+    return gitRun(repo, args, 300000);
+}
+
+GitResult gitPull(const std::wstring &repo) { return gitRun(repo, {L"pull"}, 300000); }
+
+GitResult gitFetch(const std::wstring &repo) {
+    return gitRun(repo, {L"fetch", L"--all", L"--prune"}, 300000);
+}
+
+std::vector<GitBranch> gitBranches(const std::wstring &repo, std::wstring *error) {
+    std::vector<GitBranch> branches;
+    // %(refname:short), %(HEAD) prints "*" for the checked-out branch.
+    const GitResult local =
+        gitRun(repo, {L"branch", L"--format=%(refname:short)\t%(HEAD)"}, 20000);
+    if (!local.ok) {
+        if (error) *error = local.error.empty() ? toUtf8Narrow(local.output) : local.error;
+        return branches;
+    }
+    size_t start = 0;
+    while (start < local.output.size()) {
+        size_t end = local.output.find('\n', start);
+        if (end == std::string::npos) end = local.output.size();
+        std::string line = local.output.substr(start, end - start);
+        start = end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        GitBranch branch;
+        const size_t tab = line.find('\t');
+        const std::string name = tab == std::string::npos ? line : line.substr(0, tab);
+        branch.name = toUtf8Narrow(name);
+        branch.current = tab != std::string::npos && tab + 1 < line.size() && line[tab + 1] == '*';
+        branches.push_back(std::move(branch));
+    }
+    return branches;
+}
+
+std::wstring gitCurrentBranch(const std::wstring &repo) {
+    const GitResult result = gitRun(repo, {L"rev-parse", L"--abbrev-ref", L"HEAD"}, 10000);
+    if (!result.ok) return {};
+    std::string name = result.output;
+    while (!name.empty() && (name.back() == '\n' || name.back() == '\r')) name.pop_back();
+    if (name == "HEAD") return {};  // detached
+    return toUtf8Narrow(name);
+}
+
+GitResult gitCheckout(const std::wstring &repo, const std::wstring &branch) {
+    GitResult result = gitRun(repo, {L"switch", branch}, 60000);
+    if (result.ok) return result;
+    // `git switch` is 2.23+; fall back to checkout.
+    return gitRun(repo, {L"checkout", branch}, 60000);
+}
+
+bool gitShowFile(const std::wstring &repo, const std::wstring &rev, const std::wstring &path,
+                 std::string *out) {
+    if (out) out->clear();
+    std::wstring spec = rev + L":";
+    std::wstring normalized = path;
+    std::replace(normalized.begin(), normalized.end(), L'\\', L'/');
+    spec += normalized;
+    const GitResult result = gitRun(repo, {L"show", spec}, 20000);
+    if (!result.ok) return false;
+    if (out) *out = result.output;
+    return true;
+}
+
+wchar_t scmDecoration(const ScmChange &change) {
+    if (change.conflict()) return L'!';  // VS Code marks unmerged files separately
+    if (change.staged()) return change.index;
+    if (change.untracked()) return L'U';
+    return change.worktree;
+}
+
+std::vector<ScmChange> scmChanges(const std::wstring &repo, std::wstring *error) {
+    std::vector<ScmChange> changes;
+    std::wstring statusError;
+    const std::vector<GitStatus> status = gitStatus(repo, &statusError);
+    if (status.empty()) {
+        if (error) *error = statusError;
+        return changes;
+    }
+    // Line counts per side, keyed by the same repo-relative path git status prints.
+    auto key = [](const std::wstring &path) {
+        std::wstring out = path;
+        std::replace(out.begin(), out.end(), L'/', L'\\');
+        return out;
+    };
+    std::vector<GitDiffStat> stagedDiffs = gitDiffStat(repo, true, nullptr);
+    std::vector<GitDiffStat> worktreeDiffs = gitDiffStat(repo, false, nullptr);
+
+    for (const GitStatus &entry : status) {
+        ScmChange change;
+        change.path = entry.path;
+        change.index = entry.index;
+        change.worktree = entry.worktree;
+        const std::wstring wanted = key(entry.path);
+        auto accumulate = [&](const std::vector<GitDiffStat> &stats) {
+            for (const GitDiffStat &stat : stats) {
+                if (key(stat.path) != wanted) continue;
+                change.added += stat.added;
+                change.removed += stat.removed;
+                if (stat.added == 0 && stat.removed == 0) change.binary = true;
+            }
+        };
+        if (change.staged()) accumulate(stagedDiffs);
+        if (change.unstaged() && !change.untracked()) accumulate(worktreeDiffs);
+        changes.push_back(std::move(change));
+    }
+    return changes;
+}
+
+}  // namespace nc

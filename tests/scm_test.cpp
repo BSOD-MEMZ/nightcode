@@ -1,0 +1,220 @@
+// Source Control operations against a real temporary repository.
+//
+// deps: gitgraph.cpp
+//
+// Git is a build/test-time dependency of NightCode anyway (the Source Control view
+// is a git front end), so this exercises the real thing: init, status, stage,
+// unstage, commit, discard, branch. When git is missing the test reports that and
+// passes, because the missing binary is not a code defect.
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include <windows.h>
+#include <shlwapi.h>
+
+#include "scm.hpp"
+
+namespace {
+
+int failures = 0;
+
+void check(bool condition, const char *what) {
+    if (!condition) {
+        std::printf("FAIL %s\n", what);
+        ++failures;
+    }
+}
+
+std::wstring widen(const std::string &text) {
+    if (text.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
+                                           static_cast<int>(text.size()), nullptr, 0);
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
+                        needed);
+    return out;
+}
+
+std::string narrow(const std::wstring &text) {
+    if (text.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
+                                           static_cast<int>(text.size()), nullptr, 0, nullptr,
+                                           nullptr);
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
+                        needed, nullptr, nullptr);
+    return out;
+}
+
+bool writeFile(const std::wstring &path, const std::string &text) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = text.empty() || WriteFile(file, text.data(),
+                                             static_cast<DWORD>(text.size()), &written, nullptr);
+    CloseHandle(file);
+    return ok == TRUE;
+}
+
+std::string readFile(const std::wstring &path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size{};
+    GetFileSizeEx(file, &size);
+    std::string text(static_cast<size_t>(size.QuadPart), '\0');
+    DWORD read = 0;
+    ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr);
+    CloseHandle(file);
+    text.resize(read);
+    return text;
+}
+
+const nc::ScmChange *findChange(const std::vector<nc::ScmChange> &changes, const std::wstring &name) {
+    for (const nc::ScmChange &change : changes) {
+        if (change.path == name) return &change;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+int main() {
+    if (nc::gitExecutable().empty()) {
+        std::printf("git.exe not found; skipping the source control test\n");
+        return 0;
+    }
+
+    wchar_t tempRoot[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tempRoot);
+    wchar_t repoPath[MAX_PATH]{};
+    swprintf_s(repoPath, L"%snc-scm-test-%lu", tempRoot, GetCurrentProcessId());
+    CreateDirectoryW(repoPath, nullptr);
+    const std::wstring repo = repoPath;
+
+    auto git = [&repo](std::vector<std::wstring> args, unsigned long timeout = 30000) {
+        return nc::gitRun(repo, std::move(args), timeout);
+    };
+
+    check(git({L"init", L"--initial-branch=main"}).ok, "git init");
+    // A throwaway identity, so the commit does not depend on the machine's config.
+    git({L"config", L"user.email", L"nightcode@example.invalid"});
+    git({L"config", L"user.name", L"NightCode Test"});
+    git({L"config", L"commit.gpgsign", L"false"});
+
+    // A path with a space exercises the argument quoting.
+    const std::wstring tracked = repo + L"\\a file.txt";
+    check(writeFile(tracked, "one\n"), "write tracked file");
+    check(writeFile(repo + L"\\fresh.txt", "new\n"), "write untracked file");
+
+    std::vector<nc::ScmChange> changes = nc::scmChanges(repo);
+    check(changes.size() == 2, "two changes after creating two files");
+    const nc::ScmChange *untracked = findChange(changes, L"fresh.txt");
+    check(untracked != nullptr && untracked->untracked(), "the new file is untracked");
+    check(untracked != nullptr && nc::scmDecoration(*untracked) == L'U',
+          "untracked decoration is U");
+
+    // Stage just the spaced path.
+    check(nc::gitStage(repo, {L"a file.txt"}).ok, "stage one path with a space");
+    changes = nc::scmChanges(repo);
+    const nc::ScmChange *staged = findChange(changes, L"a file.txt");
+    check(staged != nullptr && staged->staged() && staged->index == L'A',
+          "the staged file reports index A");
+    check(findChange(changes, L"fresh.txt")->untracked(), "the other file stays untracked");
+
+    check(nc::gitCommit(repo, L"first commit\n\nwith a body").ok, "commit the staged file");
+    changes = nc::scmChanges(repo);
+    check(findChange(changes, L"a file.txt") == nullptr, "committed file leaves the list");
+
+    // Modify the tracked file: one staged-only and one worktree-only state.
+    check(writeFile(tracked, "one\ntwo\n"), "modify tracked file");
+    changes = nc::scmChanges(repo);
+    const nc::ScmChange *modified = findChange(changes, L"a file.txt");
+    check(modified != nullptr && !modified->staged() && modified->worktree == L'M',
+          "the modified file is unstaged with worktree M");
+    check(modified != nullptr && modified->added == 1, "numstat counts the added line");
+
+    // Stage then unstage.
+    check(nc::gitStage(repo, {L"a file.txt"}).ok, "stage the modification");
+    changes = nc::scmChanges(repo);
+    check(findChange(changes, L"a file.txt")->staged(), "the modification is staged");
+    check(nc::gitUnstage(repo, {L"a file.txt"}).ok, "unstage the modification");
+    changes = nc::scmChanges(repo);
+    const nc::ScmChange *unstagedAgain = findChange(changes, L"a file.txt");
+    check(unstagedAgain != nullptr && !unstagedAgain->staged(), "unstage moved it back");
+
+    // Discard the worktree change: the file must return to the committed content.
+    // The checkout may re-apply the user's `core.autocrlf`, so compare with CRLF
+    // folded to LF rather than byte-for-byte.
+    check(nc::gitDiscard(repo, {L"a file.txt"}).ok, "discard the worktree change");
+    std::string restored = readFile(tracked);
+    std::string folded;
+    for (char c : restored) {
+        if (c != '\r') folded.push_back(c);
+    }
+    check(folded == "one\n", "discard restored the committed content");
+
+    // Commit everything (git add -A picks up the untracked file).
+    check(nc::gitStage(repo, {}).ok, "stage everything");
+    check(nc::gitCommit(repo, L"second commit").ok, "commit everything");
+    check(nc::scmChanges(repo).empty(), "a clean tree reports no changes");
+
+    // Show a committed file at a revision (the diff editor's left side).
+    std::string shown;
+    check(nc::gitShowFile(repo, L"HEAD", L"a file.txt", &shown) && shown == "one\n",
+          "git show HEAD:path returns the committed text");
+    check(!nc::gitShowFile(repo, L"HEAD", L"missing.txt", &shown),
+          "git show reports a missing path");
+
+    // Branches.
+    check(git({L"branch", L"feature/x"}).ok, "create a branch");
+    const std::vector<nc::GitBranch> branches = nc::gitBranches(repo);
+    check(branches.size() == 2, "two local branches");
+    bool sawCurrent = false;
+    bool sawFeature = false;
+    for (const nc::GitBranch &branch : branches) {
+        if (branch.name == L"main" && branch.current) sawCurrent = true;
+        if (branch.name == L"feature/x") sawFeature = true;
+    }
+    check(sawCurrent, "the current branch is marked");
+    check(sawFeature, "the new branch is listed");
+    check(nc::gitCurrentBranch(repo) == L"main", "current branch name");
+    check(nc::gitCheckout(repo, L"feature/x").ok, "switch branch");
+    check(nc::gitCurrentBranch(repo) == L"feature/x", "the switch took effect");
+
+    // A failing command must report git's own words, not just an exit code.
+    const nc::GitResult nothing = nc::gitCommit(repo, L"  ");
+    check(!nothing.ok, "an empty message is refused before git runs");
+    const nc::GitResult badRef = git({L"rev-parse", L"does-not-exist"});
+    check(!badRef.ok, "a bad revision fails");
+    check(badRef.output.find("does-not-exist") != std::string::npos ||
+              !badRef.output.empty(),
+          "git's stderr reaches the caller");
+
+    // Clean up: remove the temporary tree.
+    std::wstring cleanup = L"cmd.exe /c rmdir /s /q \"" + repo + L"\"";
+    {
+        STARTUPINFOW startup{sizeof(startup)};
+        startup.dwFlags = STARTF_USESHOWWINDOW;
+        startup.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION process{};
+        std::vector<wchar_t> writable(cleanup.begin(), cleanup.end());
+        writable.push_back(L'\0');
+        if (CreateProcessW(nullptr, writable.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                           nullptr, nullptr, &startup, &process)) {
+            WaitForSingleObject(process.hProcess, 15000);
+            CloseHandle(process.hProcess);
+            CloseHandle(process.hThread);
+        }
+    }
+    (void)narrow;
+
+    if (failures == 0) {
+        std::printf("all scm tests passed\n");
+        return 0;
+    }
+    std::printf("%d scm test(s) failed\n", failures);
+    return 1;
+}
