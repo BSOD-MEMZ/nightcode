@@ -150,9 +150,21 @@ enum class Str {
     SourceControl,
     NoRepository,
     CommitGraph,
+    Graph,
+    SourceControlGraph,
     Changes,
     NoChanges,
     GitNotAvailable,
+    ReopenWithEncoding,
+    SaveWithEncoding,
+    ChangeFileEncoding,
+    EndOfLineSequence,
+    DiscardAndReopen,
+    SaveFileFirst,
+    EncodingSaveFailed,
+    GoToFile,
+    SaveAll,
+    RevertFile,
     Count
 };
 

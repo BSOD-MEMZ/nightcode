@@ -44,7 +44,8 @@ src/hoverpanel.*      Editor hover widget (VS Code's Quick Info); markdown conte
                       laid out by chatmarkdown
 src/gitgraph.*        Git model: `git log` parsing, lane assignment for the commit
                       graph, status and diff (lane assignment unit tested)
-src/gitgraphview.*    Commit graph child window over the editor area (charts.* lanes)
+src/gitgraphview.*    Source Control Graph view state for the left sidebar (VS Code
+                      scmGraph swimlanes; painted by the shell, no child window)
 src/welcomepage.*     Welcome page + empty-editor-group content and recent folders
                       (no Win32; unit tested)
 src/findbar.*         Find / replace / goto overlay (owned popup window over the editor)
@@ -85,7 +86,7 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 120 metrics + 81 colours. The
+2. **Every geometry value comes from `themes/tokens.json`.** 139 metrics + 90 colours. The
    baseline is VS Code **1.104.0** (`f220831`, 2025-09-09); chat/inline-chat/welcome values
    were refreshed against **1.148.0** while keeping the 1.104 colour palette where the newer
    theme tokens did not exist. Sources are `file:line`; inferred values are marked
@@ -158,8 +159,9 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   occurs twice and writes `build\hover-check.txt` (`visible=1 chars=…`).
   `--ctx-check` dumps the editor context menu the current state builds to
   `build\ctx-check.txt` (the menu is modal, so it cannot be screenshotted reliably).
-  `--git-check` opens the commit graph and writes `build\git-check.txt` (commit count,
-  selected row, and the first rows' lanes).
+  `--git-check` opens the Source Control Graph view in the left sidebar and writes
+  `build\git-check.txt` (commit count, current/selected row, and the first rows'
+  swimlane lanes).
   `--demo-empty` closes every tab so the empty editor group can be captured.
   Add a flag whenever you add a feature that is otherwise hard to reach without keyboard
   input (synthetic keys need a foreground window, which the test environment rarely has).
@@ -380,7 +382,8 @@ Tests are plain `main()` programs returning non-zero on failure; the runner also
   19 ghost idle/demo, 20 inline chat demo, 21 ghost demo, 22 Markdown preview refresh,
   23 `--ai-hold` exit timer, 24 Ctrl+K chord timeout, 25 `--demo-language` picker,
   26 `--lsp-check` completion request, 27 `--lsp-check` diagnostic dump,
-  28/29 `--hover-check` request and dump, 30 `--demo-empty`, 31 `--git-check`.
+  28/29 `--hover-check` request and dump, 30 `--demo-empty`, 31 `--git-check`,
+  32 transient status-message timeout.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -422,9 +425,20 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   switches restart it).
 - Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
   not appear; a hover taller than 340 DIP scrolls rather than growing.
-- Git: **read-only graph only**. There is no staging view, no commit box, no diff editor and
-  no branch operations; `git status` / `git diff` are implemented in `src/gitgraph.*` but not
-  yet surfaced. The graph shows at most 300 commits and only from the open folder.
+- Git: **read-only Source Control Graph in the left sidebar only** (the Source Control
+  activity item / Ctrl+Shift+G; VS Code's scmHistoryViewPane layout). There is no staging
+  view, no commit box, no diff editor and no branch operations; `git status` / `git diff` are
+  implemented in `src/gitgraph.*` but not yet surfaced. The graph shows at most 300 commits
+  and only from the open folder; it has no tree/list toggle, no ref filter, no commit
+  detail/file list, no hover actions and no "Outdated" badge, and selecting a commit does not
+  expand its changes.
+- Encoding / line endings: the status bar shows the real per-tab encoding and EOL, and both
+  are clickable (Reopen with Encoding / Save with Encoding, LF/CRLF/CR). Supported encodings:
+  UTF-8, UTF-8 with BOM, UTF-16 LE/BE, GBK, GB18030, Big5, Shift-JIS, EUC-KR, Windows-1252 and
+  the system ANSI code page. **No auto-guess setting, no UTF-32, no per-language default
+  encoding, and characters the target code page cannot represent are written as `?` without a
+  warning.** A UTF-16 BOM is required to open a UTF-16 file as text (no-BOM UTF-16 is still
+  guessed as binary).
 - Search view: the query box is not a real edit field yet — `Ctrl+Shift+F` searches the word
   under the caret and the results tree has no replace, no include/exclude UI (the model
   supports both) and no grouping by folder.
@@ -509,6 +523,8 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 ## Where to look first
 
 - `docs/status.md` — current feature matrix, known bugs, next steps (start here).
+- `docs/vscode-feature-gaps.md` — what VS Code 1.104 has that NightCode still lacks,
+  grouped by area, with the implemented basics and a suggested order.
 - `docs/languages.md` — how to add a language (registry row, style-role switch, keywords, Ctrl+K M).
 - `docs/kanadeai.md` — KanadeAI backend: providers, tools, approvals, threading, sessions, @ files, verification, limits.
 - `docs/kanade-persona-prompt.md` — persona prompt rationale, relationships and load order; the editable text is `prompts/kanade.md`.

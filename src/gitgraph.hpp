@@ -44,6 +44,36 @@ struct GitStatus {
 // Lane colours are assigned in order; VS Code's graph cycles five colours.
 constexpr int kGitLaneCount = 5;
 
+// Colour slot of a swimlane node. 0..4 are VS Code's scmGraph.foreground1..5,
+// cycling in that order; the negative values are the reference colours the Git
+// extension hands to the history provider for HEAD, its upstream and its base.
+enum GitLaneColor {
+    kLaneColorCurrent = -1,  // scmGraph.historyItemRefColor (charts.blue)
+    kLaneColorRemote = -2,   // scmGraph.historyItemRemoteRefColor (charts.purple)
+    kLaneColorBase = -3,     // scmGraph.historyItemBaseRefColor (#EA5C00)
+};
+constexpr int kLaneColorNone = -100;
+
+// One lane of a history row. `id` is the commit hash the lane currently points
+// at (the child that owns the line), exactly like VS Code's
+// ISCMHistoryItemGraphNode.
+struct GitGraphLane {
+    std::string id;
+    int color = 0;
+};
+
+// The swimlanes `scmHistory.ts` computes for one history item: the lanes above
+// the row (from the previous output), the lanes below it, and where the commit
+// dot sits. `input`/`output` sizes drive the SVG width, which is why the label
+// starts at a different x on a merge row.
+struct GitGraphRow {
+    std::vector<GitGraphLane> input;
+    std::vector<GitGraphLane> output;
+    int circle = 0;        // lane index of the commit dot
+    int color = 0;         // colour slot of the dot
+    bool current = false;  // HEAD: bold subject and the ringed dot
+};
+
 // Reads `git log --topo-order -n count --pretty=...` in `repo`. Returns an empty
 // vector when git is missing or the directory is not a repository; `error` then
 // carries the reason, which the view shows instead of an empty graph.
@@ -68,6 +98,13 @@ std::string gitDiffFile(const std::wstring &repo, const std::wstring &path, bool
 // of its already-placed descendants reserved; free lanes are handed down from a
 // parent to its first child so a branch keeps one colour.
 void assignLanes(std::vector<GitCommit> &commits);
+
+// Builds VS Code's Source Control Graph swimlanes for `commits` (topo order,
+// newest first). This is a port of toISCMHistoryItemViewModelArray() from
+// src/vs/workbench/contrib/scm/browser/scmHistory.ts: each row's output lanes
+// become the next row's input lanes, the commit's own lane is replaced by its
+// first parent, and extra parents append new lanes with the next colour.
+std::vector<GitGraphRow> buildGraphRows(const std::vector<GitCommit> &commits);
 
 // True when `dir` (or any ancestor) is inside a git work tree.
 bool isGitRepository(const std::wstring &dir);

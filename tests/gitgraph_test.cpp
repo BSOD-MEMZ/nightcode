@@ -21,10 +21,13 @@ void check(bool condition, const char *what) {
     }
 }
 
-nc::GitCommit make(const std::string &hash, const std::vector<std::string> &parents) {
+nc::GitCommit make(const std::string &hash, const std::vector<std::string> &parents,
+                   const std::vector<std::string> &refs = {}) {
     nc::GitCommit commit;
     commit.hash = hash;
+    commit.shortHash = hash;
     commit.parents = parents;
+    commit.refs = refs;
     return commit;
 }
 
@@ -84,6 +87,57 @@ int main() {
         check(commit.lane >= 0 && commit.lane < nc::kGitLaneCount,
               "lanes: within the colour cycle");
     }
+
+    // Swimlanes: a linear history keeps one lane from the first row to the root.
+    std::vector<nc::GitCommit> linearRows;
+    linearRows.push_back(make("c3", {"c2"}, {"HEAD -> main"}));
+    linearRows.push_back(make("c2", {"c1"}));
+    linearRows.push_back(make("c1", {}));
+    const std::vector<nc::GitGraphRow> linearLanes = nc::buildGraphRows(linearRows);
+    check(linearLanes.size() == 3, "swimlanes: one row per commit");
+    check(linearLanes[0].input.empty(), "swimlanes: the first row has no input lanes");
+    check(linearLanes[0].output.size() == 1 && linearLanes[0].output[0].id == "c2",
+          "swimlanes: HEAD hands its lane to the first parent");
+    check(linearLanes[0].output[0].color == nc::kLaneColorCurrent,
+          "swimlanes: HEAD's lane gets the current-ref colour");
+    check(linearLanes[0].circle == 0, "swimlanes: HEAD's dot is lane 0");
+    check(linearLanes[1].input.size() == 1 && linearLanes[1].input[0].id == "c2",
+          "swimlanes: the next row's input is the previous output");
+    check(linearLanes[1].color == nc::kLaneColorCurrent,
+          "swimlanes: the lane keeps the current-ref colour down the history");
+    check(linearLanes[2].output.empty(), "swimlanes: a root commit ends its lane");
+    check(linearLanes[2].circle == 0 && linearLanes[2].color == nc::kLaneColorCurrent,
+          "swimlanes: the root keeps the dot colour from its input lane");
+
+    // A merge: the first parent stays in the merge's lane, the second is appended
+    // in the next free colour (cycle slot 0, because HEAD already used the ref colour).
+    std::vector<nc::GitCommit> mergeRows;
+    mergeRows.push_back(make("merge", {"main", "feature"}, {"HEAD -> main"}));
+    mergeRows.push_back(make("main", {"root"}));
+    mergeRows.push_back(make("feature", {"root"}));
+    mergeRows.push_back(make("root", {}));
+    const std::vector<nc::GitGraphRow> mergeLanes = nc::buildGraphRows(mergeRows);
+    check(mergeLanes[0].output.size() == 2, "swimlanes: a merge creates two output lanes");
+    check(mergeLanes[0].output[0].id == "main" && mergeLanes[0].output[1].id == "feature",
+          "swimlanes: parents are ordered first parent, then merge parent");
+    check(mergeLanes[0].output[0].color == nc::kLaneColorCurrent,
+          "swimlanes: the first parent inherits the current-ref colour");
+    check(mergeLanes[0].output[1].color == 0,
+          "swimlanes: the second parent gets the next cycle colour");
+    check(mergeLanes[1].input.size() == 2 && mergeLanes[1].input[1].id == "feature",
+          "swimlanes: the merge lane survives into the first parent's row");
+    check(mergeLanes[2].input.size() == 2 && mergeLanes[2].input[1].id == "feature",
+          "swimlanes: the feature lane survives into the feature commit's row");
+    check(mergeLanes[3].output.empty(), "swimlanes: the shared root closes every lane");
+
+    // A remote ref takes the remote-ref colour, and is not the current commit.
+    std::vector<nc::GitCommit> remoteRows;
+    remoteRows.push_back(make("r2", {"r1"}, {"origin/main"}));
+    remoteRows.push_back(make("r1", {}));
+    const std::vector<nc::GitGraphRow> remoteLanes = nc::buildGraphRows(remoteRows);
+    check(!remoteLanes[0].current, "swimlanes: a remote tip is not HEAD");
+    check(remoteLanes[0].output[0].color == nc::kLaneColorRemote,
+          "swimlanes: a remote ref colours its lane purple");
 
     if (failures == 0) {
         std::printf("all git graph tests passed\n");

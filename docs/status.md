@@ -2,12 +2,11 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-Last updated after wiring KanadeAI to a real native DeepSeek agent (streaming, tool loop,
-workspace edits, approvals), rebuilding the chat frontend against VS Code 1.104.0/1.148.0's
-chat.css, adding Markdown Preview / Markdown Editor modes (images, tasks, tables, HTML
-subset, basic math, links, scroll sync), NightCode-branded VS Code file-type icons, per-user
-file associations, a custom titlebar, dirty-tab save prompts, working keyboard shortcuts and
-DPI handling.
+Last updated after moving the Source Control Graph into the left sidebar (VS Code
+`scmHistoryViewPane` swimlanes/colours), adding per-editor **encoding** and **line-ending**
+detection plus Reopen/Save with Encoding and LF/CRLF/CR switching, Save All / Revert File,
+and fixing the `Toggle Line Comment` crash on languages without a line-comment token.
+See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 
 ## What works
 
@@ -33,7 +32,10 @@ DPI handling.
 | Symbol navigation: definition, declaration, implementation, type definition, references (LSP `Location`/`LocationLink`) | ✅ | `--ctx-check`, `tests/lsp_test.cpp` |
 | Rename symbol (F2, `textDocument/rename`, WorkspaceEdit applied per file, one undo step) | ✅ | LSP request path; cross-file writes applied on disk |
 | Multi-cursor and line commands (Ctrl+D/Ctrl+Shift+L, Ctrl+Alt+Up/Down, Shift+Alt+I, Ctrl+Shift+K, Alt+Up/Down, Shift+Alt+Up/Down, Ctrl+/, Ctrl+K Ctrl+X) | ✅ | `Ctrl+D` and the modifiers are wired through `editorSubclass` |
-| Commit graph (Source Control activity item / Ctrl+Shift+G): lanes, merges, refs, hash, author; scrolled, clickable | ✅ | `--git-check`; branched test repo renders 10 commits on 2 lanes |
+| Source Control Graph in the left sidebar (Source Control activity item / Ctrl+Shift+G): VS Code `scmGraph` 11 px swimlanes / 22 px rows / `scmGraph.*` colours, current+remote badges, collapsible header, refresh and go-to-current | ✅ | `--git-check`; branched test repo renders 6 commits on 2 lanes; screenshot |
+| Text encoding: detect UTF-8/UTF-8 BOM/UTF-16 LE/BE/ANSI; Reopen with Encoding / Save with Encoding (UTF-8, UTF-8 BOM, UTF-16 LE/BE, GBK, GB18030, Big5, Shift-JIS, EUC-KR, Windows-1252, System ANSI); status-bar picker | ✅ | GBK/UTF-16 test files open correctly and round-trip through Save with Encoding |
+| Line endings: detect LF/CRLF/CR; status-bar LF/CRLF/CR picker (`SCI_CONVERTEOLS`, marks dirty) | ✅ | CRLF test file shows CRLF and converts without changing the text |
+| Save All (Ctrl+K S) / Revert File | ✅ | File menu, command palette, Ctrl+K S |
 | Format Document (Shift+Alt+F via the active language server, one undo step) | ✅ | clangd formatting proven; request path is generic |
 | Command palette (Ctrl+Shift+P, EN+ZH, owned popup + real EDIT) | ✅ | `tests/palette_test.cpp`, `--demo-palette`, command-centre click |
 | Autocomplete: semantic LSP labels when a server runs; otherwise document words + Lexilla keywords + standard-library vocabulary (Java JDK, Python stdlib, JS/Go/Rust/PHP APIs); HTML/XML element suggestions; `>` auto-closes tags | ✅ | Python popup with pyright (`active=1`); Java popup without jdtls via JDK vocabulary (`active=1`); `tests/autotag_test.cpp`; `--tag-check` |
@@ -316,8 +318,11 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | LSP completion | `SCI_AUTOCSHOW` over labels, filtered by the typed word prefix; no snippets or detail column |
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
-| Session restore / quick open | Not implemented |
-| KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. **No ACP/DSH subprocess, no parallel tool calls, no retry, no diff preview/checkpoints, no image input.** UTF-8 files are assumed. |
+| Session restore / quick open | Not implemented (Ctrl+P is unbound) |
+| Encoding | Per-tab detection and Reopen/Save with Encoding are implemented. No auto-guess setting, no UTF-32, no per-language default; characters the target code page cannot represent become `?` without a warning. UTF-16 without a BOM is still classified as binary. |
+| Source Control Graph | Sidebar only and read-only: no Changes group, no staging/commit/diff, no branch operations, no tree/list toggle, no ref filter, no commit detail/file list, no hover actions. At most 300 commits from the open folder. |
+| Comment toggling | Fixed: `lineCommentToken()` / `blockCommentOpen()` return `nullptr` for languages without that comment form; the old code built `std::string(nullptr)` and crashed in ucrtbase. |
+| KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. **No ACP/DSH subprocess, no parallel tool calls, no retry, no diff preview/checkpoints, no image input.** |
 | KanadeAI approvals | **View Only** refuses writes; **Workspace Edit** opens a modal `MessageBox` for every edit/write/command; **Full Access** does not ask. No "always allow in this workspace", no command allow-list. |
 | KanadeAI model picker | Provider list from `models.json`; the dialog presets DeepSeek/Claude/OpenAI/GLM/Kimi/custom, base URL, key, model and reasoning effort. Non-DeepSeek providers are implemented from their docs but were only live-tested through DeepSeek's Responses/Anthropic compatibility endpoints. |
 | KanadeAI mode picker | 仅查看 / 工作区修改 / 完全权限; the last one skips confirmations. |
@@ -353,7 +358,9 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 
 | Concern | File |
 |---|---|
-| Shell, layout, tabs/split, explorer, status bar, scrollbars | `src/main.cpp` |
+| Shell, layout, tabs/split, explorer, status bar, scrollbars, encoding pickers | `src/main.cpp` |
+| Git model (`git log`, lanes, status/diff) | `src/gitgraph.cpp` |
+| Source Control Graph view state + sidebar rows | `src/gitgraphview.cpp`, `src/main.cpp` (`paintSourceControlSidebar`) |
 | Panel window, title bar, sessions, find, selection | `src/terminalpanel.cpp` |
 | VT parser + scrollback + title + ConPTY | `src/terminal.cpp` |
 | Command palette model | `src/palette.cpp` |
@@ -387,21 +394,19 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 
 ## Suggested next steps
 
-1. Terminal split panes (two grids side by side, resize both ConPTYs, split annotation in
-   the tab list).
-2. Right-click context menu for the terminal (Copy / Paste / Select All / Clear / Kill).
-3. Session rename (F2 on the tab list) and per-session colour/icon, like VS Code.
-4. Output channel + Debug Console wiring, so those panel tabs stop being placeholders.
-5. Drag the editor split sash (ratio state in `Layout`, clamp 20–80%).
-6. `Ctrl+P` quick open over the workspace file list (palette model already scores).
-7. KanadeAI follow-ups: live-verify Claude/OpenAI/GLM/Kimi with real keys, add a "test
-   connection" button in the model dialog, and replay OpenAI Responses reasoning items
-   (native Anthropic thinking signatures are already stored/replayed). Editor session
-   restore is still separate from chat-session restore.
-8. Chat components still missing from 1.104: collapsible tool cards, diff/checkpoints and
-   image input. The `@` file picker, sessions and per-provider model dialog now exist.
-9. Optional expert backend: connect an installed DSH over ACP (`dsh --profile acp`) as a
-   separate `AiSession` transport; keep the native path as the default. Do not put Node inside
-   the EXE.
-10. Plugin host: follow `docs/plugin-architecture.md` (C ABI, manifest, signature, safe mode);
-    `AiHost` is now the seam a plugin-facing backend could implement.
+The full audit lives in `docs/vscode-feature-gaps.md`. The first five, in order:
+
+1. `Ctrl+P` Quick Open + `Ctrl+Shift+O` Go to Symbol. Both reuse the palette model and close
+   the two largest "basic editor" gaps.
+2. Settings model (`settings.json` at least) and the settings that currently look fixed:
+   tab size / insert spaces / detect indentation, trim trailing whitespace, insert final
+   newline, format on save, auto save.
+3. Explorer file operations (new file/folder, rename, delete, reveal) and tab management
+   (close others/right, drag reorder, draggable split sash).
+4. Folding ranges + Outline/Breadcrumbs from `textDocument/documentSymbol`.
+5. SCM: staging list, commit box, and a read-only side-by-side diff editor (the model already
+   has `gitStatus` / `gitDiffFile`).
+
+Then language features (code actions, signature help, completion docs/icons), the remaining
+KanadeAI follow-ups (live-verify providers, diff preview, image input), and finally the
+terminal/debug/plugin items. See the gap doc for the complete list and priorities.

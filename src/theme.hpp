@@ -73,6 +73,7 @@ struct Theme {
     Rgba focusBorder{0, 127, 212, 255};
     Rgba listHoverBackground{42, 45, 46, 255};
     Rgba listActiveSelectionBackground{4, 57, 94, 255};
+    Rgba listInactiveSelectionBackground{55, 55, 61, 255};  // list.inactiveSelectionBackground #37373D
     Rgba listActiveSelectionForeground{255, 255, 255, 255};
     Rgba lineNumberForeground{133, 133, 133, 255};
     Rgba lineNumberActiveForeground{198, 198, 198, 255};
@@ -146,6 +147,18 @@ struct Theme {
     Rgba chartGreen{137, 209, 133, 255};  // charts.green #89D185
     Rgba chartPurple{177, 128, 215, 255}; // charts.purple #B180D7
     Rgba chartsLines{204, 204, 204, 128}; // charts.lines = foreground @ 0.5
+
+    // Source Control Graph (src/vs/workbench/contrib/scm/browser/scmHistory.ts).
+    // The lane palette is scmGraph.foreground1..5, NOT charts.*; the reference
+    // colours come from the Git extension's current/remote/base refs.
+    Rgba graphLane1{255, 176, 0, 255};      // scmGraph.foreground1 #FFB000
+    Rgba graphLane2{220, 38, 127, 255};     // scmGraph.foreground2 #DC267F
+    Rgba graphLane3{153, 79, 0, 255};       // scmGraph.foreground3 #994F00
+    Rgba graphLane4{64, 176, 166, 255};     // scmGraph.foreground4 #40B0A6
+    Rgba graphLane5{182, 109, 255, 255};    // scmGraph.foreground5 #B66DFF
+    Rgba graphCurrentRef{55, 148, 255, 255};  // scmGraph.historyItemRefColor = charts.blue
+    Rgba graphRemoteRef{177, 128, 215, 255};  // scmGraph.historyItemRemoteRefColor = charts.purple
+    Rgba graphBaseRef{234, 92, 0, 255};       // scmGraph.historyItemBaseRefColor #EA5C00
 
     // Typography
     std::string uiFont = "Segoe UI";
@@ -236,6 +249,27 @@ struct Theme {
     int listTwistySize = 16;         // VS Code: twisty width
     int listIconSize = 16;           // VS Code: file icon size
     int listIconGap = 4;             // gap between icon and label
+    // Source Control Graph. Sources are scmHistory.ts / scmHistoryViewPane.ts /
+    // media/scm.css; the graph uses the same 22 px list row as the explorer.
+    int graphSwimlaneWidth = 11;     // scmHistory.ts:15 SWIMLANE_WIDTH
+    int graphNodeRadius = 4;         // scmHistory.ts:17 CIRCLE_RADIUS
+    int graphNodeStrokeWidth = 2;    // scmHistory.ts:18 CIRCLE_STROKE_WIDTH
+    int graphCurveRadius = 5;        // scmHistory.ts:16 SWIMLANE_CURVE_RADIUS
+    int graphBadgeRadius = 10;       // scm.css:173 border-radius: 10px
+    int graphBadgeHeight = 18;       // scm.css:174 line-height: 18px
+    int graphBadgeFontSize = 12;     // scm.css:194 font-size: 12px
+    int graphBadgeIconSize = 14;     // scm.css:184 .codicon font-size: 14px
+    int graphBadgeIconPadding = 2;   // scm.css:186 padding: 2px
+    int graphBadgeDescriptionMaxWidth = 100;  // scm.css:199 max-width: 100px
+    int graphBadgeGap = 4;           // scm.css:167 gap: 4px
+    int graphBadgeMarginLeft = 4;    // scm.css:166 margin-left: 4px
+    int graphContentPaddingRight = 12;       // scm.css:22 padding-right: 12px
+    int graphHeaderActionSize = 20;  // paneviewlet.css:67 + 16 px icon + 2 px padding
+    int graphHeaderActionGap = 4;    // paneviewlet.css:63-64
+    int graphHeaderActionsMarginRight = 8;   // paneview.css:60 margin-right: 8px
+    int graphHeaderTitleInset = 20;  // paneview.css:48-50 (16 px twisty + 2 px margins)
+    int graphFocusOutlineWidth = 1;  // list focus outline (listWidget.ts)
+    int actionLabelRadius = 5;       // actionbar.css:52 border-radius: 5px
     int tabCloseIconSize = 16;       // VS Code: tab action codicon size
     int scrollbarSliderRadius = 0;   // VS Code: editor slider is a rectangle
     int tabHeightCompact = 22;       // VS Code: EDITOR_TAB_HEIGHT.compact

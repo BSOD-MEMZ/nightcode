@@ -91,6 +91,28 @@ std::string narrowPath(const std::wstring &w) {
     return out;
 }
 
+// True for the commit the checked-out ref points at. `%D` prints it as
+// "HEAD -> master" (or bare "HEAD" when detached).
+bool isCurrentCommit(const GitCommit &commit) {
+    for (const std::string &ref : commit.refs) {
+        if (ref == "HEAD" || ref.rfind("HEAD -> ", 0) == 0) return true;
+    }
+    return false;
+}
+
+// The colour VS Code's Git extension gives the refs that live in its colour map:
+// the checked-out branch (charts.blue), its upstream (charts.purple) and the
+// branch base. Everything else keeps the lane colour it already had.
+int referenceColor(const GitCommit &commit) {
+    if (isCurrentCommit(commit)) return kLaneColorCurrent;
+    for (const std::string &ref : commit.refs) {
+        if (ref.rfind("origin/", 0) == 0 || ref.rfind("upstream/", 0) == 0) {
+            return kLaneColorRemote;
+        }
+    }
+    return kLaneColorNone;
+}
+
 }  // namespace
 
 bool isGitRepository(const std::wstring &dir) { return !gitRepositoryRoot(dir).empty(); }
@@ -219,6 +241,82 @@ void assignLanes(std::vector<GitCommit> &commits) {
             reserved[parent].insert(handedDown);
         }
     }
+}
+
+std::vector<GitGraphRow> buildGraphRows(const std::vector<GitCommit> &commits) {
+    std::vector<GitGraphRow> rows(commits.size());
+    std::vector<GitGraphLane> lanes;  // output of the row above, empty for the first
+    int nextColor = 0;
+
+    for (size_t index = 0; index < commits.size(); ++index) {
+        const GitCommit &commit = commits[index];
+        GitGraphRow &row = rows[index];
+        row.input = lanes;
+        row.output.clear();
+        row.current = isCurrentCommit(commit);
+        const int reference = referenceColor(commit);
+
+        int inputIndex = -1;
+        for (size_t i = 0; i < row.input.size(); ++i) {
+            if (row.input[i].id == commit.hash) {
+                inputIndex = static_cast<int>(i);
+                break;
+            }
+        }
+
+        // The commit's own lane is handed to its first parent (so the line stays
+        // continuous and keeps one colour); a root commit ends its lane.
+        bool firstParentAdded = false;
+        if (!commit.parents.empty()) {
+            for (const GitGraphLane &lane : row.input) {
+                if (lane.id == commit.hash) {
+                    if (!firstParentAdded) {
+                        row.output.push_back(GitGraphLane{
+                            commit.parents[0],
+                            reference != kLaneColorNone ? reference : lane.color});
+                        firstParentAdded = true;
+                    }
+                    continue;
+                }
+                row.output.push_back(lane);
+            }
+        }
+
+        // Extra parents (merges), and the first parent of a commit that was not
+        // present in the input lanes (a filtered or shallow history).
+        const size_t first = firstParentAdded ? 1u : 0u;
+        for (size_t p = first; p < commit.parents.size(); ++p) {
+            int color = kLaneColorNone;
+            if (p == 0) {
+                color = reference;
+            } else {
+                for (const GitCommit &candidate : commits) {
+                    if (candidate.hash == commit.parents[p]) {
+                        color = referenceColor(candidate);
+                        break;
+                    }
+                }
+            }
+            if (color == kLaneColorNone) {
+                color = nextColor;
+                nextColor = (nextColor + 1) % kGitLaneCount;
+            }
+            row.output.push_back(GitGraphLane{commit.parents[p], color});
+        }
+
+        row.circle = inputIndex >= 0 ? inputIndex : static_cast<int>(row.input.size());
+        if (row.circle < static_cast<int>(row.output.size())) {
+            row.color = row.output[static_cast<size_t>(row.circle)].color;
+        } else if (row.circle < static_cast<int>(row.input.size())) {
+            row.color = row.input[static_cast<size_t>(row.circle)].color;
+        } else {
+            // VS Code falls back to historyItemRefColor when neither lane exists.
+            row.color = kLaneColorCurrent;
+        }
+
+        lanes = row.output;
+    }
+    return rows;
 }
 
 std::vector<GitStatus> gitStatus(const std::wstring &repo, std::wstring *error) {

@@ -18,6 +18,7 @@
     "editorGroup.border": "#2D2D2D",
     "list.hoverBackground": "#2A2D2E",
     "list.activeSelectionBackground": "#04395E",
+    "list.inactiveSelectionBackground": "#37373D",
     "list.activeSelectionForeground": "#FFFFFF",
     "editorLineNumber.foreground": "#858585",
     "editorLineNumber.activeForeground": "#C6C6C6",

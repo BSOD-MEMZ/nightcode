@@ -28,12 +28,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <map>
 #include <unordered_set>
 #include <vector>
@@ -88,9 +90,13 @@ ID2D1Factory *g_d2dFactory = nullptr;
 IDWriteFactory *g_dwFactory = nullptr;
 ID2D1DCRenderTarget *g_renderTarget = nullptr;
 ID2D1SolidColorBrush *g_brush = nullptr;
+// Round caps/joins for the commit graph lines, so sampled arcs do not show gaps.
+ID2D1StrokeStyle *g_roundStroke = nullptr;
 
 IDWriteTextFormat *g_fmtUi = nullptr;
 IDWriteTextFormat *g_fmtUiBold = nullptr;
+IDWriteTextFormat *g_fmtUiSmall = nullptr;        // 12 px: graph badge description, panel tabs
+IDWriteTextFormat *g_fmtUiDescription = nullptr;  // 0.9em: list label descriptions (author)
 IDWriteTextFormat *g_fmtSection = nullptr;
 IDWriteTextFormat *g_fmtIcons = nullptr;
 IDWriteTextFormat *g_fmtCodicon = nullptr;
@@ -114,7 +120,8 @@ bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
 bool g_demoLanguage = false;
-// --git-check: opens the commit graph at startup and writes build\git-check.txt.
+// --git-check: opens the Source Control Graph view at startup and writes
+// build\git-check.txt.
 bool g_gitCheck = false;
 // --demo-empty: close every tab so the empty editor group can be captured.
 bool g_demoEmpty = false;
@@ -170,11 +177,18 @@ nc::ImageViewer g_imageViewer;
 nc::GitGraphView g_gitGraph;
 RECT g_hexViewerRect{};
 RECT g_imageViewerRect{};
-RECT g_gitGraphRect{};
 bool g_syncingPreviewScroll = false;
-// The commit graph is an overlay over the editor area (the lanes need the width),
-// shown from the Source Control activity-bar item and Ctrl+Shift+G.
-bool g_gitGraphVisible = false;
+// The Source Control Graph is a view of the left sidebar (VS Code's Source
+// Control container), selected with the activity-bar item and Ctrl+Shift+G.
+// `g_graphScroll` is in device pixels, like `g_listScroll` for the explorer.
+int g_graphScroll = 0;
+int g_hoverGraphRow = -1;
+int g_hoverGraphAction = -1;  // 0 = refresh, 1 = go to current
+bool g_hoverSidebar = false;
+bool g_graphCollapsed = false;
+// One-shot: the next WM_SETFOCUS belongs to a sidebar click and must not be
+// forwarded to Scintilla, so the graph list can own the arrow keys.
+bool g_keepShellFocus = false;
 nc::GhostText g_ghost;
 nc::HoverPanel g_hover;
 // Hover state: the caret position and word the pending request was made for, so a
@@ -229,8 +243,10 @@ void layoutChildren();
 void showFind(nc::FindBar::Mode mode);
 void formatDocument();
 void toggleChat();
-void toggleGitGraph();
-void openGitGraph();
+void showSourceControlView(bool reload);
+void refreshSourceControlView();
+void clampGraphScroll();
+void revealGraphRow(int row);
 void showInlineChat();
 void requestLspCompletion();
 void syncLspToActiveTab();
@@ -278,6 +294,10 @@ struct Tab {
     // Set by Ctrl+K M. A pinned language must survive Save As: VS Code keeps the
     // language mode the user picked, it does not re-guess from the new extension.
     bool languagePinned = false;
+    // Text encoding (index into kTextEncodings) and line ending (SC_EOL_*).
+    // VS Code tracks both per editor and shows them in the status bar.
+    int encoding = 0;
+    int eol = 0;  // 0 = LF, 1 = CRLF, 2 = CR
 };
 
 std::vector<Tab> g_tabs;
@@ -489,8 +509,12 @@ std::vector<SearchRow> g_searchRows;
 std::wstring g_searchSummary;
 bool g_searchTruncated = false;
 std::wstring g_statusMessage;
+bool g_statusMessageTimerArmed = false;
 int g_statusLine = 1;
 int g_statusColumn = 1;
+// Status-bar item hit boxes for the two clickable text items (client coords).
+RECT g_statusEncodingRect{};
+RECT g_statusEolRect{};
 
 // Logical px -> device px.
 inline int S(int px) { return MulDiv(px, g_dpi, 96); }
@@ -516,6 +540,201 @@ std::wstring widen(const std::string &s) {
     std::wstring out(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
     return out;
+}
+
+// ---------------------------------------------------------------- text encoding
+//
+// VS Code's status bar carries an encoding per editor; File > "Reopen with
+// Encoding"/"Save with Encoding" re-interpret the bytes instead of assuming UTF-8.
+// Scintilla always holds UTF-8 internally, so the conversion happens at the file
+// boundary in both directions. The table covers the encodings VS Code exposes for
+// a Windows install: the UTF family, the CJK code pages, Latin-1 and the system
+// ANSI code page.
+struct TextEncodingDef {
+    const wchar_t *name;
+    UINT codePage;  // 0 = the system ANSI code page (GetACP())
+    bool bom;       // write a BOM on save
+    bool utf16;
+    bool bigEndian;
+};
+
+constexpr TextEncodingDef kTextEncodings[] = {
+    {L"UTF-8", CP_UTF8, false, false, false},
+    {L"UTF-8 with BOM", CP_UTF8, true, false, false},
+    {L"UTF-16 LE", 1200, true, true, false},
+    {L"UTF-16 BE", 1201, true, true, true},
+    {L"GBK", 936, false, false, false},
+    {L"GB18030", 54936, false, false, false},
+    {L"Big5", 950, false, false, false},
+    {L"Shift-JIS", 932, false, false, false},
+    {L"EUC-KR", 949, false, false, false},
+    {L"Windows-1252", 1252, false, false, false},
+    {L"System (ANSI)", 0, false, false, false},
+};
+constexpr int kTextEncodingCount = static_cast<int>(std::size(kTextEncodings));
+
+// The table entry that names the given code page, or the "System (ANSI)" index.
+int encodingForCodePage(UINT page) {
+    for (int i = 0; i < kTextEncodingCount; ++i) {
+        if (kTextEncodings[i].codePage == page) return i;
+    }
+    return kTextEncodingCount - 1;
+}
+
+UINT encodingCodePage(int index) {
+    if (index < 0 || index >= kTextEncodingCount) return CP_UTF8;
+    const UINT page = kTextEncodings[index].codePage;
+    return page == 0 ? GetACP() : page;
+}
+
+const wchar_t *encodingName(int index) {
+    if (index < 0 || index >= kTextEncodingCount) return kTextEncodings[0].name;
+    return kTextEncodings[index].name;
+}
+
+// True when the bytes form valid UTF-8. MultiByteToWideChar with
+// MB_ERR_INVALID_CHARS rejects overlong forms and lone surrogates as well.
+bool isValidUtf8(const char *data, size_t length) {
+    if (length == 0) return true;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data,
+                               static_cast<int>(length), nullptr, 0) > 0;
+}
+
+// Picks the encoding a file is opened with: a BOM wins, valid UTF-8 is UTF-8,
+// anything else is the system ANSI code page (what a Windows text editor does).
+// `header` is the number of BOM bytes to skip.
+int detectEncoding(const char *data, size_t length, size_t *header) {
+    *header = 0;
+    if (length >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
+        static_cast<unsigned char>(data[1]) == 0xBB &&
+        static_cast<unsigned char>(data[2]) == 0xBF) {
+        *header = 3;
+        return 1;  // UTF-8 with BOM
+    }
+    if (length >= 2 && static_cast<unsigned char>(data[0]) == 0xFF &&
+        static_cast<unsigned char>(data[1]) == 0xFE) {
+        *header = 2;
+        return 2;  // UTF-16 LE
+    }
+    if (length >= 2 && static_cast<unsigned char>(data[0]) == 0xFE &&
+        static_cast<unsigned char>(data[1]) == 0xFF) {
+        *header = 2;
+        return 3;  // UTF-16 BE
+    }
+    return isValidUtf8(data, length) ? 0 : encodingForCodePage(GetACP());
+}
+
+// Byte length of the BOM a file in `encoding` starts with, when the bytes carry
+// one. Used by "Reopen with Encoding" to strip the BOM the user picked.
+size_t bomLength(int encoding, const char *data, size_t length) {
+    if (encoding == 1 && length >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
+        static_cast<unsigned char>(data[1]) == 0xBB &&
+        static_cast<unsigned char>(data[2]) == 0xBF) {
+        return 3;
+    }
+    if (encoding == 2 && length >= 2 && static_cast<unsigned char>(data[0]) == 0xFF &&
+        static_cast<unsigned char>(data[1]) == 0xFE) {
+        return 2;
+    }
+    if (encoding == 3 && length >= 2 && static_cast<unsigned char>(data[0]) == 0xFE &&
+        static_cast<unsigned char>(data[1]) == 0xFF) {
+        return 2;
+    }
+    return 0;
+}
+
+// Decodes `bytes` to UTF-8 for Scintilla. A UTF-8 file is returned byte-for-byte
+// (the mapped view can be appended directly); other code pages go through UTF-16.
+// MultiByteToWideChar() rejects code pages 1200/1201 (the identity UTF-16
+// "conversion"), so UTF-16 is unpacked by hand here.
+std::string decodeToUtf8(const char *data, size_t length, int encoding) {
+    if (encoding == 0 || encoding == 1) return std::string(data, length);
+    if (encoding == 2 || encoding == 3) {
+        const bool bigEndian = encoding == 3;
+        std::wstring wide;
+        wide.reserve(length / 2);
+        for (size_t i = 0; i + 1 < length; i += 2) {
+            uint16_t unit = static_cast<uint16_t>(
+                static_cast<unsigned char>(data[i]) |
+                (static_cast<uint16_t>(static_cast<unsigned char>(data[i + 1])) << 8));
+            if (bigEndian) unit = static_cast<uint16_t>((unit >> 8) | (unit << 8));
+            wide.push_back(static_cast<wchar_t>(unit));
+        }
+        return narrow(wide);
+    }
+    const UINT page = encodingCodePage(encoding);
+    const DWORD flags = page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+    int needed = MultiByteToWideChar(page, flags, data, static_cast<int>(length), nullptr, 0);
+    if (needed <= 0) {
+        needed = MultiByteToWideChar(page, 0, data, static_cast<int>(length), nullptr, 0);
+        if (needed <= 0) return {};
+    }
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(page, 0, data, static_cast<int>(length), wide.data(), needed);
+    return narrow(wide);
+}
+
+// Encodes Scintilla's UTF-8 buffer for disk. Unrepresentable characters become
+// '?' for the code-page encodings; UTF-8/UTF-16 are lossless.
+std::string encodeFromUtf8(const std::string &utf8, int encoding) {
+    if (encoding == 0) return utf8;
+    if (encoding == 1) return std::string("\xEF\xBB\xBF", 3) + utf8;
+
+    const std::wstring wide = widen(utf8);
+    if (encoding == 2 || encoding == 3) {
+        const bool bigEndian = encoding == 3;
+        std::string out(bigEndian ? "\xFE\xFF" : "\xFF\xFE", 2);
+        out.reserve(out.size() + wide.size() * 2);
+        for (wchar_t ch : wide) {
+            const uint16_t unit = static_cast<uint16_t>(ch);
+            if (bigEndian) {
+                out.push_back(static_cast<char>((unit >> 8) & 0xFF));
+                out.push_back(static_cast<char>(unit & 0xFF));
+            } else {
+                out.push_back(static_cast<char>(unit & 0xFF));
+                out.push_back(static_cast<char>((unit >> 8) & 0xFF));
+            }
+        }
+        return out;
+    }
+
+    std::string out;
+    const UINT page = encodingCodePage(encoding);
+    if (wide.empty()) return out;
+    const int needed =
+        WideCharToMultiByte(page, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0,
+                            nullptr, nullptr);
+    if (needed <= 0) return out;
+    const size_t offset = out.size();
+    out.resize(offset + static_cast<size_t>(needed));
+    WideCharToMultiByte(page, 0, wide.data(), static_cast<int>(wide.size()), out.data() + offset,
+                        needed, nullptr, nullptr);
+    return out;
+}
+
+const wchar_t *eolName(int eol) {
+    switch (eol) {
+        case 1: return L"CRLF";
+        case 2: return L"CR";
+        default: return L"LF";
+    }
+}
+
+int eolScintillaMode(int eol) {
+    switch (eol) {
+        case 1: return SC_EOL_CRLF;
+        case 2: return SC_EOL_CR;
+        default: return SC_EOL_LF;
+    }
+}
+
+// First line ending in the buffer: CRLF, LF or a lone CR.
+int detectEol(const char *data, size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+        if (data[i] == '\n') return (i > 0 && data[i - 1] == '\r') ? 1 : 0;
+        if (data[i] == '\r') return (i + 1 < length && data[i + 1] == '\n') ? 1 : 2;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- tree model
@@ -666,7 +885,12 @@ enum Command {
     CmdFoldToggle = 98,           // editor.toggleFold                  (Ctrl+K Ctrl+L)
     CmdGoBack = 99,               // workbench.action.navigateBack      (Alt+Left)
     CmdGoForward = 100,           // workbench.action.navigateForward   (Alt+Right)
-    CmdToggleGitGraph = 101,      // Source Control graph (Ctrl+Shift+G)
+    CmdToggleGitGraph = 101,      // workbench.view.scm (Ctrl+Shift+G)
+    CmdReopenWithEncoding = 102,  // workbench.action.editor.changeEncoding (reopen)
+    CmdSaveWithEncoding = 103,    // workbench.action.editor.changeEncoding (save)
+    CmdChangeEol = 104,           // workbench.action.editor.changeEOL
+    CmdSaveAll = 105,             // workbench.action.files.saveAll
+    CmdRevertFile = 106,          // workbench.action.files.revert
 };
 
 struct MenuEntry {
@@ -681,6 +905,10 @@ const MenuEntry kFileMenu[] = {
     {CmdOpenFolder, nc::Str::OpenFolder, L""},
     {CmdSave, nc::Str::Save, L"Ctrl+S"},
     {CmdSaveAs, nc::Str::SaveAs, L"Ctrl+Shift+S"},
+    {CmdSaveAll, nc::Str::SaveAll, L"Ctrl+K S"},
+    {CmdRevertFile, nc::Str::RevertFile, L""},
+    {CmdReopenWithEncoding, nc::Str::ReopenWithEncoding, L""},
+    {CmdSaveWithEncoding, nc::Str::SaveWithEncoding, L""},
     {CmdRegisterAssociations, nc::Str::RegisterAssociations, L""},
     {CmdExit, nc::Str::Exit, L""},
 };
@@ -715,7 +943,7 @@ const MenuEntry kViewMenu[] = {
     {CmdReopenMarkdownEditor, nc::Str::MarkdownEditor, L""},
     {CmdReopenHex, nc::Str::HexViewer, L""},
     {CmdReopenImage, nc::Str::ImageViewer, L""},
-    {CmdToggleGitGraph, nc::Str::CommitGraph, L"Ctrl+Shift+G"},
+    {CmdToggleGitGraph, nc::Str::SourceControlGraph, L"Ctrl+Shift+G"},
 };
 const MenuEntry kGoMenu[] = {
     {CmdGotoLine, nc::Str::GotoLine, L"Ctrl+G"},
@@ -874,6 +1102,74 @@ Layout computeLayout(HWND hwnd) {
     return l;
 }
 
+// ------------------------------------------------------ source control geometry
+//
+// The graph occupies the pane body below the 22 px "GRAPH" header, like VS Code's
+// view pane. Scroll offsets are in device pixels, matching the explorer list.
+int graphBodyHeight(const Layout &l) {
+    return std::max<int>(0, (l.sidebar.bottom - l.sidebar.top) - S(g_theme.paneHeaderHeight));
+}
+
+int graphRowHeight() { return S(g_theme.listRowHeight); }
+
+int graphContentHeight() {
+    return static_cast<int>(g_gitGraph.rows().size()) * graphRowHeight();
+}
+
+bool graphScrollbarVisible(const Layout &l) {
+    return graphContentHeight() > graphBodyHeight(l);
+}
+
+void clampGraphScroll() {
+    const Layout l = computeLayout(g_main);
+    const int maxScroll = std::max(0, graphContentHeight() - graphBodyHeight(l));
+    g_graphScroll = std::clamp(g_graphScroll, 0, maxScroll);
+}
+
+// Minimal scroll that makes `row` visible, like list.reveal().
+void revealGraphRow(int row) {
+    const Layout l = computeLayout(g_main);
+    const int rowHeight = graphRowHeight();
+    if (rowHeight <= 0) return;
+    const int top = row * rowHeight;
+    const int bottom = top + rowHeight;
+    const int viewHeight = graphBodyHeight(l);
+    if (top < g_graphScroll) {
+        g_graphScroll = top;
+    } else if (bottom > g_graphScroll + viewHeight) {
+        g_graphScroll = bottom - viewHeight;
+    }
+    clampGraphScroll();
+}
+
+// VS Code hides pane-header title actions until the pane is hovered or focused
+// (paneview.css:72-75). The graph has two that this build implements: refresh and
+// "go to current history item"; the reference picker and view-mode menu need
+// surfaces this build does not have, so they are absent rather than fake.
+bool graphHeaderActionsVisible() {
+    return g_hoverSidebar || GetFocus() == g_main;
+}
+
+// index 0 is the right-most action (refresh), index 1 sits to its left.
+RECT graphHeaderActionRect(const Layout &l, int index) {
+    const int size = S(g_theme.graphHeaderActionSize);
+    const int gap = S(g_theme.graphHeaderActionGap);
+    const int top = l.sidebar.top + (S(g_theme.paneHeaderHeight) - size) / 2;
+    const int right = l.sidebar.right - S(g_theme.graphHeaderActionsMarginRight) -
+                      index * (size + gap);
+    return RECT{right - size, top, right, top + size};
+}
+
+// Keeps focus on the shell for the graph list (WM_SETFOCUS normally forwards to
+// Scintilla). The shell is a plain top-level window, so this is what lets the
+// up/down keys reach handleShortcut().
+void focusShellForGraph() {
+    if (GetFocus() == g_main) return;
+    g_keepShellFocus = true;
+    SetFocus(g_main);
+    if (GetFocus() != g_main) g_keepShellFocus = false;
+}
+
 // ---------------------------------------------------------------- Direct2D
 
 IDWriteTextFormat *makeFormat(const wchar_t *family, float sizeDip, DWRITE_FONT_WEIGHT weight) {
@@ -901,11 +1197,19 @@ void rebuildTextFormats() {
     }
     if (g_fmtUi) g_fmtUi->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
+    if (g_fmtUiSmall) g_fmtUiSmall->Release();
+    if (g_fmtUiDescription) g_fmtUiDescription->Release();
     if (g_fmtSection) g_fmtSection->Release();
     g_fmtUi = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
                          DWRITE_FONT_WEIGHT_NORMAL);
     g_fmtUiBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
                              DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    g_fmtUiSmall = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 1),
+                              DWRITE_FONT_WEIGHT_NORMAL);
+    // List label descriptions are 0.9em of the 13 px workbench font (iconlabel.css:70).
+    g_fmtUiDescription =
+        makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx) * 0.9f,
+                   DWRITE_FONT_WEIGHT_NORMAL);
     g_fmtSection = makeFormat(family(), static_cast<float>(g_theme.sectionFontSizePx),
                               DWRITE_FONT_WEIGHT_BOLD);
     // CJK UI text must not fall back to the bitmap SimSun: YaHei UI has real
@@ -1088,14 +1392,16 @@ std::string setiDefinitionFor(const std::wstring &name) {
     return g_setiFileDefinition;
 }
 
-ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
+ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &variant,
+                                   int sizeDip) {
     const std::wstring wide = widen(name);
+    const std::wstring variantWide = widen(variant);
     // Pick the smallest asset that is not upscaled: 24 px activity-bar icons need
     // the 32 px PNG, otherwise the 16 px one is stretched and looks blurry/small.
     // Sizes above 32 px get their own asset (the empty-group letterpress is 260 px);
     // stretching a 32 px bitmap that far would be visibly soft.
     const int pref = sizeDip > 32 ? sizeDip : ((sizeDip >= 24 || g_dpi >= 144) ? 32 : 16);
-    const std::wstring key = wide + (active ? L"-a-" : L"-n-") + std::to_wstring(pref);
+    const std::wstring key = wide + L"-" + variantWide + L"-" + std::to_wstring(pref);
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
 
@@ -1105,19 +1411,12 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
         if (!g_wic) return nullptr;
     }
 
-    const std::wstring variants[] = {
-        g_assetDir + L"\\icons\\" + wide + (active ? L"-active-" : L"-normal-") +
-            std::to_wstring(pref) + L".png",
-        g_assetDir + L"\\icons\\" + wide + (active ? L"-active-16" : L"-normal-16") + L".png",
-    };
-
+    const std::wstring path = g_assetDir + L"\\icons\\" + wide + L"-" + variantWide + L"-" +
+                              std::to_wstring(pref) + L".png";
     ID2D1Bitmap *bitmap = nullptr;
-    for (const auto &path : variants) {
-        IWICBitmapDecoder *decoder = nullptr;
-        if (FAILED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                    WICDecodeMetadataCacheOnDemand, &decoder))) {
-            continue;
-        }
+    IWICBitmapDecoder *decoder = nullptr;
+    if (SUCCEEDED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                   WICDecodeMetadataCacheOnDemand, &decoder))) {
         IWICBitmapFrameDecode *frame = nullptr;
         decoder->GetFrame(0, &frame);
 
@@ -1132,17 +1431,22 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
         }
         if (frame) frame->Release();
         decoder->Release();
-        if (bitmap) break;
     }
 
     g_iconCache[key] = bitmap;
     return bitmap;
 }
 
+ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
+    return loadIconBitmapVariant(name, active ? "active" : "normal", sizeDip);
+}
+
 // `sizeDip` is the rendered box; VS Code uses 24 px for activity bar actions
 // and 16 px for file icons, both straight from its CSS.
-void drawIconBitmap(const std::string &name, const RECT &box, bool active, int sizeDip = 16) {
-    ID2D1Bitmap *bitmap = loadIconBitmap(name, active, sizeDip);
+void drawIconVariant(const std::string &name, const RECT &box, const std::string &variant,
+                     int sizeDip = 16) {
+    ID2D1Bitmap *bitmap =
+        loadIconBitmapVariant(name, variant, sizeDip);
     if (!bitmap) return;
     const D2D1_SIZE_F size = bitmap->GetSize();
     const float cx = static_cast<float>(box.left + box.right) * 0.5f;
@@ -1153,6 +1457,10 @@ void drawIconBitmap(const std::string &name, const RECT &box, bool active, int s
     g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f,
                                                    cx + w * 0.5f, cy + h * 0.5f),
                                1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+}
+
+void drawIconBitmap(const std::string &name, const RECT &box, bool active, int sizeDip = 16) {
+    drawIconVariant(name, box, active ? "active" : "normal", sizeDip);
 }
 // A DC render target, not an HWND one: an HWND target presents a whole swap
 // chain surface, which paints over the Scintilla child window and makes its
@@ -1171,6 +1479,12 @@ bool ensureRenderTarget(HWND hwnd) {
     if (FAILED(g_renderTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White),
                                                      &g_brush))) {
         return false;
+    }
+    if (!g_roundStroke) {
+        const D2D1_STROKE_STYLE_PROPERTIES properties = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
+        g_d2dFactory->CreateStrokeStyle(properties, nullptr, 0, &g_roundStroke);
     }
     return true;
 }
@@ -1201,6 +1515,34 @@ void fillRound(const RECT &r, nc::Rgba color, float radiusDip) {
                         static_cast<float>(r.right), static_cast<float>(r.bottom)),
             radiusDip, radiusDip),
         g_brush);
+}
+
+// Commit graph primitives. The graph is drawn into the same Direct2D DC target as
+// the rest of the chrome, so its lines and dots are anti-aliased like VS Code's SVG.
+void drawLine(float x1, float y1, float x2, float y2, nc::Rgba color, float width) {
+    g_brush->SetColor(toD2D(color));
+    g_renderTarget->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), g_brush, width,
+                             g_roundStroke);
+}
+
+// Samples a quarter/half circle as short segments. The graph's curves are tiny
+// (5-11 px radius), so eight segments are visually identical to an SVG arc.
+void drawArc(float cx, float cy, float radius, float startDegrees, float sweepDegrees,
+             nc::Rgba color, float width) {
+    constexpr int kSteps = 8;
+    constexpr float kPi = 3.14159265358979323846f;
+    auto point = [&](float degrees) {
+        const float radians = degrees * kPi / 180.0f;
+        return D2D1_POINT_2F(cx + radius * std::cos(radians),
+                             cy + radius * std::sin(radians));
+    };
+    D2D1_POINT_2F from = point(startDegrees);
+    for (int step = 1; step <= kSteps; ++step) {
+        const D2D1_POINT_2F to =
+            point(startDegrees + sweepDegrees * static_cast<float>(step) / kSteps);
+        drawLine(from.x, from.y, to.x, to.y, color, width);
+        from = to;
+    }
 }
 
 void drawText(const std::wstring &text, IDWriteTextFormat *fmt, nc::Rgba color, float x, float y,
@@ -1239,6 +1581,28 @@ float measureText(IDWriteTextFormat *fmt, const std::wstring &text) {
     }
     g_textWidthCache[key] = width;
     return width;
+}
+
+// Shortens `text` with an ellipsis so it fits `maxWidth`. Scintilla text uses
+// Scintilla's own clipping; the sidebar badges need real trimming because their
+// width is fixed by the badge and the scrollbar.
+std::wstring elideText(const std::wstring &text, IDWriteTextFormat *fmt, float maxWidth) {
+    if (maxWidth <= 0.0f || !fmt) return {};
+    if (measureText(fmt, text) <= maxWidth) return text;
+    const std::wstring ellipsis = L"\u2026";
+    const float ellipsisWidth = measureText(fmt, ellipsis);
+    if (ellipsisWidth > maxWidth) return {};
+    size_t low = 0;
+    size_t high = text.size();
+    while (low < high) {
+        const size_t mid = (low + high + 1) / 2;
+        if (measureText(fmt, text.substr(0, mid)) + ellipsisWidth <= maxWidth) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    return text.substr(0, low) + ellipsis;
 }
 
 void drawIcon(int which, const RECT &box, nc::Rgba color) {
@@ -2480,8 +2844,366 @@ void paintEmptyEditorGroup(const Layout &l) {
     }
 }
 
+// ------------------------------------------------------- source control view
+
+nc::Rgba graphLaneColor(int slot) {
+    switch (slot) {
+        case static_cast<int>(nc::kLaneColorCurrent): return g_theme.graphCurrentRef;
+        case static_cast<int>(nc::kLaneColorRemote): return g_theme.graphRemoteRef;
+        case static_cast<int>(nc::kLaneColorBase): return g_theme.graphBaseRef;
+        default: break;
+    }
+    const int cycle = ((slot % nc::kGitLaneCount) + nc::kGitLaneCount) % nc::kGitLaneCount;
+    switch (cycle) {
+        case 0: return g_theme.graphLane1;
+        case 1: return g_theme.graphLane2;
+        case 2: return g_theme.graphLane3;
+        case 3: return g_theme.graphLane4;
+        default: return g_theme.graphLane5;
+    }
+}
+
+// The badges VS Code renders under the default `scm.graph.badges = filter`: the
+// checked-out ref and its upstream, with the name shown only on the first
+// (coloured) reference. Other local branches and tags are not in that filter.
+struct GraphBadge {
+    std::wstring name;
+    const char *icon = "target";
+    nc::Rgba background{};
+    bool showName = false;
+};
+
+std::vector<GraphBadge> graphBadgesFor(const nc::GitCommit &commit) {
+    std::vector<GraphBadge> badges;
+    for (const std::string &ref : commit.refs) {
+        if (ref.rfind("HEAD -> ", 0) == 0) {
+            badges.push_back(GraphBadge{widen(ref.substr(8)), "target", g_theme.graphCurrentRef,
+                                        true});
+            break;
+        }
+        if (ref == "HEAD") {
+            badges.push_back(GraphBadge{widen(commit.shortHash), "target",
+                                        g_theme.graphCurrentRef, true});
+            break;
+        }
+    }
+    for (const std::string &ref : commit.refs) {
+        if (ref.rfind("origin/", 0) == 0 || ref.rfind("upstream/", 0) == 0) {
+            badges.push_back(GraphBadge{widen(ref), "cloud", g_theme.graphRemoteRef, false});
+            break;
+        }
+    }
+    return badges;
+}
+
+void paintGraphLanes(const nc::GitGraphRow &row, const nc::GitCommit &commit, int left, int top,
+                     int height) {
+    const int lane = S(g_theme.graphSwimlaneWidth);
+    const int curve = S(g_theme.graphCurveRadius);
+    const float stroke = static_cast<float>(std::max(1, S(1)));
+    const float h = static_cast<float>(height);
+    const float mid = h / 2.0f;
+    const int inputCount = static_cast<int>(row.input.size());
+    const int outputCount = static_cast<int>(row.output.size());
+    const bool found = row.circle >= 0 && row.circle < inputCount &&
+                       row.input[static_cast<size_t>(row.circle)].id == commit.hash;
+    auto laneX = [&](int index) {
+        return static_cast<float>(left + lane * (index + 1));
+    };
+
+    // Input lanes, exactly like renderSCMHistoryItemGraph(): a lane either runs
+    // straight through the row or shifts into its next position with two curves.
+    int outputIndex = 0;
+    for (int i = 0; i < inputCount; ++i) {
+        const nc::GitGraphLane &node = row.input[static_cast<size_t>(i)];
+        const nc::Rgba color = graphLaneColor(node.color);
+        if (node.id == commit.hash) {
+            if (i != row.circle) {
+                // The commit is not the dot on this row: draw the diagonal to the
+                // lane the dot actually uses, then a horizontal at mid-height.
+                drawArc(laneX(i) - lane, static_cast<float>(top), static_cast<float>(lane), 0.0f,
+                        90.0f, color, stroke);
+                drawLine(laneX(i) - lane, static_cast<float>(top + lane), laneX(row.circle),
+                         static_cast<float>(top + lane), color, stroke);
+            } else {
+                ++outputIndex;
+            }
+        } else if (outputIndex < outputCount &&
+                   node.id == row.output[static_cast<size_t>(outputIndex)].id) {
+            if (i == outputIndex) {
+                drawLine(laneX(i), static_cast<float>(top), laneX(i),
+                         static_cast<float>(top) + h, color, stroke);
+            } else {
+                const float y = static_cast<float>(top);
+                drawLine(laneX(i), y, laneX(i), y + mid - curve, color, stroke);
+                drawArc(laneX(i) - curve, y + mid - curve, static_cast<float>(curve), 0.0f, 90.0f,
+                        color, stroke);
+                drawLine(laneX(i) - curve, y + mid, laneX(outputIndex) + curve, y + mid, color,
+                         stroke);
+                drawArc(laneX(outputIndex) + curve, y + mid + curve, static_cast<float>(curve),
+                        -90.0f, -90.0f, color, stroke);
+                drawLine(laneX(outputIndex), y + mid + curve, laneX(outputIndex), y + h, color,
+                         stroke);
+            }
+            ++outputIndex;
+        }
+    }
+
+    // Extra parents (a merge's second, third... parent) get a diagonal from the
+    // commit's horizontal to their own lane; VS Code starts it at the lane edge.
+    for (size_t p = 1; p < commit.parents.size(); ++p) {
+        int parentOutput = -1;
+        for (int i = outputCount - 1; i >= 0; --i) {
+            if (row.output[static_cast<size_t>(i)].id == commit.parents[p]) {
+                parentOutput = i;
+                break;
+            }
+        }
+        if (parentOutput < 0) continue;
+        const float startX = static_cast<float>(left + lane * parentOutput);
+        const nc::Rgba color =
+            graphLaneColor(row.output[static_cast<size_t>(parentOutput)].color);
+        drawArc(startX, static_cast<float>(top) + h, static_cast<float>(lane), -90.0f, 90.0f,
+                color, stroke);
+        drawLine(startX, static_cast<float>(top) + mid, laneX(row.circle),
+                 static_cast<float>(top) + mid, color, stroke);
+    }
+
+    if (found) {
+        drawLine(laneX(row.circle), static_cast<float>(top), laneX(row.circle),
+                 static_cast<float>(top) + mid,
+                 graphLaneColor(row.input[static_cast<size_t>(row.circle)].color), stroke);
+    }
+    if (!commit.parents.empty()) {
+        drawLine(laneX(row.circle), static_cast<float>(top) + mid, laneX(row.circle),
+                 static_cast<float>(top) + h, graphLaneColor(row.color), stroke);
+    }
+
+    // The dot. Radii and stroke are scmHistory.ts:215-231: a normal node is
+    // CIRCLE_RADIUS+1, HEAD is +3 with a background hole, a merge is +2 with a
+    // background ring inside.
+    const float centreX = laneX(row.circle);
+    const float centreY = static_cast<float>(top) + mid;
+    const float nodeStroke = static_cast<float>(S(g_theme.graphNodeStrokeWidth));
+    const float nodeRadius = static_cast<float>(S(g_theme.graphNodeRadius));
+    const nc::Rgba background = g_theme.sideBarBackground;
+    const nc::Rgba laneColor = graphLaneColor(row.color);
+    auto circle = [&](float radius, nc::Rgba fill, bool filled) {
+        const D2D1_ELLIPSE ellipse =
+            D2D1::Ellipse(D2D1::Point2F(centreX, centreY), radius, radius);
+        if (filled) {
+            g_brush->SetColor(toD2D(fill));
+            g_renderTarget->FillEllipse(ellipse, g_brush);
+        }
+        g_brush->SetColor(toD2D(background));
+        g_renderTarget->DrawEllipse(ellipse, g_brush, nodeStroke, g_roundStroke);
+    };
+    if (row.current) {
+        circle(nodeRadius + 3.0f, laneColor, true);
+        circle(nodeStroke, background, true);
+    } else if (commit.parents.size() > 1) {
+        circle(nodeRadius + 2.0f, laneColor, true);
+        circle(nodeRadius - 1.0f, laneColor, true);
+    } else {
+        circle(nodeRadius + 1.0f, laneColor, true);
+    }
+}
+
+void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRight,
+                   int contentRight, bool focused) {
+    const std::vector<nc::GitCommit> &commits = g_gitGraph.commits();
+    const std::vector<nc::GitGraphRow> &rows = g_gitGraph.rows();
+    if (index < 0 || static_cast<size_t>(index) >= rows.size() ||
+        static_cast<size_t>(index) >= commits.size()) {
+        return;
+    }
+    const nc::GitCommit &commit = commits[static_cast<size_t>(index)];
+    const nc::GitGraphRow &row = rows[static_cast<size_t>(index)];
+    const bool selected = index == g_gitGraph.selected();
+    const bool hovered = index == g_hoverGraphRow;
+
+    RECT item{l.sidebar.left, y, rowRight, y + rowHeight};
+    if (selected) {
+        fillRect(item, focused ? g_theme.listActiveSelectionBackground
+                               : g_theme.listInactiveSelectionBackground);
+    } else if (hovered) {
+        fillRect(item, g_theme.listHoverBackground);
+    }
+
+    paintGraphLanes(row, commit, l.sidebar.left, y, rowHeight);
+
+    const int lane = S(g_theme.graphSwimlaneWidth);
+    const int graphColumns = std::max({static_cast<int>(row.input.size()),
+                                       static_cast<int>(row.output.size()), 1});
+    const int labelX = l.sidebar.left + lane * (graphColumns + 1);
+
+    // Badges sit at the right edge of the row, before the text can run under them.
+    const std::vector<GraphBadge> badges = graphBadgesFor(commit);
+    const int badgeHeight = S(g_theme.graphBadgeHeight);
+    const int iconBox = S(g_theme.graphBadgeIconSize) + 2 * S(g_theme.graphBadgeIconPadding);
+    const int badgeGap = S(g_theme.graphBadgeGap);
+    const int badgeTop = y + (rowHeight - badgeHeight) / 2;
+    std::vector<int> badgeWidths;
+    int badgesWidth = 0;
+    for (size_t b = 0; b < badges.size(); ++b) {
+        float nameWidth = 0.0f;
+        if (badges[b].showName) {
+            nameWidth = std::min(measureText(g_fmtUiSmall, badges[b].name),
+                                 static_cast<float>(S(g_theme.graphBadgeDescriptionMaxWidth)));
+        }
+        const int width = iconBox + static_cast<int>(nameWidth) +
+                          (badges[b].showName ? S(g_theme.spacingUnit) : 0);
+        badgeWidths.push_back(width);
+        badgesWidth += width + (b > 0 ? badgeGap : 0);
+    }
+    int badgeLeft = contentRight - badgesWidth;
+    const int labelRight = badges.empty()
+                               ? contentRight
+                               : badgeLeft - S(g_theme.graphBadgeMarginLeft);
+    for (size_t b = 0; b < badges.size(); ++b) {
+        RECT badge{badgeLeft, badgeTop, badgeLeft + badgeWidths[b], badgeTop + badgeHeight};
+        fillRound(badge, badges[b].background,
+                  static_cast<float>(S(g_theme.graphBadgeRadius)));
+        RECT iconBoxRect{badge.left, badge.top, badge.left + iconBox, badge.bottom};
+        drawIconVariant(badges[b].icon, iconBoxRect, "active",
+                        g_theme.graphBadgeIconSize);
+        if (badges[b].showName) {
+            const float maxWidth =
+                static_cast<float>(S(g_theme.graphBadgeDescriptionMaxWidth));
+            const std::wstring text =
+                elideText(badges[b].name, g_fmtUiSmall, std::min(
+                              maxWidth, static_cast<float>(badgeWidths[b] - iconBox)));
+            drawText(text, g_fmtUiSmall, g_theme.badgeForeground,
+                     static_cast<float>(badge.left + iconBox),
+                     static_cast<float>(badge.top),
+                     static_cast<float>(badgeWidths[b] - iconBox), static_cast<float>(badgeHeight));
+        }
+        badgeLeft += badgeWidths[b] + badgeGap;
+    }
+
+    if (labelX >= labelRight) return;
+    const nc::Rgba subjectColor =
+        selected ? g_theme.listActiveSelectionForeground : g_theme.foreground;
+    const std::wstring subject = widen(commit.subject);
+    const float subjectWidth = measureText(g_fmtUi, subject);
+    drawText(subject, row.current ? g_fmtUiBold : g_fmtUi, subjectColor,
+             static_cast<float>(labelX), static_cast<float>(y),
+             static_cast<float>(labelRight - labelX), static_cast<float>(rowHeight));
+
+    // The author is the icon label's description: 0.9em and 0.95 opacity
+    // (iconlabel.css:67-70, :78), or 0.8 when the row is selected (:112-114).
+    if (!commit.author.empty()) {
+        const float authorX = static_cast<float>(labelX) + subjectWidth + S(6);
+        if (authorX < static_cast<float>(labelRight)) {
+            nc::Rgba authorColor = subjectColor;
+            authorColor.a = selected ? 204 : 242;
+            drawText(widen(commit.author), g_fmtUiDescription, authorColor, authorX,
+                     static_cast<float>(y),
+                     static_cast<float>(labelRight) - authorX,
+                     static_cast<float>(rowHeight));
+        }
+    }
+}
+
+void paintSourceControlSidebar(const Layout &l) {
+    const int headerHeight = S(g_theme.paneHeaderHeight);
+    const RECT header{l.sidebar.left, l.sidebar.top, l.sidebar.right,
+                      l.sidebar.top + headerHeight};
+
+    // Pane header: twisty, uppercase 11 px title, title actions on the right.
+    RECT chevron{l.sidebar.left + S(2), l.sidebar.top + (headerHeight - S(16)) / 2,
+                 l.sidebar.left + S(2) + S(16),
+                 l.sidebar.top + (headerHeight - S(16)) / 2 + S(16)};
+    drawIconVariant(g_graphCollapsed ? "chevron-right" : "chevron-down", chevron, "muted");
+    std::wstring title = nc::T(nc::Str::Graph);
+    if (!title.empty()) CharUpperBuffW(title.data(), static_cast<DWORD>(title.size()));
+    drawText(title, g_fmtSection, g_theme.sideBarTitleForeground,
+             static_cast<float>(l.sidebar.left + S(g_theme.graphHeaderTitleInset)),
+             static_cast<float>(l.sidebar.top),
+             static_cast<float>(l.sidebar.right - l.sidebar.left -
+                                S(g_theme.graphHeaderTitleInset)), static_cast<float>(headerHeight));
+
+    if (graphHeaderActionsVisible()) {
+        const nc::Rgba hover = blendColor(g_theme.toolbarHoverBackground,
+                                          g_theme.sideBarBackground);
+        for (int action = 0; action < 2; ++action) {
+            const RECT box = graphHeaderActionRect(l, action);
+            if (action == g_hoverGraphAction) {
+                fillRound(box, hover, static_cast<float>(S(g_theme.actionLabelRadius)));
+            }
+            drawIconVariant(action == 0 ? "refresh" : "target", box, "muted", 16);
+        }
+    }
+
+    if (g_graphCollapsed) return;
+
+    const RECT body{l.sidebar.left, l.sidebar.top + headerHeight, l.sidebar.right,
+                    l.sidebar.bottom};
+    g_renderTarget->PushAxisAlignedClip(
+        D2D1::RectF(static_cast<float>(body.left), static_cast<float>(body.top),
+                    static_cast<float>(body.right), static_cast<float>(body.bottom)),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+
+    const int rowHeight = graphRowHeight();
+    if (g_gitGraph.rows().empty()) {
+        const std::wstring message = g_gitGraph.error().empty()
+                                         ? std::wstring(nc::T(nc::Str::NoRepository))
+                                         : g_gitGraph.error();
+        // A view welcome is a 20 px padded paragraph, 1em below the pane header.
+        const std::wstring text =
+            elideText(message, g_fmtUi,
+                      static_cast<float>(l.sidebar.right - l.sidebar.left - S(40)));
+        drawText(text, g_fmtUi, g_theme.descriptionForeground,
+                 static_cast<float>(l.sidebar.left + S(20)),
+                 static_cast<float>(body.top), static_cast<float>(l.sidebar.right -
+                                                                  l.sidebar.left - S(40)),
+                 static_cast<float>(S(g_theme.uiFontSizePx) + rowHeight));
+        g_renderTarget->PopAxisAlignedClip();
+        return;
+    }
+
+    const bool scrollbar = graphScrollbarVisible(l);
+    const int rowRight =
+        l.sidebar.right - (scrollbar ? S(g_theme.listScrollbarWidth) : 0);
+    const int contentRight = rowRight - S(g_theme.graphContentPaddingRight);
+    const bool focused = GetFocus() == g_main;
+    const int rowOffset = rowHeight > 0 ? g_graphScroll % rowHeight : 0;
+    const int firstRow = rowHeight > 0 ? g_graphScroll / rowHeight : 0;
+    for (int index = firstRow; index < static_cast<int>(g_gitGraph.rows().size()); ++index) {
+        const int y = body.top - rowOffset + (index - firstRow) * rowHeight;
+        if (y >= body.bottom) break;
+        paintGraphRow(l, index, y, rowHeight, rowRight, contentRight, focused);
+    }
+
+    if (focused) {
+        const int selected = g_gitGraph.selected();
+        if (selected >= firstRow) {
+            const int y = body.top - rowOffset + (selected - firstRow) * rowHeight;
+            if (y < body.bottom && y + rowHeight > body.top) {
+                RECT outline{l.sidebar.left, y, rowRight, y + rowHeight};
+                g_brush->SetColor(toD2D(g_theme.focusBorder));
+                g_renderTarget->DrawRectangle(
+                    D2D1::RectF(static_cast<float>(outline.left), static_cast<float>(outline.top),
+                                static_cast<float>(outline.right),
+                                static_cast<float>(outline.bottom)),
+                    g_brush, static_cast<float>(S(g_theme.graphFocusOutlineWidth)),
+                    g_roundStroke);
+            }
+        }
+    }
+
+    g_renderTarget->PopAxisAlignedClip();
+}
+
 void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
+
+    if (g_activityIndex == 2) {
+        paintSourceControlSidebar(l);
+        RECT sep = {l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
+        fillRect(sep, g_theme.border);
+        return;
+    }
 
     RECT header = {l.sidebar.left + S(g_theme.partTitlePaddingX), l.sidebar.top, l.sidebar.right,
                     l.sidebar.top + S(g_theme.paneHeaderHeight)};
@@ -2749,15 +3471,18 @@ void paintHorizontalScrollbar(const Layout &l) {
               static_cast<float>(g_theme.scrollbarSliderRadius));
 }
 
-// Explorer / results scrollbar. The list is drawn from g_listScroll, so the
-// thumb is derived from the same numbers the paint loop uses.
+// Explorer / results / graph scrollbar. The list is drawn from its scroll offset,
+// so the thumb is derived from the same numbers the paint loop uses.
 void paintSidebarScrollbar(const Layout &l) {
     if (l.sidebarScroll.right <= l.sidebarScroll.left) return;
     if (l.sidebar.right <= l.sidebar.left) return;
 
-    const int rowCount = g_showingResults ? static_cast<int>(g_searchRows.size())
-                                          : static_cast<int>(g_treeRows.size());
-    const int rowHeight = S(g_theme.listRowHeight);
+    const bool graph = g_activityIndex == 2;
+    if (graph && g_graphCollapsed) return;
+    const int rowCount = graph ? static_cast<int>(g_gitGraph.rows().size())
+                               : (g_showingResults ? static_cast<int>(g_searchRows.size())
+                                                   : static_cast<int>(g_treeRows.size()));
+    const int rowHeight = graph ? graphRowHeight() : S(g_theme.listRowHeight);
     const int headerHeight = S(g_theme.paneHeaderHeight);
     const int viewHeight = (l.sidebar.bottom - l.sidebar.top) - headerHeight;
     const int contentHeight = rowCount * rowHeight;
@@ -2769,11 +3494,12 @@ void paintSidebarScrollbar(const Layout &l) {
     thumbHeight = std::max(thumbHeight, S(g_theme.scrollbarMinSliderSize));
     thumbHeight = std::min(thumbHeight, viewHeight);
 
+    const int scroll = graph ? g_graphScroll : g_listScroll;
     const int scrollable = contentHeight - viewHeight;
     const int travel = viewHeight - thumbHeight;
     const int thumbTop = l.sidebar.top + headerHeight +
                          (scrollable > 0
-                              ? static_cast<int>(travel * g_listScroll / scrollable)
+                              ? static_cast<int>(travel * scroll / scrollable)
                               : 0);
 
     RECT thumb{l.sidebarScroll.left + S(g_theme.scrollbarTrackPadding), thumbTop,
@@ -2818,6 +3544,8 @@ void paintScrollbar(const Layout &l) {
 }
 void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
+    g_statusEncodingRect = RECT{};
+    g_statusEolRect = RECT{};
 
     const float height = static_cast<float>(l.statusBar.bottom - l.statusBar.top);
 
@@ -2829,6 +3557,13 @@ void paintStatusBar(const Layout &l) {
              static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.4f, height);
 
     if (!g_statusMessage.empty()) {
+        // Transient feedback: clear it after a few seconds so the encoding/EOL
+        // items (which the message hides) come back. The timer is armed on the
+        // first paint after a message is set, so every call site gets this.
+        if (!g_statusMessageTimerArmed) {
+            g_statusMessageTimerArmed = true;
+            SetTimer(g_main, 32, 4000, nullptr);
+        }
         drawText(g_statusMessage, g_fmtUi, g_theme.statusBarForeground,
                  static_cast<float>(l.statusBar.left + S(g_theme.sideBarWidth) * 0.6f),
                  static_cast<float>(l.statusBar.top), measureText(g_fmtUi, g_statusMessage), height);
@@ -2836,30 +3571,41 @@ void paintStatusBar(const Layout &l) {
     }
 
     // Right group, in VS Code's order: problems, position, indent, encoding, EOL,
-    // language. The problem counts only appear when there is something to report.
+    // language. The encoding and EOL entries open their pickers on click.
     wchar_t position[96];
     swprintf_s(position, nc::T(nc::Str::LnCol), g_statusLine, g_statusColumn);
 
-    std::vector<std::wstring> items;
+    struct StatusEntry {
+        std::wstring text;
+        int kind = 0;  // 0 generic, 1 encoding, 2 EOL
+    };
+    std::vector<StatusEntry> items;
     if (g_diagnosticErrors > 0) {
-        items.push_back(L"\u2716 " + std::to_wstring(g_diagnosticErrors));
+        items.push_back({L"\u2716 " + std::to_wstring(g_diagnosticErrors), 0});
     }
     if (g_diagnosticWarnings > 0) {
-        items.push_back(L"\u26A0 " + std::to_wstring(g_diagnosticWarnings));
+        items.push_back({L"\u26A0 " + std::to_wstring(g_diagnosticWarnings), 0});
     }
-    items.push_back(position);
+    items.push_back({position, 0});
     if (activeEditorMode() == EditorHex) {
         wchar_t size[64];
         swprintf_s(size, L"%llu bytes", static_cast<unsigned long long>(g_hexViewer.fileSize()));
-        items.push_back(size);
+        items.push_back({size, 0});
     } else if (activeEditorMode() == EditorImage && g_imageViewer.hasImage()) {
         wchar_t size[64];
         swprintf_s(size, L"%d × %d", g_imageViewer.imageWidth(), g_imageViewer.imageHeight());
-        items.push_back(size);
+        items.push_back({size, 0});
     }
-    items.push_back(L"Spaces: 4");
-    items.push_back(L"UTF-8");
-    items.push_back(L"LF");
+    const bool textEditor = activeEditorMode() == EditorText;
+    const Tab *activeTab =
+        (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size()))
+            ? &g_tabs[static_cast<size_t>(g_activeTab)]
+            : nullptr;
+    if (textEditor) {
+        items.push_back({L"Spaces: 4", 0});
+        items.push_back({encodingName(activeTab ? activeTab->encoding : 0), 1});
+        items.push_back({eolName(activeTab ? activeTab->eol : 0), 2});
+    }
     // VS Code shows the active language mode; untitled buffers are Plain Text.
     const nc::LanguageDef &activeDef = nc::language(activeLanguage());
     std::wstring languageLabel = activeDef.display;
@@ -2869,16 +3615,23 @@ void paintStatusBar(const Layout &l) {
     } else if (activeEditorMode() == EditorImage) {
         languageLabel = nc::isChinese() ? L"图片" : L"Image";
     }
-    items.push_back(languageLabel);
+    items.push_back({languageLabel, 0});
 
     const float pad = D(S(g_theme.statusBarItemPadding));
     float x = static_cast<float>(l.statusBar.right) - pad;
     for (int i = static_cast<int>(items.size()) - 1; i >= 0; --i) {
-        const std::wstring &text = items[i];
+        const std::wstring &text = items[i].text;
         // Measured, not estimated: "Spaces: 4" and "行 1, 列 1" have very
         // different advances and the text is cached after the first frame.
         const float width = measureText(g_fmtUi, text);
         x -= width;
+        if (items[i].kind == 1) {
+            g_statusEncodingRect = RECT{static_cast<LONG>(x - pad), l.statusBar.top,
+                                        static_cast<LONG>(x + width + pad), l.statusBar.bottom};
+        } else if (items[i].kind == 2) {
+            g_statusEolRect = RECT{static_cast<LONG>(x - pad), l.statusBar.top,
+                                   static_cast<LONG>(x + width + pad), l.statusBar.bottom};
+        }
         drawText(text, g_fmtUi, g_theme.statusBarForeground, x,
                  static_cast<float>(l.statusBar.top), width, height);
         x -= pad * 2.0f;
@@ -2932,11 +3685,6 @@ void paint() {
         HRGN viewerRegion = CreateRectRgnIndirect(&g_imageViewerRect);
         CombineRgn(clip, clip, viewerRegion, RGN_DIFF);
         DeleteObject(viewerRegion);
-    }
-    if (g_gitGraph.visible() && g_gitGraphRect.right > g_gitGraphRect.left) {
-        HRGN region = CreateRectRgnIndirect(&g_gitGraphRect);
-        CombineRgn(clip, clip, region, RGN_DIFF);
-        DeleteObject(region);
     }
     SelectClipRgn(dc, clip);
     DeleteObject(clip);
@@ -3012,6 +3760,8 @@ void paint() {
 
 void layoutChildren() {
     Layout l = computeLayout(g_main);
+    g_graphScroll =
+        std::clamp(g_graphScroll, 0, std::max(0, graphContentHeight() - graphBodyHeight(l)));
 
     // The panel exists even on the welcome page (no editor window yet), so it is
     // positioned before the early return that used to leave it at 0x0.
@@ -3031,22 +3781,6 @@ void layoutChildren() {
         g_markdownPreviewRect = RECT{};
         g_hexViewerRect = RECT{};
         g_imageViewerRect = RECT{};
-        // No tab, but the commit graph can still be open: it is not a tab, and the
-        // welcome/empty state must not leave it floating at its old size.
-        g_gitGraphRect = RECT{};
-        if (g_gitGraph.hwnd()) {
-            if (g_gitGraphVisible) {
-                // Reuse the whole editor area, including the scrollbar strip: the
-                // graph has its own scrollbar.
-                RECT area = l.editor;
-                if (l.scrollbar.right > area.right) area.right = l.scrollbar.right;
-                g_gitGraph.reposition(area);
-                g_gitGraphRect = area;
-                g_gitGraph.show();
-            } else {
-                g_gitGraph.hide();
-            }
-        }
         return;
     }
 
@@ -3119,18 +3853,6 @@ void layoutChildren() {
         placeOverlay(g_hexViewer.hwnd(), g_hexViewerRect);
     } else if (editorMode == EditorImage && g_imageViewer.hwnd()) {
         placeOverlay(g_imageViewer.hwnd(), g_imageViewerRect);
-    }
-
-    // The commit graph is not a tab: it overlays whatever the editor is showing and
-    // takes the whole editor area, so it is placed after the per-tab viewers.
-    g_gitGraphRect = RECT{};
-    if (g_gitGraphVisible && g_gitGraph.hwnd()) {
-        g_gitGraph.reposition(activeEditorRect);
-        g_gitGraphRect = activeEditorRect;
-        g_gitGraph.show();
-        if (g_editor) ShowWindow(g_editor, SW_HIDE);
-    } else if (g_gitGraph.hwnd()) {
-        g_gitGraph.hide();
     }
 
     if (editorMode != EditorMarkdownPreview && editorMode != EditorMarkdownEditor &&
@@ -4278,12 +5000,16 @@ void addCursorsAtLineEnds() {
 void toggleLineComment() {
     if (!g_editor) return;
     if (SendMessageW(g_editor, SCI_GETREADONLY, 0, 0)) return;
-    const std::string token = nc::lineCommentToken(activeLanguage());
-    if (token.empty()) {
+    // lineCommentToken() returns nullptr for languages without a line comment
+    // (Plain Text, HTML, CSS, Markdown, ...). Constructing std::string from that
+    // null pointer crashed inside ucrtbase; check the pointer first.
+    const char *tokenText = nc::lineCommentToken(activeLanguage());
+    if (!tokenText || !*tokenText) {
         g_statusMessage = nc::isChinese() ? L"该语言没有行注释" : L"No line comment for this language";
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
+    const std::string token = tokenText;
     int first = 0;
     int last = 0;
     selectedLineRange(&first, &last);
@@ -4355,13 +5081,15 @@ void toggleLineComment() {
 void toggleBlockComment() {
     if (!g_editor) return;
     if (SendMessageW(g_editor, SCI_GETREADONLY, 0, 0)) return;
-    const std::string open = nc::blockCommentOpen(activeLanguage());
-    const std::string close = nc::blockCommentClose(activeLanguage());
-    if (open.empty() || close.empty()) {
+    const char *openText = nc::blockCommentOpen(activeLanguage());
+    const char *closeText = nc::blockCommentClose(activeLanguage());
+    if (!openText || !closeText || !*openText || !*closeText) {
         g_statusMessage = nc::isChinese() ? L"该语言没有块注释" : L"No block comment for this language";
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
+    const std::string open = openText;
+    const std::string close = closeText;
     const Sci_Position start =
         static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
     const Sci_Position end =
@@ -4536,8 +5264,8 @@ void openRecentFolder() {
         g_expanded.clear();
         rebuildTree();
         g_showingResults = false;
+        g_activityIndex = 0;
         g_showWelcome = false;
-        g_gitGraphVisible = false;
         layoutChildren();
         InvalidateRect(g_main, nullptr, TRUE);
         return;
@@ -4947,10 +5675,6 @@ void openViewerTab(const std::wstring &path, int mode) {
 }
 
 void openFile(const std::wstring &path) {
-    // Opening a file means looking at that file: the commit graph overlay would hide
-    // it again, so it closes first (VS Code does the same when a graph view is docked
-    // over the editor and an editor is opened).
-    g_gitGraphVisible = false;
     // Already open: just raise its tab.
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         if (g_tabs[i].path == path) {
@@ -5005,13 +5729,35 @@ void openFile(const std::wstring &path) {
 
     const size_t length = static_cast<size_t>(size.QuadPart);
 
-    if (isBinaryExtension(path) || looksBinary(view, length)) {
+    // UTF-16 text is full of NUL bytes, so the NUL scan would send it to the hex
+    // viewer. A Unicode BOM makes the file text by definition.
+    const bool unicodeBom =
+        length >= 2 && ((static_cast<unsigned char>(view[0]) == 0xFF &&
+                         static_cast<unsigned char>(view[1]) == 0xFE) ||
+                        (static_cast<unsigned char>(view[0]) == 0xFE &&
+                         static_cast<unsigned char>(view[1]) == 0xFF));
+    if (isBinaryExtension(path) || (!unicodeBom && looksBinary(view, length))) {
         UnmapViewOfFile(view);
         CloseHandle(mapping);
         CloseHandle(file);
         openViewerTab(path, EditorHex);
         return;
     }
+
+    size_t offset = 0;
+    const int encoding = detectEncoding(view, length, &offset);
+
+    // Scintilla is always UTF-8. A UTF-8 file can be appended straight from the
+    // mapped view (no copy); every other encoding is converted once here.
+    std::string decoded;
+    std::string_view payload;
+    if (encoding == 0 || encoding == 1) {
+        payload = std::string_view(view + offset, length - offset);
+    } else {
+        decoded = decodeToUtf8(view + offset, length - offset, encoding);
+        payload = decoded;
+    }
+    const int eol = detectEol(payload.data(), payload.size());
 
     HWND editor = createTabEditor();
     if (!editor) {
@@ -5025,6 +5771,8 @@ void openFile(const std::wstring &path) {
     const std::wstring title = base ? base : L"untitled";
     const nc::LanguageId language = nc::languageIdForPath(path);
     g_tabs.push_back({editor, path, title, false, g_activeGroup, EditorText, language});
+    g_tabs.back().encoding = encoding;
+    g_tabs.back().eol = eol;
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
     g_groupActive[g_activeGroup] = g_activeTab;
 
@@ -5040,21 +5788,15 @@ void openFile(const std::wstring &path) {
     setEditorLanguage(editor, largeFile ? nc::LanguageId::PlainText : language);
     if (largeFile) SendMessageW(editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
 
-    size_t offset = 0;
-    if (length >= 3 && static_cast<unsigned char>(view[0]) == 0xEF &&
-        static_cast<unsigned char>(view[1]) == 0xBB &&
-        static_cast<unsigned char>(view[2]) == 0xBF) {
-        offset = 3;  // UTF-8 BOM
-    }
-
     // Batch the load: no redraw, no undo, one append with an explicit length
     // (a mapped view is not NUL terminated, so SCI_SETTEXT is unsafe here).
     SendMessageW(g_editor, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 0, 0);
     SendMessageW(g_editor, SCI_CLEARALL, 0, 0);
 
-    SendMessageW(g_editor, SCI_APPENDTEXT, static_cast<WPARAM>(length - offset),
-                 reinterpret_cast<LPARAM>(view + offset));
+    SendMessageW(g_editor, SCI_APPENDTEXT, static_cast<WPARAM>(payload.size()),
+                 reinterpret_cast<LPARAM>(payload.data()));
+    SendMessageW(g_editor, SCI_SETEOLMODE, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
     SendMessageW(g_editor, SCI_SETUNDOCOLLECTION, 1, 0);
     SendMessageW(g_editor, SCI_SETEMPTYSELECTION, 0, 0);
     SendMessageW(g_editor, SCI_GOTOPOS, 0, 0);
@@ -5072,8 +5814,7 @@ void openFile(const std::wstring &path) {
     if (languageDef.lspCommand) {
         ensureLspFor(language);
         if (g_lsp.running()) {
-            const std::string text(view + offset, length - offset);
-            g_lsp.didOpen(path, languageDef.vscodeId, text);
+            g_lsp.didOpen(path, languageDef.vscodeId, std::string(payload));
         }
     }
 
@@ -5192,6 +5933,7 @@ void runFindInFilesWith(const std::string &query) {
     }
     g_searchResults = std::move(kept);
     g_showingResults = true;
+    g_activityIndex = 1;
     g_selectedTreeRow = 0;
     g_listScroll = 0;
 
@@ -5269,13 +6011,14 @@ void updateWindowIcon() {
     SendMessageW(g_main, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
 }
 
-bool writeDocumentFor(HWND editor, const std::wstring &path) {
+bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding) {
     if (!editor) return false;
     const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
     std::string text(static_cast<size_t>(length) + 1, '\0');
     SendMessageW(editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
                  reinterpret_cast<LPARAM>(text.data()));
     text.resize(static_cast<size_t>(length));
+    const std::string bytes = encodeFromUtf8(text, encoding);
 
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -5283,11 +6026,11 @@ bool writeDocumentFor(HWND editor, const std::wstring &path) {
 
     DWORD written = 0;
     BOOL ok = TRUE;
-    if (!text.empty()) {
-        ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    if (!bytes.empty()) {
+        ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
     }
     CloseHandle(file);
-    if (!ok || written != text.size()) return false;
+    if (!ok || written != bytes.size()) return false;
 
     SendMessageW(editor, SCI_SETSAVEPOINT, 0, 0);
     return true;
@@ -5319,7 +6062,7 @@ bool saveTab(int index, bool saveAs) {
         if (!GetSaveFileNameW(&ofn)) return false;
         target = buffer;
     }
-    if (!writeDocumentFor(tab.editor, target)) return false;
+    if (!writeDocumentFor(tab.editor, target, tab.encoding)) return false;
 
     tab.path = target;
     const wchar_t *base = PathFindFileNameW(target.c_str());
@@ -5382,6 +6125,218 @@ void saveDocument(bool saveAs) {
     saveTab(g_activeTab, saveAs);
 }
 
+// File > Save All: every dirty text tab, including untitled buffers (their Save
+// As dialog runs one at a time, like VS Code).
+void saveAllDocuments() {
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        const Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.mode != EditorText || !tab.dirty) continue;
+        if (!saveTab(i, false)) break;
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// ------------------------------------------------------- file encoding / EOL
+//
+// VS Code keeps an encoding and a line-ending mode per editor and exposes both
+// from the status bar. Scintilla always stores UTF-8; the conversion helpers are
+// above and these functions drive the file boundary and the pickers.
+
+bool readWholeFile(const std::wstring &path, std::vector<char> *out) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
+        size.QuadPart > (1LL << 31)) {
+        CloseHandle(file);
+        return false;
+    }
+    out->resize(static_cast<size_t>(size.QuadPart));
+    DWORD read = 0;
+    const BOOL ok = out->empty() ||
+                    ReadFile(file, out->data(), static_cast<DWORD>(out->size()), &read, nullptr);
+    CloseHandle(file);
+    return ok && read == out->size();
+}
+
+// Makes `utf8` the whole document of `tab`, replacing undo history the way a
+// reopen does. The caller owns the encoding/EOL bookkeeping.
+void replaceTabText(Tab &tab, const std::string &utf8, int eol) {
+    HWND editor = tab.editor;
+    if (!editor) return;
+    SendMessageW(editor, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(editor, SCI_SETUNDOCOLLECTION, 0, 0);
+    SendMessageW(editor, SCI_CLEARALL, 0, 0);
+    if (!utf8.empty()) {
+        SendMessageW(editor, SCI_APPENDTEXT, static_cast<WPARAM>(utf8.size()),
+                     reinterpret_cast<LPARAM>(utf8.data()));
+    }
+    SendMessageW(editor, SCI_SETEOLMODE, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
+    SendMessageW(editor, SCI_SETUNDOCOLLECTION, 1, 0);
+    SendMessageW(editor, SCI_SETEMPTYSELECTION, 0, 0);
+    SendMessageW(editor, SCI_GOTOPOS, 0, 0);
+    SendMessageW(editor, SCI_SETSAVEPOINT, 0, 0);
+    SendMessageW(editor, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(editor, nullptr, TRUE);
+}
+
+void reopenWithEncoding(int encoding) {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (tab.mode != EditorText) return;
+    if (tab.path.empty()) {
+        g_statusMessage = nc::T(nc::Str::SaveFileFirst);
+        const Layout statusLayout = computeLayout(g_main);
+        InvalidateRect(g_main, &statusLayout.statusBar, FALSE);
+        return;
+    }
+    if (tab.dirty) {
+        const int choice = MessageBoxW(g_main, nc::T(nc::Str::DiscardAndReopen),
+                                       nc::T(nc::Str::ChangeFileEncoding),
+                                       MB_YESNO | MB_ICONWARNING);
+        if (choice != IDYES) return;
+    }
+    std::vector<char> bytes;
+    if (!readWholeFile(tab.path, &bytes)) {
+        g_statusMessage = nc::T(nc::Str::EncodingSaveFailed);
+        const Layout statusLayout = computeLayout(g_main);
+        InvalidateRect(g_main, &statusLayout.statusBar, FALSE);
+        return;
+    }
+    const size_t skip = bomLength(encoding, bytes.data(), bytes.size());
+    const char *data = bytes.empty() ? "" : bytes.data() + skip;
+    const std::string utf8 = decodeToUtf8(data, bytes.size() - skip, encoding);
+    const int eol = detectEol(utf8.data(), utf8.size());
+    replaceTabText(tab, utf8, eol);
+    tab.encoding = encoding;
+    tab.eol = eol;
+    tab.dirty = false;
+    if (g_activeTab >= 0 && g_tabs[static_cast<size_t>(g_activeTab)].editor == tab.editor) {
+        g_dirty = false;
+        updateStatusFromCaret();
+        updateTitle();
+        const nc::LanguageDef &def = nc::language(tab.language);
+        if (def.lspCommand && ensureLspFor(tab.language) && g_lsp.running()) {
+            g_lsp.didChange(tab.path, utf8);
+        }
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void saveWithEncoding(int encoding) {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (tab.mode != EditorText) return;
+    tab.encoding = encoding;
+    if (!saveTab(g_activeTab, false)) {
+        g_statusMessage = nc::T(nc::Str::EncodingSaveFailed);
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// File > Revert File: discard the buffer and re-read the file with the encoding
+// the tab already uses.
+void revertActiveFile() {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (tab.mode != EditorText) return;
+    if (tab.path.empty()) {
+        g_statusMessage = nc::T(nc::Str::SaveFileFirst);
+        const Layout statusLayout = computeLayout(g_main);
+        InvalidateRect(g_main, &statusLayout.statusBar, FALSE);
+        return;
+    }
+    if (tab.dirty) {
+        const int choice = MessageBoxW(g_main, nc::T(nc::Str::DiscardAndReopen),
+                                       nc::T(nc::Str::RevertFile),
+                                       MB_YESNO | MB_ICONWARNING);
+        if (choice != IDYES) return;
+        tab.dirty = false;
+    }
+    reopenWithEncoding(tab.encoding);
+}
+
+void changeLineEnding(int eol) {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (tab.mode != EditorText || !tab.editor) return;
+    SendMessageW(tab.editor, SCI_CONVERTEOLS, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
+    SendMessageW(tab.editor, SCI_SETEOLMODE, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
+    tab.eol = eol;
+    const Layout statusLayout = computeLayout(g_main);
+    InvalidateRect(g_main, &statusLayout.statusBar, FALSE);
+}
+
+// Screen-space anchor for a status-bar item, so the picker opens above it.
+POINT statusItemAnchor(const RECT &item) {
+    POINT point{item.left, item.top};
+    ClientToScreen(g_main, &point);
+    return point;
+}
+
+// Returns the encoding index, or -1 when the user dismissed the menu.
+int showEncodingPicker(POINT anchor) {
+    std::vector<std::wstring> names;
+    names.reserve(static_cast<size_t>(kTextEncodingCount));
+    for (int i = 0; i < kTextEncodingCount; ++i) {
+        names.emplace_back(encodingName(i));
+    }
+    std::vector<nc::MenuItem> items;
+    items.reserve(names.size());
+    for (int i = 0; i < kTextEncodingCount; ++i) {
+        items.push_back({i + 1, names[static_cast<size_t>(i)].c_str(), L""});
+    }
+    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    return chosen > 0 ? chosen - 1 : -1;
+}
+
+void showEncodingStatusMenu() {
+    if (g_activeTab < 0) return;
+    const nc::MenuItem actions[] = {
+        {1, nc::T(nc::Str::ReopenWithEncoding), L""},
+        {2, nc::T(nc::Str::SaveWithEncoding), L""},
+    };
+    const POINT anchor = statusItemAnchor(g_statusEncodingRect);
+    const int action = nc::showMenuPopup(g_main, anchor.x, anchor.y, actions,
+                                         static_cast<int>(std::size(actions)), g_theme);
+    if (action != 1 && action != 2) return;
+    const int encoding = showEncodingPicker(anchor);
+    if (encoding < 0) return;
+    if (action == 1) {
+        reopenWithEncoding(encoding);
+    } else {
+        saveWithEncoding(encoding);
+    }
+}
+
+void showEolStatusMenu() {
+    if (g_activeTab < 0) return;
+    const nc::MenuItem actions[] = {
+        {1, L"LF", L""},
+        {2, L"CRLF", L""},
+        {3, L"CR", L""},
+    };
+    const POINT anchor = statusItemAnchor(g_statusEolRect);
+    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, actions,
+                                         static_cast<int>(std::size(actions)), g_theme);
+    if (chosen > 0) changeLineEnding(chosen - 1);
+}
+
+void openEncodingPickerFor(bool save) {
+    const POINT anchor = g_statusEncodingRect.right > g_statusEncodingRect.left
+                             ? statusItemAnchor(g_statusEncodingRect)
+                             : POINT{computeLayout(g_main).statusBar.left, computeLayout(g_main).statusBar.top};
+    const int encoding = showEncodingPicker(anchor);
+    if (encoding < 0) return;
+    if (save) {
+        saveWithEncoding(encoding);
+    } else {
+        reopenWithEncoding(encoding);
+    }
+}
+
 void openDocumentDialog() {
     wchar_t buffer[MAX_PATH]{};
     OPENFILENAMEW ofn{};
@@ -5399,7 +6354,6 @@ void openDocumentDialog() {
 // collection), which looked exactly like data loss.
 void newDocument() {
     storeActiveTab();
-    g_gitGraphVisible = false;
 
     HWND editor = createTabEditor();
     if (!editor) return;
@@ -5592,6 +6546,7 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (ctrl && wParam == 'E') {
             g_showingResults = false;
+            g_activityIndex = 0;
             g_selectedTreeRow = 0;
             InvalidateRect(g_main, nullptr, FALSE);
             return 0;
@@ -5748,6 +6703,11 @@ void openFolderDialog() {
     rebuildTree();
     g_showingResults = false;
     g_showWelcome = false;
+    if (g_activityIndex == 2) {
+        showSourceControlView(true);
+        return;
+    }
+    g_activityIndex = 0;
     layoutChildren();
     InvalidateRect(g_main, nullptr, TRUE);
 }
@@ -5803,17 +6763,15 @@ void toggleChat() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
-// ---------------------------------------------------------------- git graph
+// ------------------------------------------------------- source control view
 //
-// The graph lives over the editor area, so opening it is a layout change rather than
-// a new tab: the tab strip keeps the file that is open, and closing the graph shows
-// that file again (which is what VS Code's Source Control Graph view does when it is
-// docked over the editor).
-void openGitGraph() {
-    if (!g_gitGraph.hwnd() && !g_gitGraph.create(g_main)) return;
-    g_gitGraph.setTheme(g_theme);
-    g_gitGraph.setDpi(g_dpi);
-    // The repository is the open folder; without one, fall back to the file's folder.
+// VS Code puts the commit graph in the Source Control view container of the left
+// sidebar (scmHistoryViewPane.ts), so selecting that activity is a view switch,
+// not an overlay over the editor. The repository is loaded once per folder; the
+// refresh action and `reload` re-run `git log`.
+void showSourceControlView(bool reload) {
+    g_activityIndex = 2;
+
     std::wstring root = g_rootDir;
     if (root.empty() && !g_filePath.empty()) {
         wchar_t dir[MAX_PATH]{};
@@ -5821,29 +6779,28 @@ void openGitGraph() {
         PathRemoveFileSpecW(dir);
         root = dir;
     }
-    std::wstring message;
-    if (!g_gitGraph.load(root, &message)) {
-        g_statusMessage = message.empty() ? std::wstring(nc::T(nc::Str::NoRepository)) : message;
-        InvalidateRect(g_main, nullptr, FALSE);
-    } else {
-        g_statusMessage = std::wstring(nc::T(nc::Str::CommitGraph)) + L": " +
-                          std::to_wstring(g_gitGraph.commits().size()) + L" commits";
+
+    const bool repositoryChanged = g_gitGraph.repo() != root;
+    if (reload || repositoryChanged || g_gitGraph.rows().empty()) {
+        std::wstring message;
+        g_gitGraph.load(root, &message);
+        g_graphScroll = 0;
+        g_statusMessage = message;
     }
-    g_gitGraphVisible = true;
+
+    if (g_gitGraph.rows().empty()) g_gitGraph.select(-1);
+    clampGraphScroll();
     layoutChildren();
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
-void toggleGitGraph() {
-    if (g_gitGraphVisible) {
-        g_gitGraphVisible = false;
-        layoutChildren();
-        if (g_editor) SetFocus(g_editor);
-        InvalidateRect(g_main, nullptr, TRUE);
-        return;
-    }
-    openGitGraph();
+void refreshSourceControlView() {
+    g_gitGraph.refresh();
+    g_statusMessage = g_gitGraph.error();
+    clampGraphScroll();
+    InvalidateRect(g_main, nullptr, TRUE);
 }
+
 
 void showInlineChat() {
     if (!g_editor) return;
@@ -6085,6 +7042,11 @@ void executeCommand(int command) {
         case CmdOpenFolder: openFolderDialog(); break;
         case CmdSave: saveDocument(false); break;
         case CmdSaveAs: saveDocument(true); break;
+        case CmdSaveAll: saveAllDocuments(); break;
+        case CmdRevertFile: revertActiveFile(); break;
+        case CmdReopenWithEncoding: openEncodingPickerFor(false); break;
+        case CmdSaveWithEncoding: openEncodingPickerFor(true); break;
+        case CmdChangeEol: showEolStatusMenu(); break;
         case CmdExit: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
 
         case CmdUndo: SendMessageW(g_editor, SCI_UNDO, 0, 0); break;
@@ -6102,12 +7064,16 @@ void executeCommand(int command) {
         case CmdReopenMarkdownEditor: setActiveEditorMode(EditorMarkdownEditor); break;
         case CmdReopenHex: setActiveEditorMode(EditorHex); break;
         case CmdReopenImage: setActiveEditorMode(EditorImage); break;
-        case CmdToggleGitGraph: toggleGitGraph(); break;
+        case CmdToggleGitGraph: showSourceControlView(false); break;
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;
 
-        case CmdToggleExplorer: g_showingResults = false; SetFocus(g_editor); break;
+        case CmdToggleExplorer:
+            g_showingResults = false;
+            g_activityIndex = 0;
+            SetFocus(g_editor);
+            break;
         case CmdFindInFiles: runFindInFiles(); break;
         case CmdToggleWrap:
             g_wrapLines = !g_wrapLines;
@@ -6654,7 +7620,6 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
             g_hover.setDpi(g_dpi);
-            g_gitGraph.setDpi(g_dpi);
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
                 SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
@@ -6824,6 +7789,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER:
+            if (wParam == 32) {
+                // Transient status message timed out.
+                KillTimer(hwnd, 32);
+                g_statusMessageTimerArmed = false;
+                g_statusMessage.clear();
+                const Layout statusLayout = computeLayout(hwnd);
+                InvalidateRect(hwnd, &statusLayout.statusBar, FALSE);
+            }
             if (wParam == 24) {
                 // Ctrl+K chord timed out; the next key is an ordinary key again.
                 KillTimer(hwnd, 24);
@@ -6845,27 +7818,34 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
             }
             if (wParam == 31) {
-                // --git-check: open the graph, then dump what it found.
+                // --git-check: show the Source Control Graph view, then dump what it
+                // found. No window is created: the graph is painted in the sidebar.
                 KillTimer(hwnd, 31);
-                const bool created = g_gitGraph.hwnd() != nullptr || g_gitGraph.create(g_main);
-                const DWORD createError = created ? 0 : GetLastError();
-                openGitGraph();
+                showSourceControlView(true);
                 wchar_t directory[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, directory, MAX_PATH);
                 PathRemoveFileSpecW(directory);
                 const std::wstring log = std::wstring(directory) + L"\\git-check.txt";
                 FILE *file = nullptr;
                 if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
-                    std::fprintf(file, "hwnd=%p visible=%d commits=%zu selected=%d repo=%s created=%d createerr=%lu\n",
-                                 static_cast<void *>(g_gitGraph.hwnd()),
-                                 g_gitGraph.visible() ? 1 : 0, g_gitGraph.commits().size(),
-                                 g_gitGraph.selected(),
-                                 narrow(g_rootDir).c_str(), created ? 1 : 0, createError);
+                    const bool visible = g_activityIndex == 2;
+                    std::fprintf(file,
+                                 "visible=%d commits=%zu selected=%d current=%d rows=%zu "
+                                 "collapsed=%d repo=%s\n",
+                                 visible ? 1 : 0, g_gitGraph.commits().size(),
+                                 g_gitGraph.selected(), g_gitGraph.currentRow(),
+                                 g_gitGraph.rows().size(), g_graphCollapsed ? 1 : 0,
+                                 narrow(g_gitGraph.repo()).c_str());
                     for (size_t i = 0; i < g_gitGraph.commits().size() && i < 12; ++i) {
                         const nc::GitCommit &commit = g_gitGraph.commits()[i];
-                        std::fprintf(file, "lane=%2d %s %s%s\n", commit.lane,
-                                     commit.shortHash.c_str(), commit.subject.c_str(),
-                                     commit.refs.empty() ? "" : (" [" + commit.refs.front() + "]").c_str());
+                        const nc::GitGraphRow &row = g_gitGraph.rows()[i];
+                        std::fprintf(file, "lane=%2d circle=%2d color=%2d in=%zu out=%zu %s %s%s\n",
+                                     commit.lane, row.circle, row.color, row.input.size(),
+                                     row.output.size(), commit.shortHash.c_str(),
+                                     commit.subject.c_str(),
+                                     commit.refs.empty()
+                                         ? ""
+                                         : (" [" + commit.refs.front() + "]").c_str());
                     }
                     std::fclose(file);
                 }
@@ -7089,6 +8069,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverWindowControl = -1;
             g_hoverScrollbar = false;
             g_hoverTreeRow = -1;
+            g_hoverGraphRow = -1;
+            g_hoverGraphAction = -1;
+            g_hoverSidebar = false;
+            g_mousePoint = POINT{-1, -1};
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_MOUSEMOVE: {
@@ -7211,13 +8195,43 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             }
             int hoverRow = -1;
-            if (PtInRect(&layout.sidebar, pt)) {
-                const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
-                const int index = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
-                if (index >= 0) hoverRow = index;
+            int hoverGraphAction = -1;
+            const bool overSidebar = PtInRect(&layout.sidebar, pt) != 0;
+            if (overSidebar) {
+                if (g_activityIndex == 2) {
+                    if (graphHeaderActionsVisible()) {
+                        for (int action = 0; action < 2; ++action) {
+                            const RECT actionRect = graphHeaderActionRect(layout, action);
+                            if (PtInRect(&actionRect, pt)) {
+                                hoverGraphAction = action;
+                                break;
+                            }
+                        }
+                    }
+                    if (!g_graphCollapsed && hoverGraphAction < 0) {
+                        const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                        const int index = (pt.y - top + g_graphScroll) / graphRowHeight();
+                        if (index >= 0 &&
+                            index < static_cast<int>(g_gitGraph.rows().size())) {
+                            hoverRow = index;
+                        }
+                    }
+                } else {
+                    const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                    const int index = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
+                    if (index >= 0) hoverRow = index;
+                }
             }
-            if (hoverRow != g_hoverTreeRow) {
-                g_hoverTreeRow = hoverRow;
+            if (overSidebar != g_hoverSidebar || hoverGraphAction != g_hoverGraphAction ||
+                (g_activityIndex == 2 ? hoverRow != g_hoverGraphRow
+                                      : hoverRow != g_hoverTreeRow)) {
+                g_hoverSidebar = overSidebar;
+                g_hoverGraphAction = hoverGraphAction;
+                if (g_activityIndex == 2) {
+                    g_hoverGraphRow = hoverRow;
+                } else {
+                    g_hoverTreeRow = hoverRow;
+                }
                 RECT list = layout.sidebar;
                 InvalidateRect(hwnd, &list, FALSE);
             }
@@ -7230,6 +8244,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             ScreenToClient(hwnd, &pt);
             const Layout layout = computeLayout(hwnd);
             if (PtInRect(&layout.sidebar, pt) && !g_showWelcome) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                if (g_activityIndex == 2) {
+                    if (!g_graphCollapsed) {
+                        const int step = graphRowHeight() * 3 * (delta > 0 ? -1 : 1);
+                        g_graphScroll += step;
+                        clampGraphScroll();
+                        InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    }
+                    return 0;
+                }
                 const int rowCount = g_showingResults
                                          ? static_cast<int>(g_searchRows.size())
                                          : static_cast<int>(g_treeRows.size());
@@ -7237,7 +8261,6 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const int viewHeight = (layout.sidebar.bottom - layout.sidebar.top) -
                                        S(g_theme.paneHeaderHeight);
                 const int maxScroll = std::max(0, rowCount * rowHeight - viewHeight);
-                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 const int step = rowHeight * 3 * (delta > 0 ? -1 : 1);
                 g_listScroll = std::max(0, std::min(maxScroll, g_listScroll + step));
                 InvalidateRect(hwnd, &layout.sidebar, FALSE);
@@ -7279,13 +8302,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Explorer scrollbar: jump to the clicked fraction.
+            // Explorer / graph scrollbar: jump to the clicked fraction.
             if (!g_showWelcome && PtInRect(&layout.sidebarScroll, pt) &&
                 layout.sidebarScroll.right > layout.sidebarScroll.left) {
-                const int rowCount = g_showingResults
-                                         ? static_cast<int>(g_searchRows.size())
-                                         : static_cast<int>(g_treeRows.size());
-                const int rowHeight = S(g_theme.listRowHeight);
+                const bool graph = g_activityIndex == 2;
+                const int rowCount =
+                    graph ? static_cast<int>(g_gitGraph.rows().size())
+                          : (g_showingResults ? static_cast<int>(g_searchRows.size())
+                                              : static_cast<int>(g_treeRows.size()));
+                const int rowHeight = graph ? graphRowHeight() : S(g_theme.listRowHeight);
                 const int headerHeight = S(g_theme.paneHeaderHeight);
                 const int viewHeight = (layout.sidebar.bottom - layout.sidebar.top) - headerHeight;
                 const int contentHeight = rowCount * rowHeight;
@@ -7293,9 +8318,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const double ratio =
                         static_cast<double>(pt.y - layout.sidebar.top - headerHeight) /
                         static_cast<double>(viewHeight);
-                    g_listScroll = std::max(
+                    const int offset = std::max(
                         0, std::min(contentHeight - viewHeight,
                                     static_cast<int>(ratio * (contentHeight - viewHeight))));
+                    if (graph) {
+                        g_graphScroll = offset;
+                        clampGraphScroll();
+                    } else {
+                        g_listScroll = offset;
+                    }
                     InvalidateRect(hwnd, &layout.sidebar, FALSE);
                 }
                 return 0;
@@ -7478,15 +8509,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 if (index >= 0 && index < 5) {
+                    if (index == 2) {
+                        // Source Control: the sidebar hosts the Graph view, like VS
+                        // Code's Source Control container (Ctrl+Shift+G).
+                        showSourceControlView(false);
+                        focusShellForGraph();
+                        return 0;
+                    }
                     g_activityIndex = index;
                     if (index == 0) {
                         g_showingResults = false;
                     } else if (index == 1) {
                         g_showingResults = true;
-                    } else if (index == 2) {
-                        // Source Control: the commit graph is the only SCM surface this
-                        // build has, so the activity item opens it.
-                        toggleGitGraph();
                     } else if (index == 4) {
                         executeCommand(CmdAbout);
                     }
@@ -7494,6 +8528,49 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
+            }
+
+            // Source Control Graph: pane header actions, collapse, then rows.
+            if (g_activityIndex == 2 && PtInRect(&layout.sidebar, pt)) {
+                const RECT header{layout.sidebar.left, layout.sidebar.top, layout.sidebar.right,
+                                  layout.sidebar.top + S(g_theme.paneHeaderHeight)};
+                if (PtInRect(&header, pt)) {
+                    if (graphHeaderActionsVisible()) {
+                        for (int action = 0; action < 2; ++action) {
+                            const RECT actionRect = graphHeaderActionRect(layout, action);
+                            if (!PtInRect(&actionRect, pt)) continue;
+                            if (action == 0) {
+                                refreshSourceControlView();
+                            } else {
+                                const int current = g_gitGraph.currentRow();
+                                if (current >= 0) {
+                                    g_gitGraph.select(current);
+                                    revealGraphRow(current);
+                                }
+                                InvalidateRect(hwnd, nullptr, TRUE);
+                            }
+                            focusShellForGraph();
+                            return 0;
+                        }
+                    }
+                    g_graphCollapsed = !g_graphCollapsed;
+                    clampGraphScroll();
+                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    focusShellForGraph();
+                    return 0;
+                }
+                if (!g_graphCollapsed) {
+                    const int rowHeight = graphRowHeight();
+                    const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                    const int index = (pt.y - top + g_graphScroll) / rowHeight;
+                    if (index >= 0 && index < static_cast<int>(g_gitGraph.rows().size())) {
+                        g_gitGraph.select(index);
+                        g_hoverGraphRow = index;
+                        InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    }
+                    focusShellForGraph();
+                    return 0;
+                }
             }
 
             // Explorer / search results.
@@ -7547,6 +8624,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 return 0;
             }
+
+            // Status-bar encoding / EOL items open their pickers, like VS Code's
+            // clickable status entries.
+            if (PtInRect(&layout.statusBar, pt)) {
+                if (PtInRect(&g_statusEncodingRect, pt)) {
+                    showEncodingStatusMenu();
+                    return 0;
+                }
+                if (PtInRect(&g_statusEolRect, pt)) {
+                    showEolStatusMenu();
+                    return 0;
+                }
+            }
             return 0;
         }
         case WM_LBUTTONUP:
@@ -7595,10 +8685,32 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                 return TRUE;
             }
+            if (LOWORD(lParam) == HTCLIENT && g_activityIndex == 2) {
+                const Layout l = computeLayout(hwnd);
+                const RECT header{l.sidebar.left, l.sidebar.top, l.sidebar.right,
+                                  l.sidebar.top + S(g_theme.paneHeaderHeight)};
+                if (g_hoverGraphAction >= 0 || g_hoverGraphRow >= 0 ||
+                    (PtInRect(&header, g_mousePoint) && PtInRect(&l.sidebar, g_mousePoint))) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
+            }
             break;
         case WM_SETFOCUS:
+            if (g_keepShellFocus) {
+                g_keepShellFocus = false;
+                return 0;
+            }
             if (g_editor) SetFocus(g_editor);
             return 0;
+        case WM_KILLFOCUS:
+            // Moving focus to Scintilla hides the graph's inactive selection and
+            // its header actions (paneview.css shows them only while hovered/focused).
+            if (g_activityIndex == 2) {
+                g_hoverGraphAction = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
         case WM_CLOSE:
             if (!confirmCloseAll()) return 0;
             DestroyWindow(hwnd);
@@ -7657,6 +8769,9 @@ bool handleShortcut(WPARAM key) {
         } else if (pending == 'K' && !alt && !shift && key == 'W') {
             // workbench.action.closeAllEditors: Ctrl+K Ctrl+W.
             executeCommand(CmdCloseAllTabs);
+        } else if (pending == 'K' && !alt && !shift && key == 'S') {
+            // workbench.action.files.saveAll: Ctrl+K S.
+            saveAllDocuments();
         } else if (pending == 'K' && !alt && !shift && key == 'L') {
             // editor.toggleFold: Ctrl+K Ctrl+L.
             executeCommand(CmdFoldToggle);
@@ -7667,6 +8782,33 @@ bool handleShortcut(WPARAM key) {
         g_pendingChord = 'K';
         SetTimer(g_main, 24, 2000, nullptr);
         return true;
+    }
+
+    // The Source Control Graph is a list: arrows move the selection while the
+    // shell owns focus (clicking the sidebar focuses it, not Scintilla). This
+    // must not run while the editor has focus or it would steal cursor keys.
+    if (!ctrl && !shift && !alt && GetFocus() == g_main && g_activityIndex == 2 &&
+        !g_graphCollapsed && !g_gitGraph.rows().empty()) {
+        const int count = static_cast<int>(g_gitGraph.rows().size());
+        const int selected = g_gitGraph.selected();
+        const Layout layout = computeLayout(g_main);
+        const int page = std::max(1, graphBodyHeight(layout) / std::max(1, graphRowHeight()));
+        int target = selected;
+        switch (key) {
+            case VK_UP: target = selected < 0 ? 0 : selected - 1; break;
+            case VK_DOWN: target = selected < 0 ? 0 : selected + 1; break;
+            case VK_HOME: target = 0; break;
+            case VK_END: target = count - 1; break;
+            case VK_PRIOR: target = selected - page; break;
+            case VK_NEXT: target = selected + page; break;
+            default: break;
+        }
+        if (target != selected) {
+            g_gitGraph.select(std::clamp(target, 0, count - 1));
+            revealGraphRow(g_gitGraph.selected());
+            InvalidateRect(g_main, &layout.sidebar, FALSE);
+            return true;
+        }
     }
 
     if (alt && !ctrl && !shift) {
@@ -7889,10 +9031,11 @@ void writeDiagnostics(const std::wstring &path) {
         std::fprintf(f, "tab[%zu] group=%d len=%lld title=%s path=%s\n", ti, g_tabs[ti].group,
                      length, narrow(g_tabs[ti].title).c_str(), narrow(g_tabs[ti].path).c_str());
     }
-    std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d gitgraph=%d\n",
+    std::fprintf(f, "welcome=%d tabs=%d path=%d root=%d sidebar=%d activity=%d graph=%d graphrows=%zu\n",
                  g_showWelcome ? 1 : 0, static_cast<int>(g_tabs.size()),
                  g_filePath.empty() ? 0 : 1, g_rootDir.empty() ? 0 : 1,
-                 g_sidebarVisible ? 1 : 0, g_gitGraphVisible ? 1 : 0);
+                 g_sidebarVisible ? 1 : 0, g_activityIndex,
+                 g_activityIndex == 2 ? 1 : 0, g_gitGraph.rows().size());
     std::fprintf(f, "theme=%s\n", g_theme.name.c_str());
     std::fprintf(f, "chat %s\n", narrow(g_chat.diagnostics()).c_str());
     std::fprintf(f, "inline %s\n", narrow(g_inlineChat.diagnostics()).c_str());
@@ -8076,10 +9219,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_imageViewer.create(g_main)) {
         g_imageViewer.setTheme(g_theme);
         g_imageViewer.setDpi(g_dpi);
-    }
-    if (g_gitGraph.create(g_main)) {
-        g_gitGraph.setTheme(g_theme);
-        g_gitGraph.setDpi(g_dpi);
     }
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
     if (g_hover.create(g_main)) {

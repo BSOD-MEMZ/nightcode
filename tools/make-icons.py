@@ -82,6 +82,10 @@ CODICONS = {
     "check": 0xEAB2,
     "stop-circle": 0xEBA5,
     "refresh": 0xEB37,
+    # Source Control Graph title actions and reference badges (scmHistory.ts /
+    # historyProvider.ts use target, cloud and tag for the colored refs).
+    "target": 0xEBF8,
+    "cloud": 0xEBAA,
     "sparkle": 0xEC10,
     "thumbsup": 0xEB6C,
     "thumbsdown": 0xEB6B,

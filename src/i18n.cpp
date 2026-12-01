@@ -215,9 +215,22 @@ constexpr Entry kStrings[] = {
     {L"Source Control", L"源代码管理"},                                     // SourceControl
     {L"No git repository in this folder", L"此文件夹不是 Git 仓库"},          // NoRepository
     {L"Commit Graph", L"提交图形"},                                        // CommitGraph
+    {L"Graph", L"图形"},                                                   // Graph
+    {L"Source Control Graph", L"源代码管理图形"},                            // SourceControlGraph
     {L"Changes", L"更改"},                                                // Changes
     {L"No changes", L"没有更改"},                                          // NoChanges
     {L"Git is not available", L"Git 不可用"},                              // GitNotAvailable
+    {L"Reopen with Encoding", L"通过编码重新打开"},                          // ReopenWithEncoding
+    {L"Save with Encoding", L"通过编码保存"},                                // SaveWithEncoding
+    {L"Change File Encoding", L"更改文件编码"},                              // ChangeFileEncoding
+    {L"End of Line Sequence", L"行尾序列"},                                  // EndOfLineSequence
+    {L"The file has unsaved changes. Reopening it will discard them. Continue?",
+     L"文件有未保存的更改。重新打开将丢弃这些更改。是否继续？"},                  // DiscardAndReopen
+    {L"Save the file before changing its encoding", L"请先保存文件再更改编码"}, // SaveFileFirst
+    {L"Could not save the file with this encoding", L"无法使用此编码保存文件"},  // EncodingSaveFailed
+    {L"Go to File...", L"转到文件..."},                                       // GoToFile
+    {L"Save All", L"全部保存"},                                             // SaveAll
+    {L"Revert File", L"还原文件"},                                          // RevertFile
 };
 
 bool g_chinese = false;
