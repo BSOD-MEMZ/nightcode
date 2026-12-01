@@ -46,6 +46,25 @@ public:
     // Pre-fills the query box (used by tests and --demo flags).
     void setQuery(const std::wstring &text);
 
+    // Limits the search to [start, end) when inSelection is true; a negative end
+    // means "to the end of the document". VS Code's "find in selection" (Alt+L).
+    void setSearchScope(long long start, long long end);
+
+    // State for automated checks (no pixels involved).
+    bool preserveCase() const { return preserveCase_; }
+    bool inSelection() const { return inSelection_; }
+    int matchCount() const { return static_cast<int>(matches_.size()); }
+    int currentMatch() const { return current_; }
+    void setPreserveCase(bool on) { preserveCase_ = on; }
+    // --find-check hooks: drive the replace path without synthetic keystrokes.
+    void setReplacementText(const std::wstring &text);
+    void replaceAllForCheck() { replaceAll(); }
+    void toggleInSelectionForCheck() { toggleInSelection(); }
+    void refreshForCheck() { refreshMatches(true); }
+    // VS Code's preserveCase rule, exposed for the unit test (pure function).
+    static std::string preserveCaseFor(const std::string &matched,
+                                       const std::string &replacement);
+
     HWND hwnd() const { return window_; }
 
 private:
@@ -65,6 +84,7 @@ private:
         RECT count{};
         RECT replaceOne{};
         RECT replaceAll{};
+        RECT preserveCase{};
     };
 
     Geometry geometry() const;
@@ -90,6 +110,18 @@ private:
     void toggleCaseSensitive();
     void toggleWholeWord();
     void toggleRegex();
+    // Alt+P / the toggle in the replace row: keep the match's capitalisation in
+    // the replacement (VS Code's `preserveCase`).
+    void togglePreserveCase();
+    // Alt+L: restrict the search to the selection captured when the widget opened.
+    void toggleInSelection();
+    // Applies the preserve-case rule to `replacement` for the matched text.
+    static std::string applyPreserveCase(const std::string &matched,
+                                         const std::string &replacement);
+    // Query history: Alt+Up / Alt+Down cycle the last queries (VS Code keeps the
+    // find widget's history per session).
+    void rememberQuery();
+    void recallHistory(int delta);
     std::string query() const;
     std::string replacement() const;
     int flags() const;
@@ -106,6 +138,14 @@ private:
     bool caseSensitive_ = false;
     bool wholeWord_ = false;
     bool useRegex_ = false;
+    bool preserveCase_ = false;
+    bool inSelection_ = false;
+    // Search window. -1 in searchEnd_ means "end of document".
+    long long searchStart_ = 0;
+    long long searchEnd_ = -1;
+    // Most recent queries, newest last; historyIndex_ == -1 means "not browsing".
+    std::vector<std::wstring> history_;
+    int historyIndex_ = -1;
 
     std::vector<Match> matches_;
     int current_ = -1;

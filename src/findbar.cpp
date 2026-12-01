@@ -32,7 +32,7 @@ constexpr int kCountWidthDip = 64;
 constexpr int kIndicator = 10;  // 8/9 are diagnostics
 
 enum ButtonId { kCase = 0, kWord = 1, kRegex = 2, kPrev = 3, kNext = 4, kClose = 5,
-                kReplaceOne = 6, kReplaceAll = 7 };
+                kReplaceOne = 6, kReplaceAll = 7, kPreserveCase = 8 };
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
@@ -253,7 +253,11 @@ FindBar::Geometry FindBar::geometry() const {
         g.replaceAll = {right - button, row + S(2), right, row + S(2) + button};
         right -= button + S(2);
         g.replaceOne = {right - button, row + S(2), right, row + S(2) + button};
-        right -= button + S(6);
+        right -= button + S(2);
+        // VS Code puts the preserve-case toggle inside the replace input's right
+        // edge, just left of the Replace buttons.
+        g.preserveCase = {right - button, row + S(2), right, row + S(2) + button};
+        right -= button + S(4);
         g.replace = {padding, row, right, row + inputHeight};
     }
     return g;
@@ -297,6 +301,9 @@ void FindBar::show(Mode mode) {
     const long long selStart = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
     const long long selEnd = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
     searchAnchor_ = selStart;
+    // "find in selection" (Alt+L) starts from what is selected right now.
+    searchStart_ = selStart;
+    searchEnd_ = selEnd > selStart ? selEnd : -1;
 
     if (!wasVisible) {
         if (mode_ == Mode::Goto) {
@@ -437,12 +444,20 @@ void FindBar::refreshMatches(bool selectNearest) {
         SendMessageW(editor_, SCI_SETSEARCHFLAGS, flags(), 0);
         const long long length = SendMessageW(editor_, SCI_GETLENGTH, 0, 0);
         documentLengthAtSearch_ = length;
+        // "find in selection" (Alt+L) restricts the target range to the selection
+        // captured when the widget opened; otherwise the whole document is searched.
         long long from = 0;
+        long long limit = length;
+        if (inSelection_) {
+            from = std::clamp<long long>(searchStart_, 0, length);
+            const long long end = searchEnd_ < 0 ? length : searchEnd_;
+            limit = std::clamp<long long>(end, from, length);
+        }
         constexpr int kLimit = 20000;
         SendMessageW(editor_, SCI_SETINDICATORCURRENT, kIndicator, 0);
         while (static_cast<int>(matches_.size()) < kLimit) {
             SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(from),
-                         static_cast<LPARAM>(length));
+                         static_cast<LPARAM>(limit));
             const long long hit = SendMessageW(editor_, SCI_SEARCHINTARGET,
                                                static_cast<WPARAM>(needle.size()),
                                                reinterpret_cast<LPARAM>(needle.c_str()));
@@ -453,7 +468,7 @@ void FindBar::refreshMatches(bool selectNearest) {
             SendMessageW(editor_, SCI_INDICATORFILLRANGE, static_cast<WPARAM>(hit),
                          static_cast<LPARAM>(end - hit));
             from = end;
-            if (from >= length) break;
+            if (from >= limit) break;
         }
         if (!matches_.empty()) {
             highlightStart_ = matches_.front().start;
@@ -525,6 +540,9 @@ void FindBar::updateCountText() {
 
 void FindBar::findNext(bool forward) {
     if (!editor_ || query().empty()) return;
+    // A search that the user actually ran (Enter / F3 / the arrows) enters the
+    // query history, not every keystroke while typing.
+    rememberQuery();
     const long long length = SendMessageW(editor_, SCI_GETLENGTH, 0, 0);
     if (matches_.empty() || documentLengthAtSearch_ != length) {
         refreshMatches(false);
@@ -565,6 +583,9 @@ void FindBar::onEditorUpdate() {
 
 // ---------------------------------------------------------------- replace
 
+// Defined below; declared here because replaceOne() uses it first.
+static std::string editorRangeText(HWND editor, long long start, long long end);
+
 void FindBar::replaceOne() {
     if (!editor_ || query().empty()) return;
     long long start = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
@@ -574,7 +595,10 @@ void FindBar::replaceOne() {
         return;
     }
 
-    const std::string with = replacement();
+    std::string with = replacement();
+    if (preserveCase_ && !useRegex_) {
+        with = applyPreserveCase(editorRangeText(editor_, start, end), with);
+    }
     SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(start),
                  static_cast<LPARAM>(end));
     if (useRegex_) {
@@ -601,6 +625,77 @@ void FindBar::replaceOne() {
     InvalidateRect(window_, nullptr, FALSE);
 }
 
+// Text of `[start, end)` from the editor, as UTF-8 bytes.
+static std::string editorRangeText(HWND editor, long long start, long long end) {
+    if (!editor || end <= start) return {};
+    std::string text(static_cast<size_t>(end - start), '\0');
+    Sci_TextRange range{};
+    range.chrg.cpMin = static_cast<Sci_PositionCR>(start);
+    range.chrg.cpMax = static_cast<Sci_PositionCR>(end);
+    range.lpstrText = text.data();
+    SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    return text;
+}
+
+// VS Code's preserveCase: an all-upper match gets an all-upper replacement, a
+// Capitalised match gets a capitalised one, anything else gets lower case. Only
+// ASCII letters are folded, which is what the editor's replacement path can do
+// without a locale-sensitive case table.
+std::string FindBar::applyPreserveCase(const std::string &matched,
+                                       const std::string &replacement) {
+    if (matched.empty() || replacement.empty()) return replacement;
+    auto isUpper = [](unsigned char c) { return c >= 'A' && c <= 'Z'; };
+    auto isLower = [](unsigned char c) { return c >= 'a' && c <= 'z'; };
+    bool hasLower = false;
+    bool hasUpper = false;
+    for (unsigned char c : matched) {
+        if (isLower(c)) hasLower = true;
+        if (isUpper(c)) hasUpper = true;
+    }
+    std::string out = replacement;
+    if (hasUpper && !hasLower) {
+        for (char &c : out) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (isLower(u)) c = static_cast<char>(u - 'a' + 'A');
+        }
+        return out;
+    }
+    const bool capitalised = hasUpper && hasLower && isUpper(static_cast<unsigned char>(matched[0]));
+    if (capitalised) {
+        bool first = true;
+        for (char &c : out) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (isUpper(u) || isLower(u)) {
+                if (first && isLower(u)) {
+                    c = static_cast<char>(u - 'a' + 'A');
+                } else if (!first && isUpper(u)) {
+                    c = static_cast<char>(u - 'A' + 'a');
+                }
+                first = false;
+            }
+        }
+        return out;
+    }
+    for (char &c : out) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (isUpper(u)) c = static_cast<char>(u - 'A' + 'a');
+    }
+    return out;
+}
+
+/// VS Code's preserveCase rule (findController.ts `applyPreserveCase`): all-caps
+/// match -> all-caps replacement, Capitalised match -> capitalised replacement,
+/// otherwise lower case. ASCII only, which is what the editor can fold without a
+/// locale-sensitive case table.
+std::string FindBar::preserveCaseFor(const std::string &matched,
+                                     const std::string &replacement) {
+    return applyPreserveCase(matched, replacement);
+}
+
+void FindBar::setReplacementText(const std::wstring &text) {
+    if (replaceEdit_) SetWindowTextW(replaceEdit_, text.c_str());
+}
+
 void FindBar::replaceAll() {
     if (!editor_ || query().empty()) return;
     refreshMatches(false);
@@ -615,14 +710,21 @@ void FindBar::replaceAll() {
     // Reverse order keeps every earlier match offset valid while replacing.
     for (int i = static_cast<int>(matches_.size()) - 1; i >= 0; --i) {
         const Match &match = matches_[static_cast<size_t>(i)];
+        // With preserveCase the replacement text depends on the matched text, so
+        // each match gets its own variant; the match is read before it is replaced
+        // and the reverse order keeps the offsets valid.
+        std::string text = with;
+        if (preserveCase_ && !useRegex_) {
+            text = applyPreserveCase(editorRangeText(editor_, match.start, match.end), with);
+        }
         SendMessageW(editor_, SCI_SETTARGETRANGE, static_cast<WPARAM>(match.start),
                      static_cast<LPARAM>(match.end));
         if (useRegex_) {
-            SendMessageW(editor_, SCI_REPLACETARGETRE, static_cast<WPARAM>(with.size()),
-                         reinterpret_cast<LPARAM>(with.c_str()));
+            SendMessageW(editor_, SCI_REPLACETARGETRE, static_cast<WPARAM>(text.size()),
+                         reinterpret_cast<LPARAM>(text.c_str()));
         } else {
-            SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(with.size()),
-                         reinterpret_cast<LPARAM>(with.c_str()));
+            SendMessageW(editor_, SCI_REPLACETARGET, static_cast<WPARAM>(text.size()),
+                         reinterpret_cast<LPARAM>(text.c_str()));
         }
         ++replaced;
     }
@@ -666,6 +768,75 @@ void FindBar::toggleWholeWord() {
 void FindBar::toggleRegex() {
     useRegex_ = !useRegex_;
     refreshMatches(true);
+}
+
+void FindBar::togglePreserveCase() {
+    preserveCase_ = !preserveCase_;
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void FindBar::toggleInSelection() {
+    inSelection_ = !inSelection_;
+    // Capture the current selection the first time it is switched on, so the scope
+    // is what the user selected when they asked, not whatever is selected later.
+    if (inSelection_ && editor_) {
+        const long long start = SendMessageW(editor_, SCI_GETSELECTIONSTART, 0, 0);
+        const long long end = SendMessageW(editor_, SCI_GETSELECTIONEND, 0, 0);
+        if (end > start) {
+            searchStart_ = start;
+            searchEnd_ = end;
+        } else if (searchEnd_ < 0) {
+            // No selection: keep the previous scope rather than searching nothing.
+            searchStart_ = 0;
+            searchEnd_ = -1;
+        }
+    }
+    refreshMatches(true);
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void FindBar::setSearchScope(long long start, long long end) {
+    searchStart_ = start;
+    searchEnd_ = end;
+}
+
+// The query text changed from code (not from the EDIT's EN_CHANGE), e.g. when a
+// history entry is recalled. Re-runs the search the way typing would.
+void FindBar::onQueryChanged() {
+    historyIndex_ = -1;
+    searchAnchor_ = -1;
+    refreshMatches(true);
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+void FindBar::rememberQuery() {
+    if (!queryEdit_) return;
+    wchar_t buffer[512]{};
+    const int length = GetWindowTextW(queryEdit_, buffer, static_cast<int>(std::size(buffer)));
+    if (length <= 0) return;
+    const std::wstring text(buffer, static_cast<size_t>(length));
+    if (!history_.empty() && history_.back() == text) return;
+    history_.push_back(text);
+    constexpr size_t kMaxHistory = 20;
+    if (history_.size() > kMaxHistory) history_.erase(history_.begin());
+    historyIndex_ = -1;
+}
+
+void FindBar::recallHistory(int delta) {
+    if (history_.empty() || !queryEdit_) return;
+    if (historyIndex_ < 0) {
+        if (delta > 0) return;  // nothing newer than the live query
+        historyIndex_ = static_cast<int>(history_.size()) - 1;
+    } else {
+        historyIndex_ = std::clamp(historyIndex_ + delta, -1,
+                                   static_cast<int>(history_.size()) - 1);
+    }
+    const std::wstring text = historyIndex_ < 0
+                                  ? std::wstring()
+                                  : history_[static_cast<size_t>(historyIndex_)];
+    SetWindowTextW(queryEdit_, text.c_str());
+    SendMessageW(queryEdit_, EM_SETSEL, 0, -1);
+    onQueryChanged();
 }
 
 // ---------------------------------------------------------------- painting
@@ -733,10 +904,13 @@ void FindBar::paint(HDC dc) {
     }
 
     // Hover backgrounds for the icon buttons.
-    const RECT *buttons[] = {&g.caseSensitive, &g.word,  &g.regex,     &g.prev,
-                             &g.next,           &g.close, &g.replaceOne, &g.replaceAll};
-    const int buttonIds[] = {kCase, kWord, kRegex, kPrev, kNext, kClose, kReplaceOne, kReplaceAll};
-    for (int i = 0; i < 8; ++i) {
+    // Hover backgrounds for the icon buttons.
+    const RECT *buttons[] = {&g.caseSensitive, &g.word,     &g.regex,      &g.prev,
+                             &g.next,           &g.close,    &g.replaceOne, &g.replaceAll,
+                             &g.preserveCase};
+    const int buttonIds[] = {kCase,    kWord,        kRegex,      kPrev,          kNext,
+                             kClose,   kReplaceOne, kReplaceAll, kPreserveCase};
+    for (int i = 0; i < 9; ++i) {
         if (mode_ != Mode::Replace && i >= 6) continue;
         if (hoverButton_ == buttonIds[i]) {
             fillRounded(target, *buttons[i],
@@ -766,6 +940,7 @@ void FindBar::paint(HDC dc) {
     drawAssetIcon(target, iconsDir, "arrow-down", "muted", g.next, 16, dpi_);
     drawAssetIcon(target, iconsDir, "close", "muted", g.close, 16, dpi_);
     if (mode_ == Mode::Replace) {
+        drawToggle(g.preserveCase, "preserve-case", preserveCase_);
         drawAssetIcon(target, iconsDir, "replace", "muted", g.replaceOne, 16, dpi_);
         drawAssetIcon(target, iconsDir, "replace-all", "muted", g.replaceAll, 16, dpi_);
     }
@@ -834,6 +1009,20 @@ LRESULT CALLBACK FindBar::editProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             self->toggleRegex();
             return 0;
         }
+        // VS Code's find widget toggles: Alt+P preserve case, Alt+L find in
+        // selection, Alt+Up/Down query history.
+        if (alt && wParam == 'P') {
+            self->togglePreserveCase();
+            return 0;
+        }
+        if (alt && wParam == 'L') {
+            self->toggleInSelection();
+            return 0;
+        }
+        if (alt && (wParam == VK_UP || wParam == VK_DOWN) && hwnd == self->queryEdit_) {
+            self->recallHistory(wParam == VK_UP ? -1 : 1);
+            return 0;
+        }
     }
     WNDPROC original = (hwnd == self->replaceEdit_) ? self->oldReplaceProc_ : self->oldQueryProc_;
     return CallWindowProcW(original ? original : DefWindowProcW, hwnd, msg, wParam, lParam);
@@ -872,11 +1061,13 @@ LRESULT FindBar::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEMOVE: {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const Geometry g = geometry();
-            const RECT *buttons[] = {&g.caseSensitive, &g.word,   &g.regex,     &g.prev,
-                                     &g.next,           &g.close,  &g.replaceOne, &g.replaceAll};
-            const int ids[] = {kCase, kWord, kRegex, kPrev, kNext, kClose, kReplaceOne, kReplaceAll};
+            const RECT *buttons[] = {&g.caseSensitive, &g.word,     &g.regex,      &g.prev,
+                                     &g.next,           &g.close,    &g.replaceOne, &g.replaceAll,
+                                     &g.preserveCase};
+            const int ids[] = {kCase,    kWord,        kRegex,      kPrev,          kNext,
+                               kClose,   kReplaceOne, kReplaceAll, kPreserveCase};
             int hover = -1;
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 9; ++i) {
                 if (mode_ != Mode::Replace && i >= 6) continue;
                 const RECT &rect = *buttons[i];
                 if (point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
@@ -912,6 +1103,7 @@ LRESULT FindBar::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (hit(g.prev)) findNext(false);
             else if (hit(g.next)) findNext(true);
             else if (hit(g.close)) hide();
+            else if (mode_ == Mode::Replace && hit(g.preserveCase)) togglePreserveCase();
             else if (mode_ == Mode::Replace && hit(g.replaceOne)) replaceOne();
             else if (mode_ == Mode::Replace && hit(g.replaceAll)) replaceAll();
             return 0;
