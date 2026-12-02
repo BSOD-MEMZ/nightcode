@@ -146,6 +146,9 @@ bool g_findCheck = false;
 // --scm-check: drives the Source Control view against the opened folder (which the
 // test harness points at a throwaway repository) and writes build\scm-check.txt.
 bool g_scmCheckFlag = false;
+// --search-check: drives the search view (query input, filters, Replace All)
+// against the opened folder and writes build\search-check.txt.
+bool g_searchCheckFlag = false;
 // --demo-empty: close every tab so the empty editor group can be captured.
 bool g_demoEmpty = false;
 bool g_tagCheck = false;
@@ -4001,6 +4004,410 @@ void paintSourceControlSidebar(const Layout &l) {
     g_renderTarget->PopAxisAlignedClip();
 }
 
+// ------------------------------------------------------- Search view inputs
+//
+// VS Code's search view (searchWidget.ts) is four real inputs: the query with its
+// Aa / ab / .* toggles, a replace input behind a twisty, and the "files to include"
+// and "files to exclude" fields behind a second twisty. They are child EDITs here
+// for the same reason the SCM commit box is: IME, caret, selection and clipboard
+// come for free, and the shell never paints over them.
+HWND g_searchQueryEdit = nullptr;
+HWND g_searchReplaceEdit = nullptr;
+HWND g_searchIncludeEdit = nullptr;
+HWND g_searchExcludeEdit = nullptr;
+WNDPROC g_searchEditProc = nullptr;
+bool g_searchReplaceVisible = false;
+bool g_searchFiltersVisible = false;
+// Hit boxes, refreshed on every paint.
+RECT g_searchQueryRect{};
+RECT g_searchReplaceRect{};
+RECT g_searchIncludeRect{};
+RECT g_searchExcludeRect{};
+RECT g_searchCaseRect{};
+RECT g_searchWordRect{};
+RECT g_searchRegexRect{};
+RECT g_searchReplaceAllRect{};
+RECT g_searchToggleReplaceRect{};
+RECT g_searchToggleFiltersRect{};
+// Typing debounces the search; timer 40 fires when the user pauses.
+bool g_searchDebounceArmed = false;
+// Where the result tree starts, cached by paintSidebar so the click hit-test can
+// use the same value the painter used.
+int g_searchTreeTop = 0;
+
+std::wstring searchEditText(HWND edit) {
+    if (!edit) return {};
+    wchar_t buffer[1024]{};
+    const int length = GetWindowTextW(edit, buffer, static_cast<int>(std::size(buffer)));
+    return length > 0 ? std::wstring(buffer, static_cast<size_t>(length)) : std::wstring();
+}
+
+void searchRunFromEdits();
+int paintSearchInputs(const Layout &l, int top);
+// Defined further down, together with the rest of the find-in-files plumbing.
+void runFindInFilesWith(const std::string &query);
+void reloadTabFromDisk(int index);
+
+void searchEnsureEdits() {
+    if (g_searchQueryEdit) return;
+    auto create = [](bool multiline) {
+        return CreateWindowExW(0, L"EDIT", L"",
+                               WS_CHILD | (multiline ? ES_MULTILINE : 0) | ES_AUTOHSCROLL |
+                                   ES_LEFT | WS_TABSTOP,
+                               0, 0, 10, 10, g_main, nullptr, g_instance, nullptr);
+    };
+    g_searchQueryEdit = create(false);
+    g_searchReplaceEdit = create(false);
+    g_searchIncludeEdit = create(false);
+    g_searchExcludeEdit = create(false);
+    g_searchEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        g_searchQueryEdit, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            switch (msg) {
+                case WM_KEYDOWN:
+                    if (wParam == VK_RETURN) {
+                        // Enter searches immediately instead of waiting for the debounce.
+                        if (g_searchDebounceArmed) {
+                            KillTimer(g_main, 40);
+                            g_searchDebounceArmed = false;
+                        }
+                        searchRunFromEdits();
+                        return 0;
+                    }
+                    if (wParam == VK_ESCAPE) {
+                        SetFocus(g_editor);
+                        return 0;
+                    }
+                    break;
+                case WM_CHAR:
+                    // A single-line EDIT would beep on Return; the handler above took it.
+                    if (wParam == VK_RETURN) return 0;
+                    break;
+                case WM_KILLFOCUS:
+                    searchRunFromEdits();
+                    break;
+                default:
+                    break;
+            }
+            return CallWindowProcW(g_searchEditProc ? g_searchEditProc : DefWindowProcW, hwnd, msg,
+                                   wParam, lParam);
+        })));
+    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
+                      g_searchExcludeEdit}) {
+        if (!edit) continue;
+        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
+                     TRUE);
+        if (edit != g_searchQueryEdit) {
+            SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_searchEditProc));
+        }
+    }
+}
+
+// Reads the four inputs into g_searchQuery and runs the workspace search.
+void searchRunFromEdits() {
+    searchEnsureEdits();
+    const std::wstring query = searchEditText(g_searchQueryEdit);
+    g_searchQuery.text = narrow(query);
+    g_searchQuery.include = narrow(searchEditText(g_searchIncludeEdit));
+    g_searchQuery.exclude = narrow(searchEditText(g_searchExcludeEdit));
+    if (g_searchQuery.text.empty()) {
+        g_searchFiles.clear();
+        g_searchRows.clear();
+        g_searchResults.clear();
+        g_searchSummary.clear();
+        g_showingResults = true;
+        g_activityIndex = 1;
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    runFindInFilesWith(g_searchQuery.text);
+}
+
+void searchToggleReplaceRow() {
+    g_searchReplaceVisible = !g_searchReplaceVisible;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void searchToggleFilterRows() {
+    g_searchFiltersVisible = !g_searchFiltersVisible;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Replace All: rewrites the files on disk, then re-runs the search so the tree
+// shows the new state (VS Code does the same).
+void searchReplaceAll() {
+    searchEnsureEdits();
+    const std::string query = narrow(searchEditText(g_searchQueryEdit));
+    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
+    if (query.empty()) return;
+    if (g_rootDir.empty()) {
+        g_statusMessage = nc::isChinese() ? L"请先打开一个文件夹" : L"Open a folder first";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+
+    nc::SearchRequest request;
+    g_searchQuery.text = query;
+    nc::applyQueryToRequest(g_searchQuery, &request);
+    request.query = query;
+    if (request.includeExtensions.empty()) {
+        request.includeExtensions = nc::sourceFileExtensions();
+        request.includeExtensions.push_back(".txt");
+    }
+    request.root = g_rootDir;
+
+    nc::ReplaceOptions options;
+    options.preserveCase = false;
+    options.regexCaptureGroups = g_searchQuery.useRegex;
+    const nc::ReplaceResult result = nc::replaceInFiles(request, replacement, options);
+
+    if (result.patternInvalid) {
+        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
+    } else {
+        wchar_t message[200]{};
+        swprintf_s(message, nc::isChinese() ? L"已替换 %d 处，涉及 %d 个文件" : L"Replaced %d in %d files",
+                   result.replaced, result.filesChanged);
+        g_statusMessage = message;
+        if (!result.failed.empty()) {
+            g_statusMessage += L"  (" +
+                               std::wstring(nc::isChinese() ? L"部分文件失败" : L"some files failed") +
+                               L")";
+        }
+    }
+    // Reload any tab whose file just changed, so the editor never shows stale text.
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.mode != EditorText || tab.path.empty()) continue;
+        reloadTabFromDisk(i);
+    }
+    // Re-run the query first: refreshing sets its own status line, which would
+    // otherwise overwrite the "Replaced N in M files" report.
+    const std::wstring report = g_statusMessage;
+    searchRunFromEdits();
+    g_statusMessage = report;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Draws the input rows and returns the y where the results tree starts.
+int paintSearchInputs(const Layout &l, int top) {
+    const int sidebarWidth = l.sidebar.right - l.sidebar.left;
+    const int margin = S(8);
+    const int inputHeight = scmInputHeight();  // the same 26 px control height
+    const int gap = S(g_theme.spacingUnit);
+    const int button = inputHeight;
+
+    auto inputRow = [&](int y) {
+        return RECT{l.sidebar.left + margin, y, l.sidebar.right - margin, y + inputHeight};
+    };
+    auto drawInputFrame = [&](const RECT &rect, HWND edit) {
+        const bool focused = edit && GetFocus() == edit;
+        fillRect(rect, g_theme.inputBackground);
+        g_brush->SetColor(toD2D(focused ? g_theme.focusBorder : g_theme.widgetBorder));
+        g_renderTarget->DrawRectangle(
+            D2D1::RectF(static_cast<float>(rect.left), static_cast<float>(rect.top),
+                        static_cast<float>(rect.right - 1), static_cast<float>(rect.bottom - 1)),
+            g_brush, 1.0f);
+    };
+
+    int y = top;
+
+    // Query row: the input, then Aa / ab / .* inside it, then the replace and filter
+    // twisties at the right edge (VS Code's order).
+    g_searchQueryRect = inputRow(y);
+    g_searchToggleFiltersRect = RECT{g_searchQueryRect.right - button, g_searchQueryRect.top,
+                                     g_searchQueryRect.right, g_searchQueryRect.bottom};
+    g_searchToggleReplaceRect = RECT{g_searchToggleFiltersRect.left - button,
+                                     g_searchQueryRect.top, g_searchToggleFiltersRect.left,
+                                     g_searchQueryRect.bottom};
+    g_searchRegexRect = RECT{g_searchToggleReplaceRect.left - button, g_searchQueryRect.top,
+                             g_searchToggleReplaceRect.left, g_searchQueryRect.bottom};
+    g_searchWordRect = RECT{g_searchRegexRect.left - button, g_searchQueryRect.top,
+                            g_searchRegexRect.left, g_searchQueryRect.bottom};
+    g_searchCaseRect = RECT{g_searchWordRect.left - button, g_searchQueryRect.top,
+                            g_searchWordRect.left, g_searchQueryRect.bottom};
+
+    drawInputFrame(g_searchQueryRect, g_searchQueryEdit);
+    // The EDIT stops before the toggles so they are clickable.
+    RECT queryEdit = g_searchQueryRect;
+    queryEdit.left += S(4);
+    queryEdit.right = g_searchCaseRect.left - S(2);
+    queryEdit.top += S(3);
+    queryEdit.bottom -= S(3);
+    fillRect(g_searchToggleReplaceRect, g_theme.inputBackground);
+    fillRect(g_searchToggleFiltersRect, g_theme.inputBackground);
+    drawIconVariant(g_searchReplaceVisible ? "chevron-down" : "chevron-right",
+                    RECT{g_searchToggleReplaceRect.left + S(2),
+                         g_searchToggleReplaceRect.top + S(5),
+                         g_searchToggleReplaceRect.left + S(2) + S(16),
+                         g_searchToggleReplaceRect.top + S(5) + S(16)},
+                    "muted");
+    drawIconVariant("more",
+                    RECT{g_searchToggleFiltersRect.left + S(2),
+                         g_searchToggleFiltersRect.top + S(5),
+                         g_searchToggleFiltersRect.left + S(2) + S(16),
+                         g_searchToggleFiltersRect.top + S(5) + S(16)},
+                    "muted");
+    // Aa / ab / .* toggles, drawn with the same codicons the find widget uses: the
+    // active variant is the "on" state, the muted one the "off" state.
+    struct Toggle {
+        RECT rect;
+        const char *icon;
+        bool on;
+    };
+    const Toggle toggles[] = {
+        {g_searchCaseRect, "case-sensitive", g_searchQuery.caseSensitive},
+        {g_searchWordRect, "whole-word", g_searchQuery.wholeWord},
+        {g_searchRegexRect, "regex", g_searchQuery.useRegex},
+    };
+    for (const Toggle &toggle : toggles) {
+        if (toggle.on) {
+            RECT box = toggle.rect;
+            box.left += S(2);
+            box.right -= S(2);
+            box.top += S(2);
+            box.bottom -= S(2);
+            fillRound(box, g_theme.inputOptionActiveBackground,
+                      static_cast<float>(S(g_theme.actionLabelRadius)));
+        }
+        drawIconVariant(toggle.icon, toggle.rect, toggle.on ? "active" : "muted", 16);
+    }
+
+    y = g_searchQueryRect.bottom + gap;
+
+    // Replace row (behind the first twisty).
+    if (g_searchReplaceVisible) {
+        g_searchReplaceRect = inputRow(y);
+        g_searchReplaceAllRect = RECT{g_searchReplaceRect.right - S(80), g_searchReplaceRect.top,
+                                      g_searchReplaceRect.right, g_searchReplaceRect.bottom};
+        drawInputFrame(g_searchReplaceRect, g_searchReplaceEdit);
+        RECT replaceEdit = g_searchReplaceRect;
+        replaceEdit.left += S(4);
+        replaceEdit.right = g_searchReplaceAllRect.left - S(4);
+        replaceEdit.top += S(3);
+        replaceEdit.bottom -= S(3);
+        const bool enabled = !g_searchFiles.empty();
+        fillRect(g_searchReplaceAllRect,
+                 enabled ? g_theme.buttonSecondaryBackground : g_theme.buttonSecondaryBackground);
+        const std::wstring label = nc::isChinese() ? L"全部替换" : L"Replace All";
+        const float width = measureText(g_fmtUiSmall, label);
+        drawText(label, g_fmtUiSmall,
+                 enabled ? g_theme.buttonSecondaryForeground : g_theme.descriptionForeground,
+                 static_cast<float>(g_searchReplaceAllRect.left) +
+                     ((g_searchReplaceAllRect.right - g_searchReplaceAllRect.left) - width) / 2.0f,
+                 static_cast<float>(g_searchReplaceAllRect.top), width,
+                 static_cast<float>(g_searchReplaceAllRect.bottom -
+                                    g_searchReplaceAllRect.top));
+        searchEnsureEdits();
+        if (g_searchReplaceEdit) {
+            SetWindowPos(g_searchReplaceEdit, HWND_TOP, replaceEdit.left, replaceEdit.top,
+                         replaceEdit.right - replaceEdit.left,
+                         replaceEdit.bottom - replaceEdit.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        y = g_searchReplaceRect.bottom + gap;
+    } else if (g_searchReplaceEdit) {
+        ShowWindow(g_searchReplaceEdit, SW_HIDE);
+    }
+
+    // Include / exclude rows (behind the second twisty).
+    if (g_searchFiltersVisible) {
+        g_searchIncludeRect = inputRow(y);
+        drawInputFrame(g_searchIncludeRect, g_searchIncludeEdit);
+        const std::wstring includeHint = nc::isChinese() ? L"要包含的文件" : L"files to include";
+        if (searchEditText(g_searchIncludeEdit).empty()) {
+            drawText(includeHint, g_fmtUiSmall, g_theme.descriptionForeground,
+                     static_cast<float>(g_searchIncludeRect.left + S(6)),
+                     static_cast<float>(g_searchIncludeRect.top),
+                     static_cast<float>(g_searchIncludeRect.right - g_searchIncludeRect.left - S(8)),
+                     static_cast<float>(g_searchIncludeRect.bottom - g_searchIncludeRect.top));
+        }
+        y = g_searchIncludeRect.bottom + gap;
+        g_searchExcludeRect = inputRow(y);
+        drawInputFrame(g_searchExcludeRect, g_searchExcludeEdit);
+        const std::wstring excludeHint = nc::isChinese() ? L"要排除的文件" : L"files to exclude";
+        if (searchEditText(g_searchExcludeEdit).empty()) {
+            drawText(excludeHint, g_fmtUiSmall, g_theme.descriptionForeground,
+                     static_cast<float>(g_searchExcludeRect.left + S(6)),
+                     static_cast<float>(g_searchExcludeRect.top),
+                     static_cast<float>(g_searchExcludeRect.right - g_searchExcludeRect.left - S(8)),
+                     static_cast<float>(g_searchExcludeRect.bottom - g_searchExcludeRect.top));
+        }
+        y = g_searchExcludeRect.bottom + gap;
+        searchEnsureEdits();
+        for (auto [edit, rect] : {std::pair<HWND, RECT>{g_searchIncludeEdit, g_searchIncludeRect},
+                                  std::pair<HWND, RECT>{g_searchExcludeEdit, g_searchExcludeRect}}) {
+            if (!edit) continue;
+            SetWindowPos(edit, HWND_TOP, rect.left + S(4), rect.top + S(3),
+                         (rect.right - rect.left) - S(8), (rect.bottom - rect.top) - S(6),
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    } else {
+        if (g_searchIncludeEdit) ShowWindow(g_searchIncludeEdit, SW_HIDE);
+        if (g_searchExcludeEdit) ShowWindow(g_searchExcludeEdit, SW_HIDE);
+    }
+
+    // Summary line ("N results in M files").
+    if (!g_searchSummary.empty()) {
+        drawText(g_searchSummary, g_fmtUiSmall, g_theme.descriptionForeground,
+                 static_cast<float>(l.sidebar.left + margin), static_cast<float>(y),
+                 static_cast<float>(sidebarWidth - margin * 2),
+                 static_cast<float>(S(g_theme.uiFontSizePx) + S(6)));
+        y += S(g_theme.uiFontSizePx) + S(8);
+    }
+
+    searchEnsureEdits();
+    if (g_searchQueryEdit) {
+        SetWindowPos(g_searchQueryEdit, HWND_TOP, queryEdit.left, queryEdit.top,
+                     queryEdit.right - queryEdit.left, queryEdit.bottom - queryEdit.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    return y;
+}
+
+// Click handling for the search view's own buttons. Returns true when consumed.
+bool searchHandleClick(const Layout &l, POINT pt) {
+    if (!g_showingResults || g_activityIndex != 1) return false;
+    auto hit = [&pt](const RECT &rect) {
+        return pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top &&
+               pt.y < rect.bottom;
+    };
+    // A click inside any input belongs to that EDIT.
+    for (const RECT *rect : {&g_searchQueryRect, &g_searchReplaceRect, &g_searchIncludeRect,
+                             &g_searchExcludeRect}) {
+        if (hit(*rect)) return false;
+    }
+    if (hit(g_searchCaseRect)) {
+        g_searchQuery.caseSensitive = !g_searchQuery.caseSensitive;
+    } else if (hit(g_searchWordRect)) {
+        g_searchQuery.wholeWord = !g_searchQuery.wholeWord;
+    } else if (hit(g_searchRegexRect)) {
+        g_searchQuery.useRegex = !g_searchQuery.useRegex;
+    } else if (hit(g_searchToggleReplaceRect)) {
+        searchToggleReplaceRow();
+        return true;
+    } else if (hit(g_searchToggleFiltersRect)) {
+        searchToggleFilterRows();
+        return true;
+    } else if (g_searchReplaceVisible && hit(g_searchReplaceAllRect)) {
+        searchReplaceAll();
+        return true;
+    } else {
+        return false;
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+    // A flag change re-runs the query so the tree matches the toggles.
+    searchRunFromEdits();
+    (void)l;
+    return true;
+}
+
+// Hides every search input; called when another view is shown.
+void searchHideEdits() {
+    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
+                      g_searchExcludeEdit}) {
+        if (edit) ShowWindow(edit, SW_HIDE);
+    }
+}
+
 void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
@@ -4008,6 +4415,7 @@ void paintSidebar(const Layout &l) {
         paintSourceControlSidebar(l);
         RECT sep = {l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
         fillRect(sep, g_theme.border);
+        searchHideEdits();
         return;
     }
     // The SCM message input is a child EDIT; keep it hidden outside the SCM view.
@@ -4026,7 +4434,16 @@ void paintSidebar(const Layout &l) {
     // above the viewport by (g_listScroll % row).
     const int firstRow = row > 0 ? g_listScroll / row : 0;
     const int rowOffset = row > 0 ? g_listScroll % row : 0;
-    int y = header.bottom - rowOffset;
+    // The search view owns the space under its header: query, replace, filters and
+    // the summary line, then the result tree (searchWidget.ts).
+    int treeTop = header.bottom;
+    if (g_showingResults) {
+        treeTop = paintSearchInputs(l, header.bottom + S(4));
+        g_searchTreeTop = treeTop;
+    } else {
+        searchHideEdits();
+    }
+    int y = treeTop - rowOffset;
 
     if (g_showingResults) {
         // Two-level tree: a file header row, then its matches. Indentation and the
@@ -6853,9 +7270,24 @@ void runFindInFilesWith(const std::string &query) {
 }
 
 void runFindInFiles() {
+    // VS Code's Ctrl+Shift+F opens the search view with the caret's word in the
+    // query box and the focus in the box, rather than running a search the user
+    // cannot see or edit. The same happens here: prefill, show, focus.
     const std::string query = currentQueryFromEditor();
-    if (query.empty()) return;
-    runFindInFilesWith(query);
+    searchEnsureEdits();
+    if (!query.empty() && searchEditText(g_searchQueryEdit).empty()) {
+        SetWindowTextW(g_searchQueryEdit, widen(query).c_str());
+    }
+    g_showingResults = true;
+    g_activityIndex = 1;
+    g_listScroll = 0;
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+    if (g_searchQueryEdit) {
+        SetFocus(g_searchQueryEdit);
+        SendMessageW(g_searchQueryEdit, EM_SETSEL, 0, -1);
+    }
+    if (!searchEditText(g_searchQueryEdit).empty()) searchRunFromEdits();
 }
 
 void openSearchResult(size_t fileIndex, size_t matchIndex) {
@@ -9474,6 +9906,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return HTCAPTION;
         }
         case WM_COMMAND:
+            // An edit control's EN_CHANGE arrives as a notification, not a menu
+            // command: LOWORD is the control id (0 here) and the high word is the
+            // code, so the two cases must be told apart before dispatching.
+            if (HIWORD(wParam) == EN_CHANGE) {
+                const HWND source = reinterpret_cast<HWND>(lParam);
+                if (source == g_searchQueryEdit || source == g_searchIncludeEdit ||
+                    source == g_searchExcludeEdit || source == g_searchReplaceEdit) {
+                    // Debounce: typing must not spawn `git`-less directory walks on
+                    // every keystroke, so the search runs once the user pauses.
+                    if (!g_searchDebounceArmed) {
+                        g_searchDebounceArmed = true;
+                        SetTimer(hwnd, 40, 350, nullptr);
+                    }
+                    return 0;
+                }
+            }
             if (LOWORD(wParam) != 0 && HIWORD(wParam) <= 1) {
                 executeCommand(LOWORD(wParam));
             }
@@ -9864,6 +10312,51 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::fclose(file);
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 41) {
+                // --search-check: fills the query input, runs it, then Replace All,
+                // and dumps what the view and the files ended up holding.
+                KillTimer(hwnd, 41);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\search-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    g_activityIndex = 1;
+                    g_showingResults = true;
+                    searchEnsureEdits();
+                    std::fprintf(file, "root=%s replace_visible=%d filters_visible=%d\n",
+                                 narrow(g_rootDir).c_str(), g_searchReplaceVisible ? 1 : 0,
+                                 g_searchFiltersVisible ? 1 : 0);
+                    SetWindowTextW(g_searchQueryEdit, L"alpha");
+                    SetWindowTextW(g_searchIncludeEdit, L"*.txt");
+                    g_searchReplaceVisible = true;
+                    g_searchFiltersVisible = true;
+                    searchRunFromEdits();
+                    std::fprintf(file, "query=%s include=%s results=%zu files=%zu rows=%zu\n",
+                                 g_searchQuery.text.c_str(), g_searchQuery.include.c_str(),
+                                 g_searchResults.size(), g_searchFiles.size(),
+                                 g_searchRows.size());
+                    std::fprintf(file, "summary=%s\n", narrow(g_searchSummary).c_str());
+                    for (const nc::SearchFileResult &group : g_searchFiles) {
+                        std::fprintf(file, "file=%s matches=%zu\n", narrow(group.name).c_str(),
+                                     group.matches.size());
+                    }
+                    // Replace All through the view's own button path.
+                    SetWindowTextW(g_searchReplaceEdit, L"OMEGA");
+                    searchReplaceAll();
+                    std::fprintf(file, "after_replace results=%zu status=%s\n",
+                                 g_searchResults.size(), narrow(g_statusMessage).c_str());
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 40) {
+                // Debounced search: the user stopped typing.
+                KillTimer(hwnd, 40);
+                g_searchDebounceArmed = false;
+                searchRunFromEdits();
             }
             if (wParam == 39) {
                 // --scm-check: exercises the Source Control view against the opened
@@ -10315,7 +10808,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                 } else {
-                    const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                    // Same origin the painter used: the tree sits under the inputs.
+                    const int top = (g_showingResults && g_activityIndex == 1 &&
+                                     g_searchTreeTop > 0)
+                                        ? g_searchTreeTop
+                                        : layout.sidebar.top + S(g_theme.paneHeaderHeight);
                     const int index = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
                     if (index >= 0) hoverRow = index;
                 }
@@ -10697,8 +11194,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Explorer / search results.
             if (PtInRect(&layout.sidebar, pt)) {
+                // The search view's own buttons (query toggles, replace all, the two
+                // twisties) sit above the result tree.
+                if (searchHandleClick(layout, pt)) return 0;
                 const int row = S(g_theme.listRowHeight);
-                const int top = layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                // The tree starts under the search inputs, not under the pane header.
+                const int top = (g_showingResults && g_activityIndex == 1 && g_searchTreeTop > 0)
+                                    ? g_searchTreeTop
+                                    : layout.sidebar.top + S(g_theme.paneHeaderHeight);
                 // The list is drawn from g_listScroll, so the hit test has to add
                 // it back; without this, clicking a scrolled list opened whichever
                 // row happened to sit at that y before scrolling.
@@ -11711,6 +12214,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_findCheck = true;
                 } else if (arg == L"--scm-check") {
                     g_scmCheckFlag = true;
+                } else if (arg == L"--search-check") {
+                    g_searchCheckFlag = true;
                 } else if (arg == L"--theme") {
                     if (k + 1 < argc) g_startupTheme = argv[++k];
                 } else if (arg == L"--sash-check") {
@@ -12234,6 +12739,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_codeActionCheck) SetTimer(g_main, 37, 1200, nullptr);
     if (g_findCheck) SetTimer(g_main, 38, 900, nullptr);
     if (g_scmCheckFlag) SetTimer(g_main, 39, 900, nullptr);
+    if (g_searchCheckFlag) SetTimer(g_main, 41, 900, nullptr);
 
     startupTrace("message-loop");
     int result = runMessageLoop();
