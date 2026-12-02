@@ -37,7 +37,8 @@ src/i18n.*            String table (en/zh), follows the Windows UI language
 src/settings.*        VS Code settings model: editor.* / files.* / workbench.colorTheme,
                       [language] overrides, JSONC read/write, guessIndentation (tested)
 src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* helpers)
-src/search.*          Multithreaded "find in files" engine
+src/search.*          Multithreaded "find in files" engine, plus the one matcher
+                      (findMatchesInBuffer) and replaceInFiles (temp file + rename)
 src/searchview.*      Search view model: include/exclude globs, results grouped by
                       file, "N results in M files", preview highlight spans (tested)
 src/autopair.*        Bracket/quote auto-closing rules (VS Code autoClosingPairs);
@@ -188,7 +189,9 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   (counts only — most clangd diagnostics have no fix without a compile database);
   `--scm-check` drives the Source Control view against the **opened folder** — it stages,
   commits and opens a diff, then writes `build\scm-check.txt`. Because it commits, only ever
-  point it at a throwaway repository.
+  point it at a throwaway repository. `--search-check` fills the search view's inputs, runs
+  the query, presses Replace All and writes `build\search-check.txt`; it **rewrites files**,
+  so it belongs on a throwaway folder too.
   Add a flag whenever you add a feature that is otherwise hard to reach without keyboard
   input (synthetic keys need a foreground window, which the test environment rarely has).
 
@@ -227,6 +230,21 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **Scintilla markers take an opaque `COLORREF`.** The `diffEditor.*LineBackground`
   colours are translucent in VS Code, so `diffview.cpp` blends them over the editor
   background before handing them to `SCI_MARKERSETBACK`.
+
+**Search / replace**
+- **One matcher, used by both directions.** `findMatchesInBuffer()` is what
+  `findInFiles()` scans with and what `replaceInFiles()` rewrites with. Two copies of
+  the matching rules is how "replace" starts touching bytes the result tree never
+  showed.
+- **`WM_COMMAND` carries two different things.** A menu command has
+  `LOWORD(wParam) != 0` and `HIWORD(wParam) <= 1`; an `EN_CHANGE` from a child `EDIT`
+  has `LOWORD == 0` and `HIWORD == EN_CHANGE`. Dispatching on `LOWORD` first ran
+  `executeCommand(0)` for every keystroke in the search box.
+- **Replace All must not interleave the status line with the refresh.** Re-running the
+  query resets `g_statusMessage` to the search summary, so the "Replaced N in M
+  files" report is set *after* the refresh, not before it.
+- **An invalid regex is rejected before any file is touched**, otherwise a typo in the
+  pattern would leave a half-rewritten tree.
 
 **Settings and JSON**
 - **VS Code's own JSON is JSONC.** Its theme files contain `//` comments *and* trailing
@@ -457,7 +475,7 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   28/29 `--hover-check` request and dump, 30 `--demo-empty`, 31 `--git-check`,
   32 transient status-message timeout, 33 auto-save + disk-change watch (500 ms),
   34 `--fold-check`, 35 `--settings-check`, 36 `--tab-check`, 37 `--codeaction-check`,
-  38 `--find-check`, 39 `--scm-check`.
+  38 `--find-check`, 39 `--scm-check`, 40 search-view debounce, 41 `--search-check`.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -523,9 +541,11 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   encoding, and characters the target code page cannot represent are written as `?` without a
   warning.** A UTF-16 BOM is required to open a UTF-16 file as text (no-BOM UTF-16 is still
   guessed as binary).
-- Search view: the query box is not a real edit field yet — `Ctrl+Shift+F` searches the word
-  under the caret and the results tree has no replace, no include/exclude UI (the model
-  supports both) and no grouping by folder.
+- Search view: the query, replace, include and exclude fields are real `EDIT`s
+  (`Ctrl+Shift+F` opens the view with the caret's word prefilled and focuses the
+  query), Replace All rewrites files through `replaceInFiles`, and typing debounces
+  for 350 ms. Still missing: single-file replace from a result row, replace preview,
+  search history, "open in editor", and grouping by folder.
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
 - No editor session restore. Quick Open (Ctrl+P) scans the workspace on each open
   (5 000-file cap, heavy directories skipped); there is no file watcher or persistent

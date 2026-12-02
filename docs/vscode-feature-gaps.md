@@ -29,7 +29,7 @@ P1 的本轮进度（2026-12-01，详见 `docs/status.md` 同名小节）：
 | Code Actions / Quick Fix（`Ctrl+.`） | **已补**：`textDocument/codeAction`，带光标行诊断作为 context；结果进命令面板；`changes`/`documentChanges` 都会应用。仅 command 的动作会提示不支持 |
 | 当前文件查找：preserve case / 搜索历史 / 在选区中查找 | **已补**：`Alt+P`、`Alt+Up/Down`、`Alt+L`，`--find-check` 验证 |
 
-仍属 P1 未做：搜索视图真实输入框与替换、Signature Help、补全文档/图标、AI diff 预览、标签拖拽重排与拖放打开。SCM（暂存/提交/diff/分支/推送）已在 2026-12-02 补上。
+仍属 P1 未做：Signature Help、补全文档/图标、AI diff 预览、标签拖拽重排与拖放打开、设置的可视化 UI（Ctrl+,）。SCM（暂存/提交/diff/分支/推送）与搜索视图真实输入框 + 替换已在 2026-12-02 补上。
 
 GitHub 登录：**不做 UI**。推送/拉取直接调 git，凭据由 Git Credential Manager 保管（浏览器登录 + Windows 凭据管理器）。不复用 VS Code 的 OAuth client_id（那是微软的 App），也不把 token 存进 settings.json。
 
@@ -85,7 +85,7 @@ VS Code 的"基本文本编辑器"体验很大一部分来自这些设置项。N
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
 | 当前文件查找/替换（正则、大小写、整词、选区、保留大小写、历史） | **全部已有**：查找/替换/跳转、全匹配高亮、`1 of N`、替换一个/全部、Scintilla 正则、preserve case（Alt+P）、历史（Alt+Up/Down）、在选区中查找（Alt+L） | — | — |
-| 在文件中查找/替换（Ctrl+Shift+F） | 有工作区搜索和结果树；查询框不是真实 EDIT；模型有 include/exclude 但无 UI；没有替换 | 需要真实输入框、替换、include/exclude 控件、按文件夹分组 | **P1** |
+| 在文件中查找/替换（Ctrl+Shift+F） | **已有**：真实查询输入框（Aa/ab/.*）、替换框（含 Replace All）、include/exclude 输入、350 ms 防抖实时搜索；替换支持正则 `$1` 与保留大小写 | 没有"替换预览"、没有按文件夹分组、没有搜索历史 | — |
 | 搜索结果的多选/批量替换/预览 | 没有 | 需要结果模型扩展 | P2 |
 | 搜索编辑器的“搜索编辑器” | 没有 | 非必要 | P2 |
 

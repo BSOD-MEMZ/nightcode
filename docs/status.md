@@ -25,7 +25,7 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | Split view, two groups, per-group tab strips (Ctrl+\\) | ✅ | two children visible; collapse verified |
 | Find / replace / goto overlay (all-match highlight, `1 of N`, replace one/all, Ctrl+F/H/G) | ✅ | `--demo-find`, end-to-end replace → `gamma beta gamma` |
 | Find in files (8-worker mmap) | ✅ | `tests/search_test.cpp`, `--demo-search` |
-| Search view: workspace-scoped results tree (file → matches), match highlight, `N results in M files`, include/exclude glob model | ✅ | `tests/searchview_test.cpp`, `--demo-search` (397 results in 29 files) |
+| Search view: workspace-scoped results tree (file → matches), match highlight, `N results in M files`, include/exclude globs edited in the view | ✅ | `tests/searchview_test.cpp`, `--search-check` (4 results in 2 files, then Replace All) |
 | Bracket/quote auto-closing (VS Code autoClosingPairs): pair, overtype, selection wrap, empty-pair Backspace | ✅ | `tests/autopair_test.cpp`, `--pair-check` (5/5) |
 | Hover / Quick Info over the mouse or Ctrl+K Ctrl+I | ✅ | `--hover-check` with pyright → `visible=1`, `class Greeter()` |
 | Editor context menu (Definition / Declaration / Type Definition / Implementations / References / Peek, Rename, Change All, Format, clipboard, palette) | ✅ | `--ctx-check` with pyright on a symbol, all six navigation items present |
@@ -84,6 +84,36 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | Source Control view: commit message input + Commit button, "Staged Changes" / "Changes" groups with counts, status letters, `+N −M`, stage / unstage / discard per file and for everything | ✅ | `--scm-check` (throwaway repo), `tests/scmview_test.cpp`, `tests/scm_test.cpp` |
 | Side-by-side diff editor tab (HEAD↔index or index↔worktree), line backgrounds from `diffEditor.*LineBackground`, 1:1 synchronised scrolling | ✅ | `--scm-check` → `diff file=a.txt rows=5 added=2 removed=1`; `tests/diff_test.cpp` |
 | Git remote/branch actions: Push (with `--set-upstream` when the branch has none), Pull, branch picker | ✅ code | committed to no CI; `git push`/`pull` go through the user's credential helper |
+| Search view with real inputs: query box (Aa / ab / .* toggles), replace box behind a twisty, "files to include" / "files to exclude" behind a second twisty, debounced live search, Replace All | ✅ | `--search-check` → `4 results in 2 files`, then `Replaced 4 in 2 files`; `tests/replace_test.cpp` |
+| Replace in files: literal / whole-word / regex with `$1` capture expansion, preserve case, binary and size skips, temp-file + rename write | ✅ | `tests/replace_test.cpp` |
+
+## Search view inputs and replace in files (2026-12-02)
+
+The last item of §3 in `docs/vscode-feature-gaps.md`: the query box used to be the
+word under the caret rather than an input, and there was no replace at all.
+
+- **`src/search.*`** grew `findMatchesInBuffer()` — the one matcher — and
+  `replaceInFiles()`. `findInFiles()` now calls the same function per file, so a hit
+  in the result tree is exactly what Replace All would rewrite; a future change to
+  the matching rules cannot make the two disagree.
+- **`replaceInFiles()`** rewrites each file through a sibling `.ncreplace` temp file
+  and `MoveFileEx`, so an interrupted run cannot leave a half-written source file.
+  It skips binary files and files past `maxFileSize` the way the scanner does, and
+  an invalid regex is reported **before** any file is touched.
+- **Regex replacement** expands `$0`..`$9` and `$$` like JavaScript's
+  `String.replace`; a zero-length match copies one byte and advances instead of
+  looping.
+- **The view** (`paintSearchInputs` in main.cpp) is four child `EDIT`s, like the SCM
+  commit box: the query with codicon `case-sensitive` / `whole-word` / `regex`
+  toggles inside its right edge, the replace box behind a chevron, and the include /
+  exclude pair behind a "more" button. Typing debounces for 350 ms (timer 40) so a
+  keystroke does not start a directory walk; Enter searches immediately; Replace All
+  re-runs the query afterwards and keeps its own status report.
+- **`Ctrl+Shift+F` changed behaviour**: it now opens the view with the caret's word
+  prefilled and the focus in the query box (VS Code's behaviour) instead of running
+  a search the user cannot see or edit.
+- **`src/textcase.hpp`** holds the preserveCase rule so the find widget and
+  Replace All apply the same one; `FindBar::applyPreserveCase` delegates to it.
 
 ## Source Control: staging, commit box and diff editor (2026-12-02)
 
@@ -432,6 +462,7 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | Encoding | Per-tab detection and Reopen/Save with Encoding are implemented. No auto-guess setting, no UTF-32, no per-language default; characters the target code page cannot represent become `?` without a warning. UTF-16 without a BOM is still classified as binary. |
 | Source Control Graph | Read-only history in the left sidebar (the change list, staging, commit, diff and branch actions live in the SCM view above it): no tree/list toggle, no ref filter, no commit detail/file list, no hover actions, at most 300 commits from the open folder. |
 | Source Control polish | The commit input is a plain `EDIT` (no reference completion, no preview). File rows carry the status letter and `+N −M`; per-file actions live in the right-click menu instead of a hover icon row. No folder tree, no incoming/outgoing counts, no conflict resolution, no stash, no blame, no timeline. The diff viewer has no intra-line (word level) highlighting and no "ignore whitespace". `--scm-check` **commits** to the folder it is given, so only point it at a throwaway repository. |
+| Search view polish | The query is a real input now, but the tree has no single-file Replace, no replace preview, no search history and no "open in editor". Include/exclude are plain glob lists with no per-workspace settings UI. Replace All rewrites whole files, so an already-open tab is reloaded instead of keeping its undo history. |
 | Comment toggling | Fixed: `lineCommentToken()` / `blockCommentOpen()` return `nullptr` for languages without that comment form; the old code built `std::string(nullptr)` and crashed in ucrtbase. |
 | KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. **No ACP/DSH subprocess, no parallel tool calls, no retry, no diff preview/checkpoints, no image input.** |
 | KanadeAI approvals | **View Only** refuses writes; **Workspace Edit** opens a modal `MessageBox` for every edit/write/command; **Full Access** does not ask. No "always allow in this workspace", no command allow-list. |
