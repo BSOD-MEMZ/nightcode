@@ -9775,6 +9775,20 @@ int runAiCheck(const std::wstring &prompt, bool withTools) {
 
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        // The window is frameless: the title bar, the menu row and the window
+        // buttons are all client-drawn, so there is no system caption to paint.
+        // DefWindowProc's default handling of these two messages does not know
+        // that: when an owned popup takes activation - which happens every time
+        // the menu bar is clicked, because MenuPopup calls SetForegroundWindow -
+        // the window is deactivated and DefWindowProc repaints the classic
+        // (Win9x) inactive caption into the top of the surface. Our next paint
+        // covers it again, so what the user sees is a flash of the old-style
+        // title bar. Swallow both messages and let the custom chrome own the
+        // whole window.
+        case WM_NCACTIVATE:
+            return TRUE;
+        case WM_NCPAINT:
+            return 0;
         case WM_CREATE: {
             SetWindowSubclass(g_editor, editorSubclass, 1, 0);
             layoutChildren();

@@ -342,6 +342,13 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   menu row is the title bar, with command centre and three window-control buttons. Empty
   title-bar space returns `HTCAPTION` from `WM_NCHITTEST` for dragging/snap; menu titles,
   command centre and buttons must return `HTCLIENT` or they stop receiving clicks.
+- **`WM_NCACTIVATE` and `WM_NCPAINT` are swallowed (`return TRUE` / `0`).** The window has no
+  system caption, so `DefWindowProc` must never paint one. It does: every owned popup that
+  takes activation - the menu bar's `MenuPopup` calls `SetForegroundWindow`, and so do the
+  find bar and palette - deactivates the main window, and the default handling repaints the
+  classic inactive caption into the top of the surface. The next paint covered it again,
+  which read as a Win9x-style title-bar flash. Do not restore the default handling to "fix"
+  the frame: there is no non-client area to draw.
 - **Shortcuts are handled in `runMessageLoop` via `handleShortcut`, not by an accelerator
   table.** `TranslateAccelerator` sets the `WM_COMMAND` high word to 1; the earlier
   `HIWORD == 0` check silently dropped every accelerator. Handling `WM_KEYDOWN`/`WM_SYSKEYDOWN`
