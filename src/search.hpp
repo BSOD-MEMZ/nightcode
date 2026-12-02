@@ -46,6 +46,37 @@ struct SearchResult {
 // Runs to completion; `cancel` may be null.
 SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel = nullptr);
 
+// Every `[offset, offset+length)` hit inside one buffer, using exactly the rules
+// findInFiles applies (literal case folding, whole word, ECMAScript regex with the
+// whole-word wrapper). Exposed so replace-in-files cannot drift from search: a
+// mismatch between the two is how "replace" silently rewrites the wrong bytes.
+// Returns false when a regex pattern is invalid.
+bool findMatchesInBuffer(const SearchRequest &request, const char *data, size_t size,
+                         std::vector<std::pair<size_t, size_t>> *out,
+                         size_t maxMatches = 100000);
+
+// How replacement behaves, mirroring VS Code's replace widget options.
+struct ReplaceOptions {
+    bool preserveCase = false;
+    // Regex replacements expand $1..$9 and $$ the way JavaScript's String.replace
+    // does; literal replacements are inserted verbatim.
+    bool regexCaptureGroups = true;
+};
+
+struct ReplaceResult {
+    int replaced = 0;              // match count actually rewritten
+    int filesChanged = 0;
+    std::vector<std::wstring> failed;  // files that could not be rewritten
+    bool patternInvalid = false;
+};
+
+// Rewrites every match of `request.query` under `request.root` with `replacement`.
+// Files are rewritten in place through a temp file + rename, so an interrupted run
+// cannot leave a half-written source file. Binary files and files past
+// `request.maxFileSize` are skipped, exactly like findInFiles.
+ReplaceResult replaceInFiles(const SearchRequest &request, const std::string &replacement,
+                             const ReplaceOptions &options = {});
+
 // True when the file looks binary (a NUL byte within the first 8 KB).
 bool looksBinary(const char *data, size_t size);
 
