@@ -76,7 +76,12 @@ src/inlinechat.*      Ctrl+I inline chat zone widget (real backend, tools disabl
 src/fileassociation.* Per-user file associations and file-type icon lookup
 src/ghosttext.*       Layered ghost-text preview at the caret
 src/menupopup.*       Themed popup menu (replaces TrackPopupMenu)
-src/icons.*           Asset PNG alpha-blitting for GDI windows (shared icon cache)
+src/vcdialog.*        VS Code modal dialog widget (scrim + 48 px codicon + text buttons);
+                      replaces MessageBoxW for every prompt
+src/infobar.*         VS Code notification toast, bottom-right, auto-dismiss 10/12/15 s
+src/minimap.*         Editor minimap: minimap.ts layout math + 1x2 px character atlas
+src/icons.*           Asset PNG alpha-blitting for GDI windows (shared icon cache) plus
+                      drawCodiconGlyph(), which draws codicon.ttf at any pixel size
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
 src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY process
 src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
@@ -177,6 +182,14 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `build\git-check.txt` (commit count, current/selected row, and the first rows'
   swimlane lanes).
   `--demo-empty` closes every tab so the empty editor group can be captured.
+  `--demo-dialog` shows the VS Code dialog widget (timer 42, auto-closes after 4 s) and writes
+  `build\dialog-check.txt` (`w= h= ink=`); `--demo-infobar` shows the notification toast and
+  writes `build\infobar-check.txt` (`visible= w= h= ink=`). Both prove the widgets painted
+  without needing a screenshot. `--preview-check` wheel-scrolls the open Markdown preview 40
+  steps and writes `build\preview-check.txt` (`preview= layouts= paints= ms=`), which is how
+  the preview cache is measured (`NIGHTCODE_NO_MD_CACHE=1` restores the old per-paint
+  re-layout, ≈63× slower in the 3 200-line test document). `NIGHTCODE_NO_MINIMAP=1` disables
+  the minimap so a layout regression can be bisected.
   `--settings-check` writes `build\settings-check.txt` (resolved settings, every tab's
   tabSize/insertSpaces and what Scintilla actually received); `--fold-check` folds everything
   and writes `build\fold-check.txt` (`headers=N contracted=M margin=<line height>`) plus a
@@ -372,6 +385,16 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **GDI `RoundRect` takes the corner ellipse diameter, not the radius.** Helpers multiply the
   radius by 2; a square frame clipped by a rounded window region leaves chamfered corners
   that read as an octagon, so popup/find/inline borders are stroked with `RoundRect` too.
+- **The modal dialog and notification toast are owned popup windows, not children.** The
+  scrim is a layered `WS_POPUP` with `LWA_ALPHA` 77 (VS Code's `rgba(0,0,0,.3)`), the box is
+  another `WS_POPUP` clipped with `SetWindowRgn(RoundRect)`. `showModal()` runs its own
+  `GetMessage` loop (the owner is disabled meanwhile), so nothing may be added that expects
+  the shell's loop to keep ticking. Escape returns `cancelId`, Enter `defaultId`.
+- **The minimap is painted with GDI after `EndDraw()`.** Its 1x2 px character blits cannot go
+  through Direct2D, and the D2D DC target resets the GDI clip; painting it into the minimap
+  rect (which never overlaps the Scintilla child) is safe, painting it before `EndDraw` is not.
+  Scrolling invalidates only `l.minimap`; edits call `g_minimap.invalidate()` because the
+  rendered strip is cached and keyed on first-visible-line + line count.
 
 **Tab and editor model**
 - **One Scintilla window per tab.** Never re-point a document with `SCI_SETDOCPOINTER`
@@ -482,7 +505,8 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   28/29 `--hover-check` request and dump, 30 `--demo-empty`, 31 `--git-check`,
   32 transient status-message timeout, 33 auto-save + disk-change watch (500 ms),
   34 `--fold-check`, 35 `--settings-check`, 36 `--tab-check`, 37 `--codeaction-check`,
-  38 `--find-check`, 39 `--scm-check`, 40 search-view debounce, 41 `--search-check`.
+  38 `--find-check`, 39 `--scm-check`, 40 search-view debounce, 41 `--search-check`,
+  42 `--demo-dialog`, 43 `--preview-check`, 44 `--demo-infobar`.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -495,6 +519,7 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 | Chrome repaint, whole surface | **7.0–7.1 ms** (GDI text 6.99, DirectWrite 7.12) |
 | 60 fps budget | 16.67 ms — chrome alone is 42% |
 | Large file (50 MB) | ~115 MB working set, ~230 ms open |
+| Markdown preview scroll, 40 wheel steps on a 3 200-line file | **344 ms cached** (`layouts=0 paints=40`) vs 21 906 ms with `NIGHTCODE_NO_MD_CACHE=1` |
 | `NIGHTCODE_GDI=1` | −21 MB |
 
 The 30-something MB the user sees in Task Manager is the *private* working set, not the
@@ -621,6 +646,14 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   back buffer, no vsync, no dirty-rect tracking. Any animation work should start with a frame
   clock + offscreen chrome bitmap + dirty rects, not with per-frame full repaints (see
   `docs/status.md`).
+- Minimap: proportional width only (`minimap.size: 'proportional'`, no `fill`/`fit`), no
+  section headers, no search/diagnostic/accent decorations on the strip, and it is hidden in
+  split view because the model here has one minimap per window rather than per editor group.
+  The slider is drawn but cannot be dragged yet (clicking jumps).
+- Dialogs: the widget covers message + detail + up to N text buttons; there is no checkbox
+  row, no input field, no "do not ask again" and no dropdown button (VS Code's dialog.ts has
+  all four). Toast buttons/hover actions are not implemented; the toast shows the message and
+  a close affordance only.
 
 ## Conventions
 
@@ -646,3 +679,5 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 - `docs/vscode-design-tokens.md` — the token extraction, superseded by `themes/tokens.json`.
 - `docs/notepad4-feature-spec.md` — behaviour to match for find/replace/undo.
 - `docs/highlight-autocomplete-and-vscode-look.md` — why the theme pipeline looks like this.
+- `docs/icons-hidpi.md` — current PNG icon pipeline and the HiDPI options (runtime glyph
+  rasterisation, raster ladder, SVG), with the recommended order.

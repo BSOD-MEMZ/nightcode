@@ -2,11 +2,14 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-Last updated after moving the Source Control Graph into the left sidebar (VS Code
-`scmHistoryViewPane` swimlanes/colours), adding per-editor **encoding** and **line-ending**
-detection plus Reopen/Save with Encoding and LF/CRLF/CR switching, Save All / Revert File,
-and fixing the `Toggle Line Comment` crash on languages without a line-comment token.
-See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
+Last updated after the "VS Code surface" round: the Open Folder dialog now uses
+`IFileOpenDialog` + `FOS_PICKFOLDERS` instead of the XP-era `SHBrowseForFolder`; modal
+prompts use a reusable VS Code dialog widget (`src/vcdialog.cpp`) and failures surface in a
+reusable bottom-right notification toast (`src/infobar.cpp`); the editor grew a minimap
+(`src/minimap.cpp`, VS Code `minimap.ts` metrics); the Markdown preview caches its laid-out
+document and clips offscreen blocks (measured ≈63× faster scrolling, see the table); and the
+`// TODO:` ghost completion was removed. Icon/DPI options are written up in
+`docs/icons-hidpi.md`. See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 
 ## What works
 
@@ -46,6 +49,7 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | KanadeAI chat sidebar: view title, welcome, bubbles, markdown + code blocks, hover actions, live streaming + tool rows | ✅ real backend | `--ai-chat`, `--demo-chat`, diag `chat ... ai_history/last_len/last_tools` |
 | KanadeAI inline chat (`Ctrl+I`) zone: composer, attach/model, scrollable response, Accept applies edit | ✅ real backend | `--ai-inline`, diag `inline ... response=` |
 | KanadeAI ghost text at the caret | ✅ mock | `--demo-ghost` |
+| Minimap: `minimap.ts` metrics (proportional width from `MINIMAP_GUTTER_WIDTH`/`maxColumn`, 1×2 px character atlas, `minimapSlider.*` slider, `mouseover` slider, click-to-scroll, left `scrollbar.shadow` edge) | ✅ | diag `minimap width=96 char=1x2 ink=20606`; `NIGHTCODE_NO_MINIMAP=1` disables |
 | KanadeAI providers/models: DeepSeek V4 Pro/Flash, Claude Opus/Sonnet/Fable, GPT-6.2/6 Sol, GLM-5, Kimi K3, custom; per-model effort | ✅ | `--models-dialog`, `--models-check` |
 | KanadeAI sessions: JSON per turn, newest restored on launch, history menu | ✅ | `--ai-chat` → restart → `--diag` |
 | KanadeAI `@` workspace file picker + attachments | ✅ | `--mention-check`, `--mention-insert-check` |
@@ -53,6 +57,10 @@ See `docs/vscode-feature-gaps.md` for the remaining VS Code gaps.
 | KanadeAI agent loop + tools (SSE, approvals, workspace edit) | ✅ | `--ai-check`, `--ai-check-tools`, `--ai-edit`, `tests/ai_test.cpp` |
 | Chat markdown parser/layout | ✅ unit tested | `tests/chatmarkdown_test.cpp` |
 | Markdown Preview / Markdown Editor (custom-editor modes, live split) | ✅ native | `--preview-md`, `--markdown-editor-md`, screenshots |
+| Markdown preview scroll cost: measured document cache + offscreen-block clipping (40 wheel steps over a 3 200-line document) | ✅ | `--preview-check` → cached `layouts=0 paints=40 ms=344`; `NIGHTCODE_NO_MD_CACHE=1` → `layouts=40 paints=40 ms=21906` (≈63×) |
+| Open Folder uses the Vista+ shell picker (`IFileOpenDialog` + `FOS_PICKFOLDERS`), not `SHBrowseForFolder` | ✅ | File menu / welcome page → dialog is the modern Explorer-style one |
+| VS Code modal dialog widget (scrim 30%, 500 px min box, 48 px codicon, 18/22 message, 13/22 detail, right-aligned text buttons, Esc/Enter) | ✅ reusable | `--demo-dialog` → `build\dialog-check.txt` `w=586 h=176 ink=103136` |
+| VS Code notification toast (bottom-right, 450 px max, 4 px radius, severity codicon, auto-dismiss 10/12/15 s) | ✅ reusable | `--demo-infobar` → `build\infobar-check.txt` `visible=1 w=450 h=42 ink=18900` |
 | Embedded `icon.ico`, NightCode-branded VS Code file-type `.ico`, window icon follows active file | ✅ | `assets/fileicons/nightcode`, WM_GETICON |
 | Per-user file associations (`OpenWithProgids` + ProgIDs, 47 extensions) | ✅ code | File menu / `--register-associations` (sandbox denies registry writes) |
 | Custom titlebar: menu bar + command centre + window controls, native caption removed | ✅ | screenshot, hit-test / drag / min / max |
@@ -479,7 +487,7 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | Markdown preview | Renders headings/paragraphs/lists/task lists/tables/images/blockquotes/inline code/code/links/h1-h2 rules, a small HTML subset and basic inline math. No full KaTeX (fractions/environments), remote images, or HTML tables/scripts. |
 | Markdown Editor | Native split source + live preview, not the 1.148.0 contenteditable WYSIWYG custom editor. The split is fixed at 50%; source and preview scroll positions are synchronised proportionally. |
 | File associations | Per-user `OpenWithProgids`/ProgID only; it does not silently take over the default handler. Registration could not be run end-to-end in the agent sandbox (registry writes are denied there). |
-| Ghost suggestions | Deterministic mock (`std::`, `ret`, `for`, `if`); not model output |
+| Ghost suggestions | Deterministic mock (`std::`, `ret`, `for`, `if`); not model output. The old `// TODO:` suggestion on an empty line was removed — it was noise, not a completion |
 | Animation | Not implemented; renderer is immediate-mode D2D into a window DC |
 
 ## Terminal internals worth knowing
