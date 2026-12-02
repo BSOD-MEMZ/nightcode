@@ -112,6 +112,55 @@ void drawAssetIcon(HDC dc, const std::wstring &assetDir, const char *name, const
     DeleteDC(source);
 }
 
+namespace {
+
+bool g_codiconRegistered = false;
+std::map<int, HFONT> g_codiconFonts;
+
+HFONT codiconFont(int pixelSize) {
+    auto found = g_codiconFonts.find(pixelSize);
+    if (found != g_codiconFonts.end()) return found->second;
+    HFONT font = CreateFontW(-pixelSize, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"codicon");
+    g_codiconFonts[pixelSize] = font;
+    return font;
+}
+
+}  // namespace
+
+bool drawCodiconGlyph(HDC dc, const std::wstring &assetDir, unsigned codepoint, int sizePx,
+                      int dpi, Rgba colour, const RECT &box) {
+    if (!dc || sizePx <= 0) return false;
+    if (!g_codiconRegistered) {
+        const std::wstring path = assetDir + L"\\fonts\\codicon.ttf";
+        if (AddFontResourceExW(path.c_str(), FR_PRIVATE, nullptr) > 0) {
+            g_codiconRegistered = true;
+        } else {
+            return false;
+        }
+    }
+    if (dpi <= 0) dpi = 96;
+    HFONT font = codiconFont(MulDiv(sizePx, dpi, 96));
+    if (!font) return false;
+
+    wchar_t glyph[2] = {static_cast<wchar_t>(codepoint), 0};
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    const int oldMode = SetBkMode(dc, TRANSPARENT);
+    const COLORREF oldColour = SetTextColor(dc, RGB(colour.r, colour.g, colour.b));
+    SIZE extent{};
+    GetTextExtentPoint32W(dc, glyph, 1, &extent);
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    const int x = box.left + ((box.right - box.left) - extent.cx) / 2;
+    const int y = box.top + ((box.bottom - box.top) - metrics.tmHeight) / 2;
+    TextOutW(dc, x, y, glyph, 1);
+    SetTextColor(dc, oldColour);
+    SetBkMode(dc, oldMode);
+    SelectObject(dc, oldFont);
+    return true;
+}
+
 const unsigned char *loadAssetRgba(const std::wstring &assetDir, const char *name,
                                    const char *variant, int size, int *width, int *height) {
     if (width) *width = 0;

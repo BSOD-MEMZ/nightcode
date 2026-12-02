@@ -300,6 +300,11 @@ constexpr Entry kStrings[] = {
     {L"Open Changes", L"打开更改"},                                        // OpenChanges
     {L"Committed", L"已提交"},                                             // Committed
     {L"Refresh Source Control", L"刷新源代码管理"},                         // RefreshSourceControl
+    {L"Don't Save", L"不保存"},                                            // DontSave
+    {L"Cancel", L"取消"},                                                  // Cancel
+    {L"OK", L"确定"},                                                      // Ok
+    {L"Your changes will be lost if you don't save them.",
+     L"如果不保存，你的更改将丢失。"},                                        // ChangesLostDetail
 };
 
 bool g_chinese = false;

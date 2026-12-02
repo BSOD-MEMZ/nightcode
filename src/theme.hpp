@@ -143,6 +143,26 @@ struct Theme {
     Rgba buttonSecondaryForeground{204, 204, 204, 255};  // button.secondaryForeground
     Rgba buttonSecondaryHoverBackground{69, 73, 78, 255};
     Rgba widgetShadow{0, 0, 0, 92};                      // widget.shadow dark default
+    // Modal dialog + notification toast (VS Code 1.104.0 default dark theme:
+    // dialog.* falls back to editorWidget.*, notificationToast.border to widget.border).
+    Rgba dialogBackground{37, 37, 38, 255};              // editorWidget.background #252526
+    Rgba dialogForeground{204, 204, 204, 255};           // editorWidget.foreground #CCCCCC
+    Rgba dialogBorder{69, 69, 69, 255};                  // widget.border #454545
+    Rgba notificationBackground{37, 37, 38, 255};        // notifications.background #252526
+    Rgba notificationForeground{204, 204, 204, 255};     // notifications.foreground #CCCCCC
+    Rgba notificationBorder{69, 69, 69, 255};            // notificationToast.border #454545
+    Rgba notificationLink{77, 170, 252, 255};            // notificationLink.foreground #3794FF
+    Rgba notificationErrorIcon{241, 76, 76, 255};        // notificationsErrorIcon.foreground #F14C4C
+    Rgba notificationWarningIcon{204, 167, 0, 255};      // notificationsWarningIcon.foreground #CCA700
+    Rgba notificationInfoIcon{55, 148, 255, 255};        // notificationsInfoIcon.foreground #3794FF
+    // Editor minimap (minimapColors.ts + scrollbarSlider.background @ 0.5).
+    Rgba minimapBackground{30, 30, 30, 255};             // minimap.background -> editor.background
+    Rgba minimapSelection{38, 79, 120, 255};             // minimap.selectionHighlight #264F78
+    Rgba minimapFindMatch{209, 134, 22, 255};            // minimap.findMatchHighlight #D18616
+    Rgba minimapSliderBackground{121, 121, 121, 51};     // transparent(scrollbarSlider.background, .5)
+    Rgba minimapSliderHover{121, 121, 121, 85};          // transparent(scrollbarSlider.hoverBackground, .5)
+    Rgba minimapSliderActive{191, 191, 191, 51};         // transparent(scrollbarSlider.activeBackground, .5)
+    Rgba scrollbarShadow{0, 0, 0, 255};                  // scrollbar.shadow (dark default #000000)
     Rgba sideBarTitleForeground{187, 187, 187, 255};     // sideBarTitle.foreground
     Rgba inputOptionActiveBackground{0, 120, 212, 51};   // inputOption.activeBackground
     Rgba inputOptionActiveBorder{0, 120, 212, 255};      // inputOption.activeBorder
@@ -320,6 +340,56 @@ struct Theme {
     int quickInputPadding = 8;
     int menuBarPadding = 4;
     int menuBarTitleReserve = 120;
+
+    // Modal dialog (base/browser/ui/dialog/dialog.css, VS Code 1.104.0).
+    int dialogMinWidth = 500;          // .monaco-dialog-box { min-width: 500px }
+    int dialogPadding = 10;            // .monaco-dialog-box { padding: 10px }
+    int dialogRadius = 3;              // .monaco-dialog-box { border-radius: 3px }
+    int dialogIconSize = 48;           // .dialog-icon { fontSize: 48px }
+    int dialogMessageFontSize = 18;    // .dialog-message { font-size: 18px }
+    int dialogMessageLineHeight = 22;  // .dialog-message { line-height: 22px }
+    int dialogMessageMinHeight = 48;   // .dialog-message { min-height: 48px }
+    int dialogMessageGap = 8;          // .dialog-message { margin-bottom: 8px }
+    int dialogMessageRowPaddingX = 10; // .dialog-message-row { padding: 0 10px }
+    int dialogTextInset = 24;          // .dialog-message-container { padding-left: 24px }
+    int dialogDetailFontSize = 13;     // dialog-message-detail inherits the UI font
+    int dialogDetailLineHeight = 22;   // .dialog-message-detail { line-height: 22px }
+    int dialogFooterMarginTop = 20;    // .dialog-footer-row { margin-top: 20px }
+    int dialogButtonRowTop = 20;       // .dialog-buttons-row { padding: 20px 10px 10px }
+    int dialogButtonRowX = 10;
+    int dialogButtonRowBottom = 10;
+    int dialogButtonFontSize = 13;
+    int dialogButtonPaddingX = 10;     // .monaco-button { padding: 4px 10px }
+    int dialogButtonPaddingY = 4;
+    int dialogButtonMarginX = 5;
+    int dialogButtonMarginY = 4;
+    int dialogButtonInset = 67;        // buttons row margin-left for the text alignment
+
+    // Notification toast (workbench/browser/parts/notifications).
+    int toastMaxWidth = 450;           // notificationsToasts.ts MAX_WIDTH
+    int toastRight = 3;                // notificationsToasts.css right: 3px
+    int toastBottom = 25;              // notificationsToasts.css bottom: 25px (22 status bar + 3)
+    int toastMargin = 4;               // .notification-toast { margin: 4px }
+    int toastRadius = 4;               // .notification-toast { border-radius: 4px }
+    int toastPaddingX = 5;             // .notification-list-item { padding: 10px 5px }
+    int toastPaddingY = 10;
+    int toastIconSize = 16;            // .notification-list-item-icon { flex: 0 0 16px }
+    int toastIconMargin = 4;           // .notification-list-item-icon { margin: 0 4px }
+    int toastIconFontSize = 18;        // .notification-list-item-icon { font-size: 18px }
+    int toastMessageFontSize = 13;
+    int toastMessageLineHeight = 22;   // .notification-list-item-message { line-height: 22px }
+    int toastSourceFontSize = 12;      // .notification-list-item-source { font-size: 12px }
+    int toastActionFontSize = 12;      // .notification-list-item-buttons-container .monaco-text-button
+    int toastActionPaddingX = 10;      // ... { padding: 4px 10px }
+    int toastActionPaddingY = 4;
+    int toastMaxVisible = 3;           // notificationsToasts.ts MAX_NOTIFICATIONS
+
+    // Editor minimap (editorOptions.ts / minimap.ts, scale 1, renderCharacters true).
+    int minimapMaxColumn = 120;        // editor.minimap.maxColumn default
+    int minimapGutter = 8;             // MINIMAP_GUTTER_WIDTH
+    int minimapLineHeight = 2;         // BASE_CHAR_HEIGHT (text) = 2 CSS px
+    int minimapCharWidth = 1;          // BASE_CHAR_WIDTH
+    int minimapGutterDecoration = 2;   // GUTTER_DECORATION_WIDTH
 
     std::vector<TokenStyle> tokens;
 

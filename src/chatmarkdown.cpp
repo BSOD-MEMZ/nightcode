@@ -1286,13 +1286,106 @@ std::vector<ChatBlock> parseChatMarkdown(const std::wstring &markdown) {
     return blocks;
 }
 
+bool sameFonts(const ChatFontSet &a, const ChatFontSet &b) {
+    return a.body == b.body && a.bold == b.bold && a.italic == b.italic &&
+           a.boldItalic == b.boldItalic && a.h1 == b.h1 && a.h2 == b.h2 && a.h3 == b.h3 &&
+           a.code == b.code && a.small == b.small && a.bodyLine == b.bodyLine &&
+           a.codeLine == b.codeLine && a.bodySize == b.bodySize &&
+           a.smallSize == b.smallSize && a.h1Size == b.h1Size && a.h2Size == b.h2Size &&
+           a.h3Size == b.h3Size && a.spaceWidth == b.spaceWidth;
+}
+
+bool sameStyle(const ChatMarkdownStyle &a, const ChatMarkdownStyle &b) {
+    if (a.text != b.text || a.muted != b.muted || a.link != b.link ||
+        a.codeText != b.codeText || a.codeBackground != b.codeBackground ||
+        a.codeBorder != b.codeBorder || a.blockBorder != b.blockBorder ||
+        a.quoteBackground != b.quoteBackground || a.quoteBorder != b.quoteBorder ||
+        a.toolbarBackground != b.toolbarBackground || a.toolbarForeground != b.toolbarForeground ||
+        a.toolbarBorder != b.toolbarBorder || a.codeBlockRadius != b.codeBlockRadius ||
+        a.codeBlockPadding != b.codeBlockPadding ||
+        a.codeBlockToolbarHeight != b.codeBlockToolbarHeight ||
+        a.codeBlockToolbarTop != b.codeBlockToolbarTop || a.headingRules != b.headingRules ||
+        a.imageBasePath != b.imageBasePath) {
+        return false;
+    }
+    for (int i = 0; i < static_cast<int>(TokenRole::Count); ++i) {
+        if (a.token[i] != b.token[i]) return false;
+    }
+    return true;
+}
+
+// Layout cache. Opaque in the header (see chatmarkdown.hpp); the Markdown
+// preview holds one so a repaint reuses the measured blocks.
+int g_chatMarkdownLayouts = 0;
+
+struct ChatMarkdownCache {
+    std::wstring text;
+    int width = 0;
+    int dpi = 0;
+    ChatFontSet fonts{};
+    ChatMarkdownStyle style{};
+    Document doc;
+    bool valid = false;
+};
+
+ChatMarkdownCache *createChatMarkdownCache() { return new ChatMarkdownCache(); }
+
+void destroyChatMarkdownCache(ChatMarkdownCache *cache) { delete cache; }
+
+void resetChatMarkdownCache(ChatMarkdownCache *cache) {
+    if (!cache) return;
+    cache->valid = false;
+    cache->text.clear();
+    cache->doc = Document{};
+}
+
 ChatMarkdownResult layoutChatMarkdown(HDC dc, const std::wstring &markdown, int width,
                                       const ChatFontSet &fonts, const ChatMarkdownStyle &style,
                                       int dpi, bool paint, int x, int y, int hoverCodeBlock) {
+    return layoutChatMarkdownCached(dc, nullptr, markdown, width, fonts, style, dpi, paint, x, y,
+                                    hoverCodeBlock, 0, 0);
+}
+
+int chatMarkdownLayouts() { return g_chatMarkdownLayouts; }
+
+ChatMarkdownResult layoutChatMarkdownCached(HDC dc, ChatMarkdownCache *cache,
+                                            const std::wstring &markdown, int width,
+                                            const ChatFontSet &fonts,
+                                            const ChatMarkdownStyle &style, int dpi, bool paint,
+                                            int x, int y, int hoverCodeBlock, int clipTop,
+                                            int clipBottom) {
     ChatMarkdownResult result;
     if (!dc || width <= 0) return result;
-    const std::vector<ChatBlock> blocks = parseChatMarkdown(markdown);
-    Document doc = buildDocument(dc, blocks, width, fonts, style);
+
+    // The Markdown preview repaints on every scroll step and used to re-parse and
+    // re-wrap the whole document each time, which is what made a long file feel
+    // like it was dragging. A cache hit reuses the measured blocks and only draws
+    // the part that is on screen.
+    Document owned;
+    const Document *document = nullptr;
+    if (cache && cache->valid && cache->width == width && cache->dpi == dpi &&
+        cache->text == markdown && sameFonts(cache->fonts, fonts) &&
+        sameStyle(cache->style, style)) {
+        document = &cache->doc;
+    } else {
+        ++g_chatMarkdownLayouts;
+        const std::vector<ChatBlock> blocks = parseChatMarkdown(markdown);
+        Document built = buildDocument(dc, blocks, width, fonts, style);
+        if (cache) {
+            cache->text = markdown;
+            cache->width = width;
+            cache->dpi = dpi;
+            cache->fonts = fonts;
+            cache->style = style;
+            cache->doc = std::move(built);
+            cache->valid = true;
+            document = &cache->doc;
+        } else {
+            owned = std::move(built);
+            document = &owned;
+        }
+    }
+    const Document &doc = *document;
     result.height = doc.height;
     result.naturalWidth = doc.naturalWidth;
     result.codeBlocks = doc.codeBlocks;
@@ -1319,6 +1412,11 @@ ChatMarkdownResult layoutChatMarkdown(HDC dc, const std::wstring &markdown, int 
 
     SetBkMode(dc, TRANSPARENT);
     for (const LaidBlock &block : doc.blocks) {
+        if (clipBottom > clipTop) {
+            const int blockTop = y + block.y;
+            const int blockBottom = blockTop + std::max<int>(block.height, 1);
+            if (blockBottom < clipTop || blockTop > clipBottom) continue;
+        }
         if (block.type == ChatBlock::Type::Image) {
             const ImageData *image =
                 block.imagePath.empty() ? nullptr : imageInfo(block.imagePath);

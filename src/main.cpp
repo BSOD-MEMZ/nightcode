@@ -19,6 +19,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
@@ -67,6 +68,9 @@
 #include "gitgraphview.hpp"
 #include "languages.hpp"
 #include "icons.hpp"
+#include "minimap.hpp"
+#include "vcdialog.hpp"
+#include "infobar.hpp"
 #include "diffview.hpp"
 #include "scm.hpp"
 #include "scmview.hpp"
@@ -151,6 +155,13 @@ bool g_scmCheckFlag = false;
 bool g_searchCheckFlag = false;
 // --demo-empty: close every tab so the empty editor group can be captured.
 bool g_demoEmpty = false;
+// --demo-dialog / --demo-infobar: show the VS Code dialog / toast widgets so they
+// can be screenshotted without keyboard input.
+bool g_demoDialog = false;
+bool g_demoInfobar = false;
+// --preview-check: scroll the Markdown preview and compare layout vs. paint counts
+// (proves the document cache is reused while scrolling).
+bool g_previewCheck = false;
 bool g_tagCheck = false;
 // --pair-check: drives the bracket/quote pairing path through real WM_CHAR input
 // and writes build\pair-check.txt, like --tag-check does for tags.
@@ -219,6 +230,13 @@ bool g_graphCollapsed = false;
 bool g_keepShellFocus = false;
 nc::GhostText g_ghost;
 nc::HoverPanel g_hover;
+// VS Code style modal dialog and notification toast (src/vcdialog.cpp,
+// src/infobar.cpp). They replace MessageBoxW and the status-bar-only feedback.
+nc::VcDialog g_dialog;
+nc::Infobar g_infobar;
+// Editor minimap (src/minimap.cpp).
+nc::Minimap g_minimap;
+bool g_hoverMinimap = false;
 // Hover state: the caret position and word the pending request was made for, so a
 // late answer for a previous word is not painted over the current one.
 bool g_hoverPending = false;
@@ -718,6 +736,57 @@ int g_saveAfterFormat = -1;
 inline int S(int px) { return MulDiv(px, g_dpi, 96); }
 inline float D(float px) { return px * 96.0f / static_cast<float>(g_dpi); }
 
+// ---------------------------------------------------------- dialog + infobar
+//
+// Every modal prompt goes through the VS Code dialog widget (src/vcdialog.cpp)
+// instead of MessageBoxW, which still looks like Windows XP. Buttons are given in
+// VS Code order (the primary action rightmost); `cancelId` is what Escape and the
+// close box return.
+int showDialog(const std::wstring &message, const std::wstring &detail,
+               nc::DialogIcon icon, const std::vector<nc::DialogButton> &buttons,
+               int defaultId, int cancelId) {
+    g_dialog.setTheme(g_theme);
+    g_dialog.setDpi(g_dpi);
+    g_dialog.setAssetDir(g_assetDir);
+    return g_dialog.showModal(g_main, message, detail, icon, buttons, defaultId, cancelId);
+}
+
+// The three-way "save before closing" prompt VS Code shows for a dirty editor.
+enum class SavePrompt { Save, DontSave, Cancel };
+
+SavePrompt askToSave(const std::wstring &title) {
+    wchar_t message[512]{};
+    swprintf_s(message, nc::T(nc::Str::SaveChangesMessage), title.c_str());
+    const std::vector<nc::DialogButton> buttons{
+        {nc::T(nc::Str::Save), IDYES, false, false},
+        {nc::T(nc::Str::DontSave), IDNO, false, false},
+        {nc::T(nc::Str::Cancel), IDCANCEL, true, true},
+    };
+    const int choice = showDialog(message, nc::T(nc::Str::ChangesLostDetail),
+                                  nc::DialogIcon::Warning, buttons, IDYES, IDCANCEL);
+    if (choice == IDYES) return SavePrompt::Save;
+    if (choice == IDNO) return SavePrompt::DontSave;
+    return SavePrompt::Cancel;
+}
+
+// A yes/no confirmation with the caller's wording (SCM discard, revert, ...).
+bool confirmAction(const std::wstring &message, const std::wstring &confirmLabel,
+                   nc::DialogIcon icon) {
+    const std::vector<nc::DialogButton> buttons{
+        {confirmLabel, IDYES, true, false},
+        {nc::T(nc::Str::Cancel), IDCANCEL, false, true},
+    };
+    return showDialog(message, L"", icon, buttons, IDCANCEL, IDCANCEL) == IDYES;
+}
+
+// Bottom-right notification toast, like VS Code's notifications.
+void notify(nc::InfobarSeverity severity, const std::wstring &message) {
+    g_infobar.setTheme(g_theme);
+    g_infobar.setDpi(g_dpi);
+    g_infobar.setAssetDir(g_assetDir);
+    g_infobar.show(g_main, severity, message);
+}
+
 D2D1_COLOR_F toD2D(nc::Rgba c) {
     return D2D1::ColorF(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
 }
@@ -1213,6 +1282,7 @@ struct Layout {
     RECT tabStrip;
     RECT editor;      // where the Scintilla child goes (excludes the scrollbars)
     RECT scrollbar;   // VS Code-style overlay scrollbar, painted by the shell
+    RECT minimap;     // editor minimap strip, left of the scrollbar
     RECT hScroll;     // horizontal scrollbar under the editor
     RECT sidebarScroll;  // explorer / results list scrollbar
     RECT panel;          // terminal panel, when open
@@ -1285,12 +1355,25 @@ Layout computeLayout(HWND hwnd) {
     }
 
     // The horizontal scrollbar is only reserved when the content is wider than
-    // the view, so a normal file keeps the full height.
+    // the view, so a normal file keeps the full height. The minimap takes its
+    // width out of the same remaining space, exactly like
+    // EditorLayoutInfoComputer.computeMinimapLayout.
+    int minimapWidth = 0;
+    if (g_editor && !g_showWelcome && !g_split && !std::getenv("NIGHTCODE_NO_MINIMAP")) {
+        const int remaining = (editorContentRight - scrollWidth) - editorLeft;
+        // SCI_TEXTWIDTH is the real advance of one glyph in the editor font, which
+        // is VS Code's typicalHalfwidthCharacterWidth.
+        const int halfChar = static_cast<int>(SendMessageW(
+            g_editor, SCI_TEXTWIDTH, 0, reinterpret_cast<LPARAM>("x")));
+        minimapWidth = g_minimap.widthFor(remaining, scrollWidth,
+                                          halfChar > 0 ? halfChar : S(7));
+        if (minimapWidth > remaining / 3) minimapWidth = 0;  // narrow window: hide it
+    }
     bool needsHScroll = false;
     if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL") &&
         editorAreaBottom > l.tabStrip.bottom + S(8)) {
         const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
-        const int viewWidth = (editorContentRight - scrollWidth) - editorLeft;
+        const int viewWidth = (editorContentRight - scrollWidth - minimapWidth) - editorLeft;
         needsHScroll = contentWidth > viewWidth && viewWidth > 0;
     }
     const int hScrollHeight = needsHScroll ? S(g_theme.scrollbarHorizontalSize) : 0;
@@ -1299,13 +1382,17 @@ Layout computeLayout(HWND hwnd) {
     l.hScroll = {editorLeft, editorBottom, editorContentRight - scrollWidth, editorAreaBottom};
     l.scrollbar = {editorContentRight - scrollWidth, l.tabStrip.bottom, editorContentRight,
                    editorBottom};
-    l.editor = {editorLeft, l.tabStrip.bottom, editorContentRight - scrollWidth, editorBottom};
+    l.minimap = {editorContentRight - scrollWidth - minimapWidth, l.tabStrip.bottom,
+                 editorContentRight - scrollWidth, editorBottom};
+    l.editor = {editorLeft, l.tabStrip.bottom, editorContentRight - scrollWidth - minimapWidth,
+                editorBottom};
 
     // Split view: the same vertical band is shared by two editor groups with a
     // draggable sash between them. Each group gets its own tab strip.
     if (g_split) {
-        const int available = (editorContentRight - scrollWidth) - editorLeft;
-        const int sash = S(g_theme.splitSashWidth);
+        minimapWidth = 0;  // the minimap is per editor group and not modelled in split view
+        l.minimap = RECT{};
+        const int available = (editorContentRight - scrollWidth) - editorLeft;        const int sash = S(g_theme.splitSashWidth);
         // Both groups keep at least 120 px, so the sash cannot be dragged past a
         // usable editor.
         const int minGroup = std::min(S(120), available / 3);
@@ -3590,6 +3677,9 @@ void scmRunAndReload(const nc::GitResult &result, const wchar_t *successMessage)
         if (newline != std::wstring::npos) first = first.substr(0, newline);
         if (first.empty()) first = nc::T(nc::Str::CommitFailed);
         g_statusMessage = first;
+        // VS Code reports a failed git operation as an error notification, not
+        // only in the status bar.
+        notify(nc::InfobarSeverity::Error, first);
     } else if (successMessage) {
         g_statusMessage = successMessage;
     }
@@ -3713,8 +3803,8 @@ void scmShowRowMenu(const nc::ScmRow &row, POINT screen) {
         case 3: {
             wchar_t question[512]{};
             swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), change.path.c_str());
-            if (MessageBoxW(g_main, question, nc::T(nc::Str::DiscardChanges),
-                            MB_YESNO | MB_ICONWARNING) != IDYES) {
+            if (!confirmAction(question, nc::T(nc::Str::DiscardChanges),
+                               nc::DialogIcon::Warning)) {
                 break;
             }
             scmRunAndReload(nc::gitDiscard(root, paths), nc::T(nc::Str::Discarded));
@@ -4741,6 +4831,26 @@ void paintSidebarScrollbar(const Layout &l) {
 }
 
 
+// Editor minimap. It is painted with GDI straight into the paint DC (the D2D
+// target is bound to the same DC, so the chrome above it is already there), into
+// a rect that sits between the Scintilla child and the scrollbar.
+void paintMinimap(const Layout &l, HDC dc) {
+    if (l.minimap.right <= l.minimap.left || l.minimap.bottom <= l.minimap.top) return;
+    if (!g_editor || activeEditorMode() != EditorText) {
+        RECT empty = l.minimap;
+        HBRUSH brush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
+        FillRect(dc, &empty, brush);
+        DeleteObject(brush);
+        return;
+    }
+    const int first =
+        static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+    const int visible = std::max<int>(1, static_cast<int>(
+                                            SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)));
+    g_minimap.setLanguage(activeLanguage());
+    g_minimap.paint(dc, l.minimap, g_editor, first, visible, g_hoverMinimap);
+}
+
 void paintScrollbar(const Layout &l) {
     if (l.scrollbar.right <= l.scrollbar.left) return;
     fillRect(l.scrollbar, g_theme.editorBackground);
@@ -4999,6 +5109,10 @@ void paint() {
     HRESULT hr = g_renderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
 
+    // The minimap is GDI (1x2 px character blits), so it is painted after the D2D
+    // chrome through the same DC.
+    if (editorOnScreen) paintMinimap(layout, dc);
+
     // The D2D DC target resets the GDI clip, so a shell frame can cover the
     // child overlays that sit over the editor (find widget, command palette).
     // Repaint them after every shell frame; they are siblings, so this cannot
@@ -5242,6 +5356,7 @@ void activateTab(int index) {
     g_filePath = target.path;
     g_fileName = target.title;
     g_dirty = target.dirty;
+    g_minimap.invalidate();
     syncLspToActiveTab();
 
     layoutChildren();
@@ -7568,12 +7683,11 @@ bool confirmCloseTab(int index) {
     Tab &tab = g_tabs[static_cast<size_t>(index)];
     if (!tab.dirty) return true;
     if (index != g_activeTab) activateTab(index);
-    wchar_t message[512]{};
-    swprintf_s(message, nc::T(nc::Str::SaveChangesMessage), tab.title.c_str());
-    const int choice = MessageBoxW(g_main, message, nc::T(nc::Str::UnsavedChanges),
-                                   MB_YESNOCANCEL | MB_ICONWARNING);
-    if (choice == IDCANCEL) return false;
-    if (choice == IDYES) return saveTab(index, false);
+    switch (askToSave(tab.title)) {
+        case SavePrompt::Cancel: return false;
+        case SavePrompt::Save: return saveTab(index, false);
+        case SavePrompt::DontSave: return true;
+    }
     return true;
 }
 
@@ -7655,11 +7769,14 @@ void checkDiskChanges() {
             continue;
         }
         if (i != g_activeTab && !g_split) continue;
-        wchar_t message[512]{};
-        swprintf_s(message, nc::T(nc::Str::FileChangedOnDisk));
-        const std::wstring text = std::wstring(message) + L"\n\n" + tab.title;
-        const int choice = MessageBoxW(g_main, text.c_str(), nc::T(nc::Str::UnsavedChanges),
-                                       MB_YESNO | MB_ICONWARNING);
+        // VS Code asks "Reload" / "Keep Changes" when a dirty buffer's file
+        // changed on disk (fileService.ts), not Yes/No.
+        const std::vector<nc::DialogButton> buttons{
+            {nc::T(nc::Str::ReloadFromDisk), IDYES, true, false},
+            {nc::T(nc::Str::KeepChanges), IDNO, false, true},
+        };
+        const int choice = showDialog(nc::T(nc::Str::FileChangedOnDisk), tab.title,
+                                      nc::DialogIcon::Warning, buttons, IDNO, IDNO);
         if (choice == IDYES) {
             reloadTabFromDisk(i);
         } else {
@@ -7728,6 +7845,7 @@ void replaceTabText(Tab &tab, const std::string &utf8, int eol) {
     SendMessageW(editor, SCI_SETSAVEPOINT, 0, 0);
     SendMessageW(editor, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(editor, nullptr, TRUE);
+    g_minimap.invalidate();
 }
 
 void reopenWithEncoding(int encoding) {
@@ -7741,10 +7859,10 @@ void reopenWithEncoding(int encoding) {
         return;
     }
     if (tab.dirty) {
-        const int choice = MessageBoxW(g_main, nc::T(nc::Str::DiscardAndReopen),
-                                       nc::T(nc::Str::ChangeFileEncoding),
-                                       MB_YESNO | MB_ICONWARNING);
-        if (choice != IDYES) return;
+        if (!confirmAction(nc::T(nc::Str::DiscardAndReopen), nc::T(nc::Str::ChatDiscard),
+                            nc::DialogIcon::Warning)) {
+            return;
+        }
     }
     std::vector<char> bytes;
     if (!readWholeFile(tab.path, &bytes)) {
@@ -7797,10 +7915,10 @@ void revertActiveFile() {
         return;
     }
     if (tab.dirty) {
-        const int choice = MessageBoxW(g_main, nc::T(nc::Str::DiscardAndReopen),
-                                       nc::T(nc::Str::RevertFile),
-                                       MB_YESNO | MB_ICONWARNING);
-        if (choice != IDYES) return;
+        if (!confirmAction(nc::T(nc::Str::DiscardAndReopen), nc::T(nc::Str::RevertFile),
+                            nc::DialogIcon::Warning)) {
+            return;
+        }
         tab.dirty = false;
     }
     reopenWithEncoding(tab.encoding);
@@ -8381,18 +8499,33 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 // ---------------------------------------------------------------- menu actions
 
 void openFolderDialog() {
-    wchar_t path[MAX_PATH]{};
-    BROWSEINFOW info{};
-    info.hwndOwner = g_main;
-    info.lpszTitle = L"Open Folder";
-    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    LPITEMIDLIST item = SHBrowseForFolderW(&info);
-    if (!item) return;
-    if (!SHGetPathFromIDListW(item, path)) {
-        CoTaskMemFree(item);
-        return;
+    // Vista+ folder picker. SHBrowseForFolder falls back to the Windows XP tree
+    // dialog even on Windows 11; IFileOpenDialog is the same modern shell dialog
+    // Explorer and VS Code's own native picker use (FOS_PICKFOLDERS).
+    std::wstring path;
+    IFileOpenDialog *dialog = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&dialog)))) {
+        DWORD options = 0;
+        if (SUCCEEDED(dialog->GetOptions(&options))) {
+            dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                               FOS_PATHMUSTEXIST);
+        }
+        dialog->SetTitle(L"Open Folder");
+        if (SUCCEEDED(dialog->Show(g_main))) {
+            IShellItem *item = nullptr;
+            if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+                PWSTR display = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &display)) && display) {
+                    path = display;
+                    CoTaskMemFree(display);
+                }
+                item->Release();
+            }
+        }
+        dialog->Release();
     }
-    CoTaskMemFree(item);
+    if (path.empty()) return;
 
     g_rootDir = path;
     g_expanded.clear();
@@ -9400,10 +9533,14 @@ void executeCommand(int command) {
             rebuildTextFormats();
             rebuildTree();
             break;
-        case CmdAbout:
-            MessageBoxW(g_main, nc::T(nc::Str::AboutBody), nc::T(nc::Str::About),
-                        MB_OK | MB_ICONINFORMATION);
+        case CmdAbout: {
+            const std::vector<nc::DialogButton> buttons{
+                {nc::T(nc::Str::Ok), IDOK, true, true},
+            };
+            showDialog(nc::T(nc::Str::About), nc::T(nc::Str::AboutBody), nc::DialogIcon::Info,
+                       buttons, IDOK, IDOK);
             break;
+        }
         case CmdRegisterAssociations: {
             wchar_t exe[MAX_PATH]{};
             GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -9412,8 +9549,7 @@ void executeCommand(int command) {
             std::wstring message =
                 ok ? nc::T(nc::Str::AssociationsRegistered) : nc::T(nc::Str::AssociationsFailed);
             if (!ok && !error.empty()) message += L"\n" + error;
-            MessageBoxW(g_main, message.c_str(), nc::T(nc::Str::RegisterAssociations),
-                        MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+            notify(ok ? nc::InfobarSeverity::Info : nc::InfobarSeverity::Error, message);
             break;
         }
         default:
@@ -9678,9 +9814,14 @@ void handleAiConfirm(nc::AiConfirmRequest *request) {
         request->ok = true;
         return;
     }
-    const UINT flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST;
-    request->ok = MessageBoxW(g_main, request->detail.c_str(), request->title.c_str(), flags) ==
-                  IDYES;
+    // Workspace-edit approvals use the same VS Code dialog as everything else;
+    // the safe choice (Cancel) is the default, as it was with MB_DEFBUTTON2.
+    const std::vector<nc::DialogButton> buttons{
+        {nc::T(nc::Str::Ok), IDYES, true, false},
+        {nc::T(nc::Str::Cancel), IDCANCEL, false, true},
+    };
+    request->ok = showDialog(request->title, request->detail, nc::DialogIcon::Warning, buttons,
+                             IDCANCEL, IDCANCEL) == IDYES;
 }
 
 class AutoApproveAiHost : public EditorAiHost {
@@ -9808,9 +9949,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_SIZE: {
             layoutChildren();
+            // The toast is anchored to the bottom-right of the client area.
+            if (g_infobar.visible()) g_infobar.reposition();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_MOVE:
+            // The toast is a popup in screen space, so it has to follow the window.
+            if (g_infobar.visible()) g_infobar.reposition();
+            break;
         case WM_DPICHANGED: {
             g_dpi = HIWORD(wParam);
             RECT *suggested = reinterpret_cast<RECT *>(lParam);
@@ -9827,6 +9974,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
             g_hover.setDpi(g_dpi);
+            g_dialog.setDpi(g_dpi);
+            g_infobar.setDpi(g_dpi);
+            g_minimap.setDpi(g_dpi);
+            if (g_infobar.visible()) g_infobar.reposition();
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
                 SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
@@ -9962,6 +10113,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     updateStatusFromCaret();
                     g_findBar.onEditorUpdate();
                     syncPreviewFromEditor();
+                    // Scrolling moves the minimap slider; repaint just that strip.
+                    const Layout minimapLayout = computeLayout(g_main);
+                    InvalidateRect(g_main, &minimapLayout.minimap, FALSE);
                 } else if (nm->code == SCN_CHARADDED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     handleCharAdded(nm->hwndFrom, scn->ch);
@@ -9987,6 +10141,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
                         g_ghost.hide();
+                        g_minimap.invalidate();
+                        const Layout minimapLayout = computeLayout(g_main);
+                        InvalidateRect(g_main, &minimapLayout.minimap, FALSE);
                         // files.autoSave "afterDelay" measures from the last edit.
                         g_lastEditTick = GetTickCount64();
                         // Typing invalidates a hover: VS Code hides it on any edit.
@@ -10030,6 +10187,79 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == 25) {
                 KillTimer(hwnd, 25);
                 openLanguagePicker();
+            }
+            if (wParam == 44) {
+                // --demo-infobar: report the toast's geometry and painted ink so an
+                // automated run can prove it rendered without looking at pixels.
+                KillTimer(hwnd, 44);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                FILE *file = nullptr;
+                const std::wstring log = std::wstring(directory) + L"\\infobar-check.txt";
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file, "visible=%d w=%d h=%d ink=%d\n",
+                                 g_infobar.visible() ? 1 : 0, g_infobar.toastWidth(),
+                                 g_infobar.toastHeight(), g_infobar.inkPixels());
+                    std::fclose(file);
+                }
+            }
+            if (wParam == 43) {
+                // --preview-check: wheel-scroll the Markdown preview, then report
+                // how many full layouts vs. paints happened.
+                KillTimer(hwnd, 43);
+                HWND preview = g_markdownPreview.hwnd();
+                const int beforeLayouts = nc::chatMarkdownLayouts();
+                const int beforePaints = nc::markdownPreviewPaints();
+                const unsigned long long startTick = GetTickCount64();
+                for (int i = 0; i < 40 && preview; ++i) {
+                    SendMessageW(preview, WM_MOUSEWHEEL,
+                                 MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), 0);
+                    UpdateWindow(preview);
+                }
+                const unsigned long long elapsed = GetTickCount64() - startTick;
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log =
+                    std::wstring(directory) + L"\\preview-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file, "preview=%d w=%ld\n", preview ? 1 : 0,
+                                 static_cast<long>(preview ? g_markdownPreviewRect.right -
+                                                                 g_markdownPreviewRect.left
+                                                           : 0));
+                    std::fprintf(file, "layouts=%d paints=%d ms=%llu\n",
+                                 nc::chatMarkdownLayouts() - beforeLayouts,
+                                 nc::markdownPreviewPaints() - beforePaints, elapsed);
+                    std::fclose(file);
+                }
+            }
+            if (wParam == 42) {
+                // --demo-dialog: show the VS Code dialog widget once, then close it
+                // so the demo process can exit.
+                KillTimer(hwnd, 42);
+                const std::vector<nc::DialogButton> buttons{
+                    {nc::T(nc::Str::Save), IDYES, false, false},
+                    {nc::T(nc::Str::DontSave), IDNO, false, false},
+                    {nc::T(nc::Str::Cancel), IDCANCEL, true, true},
+                };
+                wchar_t demoMessage[512]{};
+                swprintf_s(demoMessage, nc::T(nc::Str::SaveChangesMessage), L"scratch.md");
+                g_dialog.setAutoCloseMs(4000);
+                showDialog(demoMessage, nc::T(nc::Str::ChangesLostDetail),
+                           nc::DialogIcon::Warning, buttons, IDYES, IDCANCEL);
+                g_dialog.setAutoCloseMs(0);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                FILE *file = nullptr;
+                const std::wstring log = std::wstring(directory) + L"\\dialog-check.txt";
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file, "w=%d h=%d ink=%d\n", g_dialog.boxWidth(),
+                                 g_dialog.boxHeight(), g_dialog.inkPixels());
+                    std::fclose(file);
+                }
             }
             if (wParam == 30) {
                 // --demo-empty: close every tab, then dump the state.
@@ -10766,6 +10996,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, &layout.hScroll, FALSE);
                 InvalidateRect(hwnd, &layout.sidebarScroll, FALSE);
             }
+            // minimap.showSlider defaults to 'mouseover': the slider appears while
+            // the cursor is over the minimap (minimap.css:7-16).
+            const bool minimapHover = PtInRect(&layout.minimap, pt) != 0;
+            if (minimapHover != g_hoverMinimap) {
+                g_hoverMinimap = minimapHover;
+                InvalidateRect(hwnd, &layout.minimap, FALSE);
+            }
             const bool overSash = g_terminalVisible && !g_terminalMaximized &&
                                   PtInRect(&layout.panelSash, pt) != 0;
             if (overSash != g_terminalSashHover) {
@@ -11070,6 +11307,25 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (PtInRect(&checkboxRect, pt) || PtInRect(&labelRect, pt)) {
                     g_welcomeOnStartup = !g_welcomeOnStartup;
                     InvalidateRect(g_main, nullptr, TRUE);
+                }
+                return 0;
+            }
+
+            // Minimap: a click jumps the view to the line under the cursor, like
+            // Minimap._onMouseDown does.
+            if (PtInRect(&layout.minimap, pt)) {
+                const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+                const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
+                const int height = layout.minimap.bottom - layout.minimap.top;
+                const int total = std::max(1, static_cast<int>(lines) * S(2));
+                if (lines > visible && height > 0 && total > height) {
+                    const double ratio =
+                        static_cast<double>(pt.y - layout.minimap.top) / static_cast<double>(height);
+                    const long long target = static_cast<long long>(
+                        ratio * static_cast<double>(lines - visible) + 0.5);
+                    SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
+                                 static_cast<WPARAM>(std::max<long long>(0, target)), 0);
+                    InvalidateRect(hwnd, &layout.minimap, FALSE);
                 }
                 return 0;
             }
@@ -11472,6 +11728,9 @@ void applyThemeEverywhere() {
     g_inlineChat.setTheme(g_theme);
     g_terminal.setTheme(g_theme);
     g_findBar.setTheme(g_theme);
+    g_dialog.setTheme(g_theme);
+    g_infobar.setTheme(g_theme);
+    g_minimap.setTheme(g_theme);
     if (g_editor) InvalidateRect(g_editor, nullptr, TRUE);
     InvalidateRect(g_main, nullptr, TRUE);
 }
@@ -11819,6 +12078,15 @@ void writeDiagnostics(const std::wstring &path) {
                  nc::language(g_lspLanguage).vscodeId, g_diagnosticErrors, g_diagnosticWarnings,
                  g_lspCompletionItems, g_lspServer.c_str(), g_rootDir.c_str());
     std::fprintf(f, "lsp uri=%ls file=%ls\n", g_lspLastUri.c_str(), g_filePath.c_str());
+    {
+        const Layout dl = computeLayout(g_main);
+        std::fprintf(f, "minimap left=%ld right=%ld width=%ld char=%dx%d lines=%lld visible=%lld ink=%d\n",
+                     dl.minimap.left, dl.minimap.right, dl.minimap.right - dl.minimap.left,
+                     g_minimap.charWidth(), g_minimap.lineHeight(),
+                     static_cast<long long>(SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0)),
+                     static_cast<long long>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)),
+                     g_minimap.inkPixels());
+    }
     std::fprintf(f, "terminal_bytes=%zu terminal_input=%zu panel=%d\n",
                  g_terminal.receivedBytes(), g_terminal.writtenBytes(),
                  g_terminalVisible ? 1 : 0);
@@ -12168,6 +12436,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoLanguage = true;
                 } else if (arg == L"--demo-empty") {
                     g_demoEmpty = true;
+                } else if (arg == L"--demo-dialog") {
+                    g_demoDialog = true;
+                } else if (arg == L"--preview-check") {
+                    g_previewCheck = true;
+                } else if (arg == L"--demo-infobar") {
+                    g_demoInfobar = true;
                 } else if (arg == L"--tag-check") {
                     g_tagCheck = true;
                 } else if (arg == L"--pair-check") {
@@ -12573,6 +12847,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_demoPalette) {
         SetTimer(g_main, 6, 500, nullptr);
+    }
+    if (g_demoDialog) {
+        // Timer 42 opens the widget after the first paint, so the 30% scrim has
+        // something to dim. The demo closes itself after 4 s.
+        SetTimer(g_main, 42, 700, nullptr);
+    }
+    if (g_previewCheck) {
+        // Timer 43: scroll the preview window 40 wheel notches, then dump the
+        // layout/paint counters. Scrolling is the case that used to re-parse and
+        // re-draw the whole document per step.
+        SetTimer(g_main, 43, 1200, nullptr);
+    }
+    if (g_demoInfobar) {
+        notify(nc::InfobarSeverity::Info,
+               L"NightCode: notification toast rendered from VS Code's "
+               L"notificationsList.css metrics");
+        SetTimer(g_main, 44, 900, nullptr);
     }
     if (!g_startupLanguage.empty()) {
         applyLanguageToActiveTab(nc::languageIdFromName(g_startupLanguage));

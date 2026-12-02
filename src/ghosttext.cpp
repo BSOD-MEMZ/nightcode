@@ -211,12 +211,10 @@ void GhostText::render() {
 
 std::wstring GhostText::mockCompletion(const std::wstring &lineBeforeCaret) {
     const std::wstring line = trimRight(lineBeforeCaret);
-    if (line.empty()) return L"// TODO: ";
     if (endsWith(line, L"std::")) return L"vector<int>";
     if (endsWith(line, L"ret")) return L"urn 0;";
     if (endsWith(line, L"for")) return L" (int i = 0; i < n; ++i) {";
     if (endsWith(line, L"if")) return L" (condition) {";
-    if (endsWith(line, L"//")) return L" TODO";
     return {};
 }
 

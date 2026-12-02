@@ -237,6 +237,10 @@ enum class Str {
     OpenChanges,
     Committed,
     RefreshSourceControl,
+    DontSave,
+    Cancel,
+    Ok,
+    ChangesLostDetail,
     Count
 };
 

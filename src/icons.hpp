@@ -10,12 +10,21 @@
 
 #include <string>
 
+#include "theme.hpp"
+
 namespace nc {
 
 // Draws assets/icons/<name>-<variant>-<16|32>.png centred in `box`, at
 // `sizePx` DIP. Missing assets are ignored.
 void drawAssetIcon(HDC dc, const std::wstring &assetDir, const char *name, const char *variant,
                    const RECT &box, int sizePx, int dpi);
+
+// Draws a codicon directly from assets/fonts/codicon.ttf at an arbitrary pixel
+// size. The private font is registered on first use. This is the vector path the
+// 48 px dialog icon and the high-DPI minimap/toast glyphs need: a PNG has one
+// fixed raster size, while the font scales with the monitor DPI.
+bool drawCodiconGlyph(HDC dc, const std::wstring &assetDir, unsigned codepoint, int sizePx,
+                      int dpi, Rgba colour, const RECT &box);
 
 // Decodes the same asset into a cached RGBA buffer (R, G, B, A order, not
 // premultiplied). Scintilla's SCI_MARKERDEFINERGBAIMAGE takes exactly that

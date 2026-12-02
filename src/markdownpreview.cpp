@@ -5,6 +5,7 @@
 #include <shlwapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #include "i18n.hpp"
@@ -40,6 +41,19 @@ void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
 }
 
 }  // namespace
+
+namespace {
+int g_previewPaints = 0;
+}  // namespace
+
+int markdownPreviewPaints() { return g_previewPaints; }
+
+MarkdownPreview::MarkdownPreview() { cache_ = createChatMarkdownCache(); }
+
+MarkdownPreview::~MarkdownPreview() {
+    destroyChatMarkdownCache(cache_);
+    cache_ = nullptr;
+}
 
 bool MarkdownPreview::create(HWND owner, const std::wstring &assetDir) {
     if (window_) return true;
@@ -231,8 +245,9 @@ void MarkdownPreview::layout() {
         contentHeight_ = 0;
         links_.clear();
     } else {
-        ChatMarkdownResult measured = layoutChatMarkdown(
-            dc, text_, std::max<int>(1, width), fonts(), style(), dpi_, false, 0, 0);
+        ChatMarkdownResult measured = layoutChatMarkdownCached(
+            dc, cache_, text_, std::max<int>(1, width), fonts(), style(), dpi_, false, 0, 0, -1,
+            0, 0);
         contentHeight_ = measured.height + 2 * padding;
         links_ = std::move(measured.links);
         for (auto &link : links_) {
@@ -247,6 +262,7 @@ void MarkdownPreview::layout() {
 }
 
 void MarkdownPreview::paint(HDC dc) {
+    ++g_previewPaints;
     RECT client{};
     GetClientRect(window_, &client);
     const int width = client.right;
@@ -293,8 +309,19 @@ void MarkdownPreview::paint(HDC dc) {
     const int paddingX = S(theme_.markdownPreviewPaddingX);
     const int paddingTop = S(theme_.markdownPreviewPaddingTop);
     if (!text_.empty()) {
-        layoutChatMarkdown(target, text_, std::max<int>(1, width - 2 * paddingX), fonts(),
-                           style(), dpi_, true, paddingX, paddingTop - scroll_, -1);
+        // Only the visible band is drawn; the laid-out document is cached, so a
+        // scroll step is a blit of the neighbouring blocks instead of a full
+        // re-parse and re-measure of the file. NIGHTCODE_NO_MD_CACHE=1 restores
+        // the old behaviour so the difference can be measured.
+        const int originY = paddingTop - scroll_;
+        if (std::getenv("NIGHTCODE_NO_MD_CACHE")) {
+            layoutChatMarkdown(target, text_, std::max<int>(1, width - 2 * paddingX), fonts(),
+                               style(), dpi_, true, paddingX, originY, -1);
+        } else {
+            layoutChatMarkdownCached(target, cache_, text_, std::max<int>(1, width - 2 * paddingX),
+                                     fonts(), style(), dpi_, true, paddingX, originY, -1,
+                                     scroll_ - paddingTop, scroll_ - paddingTop + height);
+        }
     }
 
     if (contentHeight_ > height) {

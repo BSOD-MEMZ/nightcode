@@ -87,6 +87,25 @@ ChatMarkdownResult layoutChatMarkdown(HDC dc, const std::wstring &markdown, int 
                                       const ChatFontSet &fonts, const ChatMarkdownStyle &style,
                                       int dpi, bool paint, int x, int y, int hoverCodeBlock = -1);
 
+// Same, but reuses the measured document held in `cache` while the text, width,
+// fonts and style stay the same, and skips blocks outside `[clipTop, clipBottom]`
+// (device pixels in the same space as `y + block.y`). A Markdown preview
+// holds one cache so scrolling does not re-parse the whole file per paint.
+struct ChatMarkdownCache;
+ChatMarkdownCache *createChatMarkdownCache();
+void destroyChatMarkdownCache(ChatMarkdownCache *cache);
+void resetChatMarkdownCache(ChatMarkdownCache *cache);
+
+ChatMarkdownResult layoutChatMarkdownCached(HDC dc, ChatMarkdownCache *cache,
+                                            const std::wstring &markdown, int width,
+                                            const ChatFontSet &fonts,
+                                            const ChatMarkdownStyle &style, int dpi, bool paint,
+                                            int x, int y, int hoverCodeBlock, int clipTop,
+                                            int clipBottom);
+
+// Diagnostics: how many full document layouts and clipped paints have run. The
+// preview should accumulate far fewer layouts than paints (cache hits).
+int chatMarkdownLayouts();
 // Exposed for tests: the block model produced by the parser.
 struct ChatInlineRun {
     enum class Kind { Normal, Bold, Italic, BoldItalic, Code, Link, Muted, Formula };

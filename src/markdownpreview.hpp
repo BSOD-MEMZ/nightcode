@@ -18,6 +18,8 @@ namespace nc {
 
 class MarkdownPreview {
 public:
+    MarkdownPreview();
+    ~MarkdownPreview();
     bool create(HWND owner, const std::wstring &assetDir);
     void setTheme(const Theme &theme);
     void setDpi(int dpi);
@@ -53,6 +55,7 @@ private:
     int dpi_ = 96;
     int scroll_ = 0;
     int contentHeight_ = 0;
+    ChatMarkdownCache *cache_ = nullptr;
     std::vector<ChatLinkHit> links_;
     int hoverLink_ = -1;
     std::function<void(int, int)> scrollHandler_;
@@ -70,5 +73,9 @@ private:
     int memWidth_ = 0;
     int memHeight_ = 0;
 };
+
+// Diagnostics for --preview-check: how many full document layouts vs. paints the
+// preview has run. Paints should outnumber layouts once the cache is warm.
+int markdownPreviewPaints();
 
 }  // namespace nc
