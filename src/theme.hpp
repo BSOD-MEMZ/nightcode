@@ -275,6 +275,12 @@ struct Theme {
     int partTitlePaddingX = 8;       // VS Code: .part > .title { padding: 0 8px }
     int partTitleLabelPadX = 12;     // VS Code: .title-label { padding-left: 12px }
     int listRowHeight = 22;          // VS Code: explorer row height
+    // Touch input. VS Code's own gesture recogniser (src/vs/base/browser/touch.ts)
+    // is the only source for the two thresholds; the pinch step is inferred.
+    int touchHoldDelay = 700;        // touch.ts:73 HOLD_DELAY
+    int touchTapSlop = 30;           // touch.ts:194-203 (< 30 px on both axes)
+    int touchTapCountWindow = 400;   // touch.ts:84 CLEAR_TAP_COUNT_TIME
+    int touchPinchStepPercent = 20;  // inferred: pinch spread per zoom step
     int treeIndent = 8;              // VS Code: workbench.tree.indent
     int listTwistySize = 16;         // VS Code: twisty width
     int listIconSize = 16;           // VS Code: file icon size

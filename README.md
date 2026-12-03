@@ -47,6 +47,7 @@ primary development machine has 4 GB of RAM.
 | Hardcoded literals remain only inside NightCode's own screens (the welcome page's prose and the commit graph's row geometry), marked as such in the source | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
 | Shell-drawn editor scrollbar (14 px, theme slider, no arrows) | ✅ |
+| Touch input (`WM_TOUCH`): tap, 700 ms hold, drag-to-scroll with release inertia, pinch zoom; VS Code's own gesture thresholds | ✅ editor, explorer and chrome (`--touch-check`) |
 | Command palette (Ctrl+Shift+P, fuzzy, matches EN and ZH labels) | ✅ |
 | KanadeAI: sidebar + inline chat on a native multi-provider backend (DeepSeek V4, Claude, GPT-6, GLM-5, Kimi K3; Chat/Responses/Anthropic wires), streaming tool loop, view-only/workspace-edit/full-access modes, persisted sessions, `@` file attachments; ghost text still mock | ✅ |
 | KanadeAI model dialog (provider templates, base URL, key, model, reasoning effort) | ✅ |
@@ -108,6 +109,26 @@ primary development machine has 4 GB of RAM.
 | `Ctrl+Space` | Force completion list |
 | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+O` / `Ctrl+N` | Save / Save As / Open / New |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+
+## Touch
+
+NightCode registers for `WM_TOUCH` on the main window and on every editor, and recognises the
+same gestures as VS Code's own touch layer (`src/vs/base/browser/touch.ts`): 700 ms hold,
+30 px tap slop, 400 ms double-tap window, and the −0.005 px/ms² release friction.
+
+| Gesture | Result |
+|---|---|
+| Tap | Click: tabs, menu titles, activity bar, welcome rows, status-bar pickers; in the editor it places the caret |
+| Double tap | Select the word under the finger |
+| Drag | Scroll the editor (pixel-accurate, line-quantised) or the explorer / Source Control list |
+| Flick | Keeps gliding after the finger lifts, then stops |
+| Hold 700 ms | Editor context menu (Go to Definition, Rename, Select All, …) |
+| Pinch | Zoom the editor font in Scintilla points |
+
+`--touch-check` writes the state proof to `build\touch-check.txt`. The chat panel, terminal
+panel, Markdown preview and viewers are separate windows that still take touch as a mouse
+(tap works, drag does not); touch text selection is not implemented — use the context menu's
+Select All.
 
 ## Build
 

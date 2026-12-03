@@ -29,6 +29,15 @@ P1 的本轮进度（2026-12-01，详见 `docs/status.md` 同名小节）：
 | Code Actions / Quick Fix（`Ctrl+.`） | **已补**：`textDocument/codeAction`，带光标行诊断作为 context；结果进命令面板；`changes`/`documentChanges` 都会应用。仅 command 的动作会提示不支持 |
 | 当前文件查找：preserve case / 搜索历史 / 在选区中查找 | **已补**：`Alt+P`、`Alt+Up/Down`、`Alt+L`，`--find-check` 验证 |
 
+2026-12-03 触摸适配（详见 `docs/status.md` 的同名小节）：
+
+| 能力 | 状态 |
+|---|---|
+| 触摸输入（`WM_TOUCH`） | **已补**：主窗口与每个 Scintilla 子窗口都 `RegisterTouchWindow`；`src/touch.cpp` 复刻 VS Code `src/vs/base/browser/touch.ts` 的 700 ms 长按、30 px 点击 slop、400 ms 双击窗口、−0.005 px/ms² 惯性摩擦 |
+| 点按 / 双击 / 拖动 / 甩动 / 长按 / 双指缩放 | **已补**：点按回放成真实 `WM_LBUTTONDOWN`（命中测试只有一份），拖动滚编辑器和侧边栏列表，松手惯性由 timer 45 驱动，长按弹右键菜单，双指缩放走 `SCI_SETZOOM`；`--touch-check` + `tests/touch_test.cpp` |
+| 聊天面板 / 终端 / Markdown 预览 / 十六进制 / 图片查看器 | **未做**：这些子窗口没有注册触摸，手指仍按鼠标处理（能点按，不能拖动滚动） |
+| 触摸选择文本 / 双指轻点当右键 | **未做**：触摸选择请用右键菜单的 Select All |
+
 仍属 P1 未做：Signature Help、补全文档/图标、AI diff 预览、标签拖拽重排与拖放打开、设置的可视化 UI（Ctrl+,）。SCM（暂存/提交/diff/分支/推送）与搜索视图真实输入框 + 替换已在 2026-12-02 补上。
 
 GitHub 登录：**不做 UI**。推送/拉取直接调 git，凭据由 Git Credential Manager 保管（浏览器登录 + Windows 凭据管理器）。不复用 VS Code 的 OAuth client_id（那是微软的 App），也不把 token 存进 settings.json。

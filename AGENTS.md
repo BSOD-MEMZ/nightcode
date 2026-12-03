@@ -82,6 +82,8 @@ src/infobar.*         VS Code notification toast, bottom-right, auto-dismiss 10/
 src/minimap.*         Editor minimap: minimap.ts layout math + 1x2 px character atlas
 src/icons.*           Asset PNG alpha-blitting for GDI windows (shared icon cache) plus
                       drawCodiconGlyph(), which draws codicon.ttf at any pixel size
+src/touch.*           Touch gesture model: VS Code's Gesture thresholds (tap / hold /
+                      pan / pinch) plus release inertia; no Win32 (unit tested)
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
 src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY process
 src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
@@ -103,7 +105,7 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 139 metrics + 90 colours. The
+2. **Every geometry value comes from `themes/tokens.json`.** 188 metrics + 106 colours. The
    baseline is VS Code **1.104.0** (`f220831`, 2025-09-09); chat/inline-chat/welcome values
    were refreshed against **1.148.0** while keeping the 1.104 colour palette where the newer
    theme tokens did not exist. Sources are `file:line`; inferred values are marked
@@ -205,6 +207,11 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   point it at a throwaway repository. `--search-check` fills the search view's inputs, runs
   the query, presses Replace All and writes `build\search-check.txt`; it **rewrites files**,
   so it belongs on a throwaway folder too.
+  `--touch-check` replays synthetic finger sequences through `dispatchTouch()` — the same
+  entry point WM_TOUCH uses — and writes `build\touch-check.txt` with the observable results
+  (`pan=1 lines=5`, `tap=1 line=12`, `double_tap=1 word=beta`, `hold=1`, `pinch=1 zoom=2`,
+  `inertia=1 frames=15`, `shell_tap=1`). There is no digitizer in the test environment, so
+  this is the only proof that the gestures reach the editor and the shell hit tests.
   Add a flag whenever you add a feature that is otherwise hard to reach without keyboard
   input (synthetic keys need a foreground window, which the test environment rarely has).
 
@@ -434,6 +441,47 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **`ConPTY` is resized only when the cell count changes**, never on every paint: each resize
   costs a shell redraw (and is suppressed, see above).
 
+**Touch (WM_TOUCH)**
+- **`RegisterTouchWindow` switches mouse promotion off for that window.** Windows stops
+  synthesising WM_LBUTTONDOWN for touch, so the shell and every Scintilla child must replay
+  taps themselves (`shellTouchTap` / `editorTouchTap`). Without the replay a touchscreen
+  could scroll but not click anything.
+- **A gesture that scrolled must never also click.** VS Code decides Tap / Contextmenu from
+  the *final* displacement (`< 30 px` in touch.ts:194), so a drag that returns near its
+  origin dispatches both Change and Tap. That is a bug for a native editor: the recogniser
+  latches `moved_` on the first move past the slop and drops the tap.
+- **Scintilla has no `WM_LBUTTONDBLCLK` handler.** It counts consecutive `WM_LBUTTONDOWN`s
+  itself with `GetDoubleClickTime()`; sending DBLCLK falls through to `DefWindowProc` and
+  selects nothing (the first `--touch-check` run reported `double_tap=0 word=`). A double
+  tap is just a second DOWN at the same point.
+- **`TOUCHINPUT` coordinates are screen pixels × 100.** Use `TOUCH_COORD_TO_PIXEL` and then
+  `ScreenToClient`; using them raw puts the finger thousands of pixels away.
+- **Every Scintilla child registers, not just the first.** Tabs are separate windows
+  (`createTabEditor`), so `enableTouchInput` must be called there as well as in `WM_CREATE`;
+  otherwise only the first tab scrolls.
+- **Touch input arrives per window:** the shell gets its own WM_TOUCH for the chrome, the
+  editor child for the text, and popups (find bar, palette) are never registered — they keep
+  promoted mouse input, which is why their EDIT fields still work.
+- **One recogniser per touch target, and it must be forgotten.** `g_shellTouch` /
+  `g_editorTouch` hold the gesture and the inertia; `forgetTouchTarget()` runs from
+  `closeTab()` so a gliding flick cannot post `SCI_LINESCROLL` to a destroyed (or reused)
+  HWND.
+- **A modal menu takes the rest of the touch stream.** Menus are owned popups in another
+  window and are not registered for touch, so the finger's Move/Up become mouse messages there
+  and the recogniser keeps a phantom finger; the next tap is then read as a two-finger pinch
+  and silently does nothing. Two guards: the ContextMenu branch cancels the gesture after
+  opening the menu, and `TouchGesture::down` drops fingers that have been silent for
+  `holdDelayMs`.
+- **Release inertia needs its own timer** (id 45, 16 ms, `kTouchInertiaTimer`), armed from the
+  End event and killed when the flick stops. It must not be a per-message loop: WM_TOUCH stops
+  arriving the moment the finger lifts.
+- **Panning is line-quantised on purpose.** Scintilla has no sub-line scroll offset that
+  survives a re-layout, so `editorTouchScroll` carries the sub-line remainder in
+  `panCarryY` instead of rounding every move to zero.
+- **Pinch zooms through `SCI_SETZOOM` in points**, the same unit Ctrl+= uses, and it re-runs
+  `layoutChildren()` because the minimap width and horizontal scrollbar depend on the glyph
+  advance. Pinch sensitivity is the one inferred value here (`touchPinchStepPercent`).
+
 **KanadeAI backend**
 - **The agent thread never touches Scintilla.** `AiSession` runs on a worker; document reads,
   writes, diagnostics and approvals go through `SendMessageW(g_main, kAiReadDocMessage /
@@ -506,7 +554,7 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   32 transient status-message timeout, 33 auto-save + disk-change watch (500 ms),
   34 `--fold-check`, 35 `--settings-check`, 36 `--tab-check`, 37 `--codeaction-check`,
   38 `--find-check`, 39 `--scm-check`, 40 search-view debounce, 41 `--search-check`,
-  42 `--demo-dialog`, 43 `--preview-check`, 44 `--demo-infobar`.
+  42 `--demo-dialog`, 43 `--preview-check`, 44 `--demo-infobar`, 45 touch release inertia.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -650,6 +698,13 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   section headers, no search/diagnostic/accent decorations on the strip, and it is hidden in
   split view because the model here has one minimap per window rather than per editor group.
   The slider is drawn but cannot be dragged yet (clicking jumps).
+- Touch: the editor, the explorer list / graph and the whole chrome (taps replayed as clicks)
+  respond to a finger: tap, 700 ms hold for the context menu, drag-to-scroll with release
+  inertia, pinch-to-zoom, double tap for word selection. **Not** adapted: the KanadeAI chat
+  panel, the terminal panel, the Markdown preview, the hex/image viewers and the minimap
+  (those child windows are not registered for touch, so a finger there still becomes a mouse:
+  taps work, dragging does nothing), text selection by dragging (use the context menu's
+  Select All), two-finger tap for right-click, and the scrollbar slider is not touch-draggable.
 - Dialogs: the widget covers message + detail + up to N text buttons; there is no checkbox
   row, no input field, no "do not ask again" and no dropdown button (VS Code's dialog.ts has
   all four). Toast buttons/hover actions are not implemented; the toast shows the message and

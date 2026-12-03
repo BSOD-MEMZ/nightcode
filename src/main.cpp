@@ -79,6 +79,7 @@
 #include "settings.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
+#include "touch.hpp"
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -196,6 +197,14 @@ bool g_aiInlineApply = false;
 bool g_modelsDialog = false;
 bool g_modelsCheck = false;
 bool g_sashCheck = false;
+// --touch-check: replays synthetic finger sequences through the real WM_TOUCH
+// routing (tap / pan / pinch / hold / inertia) and writes build\touch-check.txt.
+// Without a digitizer in the test environment this is the only proof that the
+// gestures reach the editor and the shell hit tests.
+bool g_touchCheck = false;
+// How often a long press asked for the editor context menu. The menu is modal, so
+// --touch-check counts the request instead of opening it.
+int g_touchContextMenus = 0;
 bool g_mentionCheck = false;
 bool g_mentionInsertCheck = false;
 bool g_aiAutoApproveForTest = false;
@@ -321,6 +330,10 @@ void layoutChildren();
 void showFind(nc::FindBar::Mode mode);
 void formatDocument();
 void toggleChat();
+// Opts a window into WM_TOUCH (see the touch section further down).
+void enableTouchInput(HWND hwnd);
+// Drops any touch gesture / inertia anchored to a window that is going away.
+void forgetTouchTarget(HWND hwnd);
 void showSourceControlView(bool reload);
 void refreshSourceControlView();
 void clampGraphScroll();
@@ -5336,6 +5349,7 @@ HWND createTabEditor() {
         SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
     }
     SetWindowSubclass(editor, editorSubclass, 1, 0);
+    enableTouchInput(editor);
     return editor;
 }
 
@@ -5405,6 +5419,7 @@ bool closeTab(int index) {
     }
 
     if (editor) {
+        forgetTouchTarget(editor);
         RemoveWindowSubclass(editor, editorSubclass, 1);
         DestroyWindow(editor);
     }
@@ -8213,8 +8228,351 @@ int tabIndexForEditor(HWND editor) {
     return -1;
 }
 
+// ---------------------------------------------------------------- touch
+//
+// Windows only sends WM_TOUCH to a window that asked for it (RegisterTouchWindow).
+// Without that, a finger over the editor is promoted to a mouse: a drag selects
+// text instead of scrolling, and a swipe does nothing at all. The shell and every
+// Scintilla child therefore register, and this layer turns the finger sequence
+// into the actions the app already has.
+//
+// A tap is replayed as genuine WM_LBUTTONDOWN/UP messages rather than calling the
+// hit-test code directly, so tabs, menu titles, sashes, scrollbars, welcome rows
+// and Scintilla's own caret placement keep exactly one implementation. A double
+// tap is replayed as WM_LBUTTONDBLCLK only: Scintilla counts clicks itself, so a
+// second DOWN would turn the word selection into a line selection.
+//
+// The gesture rules (and why they look like this) are in touch.hpp.
+
+constexpr UINT_PTR kTouchInertiaTimer = 45;
+
+struct TouchTargetState {
+    HWND hwnd = nullptr;
+    nc::TouchGesture gesture;
+    nc::TouchInertia inertia;
+    nc::TouchPinch pinch;
+    int panCarryY = 0;  // sub-line pixels not yet turned into a scroll step
+    int surface = 0;    // which shell list the gesture started on
+};
+
+enum TouchSurface {
+    kTouchSurfaceNone = 0,
+    kTouchSurfaceList = 1,
+    kTouchSurfaceGraph = 2,
+};
+
+TouchTargetState g_shellTouch;
+TouchTargetState g_editorTouch;
+
+void enableTouchInput(HWND hwnd) {
+    // TWF_WANTPALM: a resting palm must not scroll the document.
+    RegisterTouchWindow(hwnd, TWF_WANTPALM);
+}
+
+void forgetTouchTarget(HWND hwnd) {
+    for (TouchTargetState *state : {&g_shellTouch, &g_editorTouch}) {
+        if (state->hwnd != hwnd) continue;
+        std::vector<nc::TouchEvent> discarded;
+        state->gesture.cancel(discarded);
+        state->inertia.stop();
+        *state = TouchTargetState{};
+    }
+    KillTimer(g_main, kTouchInertiaTimer);
+}
+
+nc::TouchConfig touchConfig() {
+    nc::TouchConfig config;
+    config.holdDelayMs = g_theme.touchHoldDelay;
+    config.tapSlop = S(g_theme.touchTapSlop);
+    config.tapCountWindowMs = g_theme.touchTapCountWindow;
+    config.pinchStepPercent = g_theme.touchPinchStepPercent;
+    return config;
+}
+
+// One recognizer per window: a finger that starts in the explorer must never
+// scroll the editor. The editor state follows whichever tab received the touch.
+TouchTargetState &touchStateFor(HWND hwnd) {
+    return hwnd == g_main ? g_shellTouch : g_editorTouch;
+}
+
+int shellTouchSurface(POINT pt, const Layout &layout) {
+    if (g_showWelcome || !PtInRect(&layout.sidebar, pt)) return kTouchSurfaceNone;
+    if (g_activityIndex == 2 && !g_graphCollapsed) {
+        const int graphTop = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
+        if (pt.y >= graphTop) return kTouchSurfaceGraph;
+    }
+    return kTouchSurfaceList;
+}
+
+void shellTouchPan(TouchTargetState &state, int dy) {
+    if (dy == 0) return;
+    const Layout layout = computeLayout(g_main);
+    if (state.surface == kTouchSurfaceGraph) {
+        if (g_graphCollapsed) return;
+        g_graphScroll = std::max(0, g_graphScroll - dy);
+        clampGraphScroll();
+        InvalidateRect(g_main, &layout.sidebar, FALSE);
+        return;
+    }
+    if (state.surface == kTouchSurfaceList) {
+        const int rowCount = g_showingResults ? static_cast<int>(g_searchRows.size())
+                                              : static_cast<int>(g_treeRows.size());
+        const int rowHeight = S(g_theme.listRowHeight);
+        const int viewHeight =
+            (layout.sidebar.bottom - layout.sidebar.top) - S(g_theme.paneHeaderHeight);
+        const int maxScroll = std::max(0, rowCount * rowHeight - viewHeight);
+        g_listScroll = std::clamp(g_listScroll - dy, 0, maxScroll);
+        InvalidateRect(g_main, &layout.sidebar, FALSE);
+    }
+}
+
+void shellTouchTap(POINT pt) {
+    // A tap is a click. The second tap of a double tap needs no extra message:
+    // the shell's double-click behaviours (the split sash reset) are timed in the
+    // WM_LBUTTONDOWN handler itself.
+    const LPARAM at = MAKELPARAM(pt.x, pt.y);
+    SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    SendMessageW(g_main, WM_LBUTTONUP, 0, at);
+}
+
+// Finger down moves the content down: the editor scrolls up. Scintilla scrolls by
+// whole lines, so the fraction of a line is carried until it fills one, which
+// keeps the text glued to the finger instead of drifting a line behind it.
+void editorTouchScroll(HWND editor, TouchTargetState &state, int dx, int dy) {
+    if (!editor) return;
+    if (dy != 0) {
+        const long long first =
+            SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+        const int lineHeight = std::max(
+            1, static_cast<int>(SendMessageW(
+                   editor, SCI_TEXTHEIGHT,
+                   static_cast<WPARAM>(first < 0 ? 0 : first), 0)));
+        state.panCarryY -= dy;
+        const int lines = state.panCarryY / lineHeight;
+        if (lines != 0) {
+            state.panCarryY -= lines * lineHeight;
+            SendMessageW(editor, SCI_LINESCROLL, 0, static_cast<LPARAM>(lines));
+        }
+    }
+    if (dx != 0) {
+        const int offset = static_cast<int>(SendMessageW(editor, SCI_GETXOFFSET, 0, 0));
+        const int target = std::max(0, offset - dx);
+        if (target != offset) {
+            SendMessageW(editor, SCI_SETXOFFSET, static_cast<WPARAM>(target), 0);
+        }
+    }
+    const Layout layout = computeLayout(g_main);
+    InvalidateRect(g_main, &layout.scrollbar, FALSE);
+}
+
+void editorTouchTap(HWND editor, POINT pt, int tapCount) {
+    if (!editor) return;
+    SetFocus(editor);
+    const LPARAM at = MAKELPARAM(pt.x, pt.y);
+    if (tapCount >= 2) {
+        // A new gesture dismisses the suggestion list, like VS Code's tap handler.
+        SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
+    }
+    // Scintilla has no WM_LBUTTONDBLCLK handler: it counts consecutive
+    // WM_LBUTTONDOWNs at the same point with GetDoubleClickTime(), so the second
+    // tap of a double tap is simply another DOWN. Sending DBLCLK instead would
+    // reach DefWindowProc and select nothing.
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    SendMessageW(editor, WM_LBUTTONUP, 0, at);
+    updateStatusFromCaret();
+}
+
+// One pinch step is one Scintilla zoom point, the same unit Ctrl+= and Ctrl+-
+// use, and the same range Scintilla itself clamps to.
+void editorTouchZoom(HWND editor, int steps) {
+    if (!editor || steps == 0) return;
+    const int zoom = static_cast<int>(SendMessageW(editor, SCI_GETZOOM, 0, 0));
+    const int target = std::clamp(zoom + steps, -10, 20);
+    if (target == zoom) return;
+    SendMessageW(editor, SCI_SETZOOM, static_cast<WPARAM>(target), 0);
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void applyTouchEvents(HWND hwnd, TouchTargetState &state,
+                      const std::vector<nc::TouchEvent> &events, long long nowMs) {
+    const bool editor = hwnd != g_main;
+    for (const nc::TouchEvent &event : events) {
+        switch (event.type) {
+            case nc::TouchEventType::Start:
+                state.inertia.stop();
+                KillTimer(g_main, kTouchInertiaTimer);
+                state.panCarryY = 0;
+                state.pinch.reset();
+                // Re-read the thresholds: a DPI change rescales the slop.
+                state.gesture.setConfig(touchConfig());
+                if (!editor) {
+                    state.surface =
+                        shellTouchSurface(POINT{event.x, event.y}, computeLayout(g_main));
+                } else {
+                    // A touch focus must reach the editor before the drag can
+                    // scroll it, or the next keystroke goes to the old window.
+                    SetFocus(hwnd);
+                }
+                break;
+            case nc::TouchEventType::Change:
+                if (editor) {
+                    editorTouchScroll(hwnd, state, event.dx, event.dy);
+                } else {
+                    shellTouchPan(state, event.dy);
+                }
+                break;
+            case nc::TouchEventType::Tap:
+                if (editor) {
+                    editorTouchTap(hwnd, POINT{event.x, event.y}, event.tapCount);
+                } else {
+                    shellTouchTap(POINT{event.x, event.y});
+                }
+                break;
+            case nc::TouchEventType::ContextMenu: {
+                ++g_touchContextMenus;
+                // --touch-check cannot open a modal menu and keep running.
+                if (g_touchCheck) break;
+                if (editor) {
+                    POINT screen{event.x, event.y};
+                    ClientToScreen(hwnd, &screen);
+                    showEditorContextMenu(screen);
+                } else {
+                    const LPARAM at = MAKELPARAM(event.x, event.y);
+                    SendMessageW(g_main, WM_RBUTTONDOWN, MK_RBUTTON, at);
+                    SendMessageW(g_main, WM_RBUTTONUP, 0, at);
+                }
+                // Both menus run their own message loop and take the remaining
+                // touches themselves, so this gesture can never see its own Up.
+                // Drop it here or the next finger is treated as a second one and
+                // turns every later drag into a pinch.
+                std::vector<nc::TouchEvent> dropped;
+                state.gesture.cancel(dropped);
+                state.inertia.stop();
+                KillTimer(g_main, kTouchInertiaTimer);
+                break;
+            }
+            case nc::TouchEventType::Pinch:
+                if (editor) {
+                    if (!state.pinch.active()) state.pinch.begin();
+                    const int steps =
+                        state.pinch.update(event.scale, state.gesture.config().pinchStepPercent);
+                    editorTouchZoom(hwnd, steps);
+                }
+                break;
+            case nc::TouchEventType::End:
+                state.pinch.reset();
+                if (event.vx != 0 || event.vy != 0) {
+                    state.inertia.start(event.vx, event.vy, nowMs,
+                                        state.gesture.config().scrollFriction);
+                    if (state.inertia.running()) {
+                        SetTimer(g_main, kTouchInertiaTimer, 16, nullptr);
+                    }
+                }
+                break;
+        }
+    }
+}
+
+void dispatchTouch(HWND hwnd, const nc::TouchPoint *points, size_t count, long long nowMs) {
+    if (!hwnd || !points || count == 0) return;
+    TouchTargetState &state = touchStateFor(hwnd);
+    if (state.hwnd != hwnd) {
+        // The recognizer belongs to the window the gesture started on; a stale
+        // finger from another tab must not scroll the new one.
+        std::vector<nc::TouchEvent> discarded;
+        state.gesture.cancel(discarded);
+        state.inertia.stop();
+        state = TouchTargetState{};
+        state.hwnd = hwnd;
+        state.gesture.setConfig(touchConfig());
+    }
+    std::vector<nc::TouchEvent> events;
+    for (size_t i = 0; i < count; ++i) {
+        const nc::TouchPoint &point = points[i];
+        switch (point.phase) {
+            case nc::TouchPoint::Phase::Down:
+                state.gesture.down(point.id, point.x, point.y, nowMs, events);
+                break;
+            case nc::TouchPoint::Phase::Move:
+                state.gesture.move(point.id, point.x, point.y, nowMs, events);
+                break;
+            case nc::TouchPoint::Phase::Up:
+                state.gesture.up(point.id, point.x, point.y, nowMs, events);
+                break;
+        }
+    }
+    applyTouchEvents(hwnd, state, events, nowMs);
+}
+
+void handleTouchMessage(HWND hwnd, WPARAM wParam, LPARAM lParam) {
+    const UINT count = static_cast<UINT>(wParam);
+    if (count == 0) return;
+    std::vector<TOUCHINPUT> inputs(count);
+    const BOOL ok = GetTouchInputInfo(reinterpret_cast<HTOUCHINPUT>(lParam), count,
+                                      inputs.data(), sizeof(TOUCHINPUT));
+    std::vector<nc::TouchPoint> points;
+    if (ok) {
+        points.reserve(count);
+        for (const TOUCHINPUT &input : inputs) {
+            // TOUCHINPUT coordinates are screen pixels in hundredths.
+            POINT pt{TOUCH_COORD_TO_PIXEL(input.x), TOUCH_COORD_TO_PIXEL(input.y)};
+            ScreenToClient(hwnd, &pt);
+            nc::TouchPoint point;
+            point.id = static_cast<int>(input.dwID);
+            point.x = pt.x;
+            point.y = pt.y;
+            if (input.dwFlags & TOUCHEVENTF_DOWN) {
+                point.phase = nc::TouchPoint::Phase::Down;
+            } else if (input.dwFlags & TOUCHEVENTF_UP) {
+                point.phase = nc::TouchPoint::Phase::Up;
+            } else {
+                point.phase = nc::TouchPoint::Phase::Move;
+            }
+            points.push_back(point);
+        }
+    }
+    CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
+    if (!ok) return;
+    dispatchTouch(hwnd, points.data(), points.size(),
+                  static_cast<long long>(GetTickCount64()));
+}
+
+// Advances every flick that is still gliding; the caller kills timer 45 when this
+// returns false.
+bool touchInertiaStep(long long nowMs) {
+    bool running = false;
+    TouchTargetState *states[] = {&g_shellTouch, &g_editorTouch};
+    for (TouchTargetState *state : states) {
+        if (!state->inertia.running()) continue;
+        // A tab can be closed (or its editor replaced) while a flick is still
+        // gliding; never post scrolls to a window that is gone.
+        if (!state->hwnd || IsWindow(state->hwnd) == FALSE) {
+            state->inertia.stop();
+            continue;
+        }
+        int dx = 0;
+        int dy = 0;
+        if (!state->inertia.step(nowMs, dx, dy)) continue;
+        running = true;
+        if (state->hwnd != g_main) {
+            editorTouchScroll(state->hwnd, *state, dx, dy);
+        } else {
+            shellTouchPan(*state, dy);
+        }
+    }
+    return running;
+}
+
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
+    // Touch is opt-in per window (RegisterTouchWindow in createTabEditor), so the
+    // child gets its own WM_TOUCH and no promoted mouse drag: the finger scrolls
+    // and a tap is replayed as the click Scintilla expects.
+    if (msg == WM_TOUCH) {
+        handleTouchMessage(hwnd, wParam, lParam);
+        return 0;
+    }
     // Scintilla's own menu is disabled (SCI_USEPOPUP SC_POPUP_NEVER in
     // configureEditor) so the shell can show VS Code's editor context menu. Both
     // routes arrive here: the mouse one from WM_CONTEXTMENU and Shift+F10 from the
@@ -9932,9 +10290,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_CREATE: {
             SetWindowSubclass(g_editor, editorSubclass, 1, 0);
+            // The shell answers WM_TOUCH itself: taps are replayed as clicks so
+            // the chrome keeps one hit-test implementation, and drags scroll the
+            // explorer list.
+            enableTouchInput(hwnd);
             layoutChildren();
             return 0;
         }
+        case WM_TOUCH:
+            handleTouchMessage(hwnd, wParam, lParam);
+            return 0;
         case nc::kAiReadDocMessage:
             handleAiReadDocument(reinterpret_cast<nc::AiDocRequest *>(lParam));
             return 0;
@@ -10171,6 +10536,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER:
+            if (wParam == kTouchInertiaTimer) {
+                // The flick after a touch drag, ~60 Hz; it kills itself.
+                if (!touchInertiaStep(static_cast<long long>(GetTickCount64()))) {
+                    KillTimer(hwnd, kTouchInertiaTimer);
+                }
+            }
             if (wParam == 32) {
                 // Transient status message timed out.
                 KillTimer(hwnd, 32);
@@ -12508,6 +12879,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     if (k + 1 < argc) g_startupTheme = argv[++k];
                 } else if (arg == L"--sash-check") {
                     g_sashCheck = true;
+                } else if (arg == L"--touch-check") {
+                    g_touchCheck = true;
                 } else if (arg == L"--mention-check") {
                     g_mentionCheck = true;
                 } else if (arg == L"--mention-insert-check") {
@@ -13045,6 +13418,188 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_findCheck) SetTimer(g_main, 38, 900, nullptr);
     if (g_scmCheckFlag) SetTimer(g_main, 39, 900, nullptr);
     if (g_searchCheckFlag) SetTimer(g_main, 41, 900, nullptr);
+
+    if (g_touchCheck) {
+        // --touch-check: replay finger sequences through dispatchTouch(), the
+        // exact entry point WM_TOUCH uses once the platform has converted
+        // TOUCHINPUT to client pixels. Everything asserted here is state the shell
+        // can read back (caret, selection, first visible line, zoom level,
+        // inertia frames), because a synthetic touch cannot be screenshotted.
+        if (!g_editor) newDocument();
+        int panLines = 0;
+        int tapLine = -1;
+        std::string doubleTapWord;
+        std::string selection;
+        int zoom = 0;
+        int inertiaFrames = 0;
+        bool holdOk = false;
+        bool shellTapOk = false;
+        long long clock = 5000;
+
+        if (g_editor) {
+            std::string text;
+            for (int i = 0; i < 240; ++i) {
+                text += "alpha beta gamma line " + std::to_string(i) + "\n";
+            }
+            SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+            SendMessageW(g_editor, SCI_GOTOPOS, 0, 0);
+            SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+            SendMessageW(g_editor, SCI_SETZOOM, 0, 0);
+            layoutChildren();
+            RECT area{};
+            GetClientRect(g_editor, &area);
+            const int centreX = area.right / 2;
+            const int centreY = area.bottom / 2;
+
+            auto point = [](int id, int x, int y, nc::TouchPoint::Phase phase) {
+                nc::TouchPoint p;
+                p.id = id;
+                p.x = x;
+                p.y = y;
+                p.phase = phase;
+                return p;
+            };
+            auto send = [&](const nc::TouchPoint &p) { dispatchTouch(g_editor, &p, 1, clock); };
+            const auto firstVisible = [](HWND editor) {
+                return static_cast<int>(SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+            };
+
+            // Pan: a slow 90 px upward drag must scroll the view forward by whole
+            // lines, and must not be mistaken for a tap.
+            const int beforePan = firstVisible(g_editor);
+            clock += 1000;
+            send(point(1, centreX, centreY, nc::TouchPoint::Phase::Down));
+            for (int i = 1; i <= 6; ++i) {
+                clock += 60;
+                send(point(1, centreX, centreY - i * 15, nc::TouchPoint::Phase::Move));
+            }
+            clock += 300;
+            send(point(1, centreX, centreY - 90, nc::TouchPoint::Phase::Up));
+            panLines = firstVisible(g_editor) - beforePan;
+
+            // Tap on line 12: Scintilla's own caret placement, reached through the
+            // replayed click rather than a second hit test.
+            const long long linePos =
+                SendMessageW(g_editor, SCI_POSITIONFROMLINE, 12, 0);
+            const int lineY = static_cast<int>(
+                                  SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, linePos)) +
+                              4;
+            const int lineX = static_cast<int>(
+                                  SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, linePos)) +
+                              10;
+            clock += 1000;
+            send(point(1, lineX, lineY, nc::TouchPoint::Phase::Down));
+            clock += 40;
+            send(point(1, lineX, lineY, nc::TouchPoint::Phase::Up));
+            tapLine = static_cast<int>(SendMessageW(
+                g_editor, SCI_LINEFROMPOSITION,
+                SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0), 0));
+
+            // Double tap on the word "beta" selects it: the second tap is replayed
+            // as WM_LBUTTONDBLCLK, which is the only way Scintilla counts 2.
+            const int wordX = static_cast<int>(SendMessageW(
+                                  g_editor, SCI_POINTXFROMPOSITION, 0, linePos + 6)) +
+                              3;
+            clock += 100;
+            send(point(1, wordX, lineY, nc::TouchPoint::Phase::Down));
+            clock += 30;
+            send(point(1, wordX, lineY, nc::TouchPoint::Phase::Up));
+            clock += 120;
+            send(point(1, wordX, lineY, nc::TouchPoint::Phase::Down));
+            clock += 30;
+            send(point(1, wordX, lineY, nc::TouchPoint::Phase::Up));
+            char selected[64]{};
+            SendMessageW(g_editor, SCI_GETSELTEXT, 0, reinterpret_cast<LPARAM>(selected));
+            doubleTapWord = selected;
+
+            // Hold: 800 ms without moving asks for the editor context menu. The
+            // menu itself is modal, so --touch-check counts the request instead.
+            const int menusBefore = g_touchContextMenus;
+            clock += 1000;
+            send(point(1, centreX, centreY, nc::TouchPoint::Phase::Down));
+            clock += 800;
+            send(point(1, centreX, centreY, nc::TouchPoint::Phase::Up));
+            holdOk = g_touchContextMenus == menusBefore + 1;
+
+            // Pinch: two fingers spread from 120 px to 200 px, which is more than
+            // one 20 % step, and the zoom level must move with it.
+            const int zoomBefore = static_cast<int>(SendMessageW(g_editor, SCI_GETZOOM, 0, 0));
+            clock += 1000;
+            send(point(1, centreX - 60, centreY, nc::TouchPoint::Phase::Down));
+            clock += 20;
+            send(point(2, centreX + 60, centreY, nc::TouchPoint::Phase::Down));
+            clock += 20;
+            send(point(2, centreX + 140, centreY, nc::TouchPoint::Phase::Move));
+            clock += 20;
+            send(point(2, centreX + 140, centreY, nc::TouchPoint::Phase::Up));
+            clock += 20;
+            send(point(1, centreX - 60, centreY, nc::TouchPoint::Phase::Up));
+            zoom = static_cast<int>(SendMessageW(g_editor, SCI_GETZOOM, 0, 0)) - zoomBefore;
+
+            // Inertia: a fast flick keeps gliding after the finger is gone.
+            SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+            clock += 1000;
+            send(point(1, centreX, centreY + 100, nc::TouchPoint::Phase::Down));
+            for (int i = 1; i <= 5; ++i) {
+                clock += 16;
+                send(point(1, centreX, centreY + 100 - i * 20, nc::TouchPoint::Phase::Move));
+            }
+            clock += 1;
+            send(point(1, centreX, centreY, nc::TouchPoint::Phase::Up));
+            const int atRelease = firstVisible(g_editor);
+            long long frame = clock;
+            while (inertiaFrames < 200) {
+                frame += 16;
+                if (!touchInertiaStep(frame)) break;
+                ++inertiaFrames;
+            }
+            g_editorTouch.inertia.stop();
+            if (inertiaFrames > 0) {
+                inertiaFrames = firstVisible(g_editor) - atRelease > 0 ? inertiaFrames : 0;
+            }
+
+            // Shell tap: replayed through the real WM_LBUTTONDOWN hit test. The
+            // activity bar is pure geometry, so nothing has to be repainted first.
+            g_activityIndex = 0;
+            g_showingResults = false;
+            const Layout shellLayout = computeLayout(g_main);
+            const int action = S(g_theme.activityBarActionSize);
+            const int activityX = shellLayout.activityBar.left + action / 2;
+            const int activityY = shellLayout.activityBar.top + action + action / 2;
+            clock += 1000;
+            const nc::TouchPoint shellPoint =
+                point(1, activityX, activityY, nc::TouchPoint::Phase::Down);
+            dispatchTouch(g_main, &shellPoint, 1, clock);
+            clock += 40;
+            const nc::TouchPoint shellUp =
+                point(1, activityX, activityY, nc::TouchPoint::Phase::Up);
+            dispatchTouch(g_main, &shellUp, 1, clock);
+            shellTapOk = g_activityIndex == 1 && g_showingResults;
+        }
+
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\touch-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "editor=%d pan=%d lines=%d\n"
+                         "tap=%d line=%d\n"
+                         "double_tap=%d word=%s\n"
+                         "hold=%d\n"
+                         "pinch=%d zoom=%d\n"
+                         "inertia=%d frames=%d\n"
+                         "shell_tap=%d activity=%d\n",
+                         g_editor ? 1 : 0, panLines > 0 ? 1 : 0, panLines,
+                         tapLine == 12 ? 1 : 0, tapLine,
+                         doubleTapWord == "beta" ? 1 : 0, doubleTapWord.c_str(), holdOk ? 1 : 0,
+                         zoom > 0 ? 1 : 0, zoom, inertiaFrames > 2 ? 1 : 0, inertiaFrames,
+                         shellTapOk ? 1 : 0, g_activityIndex);
+            std::fclose(file);
+        }
+        return 0;
+    }
 
     startupTrace("message-loop");
     int result = runMessageLoop();

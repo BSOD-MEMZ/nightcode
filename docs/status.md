@@ -2,7 +2,14 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-Last updated after the "VS Code surface" round: the Open Folder dialog now uses
+Last updated after the "touch input" round: the shell and every Scintilla child register for
+`WM_TOUCH`, and `src/touch.cpp` recognises VS Code's gestures (tap, 700 ms hold, pan, pinch)
+with the same thresholds and release inertia as `src/vs/base/browser/touch.ts`. Taps are
+replayed as real clicks so every existing hit test keeps working, drags scroll the editor and
+the explorer, and a flick keeps gliding on timer 45. Verified by `--touch-check` and
+`tests/touch_test.cpp`; there is no digitizer in this environment, so the platform half
+(`GetTouchInputInfo`) is the one part that could not be exercised here. The previous round was
+the "VS Code surface" one: the Open Folder dialog now uses
 `IFileOpenDialog` + `FOS_PICKFOLDERS` instead of the XP-era `SHBrowseForFolder`; modal
 prompts use a reusable VS Code dialog widget (`src/vcdialog.cpp`) and failures surface in a
 reusable bottom-right notification toast (`src/infobar.cpp`); the editor grew a minimap
@@ -21,7 +28,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Empty editor group when the last tab closes: letterpress + command/keybinding table | ✅ | `--demo-empty` (tabs=0, watermark rows); screenshot |
 | Scintilla editor, Lexilla highlighting for 30 languages + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake) | ✅ | `--diag` style dump; `--language python` proves the per-tab lexer switch; `tests/languages_test.cpp` |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 + 1.148.0 chat/welcome overrides (`themes/tokens.json`) | ✅ 120 metrics / 81 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 + 1.148.0 chat/welcome overrides (`themes/tokens.json`) | ✅ 188 metrics / 106 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
 | New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
@@ -94,6 +101,45 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Git remote/branch actions: Push (with `--set-upstream` when the branch has none), Pull, branch picker | ✅ code | committed to no CI; `git push`/`pull` go through the user's credential helper |
 | Search view with real inputs: query box (Aa / ab / .* toggles), replace box behind a twisty, "files to include" / "files to exclude" behind a second twisty, debounced live search, Replace All | ✅ | `--search-check` → `4 results in 2 files`, then `Replaced 4 in 2 files`; `tests/replace_test.cpp` |
 | Replace in files: literal / whole-word / regex with `$1` capture expansion, preserve case, binary and size skips, temp-file + rename write | ✅ | `tests/replace_test.cpp` |
+
+## Touch input (2026-12-03)
+
+Windows sends touch as `WM_TOUCH` only to windows that called `RegisterTouchWindow`;
+without it the finger is promoted to a mouse, so a drag in Scintilla selected text and a
+swipe did nothing. Both the shell and every Scintilla child now register, and
+`src/touch.cpp` turns the finger sequence into the gestures VS Code's own recogniser
+(`src/vs/base/browser/touch.ts`) defines:
+
+| Gesture | Behaviour |
+|---|---|
+| Tap | Replayed as `WM_LBUTTONDOWN`/`UP` at the release point: the shell opens tabs, menu titles, welcome rows, status-bar pickers; the editor places the caret through Scintilla's own hit test |
+| Double tap (second tap within 400 ms, `touch.ts:84`) | Scintilla counts the repeated DOWN itself with `GetDoubleClickTime()`, so the word under the finger is selected |
+| Drag | Scrolls: `SCI_LINESCROLL` for the editor (sub-line remainder carried in `panCarryY`), pixel offsets for the explorer list and the Source Control graph. A drag never also clicks |
+| Release | Inertia from the last four samples with VS Code's `SCROLL_FRICTION` −0.005 px/ms² (`touch.ts:71,298-330`), on timer 45 at 16 ms |
+| Hold 700 ms (`touch.ts:73`) | Editor context menu at the finger (`showEditorContextMenu`); chrome right-click replay |
+| Two-finger pinch | Editor zoom in Scintilla points via `SCI_SETZOOM`, accumulated in 20 % steps (inferred; VS Code's gesture layer has no pinch) |
+
+Thresholds live in `themes/tokens.json` (`touchHoldDelay` 700, `touchTapSlop` 30,
+`touchTapCountWindow` 400) so a DPI change rescales the slop; the friction is a physics
+constant and stays in `src/touch.cpp`.
+
+Verification: `.\build\NightCode.exe --touch-check` writes `build\touch-check.txt`:
+
+```
+editor=1 pan=1 lines=5
+tap=1 line=12
+double_tap=1 word=beta
+hold=1
+pinch=1 zoom=2
+inertia=1 frames=15
+shell_tap=1 activity=1
+```
+
+The same sequences are unit tested in `tests/touch_test.cpp` (tap / double-tap window /
+hold / pan / pinch / inertia). Note what is *not* adapted: the chat panel, terminal panel,
+Markdown preview, viewers and minimap are separate child windows that are deliberately not
+registered, so a finger there still acts as a mouse (taps work, dragging does not). There is
+no touch text selection — the context menu's Select All is the way in.
 
 ## Search view inputs and replace in files (2026-12-02)
 
@@ -525,6 +571,7 @@ roughly another 20 MB by dropping DirectWrite from the editor.
 | DSH backend assessment | `docs/dsh-backend-assessment.md` |
 | KanadeAI backend reference | `docs/kanadeai.md` |
 | Theme + token loading | `src/theme.cpp`, `themes/tokens.json` |
+| Touch gestures (tap / hold / pan / pinch / inertia) | `src/touch.cpp`, wired in `src/main.cpp` (`dispatchTouch`, `editorTouchScroll`, `shellTouchTap`) |
 | Strings | `src/i18n.cpp` (positional table, static_assert) |
 | Icon rasteriser | `tools/make-icons.py` (codicon + seti, 6 colour variants) |
 

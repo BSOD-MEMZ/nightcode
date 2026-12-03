@@ -509,6 +509,10 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("partTitleLabelPadX", &partTitleLabelPadX);
     metric("paneHeaderFontSize", &sectionFontSizePx);
     metric("listRowHeight", &listRowHeight);
+    metric("touchHoldDelay", &touchHoldDelay);
+    metric("touchTapSlop", &touchTapSlop);
+    metric("touchTapCountWindow", &touchTapCountWindow);
+    metric("touchPinchStepPercent", &touchPinchStepPercent);
     metric("treeIndent", &treeIndent);
     metric("listTwistySize", &listTwistySize);
     metric("listIconSize", &listIconSize);
