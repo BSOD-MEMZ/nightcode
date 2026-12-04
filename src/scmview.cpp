@@ -88,7 +88,7 @@ void ScmView::rebuildRows() {
         ScmRow header;
         header.kind = ScmRow::Kind::GroupHeader;
         header.stagedGroup = true;
-        header.label = L"Staged Changes (" + std::to_wstring(staged.size()) + L")";
+        header.label = L"Staged Changes";
         rows_.push_back(std::move(header));
         if (!stagedCollapsed_) {
             for (int index : staged) {
@@ -110,7 +110,7 @@ void ScmView::rebuildRows() {
         ScmRow header;
         header.kind = ScmRow::Kind::GroupHeader;
         header.stagedGroup = false;
-        header.label = L"Changes (" + std::to_wstring(unstaged.size()) + L")";
+        header.label = L"Changes";
         rows_.push_back(std::move(header));
         if (!changesCollapsed_) {
             for (int index : unstaged) {

@@ -305,6 +305,34 @@ constexpr Entry kStrings[] = {
     {L"OK", L"确定"},                                                      // Ok
     {L"Your changes will be lost if you don't save them.",
      L"如果不保存，你的更改将丢失。"},                                        // ChangesLostDetail
+    {L"Search", L"搜索"},                                                  // SearchViewTitle
+    {L"Search", L"搜索"},                                                  // SearchQueryPlaceholder
+    {L"Replace", L"替换"},                                                 // ReplaceInputPlaceholder
+    {L"files to include", L"要包含的文件"},                                 // FilesToIncludeTitle
+    {L"files to exclude", L"要排除的文件"},                                 // FilesToExcludeTitle
+    {L"e.g. *.ts, src/**/include", L"例如 *.ts, src/**/include"},           // FilesToIncludeHint
+    {L"e.g. *.ts, src/**/exclude", L"例如 *.ts, src/**/exclude"},           // FilesToExcludeHint
+    {L"Use Exclude Settings and Ignore Files", L"使用“排除设置”和“忽略文件”"},  // UseExcludeSettings
+    {L"Open in editor", L"在编辑器中打开"},                                 // OpenInEditor
+    {L"No results found.", L"未找到结果。"},                                // NoResultsFound
+    {L"Match Case", L"区分大小写"},                                        // MatchCase
+    {L"Match Whole Word", L"匹配整个单词"},                                 // MatchWholeWord
+    {L"Use Regular Expression", L"使用正则表达式"},                          // UseRegularExpression
+    {L"Toggle Replace", L"切换替换"},                                       // ToggleReplace
+    {L"Toggle Search Details", L"切换搜索详细信息"},                         // ToggleSearchDetails
+    {L"Clear Search Results", L"清除搜索结果"},                             // ClearSearchResults
+    {L"Collapse All", L"全部折叠"},                                         // CollapseAll
+    {L"Expand All", L"全部展开"},                                           // ExpandAll
+    {L"View as Tree", L"以树状视图查看"},                                    // ViewAsTree
+    {L"View as List", L"以列表视图查看"},                                    // ViewAsList
+    {L"Refresh", L"刷新"},                                                 // Refresh
+    {L"Dismiss", L"关闭"},                                                 // Dismiss
+    {L"%d result in %d file", L"%d 个结果，共 %d 个文件"},                    // SearchResultsOneOne
+    {L"%d result in %d files", L"%d 个结果，共 %d 个文件"},                   // SearchResultsOneMany
+    {L"%d results in %d file", L"%d 个结果，共 %d 个文件"},                   // SearchResultsManyOne
+    {L"%d results in %d files", L"%d 个结果，共 %d 个文件"},                  // SearchResultsManyMany
+    {L"Could not write the file", L"无法写入文件"},                          // ReplaceFailed
+    {L"Ctrl+Enter to commit", L"Ctrl+Enter 提交"},                          // CommitHint
 };
 
 bool g_chinese = false;

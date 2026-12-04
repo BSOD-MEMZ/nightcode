@@ -96,6 +96,24 @@ CODICONS = {
     "thumbsup": 0xEB6C,
     "thumbsdown": 0xEB6B,
     "edit": 0xEA73,
+    # Search view title actions and results rows (searchActionsTopBar.ts:91-206,
+    # searchActionsRemoveReplace.ts:54-81) plus the SCM row actions
+    # (scm.contribution.ts menus). Codepoints from codiconsLibrary.ts.
+    "list-flat": 0xEB84,
+    "list-tree": 0xEB86,
+    "collapse-all": 0xEAC5,
+    "expand-all": 0xEB95,
+    "search-stop": 0xEB4E,
+    "exclude": 0xEAE5,
+    "discard": 0xEAE2,
+    "compare-changes": 0xEAFD,
+    "diff-multiple": 0xEC23,
+    "git-branch": 0xEC6F,
+    "tag": 0xEA66,
+    "remove": 0xEB3B,
+    "cloud-upload": 0xEAC3,
+    "sync": 0xEA77,
+    "repo": 0xEA62,
 }
 
 # VS Code draws chrome icons in the foreground colour; the inactive state uses

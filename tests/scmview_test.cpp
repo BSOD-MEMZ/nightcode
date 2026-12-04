@@ -47,8 +47,8 @@ int main() {
     check(view.rows().size() == 2, "an empty repository still shows both group headers");
     check(view.rows()[0].kind == nc::ScmRow::Kind::GroupHeader && view.rows()[0].stagedGroup,
           "the first header is Staged Changes");
-    check(view.rows()[0].label == L"Staged Changes (0)", "the staged header carries its count");
-    check(view.rows()[1].label == L"Changes (0)", "the changes header carries its count");
+    check(view.rows()[0].label == L"Staged Changes", "the staged header is the bare label");
+    check(view.rows()[1].label == L"Changes", "the changes header is the bare label");
 
     std::vector<nc::ScmChange> changes;
     changes.push_back(makeChange(L"src\\main.cpp", L' ', L'M', 3, 1));   // unstaged

@@ -28,7 +28,7 @@
     "editorWidget.background": "#252526",
     "widget.border": "#454545",
     "scrollbarSlider.background": "#79797966",
-    "badge.background": "#007ACC"
+    "badge.background": "#4D4D4D"
   },
   "tokenColors": [
     { "scope": "source", "settings": { "foreground": "#D4D4D4" } },

@@ -106,6 +106,8 @@ ID2D1StrokeStyle *g_roundStroke = nullptr;
 IDWriteTextFormat *g_fmtUi = nullptr;
 IDWriteTextFormat *g_fmtUiBold = nullptr;
 IDWriteTextFormat *g_fmtUiSmall = nullptr;        // 12 px: graph badge description, panel tabs
+IDWriteTextFormat *g_fmtUiTiny = nullptr;         // 11 px: part title, h4, count badge
+IDWriteTextFormat *g_fmtUiTinyBold = nullptr;     // 11 px semibold: view pane headers
 IDWriteTextFormat *g_fmtUiDescription = nullptr;  // 0.9em: list label descriptions (author)
 IDWriteTextFormat *g_fmtSection = nullptr;
 IDWriteTextFormat *g_fmtIcons = nullptr;
@@ -123,6 +125,9 @@ bool g_diag = false;
 bool g_dirty = false;
 bool g_demoFind = false;
 bool g_demoSearch = false;
+// --sidebar-check: dump the search view's computed geometry and quit, the same
+// "state over pixels" route the other --*-check flags take.
+bool g_sidebarCheck = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
@@ -336,6 +341,8 @@ void enableTouchInput(HWND hwnd);
 void forgetTouchTarget(HWND hwnd);
 void showSourceControlView(bool reload);
 void refreshSourceControlView();
+void openFile(const std::wstring &path);
+void openDiffTab(const std::wstring &root, const std::wstring &path, bool staged);
 void clampGraphScroll();
 void revealGraphRow(int row);
 void showInlineChat();
@@ -716,13 +723,29 @@ bool g_showingResults = false;
 // the include/exclude globs survive until the next search) and the grouped rows.
 nc::SearchQuery g_searchQuery;
 std::vector<nc::SearchFileResult> g_searchFiles;
-// Flattened tree rows: a file header followed by its matches, in paint order.
+// Flattened tree rows in paint order. The default layout is a list of files with
+// their matches under them ("search.defaultViewMode": "list"); the tree layout
+// inserts folder rows between the workspace root and the files.
 struct SearchRow {
-    bool header = true;
-    int file = 0;
-    int match = 0;
+    enum class Kind { Folder, File, Match };
+    Kind kind = Kind::File;
+    int file = -1;
+    int match = -1;
+    int depth = 0;
+    bool expanded = true;
+    std::wstring folder;      // Folder rows: the label painted in the row
+    std::wstring folderPath;  // Folder rows: the workspace-relative path
 };
 std::vector<SearchRow> g_searchRows;
+// Hover actions of the result rows, filled by the painter (icons right-to-left).
+std::vector<std::string> g_searchRowActions;
+std::vector<int> g_searchRowActionRows;
+// True when the replace row is hidden, which makes the file rows show the badge
+// instead of the action bar (searchview.css:336-343 hides the badge on hover).
+bool g_searchReplaceAllHiddenForHover = false;
+bool g_searchTreeLayout = false;  // search.defaultViewMode list|tree
+// Tree layout: folders the user collapsed, keyed by workspace-relative path.
+std::set<std::wstring> g_collapsedSearchFolders;
 std::wstring g_searchSummary;
 bool g_searchTruncated = false;
 std::wstring g_statusMessage;
@@ -1434,8 +1457,11 @@ Layout computeLayout(HWND hwnd) {
 //
 // The graph occupies the pane body below the 22 px "GRAPH" header, like VS Code's
 // view pane. Scroll offsets are in device pixels, matching the explorer list.
+int scmSectionEnd(const Layout &l);
+
 int graphBodyHeight(const Layout &l) {
-    return std::max<int>(0, (l.sidebar.bottom - l.sidebar.top) - S(g_theme.paneHeaderHeight));
+    const int top = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+    return std::max<int>(0, l.sidebar.bottom - top);
 }
 
 int graphRowHeight() { return S(g_theme.listRowHeight); }
@@ -1470,23 +1496,7 @@ void revealGraphRow(int row) {
     clampGraphScroll();
 }
 
-// VS Code hides pane-header title actions until the pane is hovered or focused
-// (paneview.css:72-75). The graph has two that this build implements: refresh and
-// "go to current history item"; the reference picker and view-mode menu need
-// surfaces this build does not have, so they are absent rather than fake.
-bool graphHeaderActionsVisible() {
-    return g_hoverSidebar || GetFocus() == g_main;
-}
 
-// index 0 is the right-most action (refresh), index 1 sits to its left.
-RECT graphHeaderActionRect(const Layout &l, int index) {
-    const int size = S(g_theme.graphHeaderActionSize);
-    const int gap = S(g_theme.graphHeaderActionGap);
-    const int top = l.sidebar.top + (S(g_theme.paneHeaderHeight) - size) / 2;
-    const int right = l.sidebar.right - S(g_theme.graphHeaderActionsMarginRight) -
-                      index * (size + gap);
-    return RECT{right - size, top, right, top + size};
-}
 
 // Keeps focus on the shell for the graph list (WM_SETFOCUS normally forwards to
 // Scintilla). The shell is a plain top-level window, so this is what lets the
@@ -1526,6 +1536,8 @@ void rebuildTextFormats() {
     if (g_fmtUi) g_fmtUi->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
     if (g_fmtUiSmall) g_fmtUiSmall->Release();
+    if (g_fmtUiTiny) g_fmtUiTiny->Release();
+    if (g_fmtUiTinyBold) g_fmtUiTinyBold->Release();
     if (g_fmtUiDescription) g_fmtUiDescription->Release();
     if (g_fmtSection) g_fmtSection->Release();
     g_fmtUi = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
@@ -1534,6 +1546,16 @@ void rebuildTextFormats() {
                              DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_fmtUiSmall = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 1),
                               DWRITE_FONT_WEIGHT_NORMAL);
+    // 11 px surfaces: the sidebar part title (part.css:73, normal weight), the
+    // search "files to include" headings (searchview.css:158) and count badges
+    // (countBadge.css:9).
+    g_fmtUiTiny = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 2),
+                             DWRITE_FONT_WEIGHT_NORMAL);
+    // View pane headers are bold in VS Code, except for CJK locales where
+    // paneview.css:96-104 forces normal weight.
+    g_fmtUiTinyBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 2),
+                                 nc::isChinese() ? DWRITE_FONT_WEIGHT_NORMAL
+                                                 : DWRITE_FONT_WEIGHT_BOLD);
     // List label descriptions are 0.9em of the 13 px workbench font (iconlabel.css:70).
     g_fmtUiDescription =
         makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx) * 0.9f,
@@ -3285,7 +3307,1339 @@ void paintEmptyEditorGroup(const Layout &l) {
     }
 }
 
+// ------------------------------------------------------- Search view inputs
+//
+// VS Code's search view (searchWidget.ts) is four real inputs: the query with its
+// Aa / ab / .* toggles inside the field, a replace input behind a 16 px twisty,
+// and the "files to include" / "files to exclude" fields behind the ellipsis
+// button. They are child EDITs here for the same reason the SCM commit box is:
+// IME, caret, selection and clipboard come for free, and the shell never paints
+// over them.
+HWND g_searchQueryEdit = nullptr;
+HWND g_searchReplaceEdit = nullptr;
+HWND g_searchIncludeEdit = nullptr;
+HWND g_searchExcludeEdit = nullptr;
+WNDPROC g_searchEditProc = nullptr;
+bool g_searchReplaceVisible = true;   // searchView.ts:601 showReplace defaults to true
+bool g_searchFiltersVisible = false;  // query-details starts collapsed (searchView.ts:441-443)
+bool g_searchPreserveCase = false;    // replace input's preserve-case toggle
+bool g_searchUseExcludes = true;      // "Use Exclude Settings and Ignore Files" defaults on
+// Typing debounces the search; timer 40 fires when the user pauses.
+bool g_searchDebounceArmed = false;
+// Where the result tree starts, cached by paintSidebar so the click hit-test can
+// use the same value the painter used.
+int g_searchTreeTop = 0;
+
+// Every rect the search view draws, so its hit tests cannot drift from its paint.
+// The geometry comes from searchview.css / searchwidget.ts (see Theme tokens),
+// never from a literal in C++.
+struct SearchViewFrame {
+    RECT toggleReplace{};
+    RECT query{};        // input box including its 1 px border
+    RECT queryEdit{};    // the EDIT child inside it
+    RECT caseToggle{};
+    RECT wordToggle{};
+    RECT regexToggle{};
+    RECT replace{};
+    RECT replaceEdit{};
+    RECT preserveToggle{};
+    RECT replaceAll{};   // 22 px icon action (replace-all)
+    RECT detailsMore{};  // 25x16 ellipsis button
+    RECT include{};
+    RECT includeEdit{};
+    RECT exclude{};
+    RECT excludeEdit{};
+    RECT excludeToggle{};
+    RECT message{};      // "N results in M files" block
+    RECT openInEditor{}; // link box inside the message
+    int rowsTop = 0;
+    int rowsBottom = 0;
+    int rowRight = 0;    // row content right edge (scrollbar excluded)
+    bool messageVisible = false;
+};
+SearchViewFrame g_searchFrame;
+
+std::wstring searchEditText(HWND edit) {
+    if (!edit) return {};
+    wchar_t buffer[1024]{};
+    const int length = GetWindowTextW(edit, buffer, static_cast<int>(std::size(buffer)));
+    return length > 0 ? std::wstring(buffer, static_cast<size_t>(length)) : std::wstring();
+}
+
+void searchRunFromEdits();
+int paintSearchInputs(const Layout &l, int top);
+// Search result row actions (defined below with the rest of the search view).
+void openSearchResultsInEditor();
+void dismissSearchFile(const SearchRow &entry);
+void replaceInSearchFile(const SearchRow &entry);
+void buildSearchRows();
+// Defined further down, together with the rest of the find-in-files plumbing.
+void runFindInFilesWith(const std::string &query);
+void reloadTabFromDisk(int index);
+
+// ------------------------------------------------------------ small helpers
+
+// True when `pt` is inside `rect` (Win32's PtInRect without its LONG coercion).
+bool rectContains(const RECT &rect, const POINT &pt) {
+    return pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
+}
+
+// The input boxes use the chrome font, not DEFAULT_GUI_FONT (Tahoma 8 pt): VS Code
+// draws them in the 13 px workbench font (findInput.css:11-14).
+HFONT g_editFont = nullptr;
+int g_editFontDpi = 0;
+HFONT editFont() {
+    if (g_editFont && g_editFontDpi == g_dpi) return g_editFont;
+    if (g_editFont) {
+        DeleteObject(g_editFont);
+        g_editFont = nullptr;
+    }
+    LOGFONTW lf{};
+    lf.lfHeight = -S(g_theme.uiFontSizePx);
+    lf.lfWeight = FW_NORMAL;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    const std::wstring family = g_uiFontFamily.empty() ? L"Segoe UI" : g_uiFontFamily;
+    wcsncpy_s(lf.lfFaceName, family.c_str(), _TRUNCATE);
+    g_editFont = CreateFontIndirectW(&lf);
+    g_editFontDpi = g_dpi;
+    return g_editFont;
+}
+
+// EDIT controls inside the sidebar are standard controls, so their colours come from
+// the parent's WM_CTLCOLOREDIT: inputBackground / inputForeground
+// (inputColors.ts:20-26). The brush is cached by colour so a theme switch rebuilds it.
+HBRUSH g_editBrush = nullptr;
+COLORREF g_editBrushColor = 0xFFFFFFFF;
+HBRUSH editBackgroundBrush() {
+    const COLORREF wanted =
+        RGB(g_theme.inputBackground.r, g_theme.inputBackground.g, g_theme.inputBackground.b);
+    if (g_editBrush && g_editBrushColor == wanted) return g_editBrush;
+    if (g_editBrush) DeleteObject(g_editBrush);
+    g_editBrush = CreateSolidBrush(wanted);
+    g_editBrushColor = wanted;
+    return g_editBrush;
+}
+
+// The four search inputs. Each is a real EDIT so IME, caret, selection and the
+// clipboard behave, but the chrome around them (border, radius, 26 px height) is
+// painted by the shell and the placeholder is drawn by the subclass below in
+// input.placeholderForeground rather than the system cue-banner grey.
+struct EditCue {
+    HWND edit = nullptr;
+    const wchar_t *text = L"";
+};
+EditCue g_editCues[4];
+
+const wchar_t *searchCueFor(HWND edit) {
+    for (const EditCue &cue : g_editCues) {
+        if (cue.edit == edit) return cue.text ? cue.text : L"";
+    }
+    return L"";
+}
+
+void paintEditCue(HDC dc, HWND edit) {
+    const wchar_t *cue = searchCueFor(edit);
+    if (!cue || !*cue) return;
+    if (GetWindowTextLengthW(edit) > 0) return;
+    const DWORD margins = static_cast<DWORD>(SendMessageW(edit, EM_GETMARGINS, 0, 0));
+    RECT rc{};
+    GetClientRect(edit, &rc);
+    rc.left += static_cast<LONG>(LOWORD(margins)) + S(1);
+    const HGDIOBJ old = SelectObject(dc, editFont());
+    SetBkMode(dc, TRANSPARENT);
+    const nc::Rgba colour =
+        blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground);
+    SetTextColor(dc, RGB(colour.r, colour.g, colour.b));
+    DrawTextW(dc, cue, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+LRESULT CALLBACK searchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN) {
+                // Enter searches immediately instead of waiting for the debounce.
+                if (g_searchDebounceArmed) {
+                    KillTimer(g_main, 40);
+                    g_searchDebounceArmed = false;
+                }
+                searchRunFromEdits();
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                SetFocus(g_editor);
+                return 0;
+            }
+            break;
+        case WM_CHAR:
+            // A single-line EDIT beeps on Return; the handler above took it.
+            if (wParam == VK_RETURN) return 0;
+            break;
+        case WM_KILLFOCUS:
+            searchRunFromEdits();
+            break;
+        case WM_PAINT: {
+            // Paint the control itself, then the placeholder over it, in one pass so
+            // the field never flickers between the two.
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+            paintEditCue(dc, hwnd);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        default:
+            break;
+    }
+    return CallWindowProcW(g_searchEditProc ? g_searchEditProc : DefWindowProcW, hwnd, msg,
+                           wParam, lParam);
+}
+
+void searchEnsureEdits() {
+    if (g_searchQueryEdit) return;
+    auto create = []() {
+        return CreateWindowExW(0, L"EDIT", L"",
+                               WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10,
+                               g_main, nullptr, g_instance, nullptr);
+    };
+    g_searchQueryEdit = create();
+    g_searchReplaceEdit = create();
+    g_searchIncludeEdit = create();
+    g_searchExcludeEdit = create();
+    const EditCue cues[] = {{g_searchQueryEdit, nc::T(nc::Str::SearchQueryPlaceholder)},
+                             {g_searchReplaceEdit, nc::T(nc::Str::ReplaceInputPlaceholder)},
+                             {g_searchIncludeEdit, nc::T(nc::Str::FilesToIncludeHint)},
+                             {g_searchExcludeEdit, nc::T(nc::Str::FilesToExcludeHint)}};
+    for (size_t i = 0; i < std::size(cues); ++i) g_editCues[i] = cues[i];
+    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
+                      g_searchExcludeEdit}) {
+        if (!edit) continue;
+        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+        g_searchEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+            edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(searchEditProc)));
+    }
+}
+
+// Clear Search Results: empties the four inputs and the tree (searchView.ts:2310-2320).
+void searchClearResults() {
+    searchEnsureEdits();
+    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
+                      g_searchExcludeEdit}) {
+        if (edit) SetWindowTextW(edit, L"");
+    }
+    g_searchQuery = nc::SearchQuery{};
+    g_searchFiles.clear();
+    g_searchRows.clear();
+    g_searchResults.clear();
+    g_searchSummary.clear();
+    g_collapsedSearchFolders.clear();
+    g_searchFrame = SearchViewFrame{};
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+bool searchHasCollapsedFile() {
+    if (!g_collapsedSearchFolders.empty()) return true;
+    for (const nc::SearchFileResult &file : g_searchFiles) {
+        if (!file.expanded) return true;
+    }
+    return false;
+}
+
+// Collapse All / Expand All. VS Code collapses the deepest expanded level
+// (searchActionsTopBar.ts:91-133); the file groups are that level in list layout.
+void searchToggleCollapseAll() {
+    const bool expand = searchHasCollapsedFile();
+    for (nc::SearchFileResult &file : g_searchFiles) file.expanded = expand;
+    if (expand) g_collapsedSearchFolders.clear();
+    buildSearchRows();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void searchRunFromEdits() {
+    searchEnsureEdits();
+    const std::wstring query = searchEditText(g_searchQueryEdit);
+    g_searchQuery.text = narrow(query);
+    g_searchQuery.include = narrow(searchEditText(g_searchIncludeEdit));
+    g_searchQuery.exclude = narrow(searchEditText(g_searchExcludeEdit));
+    if (g_searchQuery.text.empty()) {
+        g_searchFiles.clear();
+        g_searchRows.clear();
+        g_searchResults.clear();
+        g_searchSummary.clear();
+        g_showingResults = true;
+        g_activityIndex = 1;
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    runFindInFilesWith(g_searchQuery.text);
+}
+
+void searchToggleReplaceRow() {
+    g_searchReplaceVisible = !g_searchReplaceVisible;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void searchToggleFilterRows() {
+    g_searchFiltersVisible = !g_searchFiltersVisible;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Replace All: rewrites the files on disk, then re-runs the search so the tree
+// shows the new state (VS Code does the same).
+void searchReplaceAll() {
+    searchEnsureEdits();
+    const std::string query = narrow(searchEditText(g_searchQueryEdit));
+    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
+    if (query.empty()) return;
+    if (g_rootDir.empty()) {
+        g_statusMessage = nc::isChinese() ? L"请先打开一个文件夹" : L"Open a folder first";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+
+    nc::SearchRequest request;
+    g_searchQuery.text = query;
+    nc::applyQueryToRequest(g_searchQuery, &request);
+    request.query = query;
+    if (request.includeExtensions.empty()) {
+        request.includeExtensions = nc::sourceFileExtensions();
+        request.includeExtensions.push_back(".txt");
+    }
+    request.root = g_rootDir;
+
+    nc::ReplaceOptions options;
+    options.preserveCase = false;
+    options.regexCaptureGroups = g_searchQuery.useRegex;
+    const nc::ReplaceResult result = nc::replaceInFiles(request, replacement, options);
+
+    if (result.patternInvalid) {
+        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
+    } else {
+        wchar_t message[200]{};
+        swprintf_s(message, nc::isChinese() ? L"已替换 %d 处，涉及 %d 个文件" : L"Replaced %d in %d files",
+                   result.replaced, result.filesChanged);
+        g_statusMessage = message;
+        if (!result.failed.empty()) {
+            g_statusMessage += L"  (" +
+                               std::wstring(nc::isChinese() ? L"部分文件失败" : L"some files failed") +
+                               L")";
+        }
+    }
+    // Reload any tab whose file just changed, so the editor never shows stale text.
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.mode != EditorText || tab.path.empty()) continue;
+        reloadTabFromDisk(i);
+    }
+    // Re-run the query first: refreshing sets its own status line, which would
+    // otherwise overwrite the "Replaced N in M files" report.
+    const std::wstring report = g_statusMessage;
+    searchRunFromEdits();
+    g_statusMessage = report;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+
+// First y of the scrollable rows in the sidebar: below the 35 px part title, and
+// for the Source Control container below the SCM block and the 22 px GRAPH header.
+int sidebarRowsTop(const Layout &l) {
+    if (g_activityIndex == 2) return scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+    if (g_showingResults && g_activityIndex == 1) return g_searchFrame.rowsTop;
+    return l.sidebar.top + S(g_theme.titleBarHeight);
+}
+
+// ------------------------------------------------------- sidebar part title
+//
+// VS Code spends 35 px on the sidebar part title and merges a container's single
+// view into it (part.css:50-58, sidebarpart.css:20-24, viewPaneContainer.ts:1165).
+// That is why the Search container's title actions live up here rather than in a
+// separate 22 px pane header, which only containers with two views get (Source
+// Control: "Changes" + "Graph").
+
+struct TitleAction {
+    const char *icon = "";
+    RECT box{};
+};
+std::vector<TitleAction> g_titleActions;  // left-to-right, refreshed on every paint
+int g_hoverTitleAction = -1;
+
+// Paints the 35 px part title: 11 px label at 8+12 px, right-aligned 22 px icon
+// buttons (16 px glyph + 3 px padding, actionbar.css:41-53) with a 4 px gap.
+void paintSidebarTitle(const Layout &l, const std::wstring &label,
+                       std::initializer_list<const char *> icons) {
+    const int height = S(g_theme.titleBarHeight);
+    const RECT title{l.sidebar.left, l.sidebar.top, l.sidebar.right, l.sidebar.top + height};
+    // sideBarTitle.background defaults to sideBar.background (theme.ts:641).
+    fillRect(title, g_theme.sideBarBackground);
+
+    std::wstring text = label;
+    if (!nc::isChinese()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    drawText(text, g_fmtUiTiny, g_theme.sideBarTitleForeground,
+             static_cast<float>(title.left + S(g_theme.partTitlePaddingX) +
+                                S(g_theme.partTitleLabelPadX)),
+             static_cast<float>(title.top),
+             static_cast<float>(title.right - title.left - S(g_theme.partTitlePaddingX) * 2),
+             static_cast<float>(height));
+
+    const int box = S(g_theme.partTitleActionSize);
+    const int gap = S(g_theme.spacingUnit);
+    const int count = static_cast<int>(icons.size());
+    const int groupWidth = count * box + std::max(0, count - 1) * gap;
+    int left = title.right - S(g_theme.partTitlePaddingX) - gap - groupWidth;
+    std::vector<TitleAction> laid;
+    laid.reserve(icons.size());
+    for (const char *icon : icons) {
+        laid.push_back(TitleAction{icon, RECT{left, title.top + (height - box) / 2,
+                                              left + box,
+                                              title.top + (height - box) / 2 + box}});
+        left += box + gap;
+    }
+    for (size_t i = 0; i < laid.size(); ++i) {
+        const bool hovered = static_cast<int>(i) == g_hoverTitleAction;
+        if (hovered) {
+            fillRound(laid[i].box, g_theme.toolbarHoverBackground,
+                      static_cast<float>(S(g_theme.actionLabelRadius)));
+        }
+        const int pad = S(g_theme.partTitleActionPadding);
+        RECT glyph{laid[i].box.left + pad, laid[i].box.top + pad, laid[i].box.right - pad,
+                   laid[i].box.bottom - pad};
+        drawIconVariant(laid[i].icon, glyph, hovered ? "active" : "normal", 16);
+    }
+    g_titleActions = std::move(laid);
+}
+
+// --------------------------------------------------------------- search view
+//
+// Layout follows 1.148.0 searchview.css / searchWidget.ts exactly; every number is
+// a Theme metric whose tokens.json entry cites the rule. The widget block is:
+//
+//   [>] 18-> [ query ............ Aa ab .* ]          6 px above and below
+//        [ replace ............ ab ] [replace-all]    6 px below the query
+//        [ ... ]                                      query-details toggle
+//   "N results in M files - Open in editor"           pulled 5 px up
+//   22 px rows: twistie 16, indent 8/depth, icon 16+6, label, path, badge
+
+int searchInputHeight() { return S(g_theme.searchInputHeight); }
+int searchRowLeft(const Layout &l) { return l.sidebar.left; }
+
+// One input box: 4 px radius, inputBackground fill, a 1 px focusBorder outline
+// inset by 1 px (inputBox.css:9-14, style.css:269-285).
+void paintInputBox(const RECT &box, bool focused) {
+    fillRound(box, g_theme.inputBackground, static_cast<float>(S(g_theme.inputRadius)));
+    const float radius = static_cast<float>(S(g_theme.inputRadius));
+    const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(
+        D2D1::RectF(static_cast<float>(box.left) + 0.5f, static_cast<float>(box.top) + 0.5f,
+                    static_cast<float>(box.right) - 0.5f,
+                    static_cast<float>(box.bottom) - 0.5f),
+        radius, radius);
+    if (focused) {
+        g_brush->SetColor(toD2D(g_theme.focusBorder));
+        g_renderTarget->DrawRoundedRectangle(rounded, g_brush, 1.0f);
+    } else if (g_theme.inputBorder.a > 0) {
+        g_brush->SetColor(toD2D(g_theme.inputBorder));
+        g_renderTarget->DrawRoundedRectangle(rounded, g_brush, 1.0f);
+    }
+}
+
+// Aa / ab / .* and the other in-input toggles: a 20x20 box with a 3 px radius; the
+// checked state is inputOption.activeBackground with an activeBorder outline
+// (toggle.css:6-19, toggle.ts:236-242).
+void paintInputOption(const RECT &box, const char *icon, bool on, bool hovered) {
+    const float radius = static_cast<float>(S(g_theme.inputOptionRadius));
+    if (on) {
+        fillRound(box, g_theme.inputOptionActiveBackground, radius);
+        g_brush->SetColor(toD2D(g_theme.inputOptionActiveBorder));
+        g_renderTarget->DrawRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(static_cast<float>(box.left) + 0.5f,
+                            static_cast<float>(box.top) + 0.5f,
+                            static_cast<float>(box.right) - 0.5f,
+                            static_cast<float>(box.bottom) - 0.5f),
+                radius, radius),
+            g_brush, 1.0f);
+    } else if (hovered) {
+        fillRound(box, g_theme.toolbarHoverBackground, radius);
+    }
+    const int inset = S(g_theme.inputOptionInset) + 1;  // padding + 1 px border
+    RECT glyph{box.left + inset, box.top + inset, box.right - inset, box.bottom - inset};
+    drawIconVariant(icon, glyph, on ? "active" : "normal", S(g_theme.inputOptionSize) - inset * 2);
+}
+
+// A 22 px icon action: 16 px glyph with 2 px padding, hovered background uses
+// toolbar.hoverBackground at the action-label radius (actionbar.css:48-53).
+void paintIconAction(const RECT &box, const char *icon, bool hovered) {
+    if (hovered) {
+        fillRound(box, g_theme.toolbarHoverBackground,
+                  static_cast<float>(S(g_theme.actionLabelRadius)));
+    }
+    const int pad = S(g_theme.rowActionPadding);
+    RECT glyph{box.left + pad, box.top + pad, box.right - pad, box.bottom - pad};
+    drawIconVariant(icon, glyph, hovered ? "active" : "normal", 16);
+}
+
+// Sets an EDIT's internal margins so text starts at VS Code's 6 px padding and
+// stops before the in-input toggles (searchview.css:59-62).
+void searchSetEditMargins(HWND edit, int left, int right) {
+    if (!edit) return;
+    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELONG(std::max(0, left), std::max(0, right)));
+}
+
+// Draws the input rows and returns the y where the result rows start. All hit
+// boxes land in g_searchFrame so clicks and paint can never disagree.
+int paintSearchInputs(const Layout &l, int top) {
+    const int height = searchInputHeight();
+    const int indent = S(g_theme.searchTextIndent);
+    const int left = l.sidebar.left + S(g_theme.searchWidgetMarginLeft);
+    const int right = l.sidebar.right - S(g_theme.searchWidgetMarginRight);
+    const int gap = S(g_theme.spacingUnit);
+    int y = top + S(g_theme.searchWidgetPaddingY);
+    const int option = S(g_theme.inputOptionSize);
+    const int optionGap = S(g_theme.inputOptionGap);
+
+    // --- query row -----------------------------------------------------------
+    g_searchFrame.query = RECT{left + indent, y, right, y + height};
+    g_searchFrame.toggleReplace =
+        RECT{left, y, left + S(g_theme.searchToggleReplaceWidth), y + height};
+    {
+        const RECT box = g_searchFrame.toggleReplace;
+        if (rectContains(box, g_mousePoint)) {
+            fillRound(box, g_theme.toolbarHoverBackground,
+                      static_cast<float>(S(g_theme.inputRadius)));
+        }
+        const int glyphSize = S(g_theme.listTwistySize);
+        RECT glyph{box.left + (box.right - box.left - glyphSize) / 2,
+                   box.top + (box.bottom - box.top - glyphSize) / 2,
+                   box.left + (box.right - box.left + glyphSize) / 2,
+                   box.top + (box.bottom - box.top + glyphSize) / 2};
+        drawIconVariant(g_searchReplaceVisible ? "chevron-down" : "chevron-right", glyph,
+                        "normal", 16);
+    }
+
+    paintInputBox(g_searchFrame.query, g_searchQueryEdit && GetFocus() == g_searchQueryEdit);
+
+    const int groupRight = g_searchFrame.query.right - S(g_theme.inputOptionRight);
+    const int optionTop = g_searchFrame.query.top + S(g_theme.inputOptionTop);
+    g_searchFrame.regexToggle =
+        RECT{groupRight - option, optionTop, groupRight, optionTop + option};
+    g_searchFrame.wordToggle = RECT{g_searchFrame.regexToggle.left - optionGap - option, optionTop,
+                                    g_searchFrame.regexToggle.left - optionGap, optionTop + option};
+    g_searchFrame.caseToggle = RECT{g_searchFrame.wordToggle.left - optionGap - option, optionTop,
+                                    g_searchFrame.wordToggle.left - optionGap, optionTop + option};
+    struct OptionSpec {
+        RECT rect;
+        const char *icon;
+        bool on;
+    };
+    const OptionSpec options[] = {
+        {g_searchFrame.caseToggle, "case-sensitive", g_searchQuery.caseSensitive},
+        {g_searchFrame.wordToggle, "whole-word", g_searchQuery.wholeWord},
+        {g_searchFrame.regexToggle, "regex", g_searchQuery.useRegex},
+    };
+    for (const OptionSpec &spec : options) {
+        paintInputOption(spec.rect, spec.icon, spec.on, rectContains(spec.rect, g_mousePoint));
+    }
+
+    searchEnsureEdits();
+    g_searchFrame.queryEdit =
+        RECT{g_searchFrame.query.left + S(1), g_searchFrame.query.top + S(1),
+             g_searchFrame.caseToggle.left - optionGap, g_searchFrame.query.bottom - S(1)};
+    if (g_searchQueryEdit) {
+        SetWindowPos(g_searchQueryEdit, HWND_TOP, g_searchFrame.queryEdit.left,
+                     g_searchFrame.queryEdit.top,
+                     std::max(0, static_cast<int>(g_searchFrame.queryEdit.right - g_searchFrame.queryEdit.left)),
+                     std::max(0, static_cast<int>(g_searchFrame.queryEdit.bottom - g_searchFrame.queryEdit.top)),
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        searchSetEditMargins(g_searchQueryEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+    }
+    y = g_searchFrame.query.bottom;
+
+    // --- replace row ---------------------------------------------------------
+    // 6 px below the query, indented 18 px, with the replace-all icon action on the
+    // right (searchview.css:89-116).
+    if (g_searchReplaceVisible) {
+        const int rowTop = y + S(g_theme.searchReplaceMarginTop);
+        const int action = S(g_theme.partTitleActionSize);
+        g_searchFrame.replaceAll = RECT{right - action, rowTop + (height - action) / 2, right,
+                                        rowTop + (height - action) / 2 + action};
+        g_searchFrame.replace =
+            RECT{left + indent, rowTop, right - action - gap, rowTop + height};
+        paintInputBox(g_searchFrame.replace,
+                      g_searchReplaceEdit && GetFocus() == g_searchReplaceEdit);
+        const int optionTop2 = g_searchFrame.replace.top + S(g_theme.inputOptionTop);
+        g_searchFrame.preserveToggle = RECT{
+            g_searchFrame.replace.right - S(g_theme.inputOptionRight) - option, optionTop2,
+            g_searchFrame.replace.right - S(g_theme.inputOptionRight), optionTop2 + option};
+        paintInputOption(g_searchFrame.preserveToggle, "preserve-case", g_searchPreserveCase,
+                         rectContains(g_searchFrame.preserveToggle, g_mousePoint));
+        paintIconAction(g_searchFrame.replaceAll, "replace-all",
+                        rectContains(g_searchFrame.replaceAll, g_mousePoint));
+
+        g_searchFrame.replaceEdit =
+            RECT{g_searchFrame.replace.left + S(1), g_searchFrame.replace.top + S(1),
+                 g_searchFrame.preserveToggle.left - optionGap,
+                 g_searchFrame.replace.bottom - S(1)};
+        if (g_searchReplaceEdit) {
+            SetWindowPos(g_searchReplaceEdit, HWND_TOP, g_searchFrame.replaceEdit.left,
+                         g_searchFrame.replaceEdit.top,
+                         std::max(0, static_cast<int>(g_searchFrame.replaceEdit.right -
+                                                      g_searchFrame.replaceEdit.left)),
+                         std::max(0, static_cast<int>(g_searchFrame.replaceEdit.bottom -
+                                                      g_searchFrame.replaceEdit.top)),
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            searchSetEditMargins(g_searchReplaceEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+        }
+        y = g_searchFrame.replace.bottom;
+    } else if (g_searchReplaceEdit) {
+        ShowWindow(g_searchReplaceEdit, SW_HIDE);
+    }
+
+    // --- query details -------------------------------------------------------
+    // The ellipsis button is 25x16, right-aligned 2 px past the widget margin
+    // (searchview.css:117-132); the fields behind it are 25 px tall with an 11 px
+    // heading above each (searchview.css:134-159).
+    const int moreHeight = S(g_theme.searchDetailsMoreHeight);
+    g_searchFrame.detailsMore =
+        RECT{l.sidebar.right - S(g_theme.searchWidgetMarginRight) + S(2) -
+                 S(g_theme.searchDetailsMoreWidth),
+             y + S(2), l.sidebar.right - S(g_theme.searchWidgetMarginRight) + S(2),
+             y + S(2) + moreHeight};
+    {
+        const bool hovered = rectContains(g_searchFrame.detailsMore, g_mousePoint);
+        if (hovered) {
+            fillRound(g_searchFrame.detailsMore, g_theme.toolbarHoverBackground,
+                      static_cast<float>(S(g_theme.actionLabelRadius)));
+        }
+        RECT glyph{g_searchFrame.detailsMore.left + S(4), g_searchFrame.detailsMore.top - S(2),
+                   g_searchFrame.detailsMore.right - S(4), g_searchFrame.detailsMore.bottom + S(2)};
+        drawIconVariant("more", glyph, hovered ? "active" : "normal", 16);
+    }
+    y += moreHeight + S(2);
+
+    if (g_searchFiltersVisible) {
+        const int titleSize = S(g_theme.searchDetailsTitleSize);
+        const int fieldHeight = S(g_theme.searchDetailsInputHeight);
+        const int fieldLeft = left + indent;
+        drawText(nc::T(nc::Str::FilesToIncludeTitle), g_fmtUiTiny, g_theme.foreground,
+                 static_cast<float>(fieldLeft), static_cast<float>(y),
+                 static_cast<float>(right - fieldLeft), static_cast<float>(titleSize));
+        y += titleSize + S(g_theme.searchDetailsTitlePadTop);
+        g_searchFrame.include = RECT{fieldLeft, y, right, y + fieldHeight};
+        paintInputBox(g_searchFrame.include,
+                      g_searchIncludeEdit && GetFocus() == g_searchIncludeEdit);
+        y = g_searchFrame.include.bottom + gap;
+
+        drawText(nc::T(nc::Str::FilesToExcludeTitle), g_fmtUiTiny, g_theme.foreground,
+                 static_cast<float>(fieldLeft), static_cast<float>(y),
+                 static_cast<float>(right - fieldLeft), static_cast<float>(titleSize));
+        y += titleSize + S(g_theme.searchDetailsTitlePadTop);
+        g_searchFrame.exclude = RECT{fieldLeft, y, right, y + fieldHeight};
+        paintInputBox(g_searchFrame.exclude,
+                      g_searchExcludeEdit && GetFocus() == g_searchExcludeEdit);
+        const int optionTop3 = g_searchFrame.exclude.top + S(g_theme.inputOptionTop);
+        g_searchFrame.excludeToggle = RECT{
+            g_searchFrame.exclude.right - S(g_theme.inputOptionRight) - option, optionTop3,
+            g_searchFrame.exclude.right - S(g_theme.inputOptionRight), optionTop3 + option};
+        paintInputOption(g_searchFrame.excludeToggle, "exclude", g_searchUseExcludes,
+                         rectContains(g_searchFrame.excludeToggle, g_mousePoint));
+        y = g_searchFrame.exclude.bottom + S(g_theme.searchDetailsPadBottom);
+    } else {
+        if (g_searchIncludeEdit) ShowWindow(g_searchIncludeEdit, SW_HIDE);
+        if (g_searchExcludeEdit) ShowWindow(g_searchExcludeEdit, SW_HIDE);
+    }
+
+    searchEnsureEdits();
+    if (g_searchFiltersVisible) {
+        if (g_searchIncludeEdit) {
+            RECT field{g_searchFrame.include.left + S(1), g_searchFrame.include.top + S(1),
+                       g_searchFrame.include.right - S(1), g_searchFrame.include.bottom - S(1)};
+            SetWindowPos(g_searchIncludeEdit, HWND_TOP, field.left, field.top,
+                         std::max(0, static_cast<int>(field.right - field.left)),
+                         std::max(0, static_cast<int>(field.bottom - field.top)),
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            searchSetEditMargins(g_searchIncludeEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+        }
+        if (g_searchExcludeEdit) {
+            RECT field{g_searchFrame.exclude.left + S(1), g_searchFrame.exclude.top + S(1),
+                       g_searchFrame.excludeToggle.left - optionGap,
+                       g_searchFrame.exclude.bottom - S(1)};
+            SetWindowPos(g_searchExcludeEdit, HWND_TOP, field.left, field.top,
+                         std::max(0, static_cast<int>(field.right - field.left)),
+                         std::max(0, static_cast<int>(field.bottom - field.top)),
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            searchSetEditMargins(g_searchExcludeEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+        }
+    }
+
+    // --- messages ------------------------------------------------------------
+    // "N results in M files - Open in editor": 22 px side padding, 8 px below,
+    // pulled 5 px up under the widget (searchview.css:161-203).
+    g_searchFrame.messageVisible = false;
+    g_searchFrame.openInEditor = RECT{};
+    if (!g_searchQuery.text.empty()) {
+        const int messageTop =
+            y + S(g_theme.searchWidgetPaddingY) - S(g_theme.searchMessagesOffsetY);
+        const int messageHeight = S(g_theme.uiFontSizePx);
+        const int textLeft = l.sidebar.left + S(g_theme.searchMessagePadX);
+        const int textRight = l.sidebar.right - S(g_theme.searchMessagePadX);
+        const int matches = nc::totalMatchCount(g_searchFiles);
+        const int files = static_cast<int>(g_searchFiles.size());
+        std::wstring summary;
+        if (files == 0) {
+            summary = nc::T(nc::Str::NoResultsFound);
+        } else {
+            wchar_t buffer[160]{};
+            if (matches == 1 && files == 1) {
+                swprintf_s(buffer, nc::T(nc::Str::SearchResultsOneOne), matches, files);
+            } else if (matches == 1) {
+                swprintf_s(buffer, nc::T(nc::Str::SearchResultsOneMany), matches, files);
+            } else if (files == 1) {
+                swprintf_s(buffer, nc::T(nc::Str::SearchResultsManyOne), matches, files);
+            } else {
+                swprintf_s(buffer, nc::T(nc::Str::SearchResultsManyMany), matches, files);
+            }
+            summary = buffer;
+        }
+        drawText(summary, g_fmtUi, g_theme.searchResultsInfoForeground,
+                 static_cast<float>(textLeft), static_cast<float>(messageTop),
+                 static_cast<float>(textRight - textLeft), static_cast<float>(messageHeight));
+        if (files > 0) {
+            const int summaryRight =
+                textLeft + static_cast<int>(measureText(g_fmtUi, summary)) + S(3);
+            const std::wstring link = nc::T(nc::Str::OpenInEditor);
+            drawText(L"-", g_fmtUi, g_theme.searchResultsInfoForeground,
+                     static_cast<float>(summaryRight), static_cast<float>(messageTop),
+                     static_cast<float>(S(8)), static_cast<float>(messageHeight));
+            const int linkLeft = summaryRight + S(8);
+            drawText(link, g_fmtUi, g_theme.textLinkForeground,
+                     static_cast<float>(linkLeft), static_cast<float>(messageTop),
+                     static_cast<float>(textRight - linkLeft),
+                     static_cast<float>(messageHeight));
+            g_searchFrame.openInEditor = RECT{
+                linkLeft, messageTop, linkLeft + static_cast<int>(measureText(g_fmtUi, link)),
+                messageTop + messageHeight};
+        }
+        g_searchFrame.message = RECT{l.sidebar.left, messageTop, l.sidebar.right,
+                                     messageTop + messageHeight +
+                                         S(g_theme.searchMessagePadBottom)};
+        g_searchFrame.messageVisible = true;
+        y = g_searchFrame.message.bottom;
+    }
+    g_searchFrame.rowsTop = y;
+    g_searchFrame.rowRight = l.sidebar.right - S(g_theme.listScrollbarWidth);
+    return y;
+}
+
+// Row geometry: the twistie box is 16 px wide and starts at `depth * 8`, leaving
+// 6 px on its right, so the contents start at depth*8 + 22 (tree.css:45-57,
+// abstractTree.ts:353-500).
+int searchIndentForDepth(int depth) { return S(g_theme.treeIndent) * std::max(0, depth); }
+int searchTwistieLeft(const Layout &l, int depth) {
+    return searchRowLeft(l) + searchIndentForDepth(depth);
+}
+int searchContentsLeft(const Layout &l, int depth) {
+    return searchTwistieLeft(l, depth) + S(g_theme.listTwistySize) +
+           S(g_theme.listTwistyPadRight);
+}
+
+// The folder part of a result path, relative to the workspace root, with forward
+// slashes (what iconlabel.css:85-87 paints after the file name).
+std::wstring searchFileFolder(const std::wstring &path) {
+    if (g_rootDir.empty()) return {};
+    std::wstring relative = path;
+    if (relative.size() > g_rootDir.size() + 1 &&
+        _wcsnicmp(relative.c_str(), g_rootDir.c_str(), g_rootDir.size()) == 0) {
+        relative = relative.substr(g_rootDir.size());
+        while (!relative.empty() && (relative[0] == L'\\' || relative[0] == L'/')) {
+            relative.erase(relative.begin());
+        }
+    }
+    const size_t slash = relative.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    std::wstring folder = relative.substr(0, slash);
+    std::replace(folder.begin(), folder.end(), L'\\', L'/');
+    return folder;
+}
+
+// True when none of `path`'s parent folders is collapsed in tree layout.
+bool searchFolderVisible(const std::wstring &path) {
+    if (path.empty()) return true;
+    size_t slash = path.find('/');
+    while (slash != std::wstring::npos) {
+        if (g_collapsedSearchFolders.count(path.substr(0, slash)) > 0) return false;
+        slash = path.find('/', slash + 1);
+    }
+    return g_collapsedSearchFolders.count(path) == 0;
+}
+
+// Rebuilds the flattened row list from the grouped results. List layout is the
+// default (search.defaultViewMode: "list", search.contribution.ts); tree layout
+// inserts folder rows and is what the title's "View as Tree" button switches to.
+void buildSearchRows() {
+    g_searchRows.clear();
+    if (!g_searchTreeLayout) {
+        for (size_t file = 0; file < g_searchFiles.size(); ++file) {
+            const nc::SearchFileResult &result = g_searchFiles[file];
+            g_searchRows.push_back(SearchRow{SearchRow::Kind::File, static_cast<int>(file), -1,
+                                              0, result.expanded, {}, {}});
+            if (!result.expanded) continue;
+            for (size_t match = 0; match < result.matches.size(); ++match) {
+                g_searchRows.push_back(SearchRow{SearchRow::Kind::Match, static_cast<int>(file),
+                                                 static_cast<int>(match), 1, true, {}, {}});
+            }
+        }
+        return;
+    }
+    for (size_t file = 0; file < g_searchFiles.size(); ++file) {
+        const nc::SearchFileResult &result = g_searchFiles[file];
+        const std::wstring folder = searchFileFolder(result.path);
+        // Folder rows: one per path segment that is not already open.
+        std::wstring prefix;
+        int depth = 0;
+        size_t start = 0;
+        while (start <= folder.size() && !folder.empty()) {
+            const size_t slash = folder.find('/', start);
+            const std::wstring segment =
+                folder.substr(start, slash == std::wstring::npos ? std::wstring::npos
+                                                                 : slash - start);
+            if (segment.empty()) break;
+            prefix = prefix.empty() ? segment : prefix + L"/" + segment;
+            // Emit the folder row only once: the previous file already opened it.
+            bool present = false;
+            for (size_t r = g_searchRows.size(); r > 0; --r) {
+                const SearchRow &row = g_searchRows[r - 1];
+                if (row.kind == SearchRow::Kind::File) break;
+                if (row.kind == SearchRow::Kind::Folder && row.folderPath == prefix) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                g_searchRows.push_back(SearchRow{
+                    SearchRow::Kind::Folder, -1, -1, depth, true, segment, prefix});
+            }
+            ++depth;
+            if (slash == std::wstring::npos) break;
+            start = slash + 1;
+        }
+        if (!searchFolderVisible(folder)) continue;
+        const int fileDepth = static_cast<int>(std::count(folder.begin(), folder.end(), L'/')) +
+                              (folder.empty() ? 0 : 1);
+        g_searchRows.push_back(SearchRow{SearchRow::Kind::File, static_cast<int>(file), -1,
+                                         fileDepth, result.expanded, {}, {}});
+        if (!result.expanded) continue;
+        for (size_t match = 0; match < result.matches.size(); ++match) {
+            g_searchRows.push_back(SearchRow{SearchRow::Kind::Match, static_cast<int>(file),
+                                             static_cast<int>(match), fileDepth + 1, true, {}, {}});
+        }
+    }
+    // Drop folder rows whose own parent is collapsed.
+    std::vector<SearchRow> visible;
+    visible.reserve(g_searchRows.size());
+    for (const SearchRow &row : g_searchRows) {
+        const std::wstring path = row.kind == SearchRow::Kind::Folder
+                                      ? row.folderPath
+                                      : (row.file >= 0 &&
+                                                 static_cast<size_t>(row.file) < g_searchFiles.size()
+                                             ? searchFileFolder(
+                                                   g_searchFiles[static_cast<size_t>(row.file)]
+                                                       .path)
+                                             : std::wstring());
+        const std::wstring parent =
+            row.kind == SearchRow::Kind::Folder
+                ? (path.rfind(L'/') == std::wstring::npos ? std::wstring()
+                                                          : path.substr(0, path.rfind(L'/')))
+                : path;
+        if (!parent.empty() && !searchFolderVisible(parent)) continue;
+        visible.push_back(row);
+    }
+    g_searchRows = std::move(visible);
+}
+
+// Row hover actions, filled by the painter in right-to-left order together with the
+// row index they belong to (g_searchRowActionRows).
+std::vector<RECT> g_searchRowActionBoxes;
+int g_hoverSearchRowAction = -1;
+int g_hoverSearchRowActionRow = -1;
+
+void paintSearchRows(const Layout &l) {
+    const int row = S(g_theme.listRowHeight);
+    const int rowRight = g_searchFrame.rowRight;
+    const int firstRow = row > 0 ? g_listScroll / row : 0;
+    const int rowOffset = row > 0 ? g_listScroll % row : 0;
+    const bool focused = GetFocus() == g_main;
+    g_searchRowActions.clear();
+    g_searchRowActionRows.clear();
+    g_searchRowActionBoxes.clear();
+
+    if (g_searchRows.empty()) {
+        if (!g_searchQuery.text.empty()) {
+            drawText(nc::T(nc::Str::NoResultsFound), g_fmtUi, g_theme.descriptionForeground,
+                     static_cast<float>(l.sidebar.left + S(g_theme.searchMessagePadX)),
+                     static_cast<float>(g_searchFrame.rowsTop), row,
+                     static_cast<float>(l.sidebar.right - l.sidebar.left -
+                                        S(g_theme.searchMessagePadX) * 2));
+        }
+        return;
+    }
+
+    int y = g_searchFrame.rowsTop - rowOffset;
+    for (size_t k = static_cast<size_t>(firstRow); k < g_searchRows.size(); ++k) {
+        if (y >= l.sidebar.bottom) break;
+        const SearchRow &entry = g_searchRows[k];
+        const int index = static_cast<int>(k);
+        RECT item{l.sidebar.left, y, rowRight, y + row};
+        const bool selected = index == g_selectedTreeRow;
+        const bool hovered = index == g_hoverTreeRow && !selected;
+        if (y + row > g_searchFrame.rowsTop) {
+            if (selected) {
+                fillRect(item, focused ? g_theme.listActiveSelectionBackground
+                                       : g_theme.listInactiveSelectionBackground);
+            } else if (hovered) {
+                fillRect(item, g_theme.listHoverBackground);
+            }
+            const nc::Rgba labelColor =
+                selected ? g_theme.listActiveSelectionForeground : g_theme.foreground;
+
+            if (entry.kind == SearchRow::Kind::Folder) {
+                const int twistieLeft = searchTwistieLeft(l, entry.depth);
+                const bool open = g_collapsedSearchFolders.count(entry.folderPath) == 0;
+                RECT chevron{twistieLeft + S(g_theme.listTwistyInset), y,
+                             twistieLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
+                             y + row};
+                drawIconVariant(open ? "chevron-down" : "chevron-right", chevron, "normal", 16);
+                const int contents = searchContentsLeft(l, entry.depth);
+                RECT icon{contents, y, contents + S(g_theme.listIconSize), y + row};
+                drawIconBitmap(open ? "folder-opened" : "folder", icon, selected || hovered);
+                const int labelLeft = contents + S(g_theme.listIconSize) + S(g_theme.listIconGap);
+                drawText(entry.folder, g_fmtUi, labelColor, static_cast<float>(labelLeft),
+                         static_cast<float>(y), static_cast<float>(rowRight - labelLeft),
+                         static_cast<float>(row));
+            } else if (entry.kind == SearchRow::Kind::File) {
+                const nc::SearchFileResult &file =
+                    g_searchFiles[static_cast<size_t>(entry.file)];
+                const int twistieLeft = searchTwistieLeft(l, entry.depth);
+                RECT chevron{twistieLeft + S(g_theme.listTwistyInset), y,
+                             twistieLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
+                             y + row};
+                drawIconVariant(file.expanded ? "chevron-down" : "chevron-right", chevron,
+                                "normal", 16);
+                const int contents = searchContentsLeft(l, entry.depth);
+                RECT icon{contents, y, contents + S(g_theme.listIconSize), y + row};
+                drawIconBitmap("seti-" + setiDefinitionFor(file.name), icon, selected || hovered);
+
+                // The badge is hidden while the row shows its hover actions
+                // (searchview.css:336-343); the action bar takes its place.
+                const bool showActions = hovered || selected;
+                int textRight = rowRight - S(g_theme.searchBadgeMarginRight);
+                if (!showActions) {
+                    wchar_t count[16]{};
+                    swprintf_s(count, L"%d", static_cast<int>(file.matches.size()));
+                    const int textWidth = static_cast<int>(measureText(g_fmtUiTiny, count));
+                    const int badgeWidth =
+                        std::max(S(g_theme.countBadgeMinSize),
+                                 textWidth + 2 * S(g_theme.countBadgePaddingX));
+                    const int badgeHeight = S(g_theme.countBadgeMinSize);
+                    RECT badge{textRight - badgeWidth, y + (row - badgeHeight) / 2, textRight,
+                               y + (row - badgeHeight) / 2 + badgeHeight};
+                    fillRound(badge, g_theme.badgeBackground,
+                              static_cast<float>(S(g_theme.countBadgeRadius)));
+                    drawText(count, g_fmtUiTiny, g_theme.badgeForeground,
+                             static_cast<float>(badge.left), static_cast<float>(badge.top),
+                             static_cast<float>(badgeWidth), static_cast<float>(badgeHeight));
+                    textRight = badge.left - S(4);
+                }
+
+                const int labelLeft = contents + S(g_theme.listIconSize) + S(g_theme.listIconGap);
+                const std::wstring name = file.name;
+                const int nameWidth = static_cast<int>(measureText(g_fmtUi, name));
+                drawText(name, g_fmtUi, labelColor, static_cast<float>(labelLeft),
+                         static_cast<float>(y),
+                         static_cast<float>(std::max(0, textRight - labelLeft)),
+                         static_cast<float>(row));
+                const std::wstring folder = searchFileFolder(file.path);
+                const int folderLeft = labelLeft + nameWidth + S(g_theme.listDescriptionGap);
+                if (!folder.empty() && folderLeft < textRight) {
+                    nc::Rgba folderColor = labelColor;
+                    folderColor.a = selected ? labelColor.a : 179;  // opacity .7 (iconlabel.css:84)
+                    drawText(elideText(folder, g_fmtUiDescription,
+                                       static_cast<float>(textRight - folderLeft)),
+                             g_fmtUiDescription, folderColor, static_cast<float>(folderLeft),
+                             static_cast<float>(y), static_cast<float>(textRight - folderLeft),
+                             static_cast<float>(row));
+                }
+
+                if (showActions) {
+                    // Replace All in file (replace) and Dismiss (close), right
+                    // aligned: 20 px labels, 3 px apart (searchview.css:302-330).
+                    const int actionSize = S(g_theme.partTitleActionSize);
+                    const int actionTop = y + (row - actionSize) / 2;
+                    int x = rowRight - S(g_theme.searchActionBarPadRight);
+                    const char *icons[] = {"close", "replace"};
+                    for (const char *icon : icons) {
+                        RECT box{x - actionSize, actionTop, x, actionTop + actionSize};
+                        paintIconAction(box, icon, rectContains(box, g_mousePoint));
+                        g_searchRowActions.push_back(icon);
+                        g_searchRowActionRows.push_back(index);
+                        g_searchRowActionBoxes.push_back(box);
+                        x -= actionSize + S(3);
+                    }
+                }
+            } else {
+                const nc::SearchFileResult &file =
+                    g_searchFiles[static_cast<size_t>(entry.file)];
+                const nc::SearchMatch &match = file.matches[static_cast<size_t>(entry.match)];
+                const int contents = searchContentsLeft(l, entry.depth);
+                const std::wstring preview = widen(match.preview);
+                const int previewRight = rowRight - S(g_theme.searchBadgeMarginRight);
+                // The matched span is painted on editor.findMatchHighlightBackground
+                // (searchview.css:357-371), so draw the three runs separately.
+                const nc::PreviewSpan span = nc::findPreviewSpan(match.preview, g_searchQuery);
+                if (span.found && span.length > 0) {
+                    const std::wstring before =
+                        widen(match.preview.substr(0, static_cast<size_t>(span.start)));
+                    const std::wstring inside = widen(match.preview.substr(
+                        static_cast<size_t>(span.start), static_cast<size_t>(span.length)));
+                    const std::wstring after = widen(
+                        match.preview.substr(static_cast<size_t>(span.start + span.length)));
+                    const float beforeWidth = measureText(g_fmtUi, before);
+                    const float insideWidth = measureText(g_fmtUi, inside);
+                    const float x = static_cast<float>(contents);
+                    drawText(before, g_fmtUi, labelColor, x, static_cast<float>(y),
+                             beforeWidth + 1.0f, static_cast<float>(row));
+                    RECT highlight{static_cast<int>(x + beforeWidth), y,
+                                   static_cast<int>(x + beforeWidth + insideWidth), y + row};
+                    fillRect(highlight, g_theme.searchMatchHighlight);
+                    drawText(inside, g_fmtUi, labelColor, x + beforeWidth,
+                             static_cast<float>(y), insideWidth + 1.0f,
+                             static_cast<float>(row));
+                    drawText(after, g_fmtUi, labelColor, x + beforeWidth + insideWidth,
+                             static_cast<float>(y),
+                             std::max(0.0f, static_cast<float>(previewRight) - (x + beforeWidth +
+                                                                              insideWidth)),
+                             static_cast<float>(row));
+                } else {
+                    drawText(preview, g_fmtUi, labelColor, static_cast<float>(contents),
+                             static_cast<float>(y),
+                             std::max(0, previewRight - contents), static_cast<float>(row));
+                }
+            }
+        }
+        y += row;
+    }
+}
+
+// Click handling for the search view's own controls. Returns true when consumed.
+bool searchHandleClick(const Layout &l, POINT pt) {
+    if (!g_showingResults || g_activityIndex != 1) return false;
+    (void)l;
+    auto hit = [&pt](const RECT &rect) { return rectContains(rect, pt); };
+    // A click inside an input belongs to that EDIT (the EDIT child gets it first
+    // when the point is over it; this covers the border and the padding).
+    struct FieldSpec {
+        RECT rect;
+        HWND edit;
+    };
+    const FieldSpec fields[] = {{g_searchFrame.query, g_searchQueryEdit},
+                                {g_searchFrame.replace, g_searchReplaceEdit},
+                                {g_searchFrame.include, g_searchIncludeEdit},
+                                {g_searchFrame.exclude, g_searchExcludeEdit}};
+    for (const FieldSpec &field : fields) {
+        if (field.rect.right <= field.rect.left) continue;
+        if (!hit(field.rect)) continue;
+        if (field.edit) SetFocus(field.edit);
+        return true;
+    }
+    if (hit(g_searchFrame.toggleReplace)) {
+        searchToggleReplaceRow();
+        return true;
+    }
+    if (hit(g_searchFrame.caseToggle)) {
+        g_searchQuery.caseSensitive = !g_searchQuery.caseSensitive;
+    } else if (hit(g_searchFrame.wordToggle)) {
+        g_searchQuery.wholeWord = !g_searchQuery.wholeWord;
+    } else if (hit(g_searchFrame.regexToggle)) {
+        g_searchQuery.useRegex = !g_searchQuery.useRegex;
+    } else if (g_searchReplaceVisible && hit(g_searchFrame.preserveToggle)) {
+        g_searchPreserveCase = !g_searchPreserveCase;
+        InvalidateRect(g_main, nullptr, FALSE);
+        return true;
+    } else if (g_searchReplaceVisible && hit(g_searchFrame.replaceAll)) {
+        searchReplaceAll();
+        return true;
+    } else if (hit(g_searchFrame.detailsMore)) {
+        searchToggleFilterRows();
+        return true;
+    } else if (g_searchFiltersVisible && hit(g_searchFrame.excludeToggle)) {
+        g_searchUseExcludes = !g_searchUseExcludes;
+        searchRunFromEdits();
+        return true;
+    } else if (g_searchFrame.messageVisible && hit(g_searchFrame.openInEditor)) {
+        openSearchResultsInEditor();
+        return true;
+    } else if (g_hoverSearchRowAction >= 0 && g_hoverSearchRowActionRow >= 0 &&
+               static_cast<size_t>(g_hoverSearchRowAction) < g_searchRowActions.size()) {
+        const std::string icon = g_searchRowActions[static_cast<size_t>(g_hoverSearchRowAction)];
+        const int row = g_hoverSearchRowActionRow;
+        if (row >= 0 && static_cast<size_t>(row) < g_searchRows.size()) {
+            const SearchRow &entry = g_searchRows[static_cast<size_t>(row)];
+            if (icon == "close") {
+                dismissSearchFile(entry);
+            } else if (icon == "replace") {
+                replaceInSearchFile(entry);
+            }
+        }
+        return true;
+    } else {
+        return false;
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+    // A flag change re-runs the query so the tree matches the toggles.
+    searchRunFromEdits();
+    return true;
+}
+
+// Hides every search input; called when another view is shown.
+void searchHideEdits() {
+    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
+                      g_searchExcludeEdit}) {
+        if (edit) ShowWindow(edit, SW_HIDE);
+    }
+}
+
+
+// --sidebar-check writes the search view's computed boxes so the layout can be
+// verified against the 1.148.0 rules without a screenshot. Coordinates are client
+// pixels (device pixels at the current DPI).
+void writeSidebarCheck() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    PathRemoveFileSpecW(exe);
+    const std::wstring path = std::wstring(exe) + L"\\sidebar-check.txt";
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") != 0 || !file) return;
+    const Layout l = computeLayout(g_main);
+    const SearchViewFrame &f = g_searchFrame;
+    fwprintf(file, L"dpi=%d scale=%.2f\n", g_dpi, static_cast<double>(g_dpi) / 96.0);
+    fwprintf(file, L"sidebar=%ld,%ld,%ld,%ld activityBarW=%ld titleBarH=%d\n",
+             l.sidebar.left, l.sidebar.top, l.sidebar.right, l.sidebar.bottom,
+             l.activityBar.right - l.activityBar.left, S(g_theme.titleBarHeight));
+    fwprintf(file, L"titleActions=%zu", g_titleActions.size());
+    for (const TitleAction &action : g_titleActions) {
+        fwprintf(file, L" %hs@%ld", action.icon, action.box.left);
+    }
+    fwprintf(file, L"\n");
+    fwprintf(file, L"query=%ld,%ld,%ld,%ld edit=%ld,%ld,%ld,%ld\n", f.query.left, f.query.top,
+             f.query.right, f.query.bottom, f.queryEdit.left, f.queryEdit.top,
+             f.queryEdit.right, f.queryEdit.bottom);
+    fwprintf(file, L"toggles case=%ld word=%ld regex=%ld size=%ld\n", f.caseToggle.left,
+             f.wordToggle.left, f.regexToggle.left, f.caseToggle.right - f.caseToggle.left);
+    fwprintf(file, L"replace=%ld,%ld,%ld,%ld replaceAll=%ld,%ld,%ld,%ld preserve=%ld\n",
+             f.replace.left, f.replace.top, f.replace.right, f.replace.bottom, f.replaceAll.left,
+             f.replaceAll.top, f.replaceAll.right, f.replaceAll.bottom, f.preserveToggle.left);
+    fwprintf(file, L"detailsMore=%ld,%ld,%ld,%ld visible=%d\n", f.detailsMore.left,
+             f.detailsMore.top, f.detailsMore.right, f.detailsMore.bottom,
+             g_searchFiltersVisible ? 1 : 0);
+    fwprintf(file, L"include=%ld,%ld,%ld,%ld exclude=%ld,%ld,%ld,%ld\n", f.include.left,
+             f.include.top, f.include.right, f.include.bottom, f.exclude.left, f.exclude.top,
+             f.exclude.right, f.exclude.bottom);
+    fwprintf(file, L"message=%ld,%ld,%ld,%ld link=%ld,%ld visible=%d\n", f.message.left,
+             f.message.top, f.message.right, f.message.bottom, f.openInEditor.left,
+             f.openInEditor.top, f.messageVisible ? 1 : 0);
+    fwprintf(file, L"rowsTop=%d rowRight=%d rows=%zu files=%zu matches=%d\n", f.rowsTop,
+             f.rowRight, g_searchRows.size(), g_searchFiles.size(),
+             nc::totalMatchCount(g_searchFiles));
+    for (size_t i = 0; i < g_searchRows.size() && i < 8; ++i) {
+        const SearchRow &row = g_searchRows[i];
+        const wchar_t *kind = row.kind == SearchRow::Kind::Folder
+                                  ? L"folder"
+                                  : (row.kind == SearchRow::Kind::File ? L"file" : L"match");
+        std::wstring label = row.folder;
+        if (row.kind != SearchRow::Kind::Folder && row.file >= 0 &&
+            static_cast<size_t>(row.file) < g_searchFiles.size()) {
+            label = g_searchFiles[static_cast<size_t>(row.file)].name;
+        }
+        fwprintf(file, L"row[%zu] %s depth=%d expanded=%d label=%s\n", i, kind, row.depth,
+                 row.expanded ? 1 : 0, label.c_str());
+    }
+    fclose(file);
+}
+// ------------------------------------------------------------ row actions
+
+// Writes `bytes` through a sibling temp file and renames over the original, so an
+// interrupted per-file replace cannot truncate a source file.
+bool writeTextFileAtomically(const std::wstring &path, const std::string &bytes) {
+    const std::wstring temp = path + L".ncreplace";
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = bytes.empty() || WriteFile(file, bytes.data(),
+                                               static_cast<DWORD>(bytes.size()), &written, nullptr);
+    CloseHandle(file);
+    if (!ok || written != bytes.size()) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// "Open in editor": VS Code copies the current results into a new Search Editor.
+// Here that is an untitled buffer holding one "path:line: preview" per match.
+void openSearchResultsInEditor() {
+    if (!g_editor) return;
+    newDocument();
+    std::string listing;
+    for (const nc::SearchFileResult &file : g_searchFiles) {
+        for (const nc::SearchMatch &match : file.matches) {
+            listing += narrow(match.path) + ":" + std::to_string(match.line) + ": " +
+                       match.preview + "\n";
+        }
+    }
+    SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(listing.c_str()));
+    if (g_activeTab >= 0 && static_cast<size_t>(g_activeTab) < g_tabs.size()) {
+        g_tabs[static_cast<size_t>(g_activeTab)].title = nc::T(nc::Str::SearchResults);
+    }
+    updateTitle();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// The Dismiss action of a file match row: drops that file from the tree.
+void dismissSearchFile(const SearchRow &entry) {
+    if (entry.file < 0 || static_cast<size_t>(entry.file) >= g_searchFiles.size()) return;
+    g_searchFiles.erase(g_searchFiles.begin() + entry.file);
+    buildSearchRows();
+    g_selectedTreeRow =
+        std::clamp(g_selectedTreeRow, 0, std::max(0, static_cast<int>(g_searchRows.size()) - 1));
+    g_listScroll = 0;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// The Replace All action of a file match row: rewrites every match in that file with
+// the replace input's text. The matcher is the same one the search used
+// (findMatchesInBuffer), so the rows the tree showed are exactly what changes.
+void replaceInSearchFile(const SearchRow &entry) {
+    if (entry.file < 0 || static_cast<size_t>(entry.file) >= g_searchFiles.size()) return;
+    const std::wstring path = g_searchFiles[static_cast<size_t>(entry.file)].path;
+    std::vector<char> bytes;
+    if (!readWholeFile(path, &bytes)) {
+        g_statusMessage = nc::T(nc::Str::ReplaceFailed);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    const std::string data(bytes.begin(), bytes.end());
+    nc::SearchRequest request;
+    nc::applyQueryToRequest(g_searchQuery, &request);
+    request.query = g_searchQuery.text;
+    std::vector<std::pair<size_t, size_t>> hits;
+    if (!nc::findMatchesInBuffer(request, data.data(), data.size(), &hits)) {
+        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
+    std::string rewritten;
+    rewritten.reserve(data.size());
+    size_t copied = 0;
+    int replaced = 0;
+    for (const auto &hit : hits) {
+        if (hit.first < copied || hit.first + hit.second > data.size()) continue;
+        rewritten.append(data, copied, hit.first - copied);
+        rewritten += replacement;
+        copied = hit.first + hit.second;
+        ++replaced;
+    }
+    rewritten.append(data, copied, data.size() - copied);
+    if (replaced == 0 || rewritten == data) return;
+    if (!writeTextFileAtomically(path, rewritten)) {
+        g_statusMessage = nc::T(nc::Str::ReplaceFailed);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        if (g_tabs[static_cast<size_t>(i)].path == path) reloadTabFromDisk(i);
+    }
+    wchar_t message[200]{};
+    swprintf_s(message, nc::T(nc::Str::Replaced), replaced);
+    const std::wstring report = message;
+    searchRunFromEdits();
+    g_statusMessage = report;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// The explorer list: the same 22 px rows, indented by 8 px per level, with the
+// twistie (16 px) then the file icon (16 + 6) then the label.
+void paintExplorerTree(const Layout &l, int top) {
+    const int row = S(g_theme.listRowHeight);
+    const int firstRow = row > 0 ? g_listScroll / row : 0;
+    const int rowOffset = row > 0 ? g_listScroll % row : 0;
+    const bool focused = GetFocus() == g_main;
+    int y = top - rowOffset;
+    for (size_t k = static_cast<size_t>(firstRow); k < g_treeRows.size(); ++k) {
+        if (y + row > l.sidebar.bottom) break;
+        RECT item{l.sidebar.left, y, l.sidebar.right, y + row};
+        const bool selected = static_cast<int>(k) == g_selectedTreeRow;
+        const bool hovered = static_cast<int>(k) == g_hoverTreeRow && !selected;
+        if (selected) {
+            fillRect(item, focused ? g_theme.listActiveSelectionBackground
+                                   : g_theme.listInactiveSelectionBackground);
+        } else if (hovered) {
+            fillRect(item, g_theme.listHoverBackground);
+        }
+        const TreeItem &node = g_treeRows[k];
+        const nc::Rgba color = selected ? g_theme.listActiveSelectionForeground
+                                        : g_theme.foreground;
+        const int indent = S(g_theme.treeIndent) * (node.depth + 1);
+        if (node.isDirectory) {
+            RECT chevron{l.sidebar.left + indent + S(g_theme.listTwistyInset), y,
+                         l.sidebar.left + indent + S(g_theme.listTwistyInset) +
+                             S(g_theme.listTwistySize),
+                         y + row};
+            drawIconVariant(node.expanded ? "chevron-down" : "chevron-right", chevron, "normal",
+                            16);
+        }
+        const int iconLeft = l.sidebar.left + indent + S(g_theme.listTwistySize) +
+                             S(g_theme.listTwistyPadRight);
+        RECT icon{iconLeft, y, iconLeft + S(g_theme.listIconSize), y + row};
+        if (node.isDirectory) {
+            drawIconBitmap(node.expanded ? "folder-opened" : "folder", icon, selected || hovered);
+        } else {
+            drawIconBitmap("seti-" + setiDefinitionFor(node.name), icon, selected || hovered);
+        }
+        const int labelLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
+        drawText(node.name, g_fmtUi, color, static_cast<float>(labelLeft), static_cast<float>(y),
+                 static_cast<float>(l.sidebar.right - labelLeft), static_cast<float>(row));
+        y += row;
+    }
+    if (g_treeRows.empty() && !g_rootDir.empty()) {
+        drawText(L"(empty folder)", g_fmtUi, g_theme.descriptionForeground,
+                 static_cast<float>(l.sidebar.left + S(g_theme.searchMessagePadX)),
+                 static_cast<float>(y), static_cast<float>(row),
+                 static_cast<float>(l.sidebar.right - l.sidebar.left -
+                                    S(g_theme.searchMessagePadX) * 2));
+    }
+}
+
+// Pane-header action boxes of both Source Control views, filled by the painters so
+// the hit test uses exactly what was drawn.
+std::vector<TitleAction> g_scmPaneActions;
+std::vector<TitleAction> g_graphPaneActions;
+RECT g_graphBodyRect{};
+RECT g_scmHeaderRect{};
+RECT g_graphHeaderRect{};
+
 // ------------------------------------------------------- source control view
+//
+// Two views share the sidebar's Source Control container, exactly like VS Code
+// 1.148: the "Changes" view (commit input, Commit button, change groups) and the
+// "Graph" view below it (scmHistoryViewPane swimlanes). Because the container has
+// two views it is not merged into the part title, so each view renders its own
+// 22 px pane header (viewPaneContainer.ts:1164-1176).
 
 nc::Rgba graphLaneColor(int slot) {
     switch (slot) {
@@ -3304,9 +4658,10 @@ nc::Rgba graphLaneColor(int slot) {
     }
 }
 
-// The badges VS Code renders under the default `scm.graph.badges = filter`: the
-// checked-out ref and its upstream, with the name shown only on the first
-// (coloured) reference. Other local branches and tags are not in that filter.
+// The badges VS Code renders under `scm.graph.badges = filter` (the default,
+// scm.contribution.ts:411): the checked-out ref with its name, the upstream ref and
+// tags without one. Uncoloured refs are skipped in filter mode
+// (scmHistoryViewPane.ts:512-556).
 struct GraphBadge {
     std::wstring name;
     const char *icon = "target";
@@ -3337,11 +4692,17 @@ std::vector<GraphBadge> graphBadgesFor(const nc::GitCommit &commit) {
     return badges;
 }
 
+// One row of the commit graph (scmHistory.ts:99-273): input lanes run straight
+// through or shift with two 5 px curves, the node circle sits on the commit's lane
+// and the ring/merge variants differ only in radius.
+//
+// The circle stroke colour is NOT part of the SVG: CSS paints it with the row's
+// background so a hover/selection recolours the ring (scm.css:178-210).
 void paintGraphLanes(const nc::GitGraphRow &row, const nc::GitCommit &commit, int left, int top,
-                     int height) {
+                     int height, nc::Rgba rowBackground) {
     const int lane = S(g_theme.graphSwimlaneWidth);
     const int curve = S(g_theme.graphCurveRadius);
-    const float stroke = static_cast<float>(std::max(1, S(1)));
+    const float stroke = 1.0f;
     const float h = static_cast<float>(height);
     const float mid = h / 2.0f;
     const int inputCount = static_cast<int>(row.input.size());
@@ -3352,16 +4713,14 @@ void paintGraphLanes(const nc::GitGraphRow &row, const nc::GitCommit &commit, in
         return static_cast<float>(left + lane * (index + 1));
     };
 
-    // Input lanes, exactly like renderSCMHistoryItemGraph(): a lane either runs
-    // straight through the row or shifts into its next position with two curves.
     int outputIndex = 0;
     for (int i = 0; i < inputCount; ++i) {
         const nc::GitGraphLane &node = row.input[static_cast<size_t>(i)];
         const nc::Rgba color = graphLaneColor(node.color);
         if (node.id == commit.hash) {
             if (i != row.circle) {
-                // The commit is not the dot on this row: draw the diagonal to the
-                // lane the dot actually uses, then a horizontal at mid-height.
+                // Base commit: the lane curves in from the left edge and joins the
+                // circle's lane horizontally (scmHistory.ts:154-160).
                 drawArc(laneX(i) - lane, static_cast<float>(top), static_cast<float>(lane), 0.0f,
                         90.0f, color, stroke);
                 drawLine(laneX(i) - lane, static_cast<float>(top + lane), laneX(row.circle),
@@ -3391,7 +4750,8 @@ void paintGraphLanes(const nc::GitGraphRow &row, const nc::GitCommit &commit, in
     }
 
     // Extra parents (a merge's second, third... parent) get a diagonal from the
-    // commit's horizontal to their own lane; VS Code starts it at the lane edge.
+    // commit's horizontal to their own lane; VS Code starts it at the lane edge
+    // (scmHistory.ts:214-220).
     for (size_t p = 1; p < commit.parents.size(); ++p) {
         int parentOutput = -1;
         for (int i = outputCount - 1; i >= 0; --i) {
@@ -3410,6 +4770,7 @@ void paintGraphLanes(const nc::GitGraphRow &row, const nc::GitCommit &commit, in
                  static_cast<float>(top) + mid, color, stroke);
     }
 
+    // Stubs into and out of the node (scmHistory.ts:227-236).
     if (found) {
         drawLine(laneX(row.circle), static_cast<float>(top), laneX(row.circle),
                  static_cast<float>(top) + mid,
@@ -3420,33 +4781,32 @@ void paintGraphLanes(const nc::GitGraphRow &row, const nc::GitCommit &commit, in
                  static_cast<float>(top) + h, graphLaneColor(row.color), stroke);
     }
 
-    // The dot. Radii and stroke are scmHistory.ts:215-231: a normal node is
-    // CIRCLE_RADIUS+1, HEAD is +3 with a background hole, a merge is +2 with a
-    // background ring inside.
+    // The node. Radii and strokes are scmHistory.ts:239-268: a normal node is
+    // CIRCLE_RADIUS+1, HEAD is +3 with a background-coloured inner ring, a merge is
+    // +2 with a filled inner circle. The stroke is the row background (scm.css:178).
     const float centreX = laneX(row.circle);
     const float centreY = static_cast<float>(top) + mid;
     const float nodeStroke = static_cast<float>(S(g_theme.graphNodeStrokeWidth));
     const float nodeRadius = static_cast<float>(S(g_theme.graphNodeRadius));
-    const nc::Rgba background = g_theme.sideBarBackground;
     const nc::Rgba laneColor = graphLaneColor(row.color);
-    auto circle = [&](float radius, nc::Rgba fill, bool filled) {
+    auto circle = [&](float radius, float strokeWidth, nc::Rgba fill, bool filled) {
         const D2D1_ELLIPSE ellipse =
             D2D1::Ellipse(D2D1::Point2F(centreX, centreY), radius, radius);
         if (filled) {
             g_brush->SetColor(toD2D(fill));
             g_renderTarget->FillEllipse(ellipse, g_brush);
         }
-        g_brush->SetColor(toD2D(background));
-        g_renderTarget->DrawEllipse(ellipse, g_brush, nodeStroke, g_roundStroke);
+        g_brush->SetColor(toD2D(rowBackground));
+        g_renderTarget->DrawEllipse(ellipse, g_brush, strokeWidth, g_roundStroke);
     };
     if (row.current) {
-        circle(nodeRadius + 3.0f, laneColor, true);
-        circle(nodeStroke, background, true);
+        circle(nodeRadius + 3.0f, nodeStroke, laneColor, true);
+        circle(nodeRadius - 2.0f, nodeStroke * 2.0f, rowBackground, false);
     } else if (commit.parents.size() > 1) {
-        circle(nodeRadius + 2.0f, laneColor, true);
-        circle(nodeRadius - 1.0f, laneColor, true);
+        circle(nodeRadius + 2.0f, nodeStroke, laneColor, true);
+        circle(nodeRadius - 1.0f, nodeStroke, laneColor, true);
     } else {
-        circle(nodeRadius + 1.0f, laneColor, true);
+        circle(nodeRadius + 1.0f, nodeStroke, laneColor, true);
     }
 }
 
@@ -3464,25 +4824,31 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
     const bool hovered = index == g_hoverGraphRow;
 
     RECT item{l.sidebar.left, y, rowRight, y + rowHeight};
+    nc::Rgba background = g_theme.sideBarBackground;
     if (selected) {
-        fillRect(item, focused ? g_theme.listActiveSelectionBackground
-                               : g_theme.listInactiveSelectionBackground);
+        background = focused ? g_theme.listActiveSelectionBackground
+                             : g_theme.listInactiveSelectionBackground;
+        fillRect(item, background);
     } else if (hovered) {
-        fillRect(item, g_theme.listHoverBackground);
+        background = g_theme.listHoverBackground;
+        fillRect(item, background);
     }
 
-    paintGraphLanes(row, commit, l.sidebar.left, y, rowHeight);
+    // The graph rows hide their twistie (scm.css:823-825), so the lane field starts
+    // at the row's left edge and the SVG is 11 px per lane.
+    paintGraphLanes(row, commit, l.sidebar.left, y, rowHeight, background);
 
     const int lane = S(g_theme.graphSwimlaneWidth);
     const int graphColumns = std::max({static_cast<int>(row.input.size()),
                                        static_cast<int>(row.output.size()), 1});
     const int labelX = l.sidebar.left + lane * (graphColumns + 1);
 
-    // Badges sit at the right edge of the row, before the text can run under them.
+    // Badges are pills (radius 10, line-height 18) holding a 16 px icon and, for the
+    // first coloured ref, its name at 12 px (scm.css:212-248).
     const std::vector<GraphBadge> badges = graphBadgesFor(commit);
     const int badgeHeight = S(g_theme.graphBadgeHeight);
-    const int iconBox = S(g_theme.graphBadgeIconSize) + 2 * S(g_theme.graphBadgeIconPadding);
     const int badgeGap = S(g_theme.graphBadgeGap);
+    const int iconSize = S(g_theme.graphBadgeIconSize) + 2 * S(g_theme.graphBadgeIconPadding);
     const int badgeTop = y + (rowHeight - badgeHeight) / 2;
     std::vector<int> badgeWidths;
     int badgesWidth = 0;
@@ -3492,7 +4858,7 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
             nameWidth = std::min(measureText(g_fmtUiSmall, badges[b].name),
                                  static_cast<float>(S(g_theme.graphBadgeDescriptionMaxWidth)));
         }
-        const int width = iconBox + static_cast<int>(nameWidth) +
+        const int width = iconSize + static_cast<int>(nameWidth) +
                           (badges[b].showName ? S(g_theme.spacingUnit) : 0);
         badgeWidths.push_back(width);
         badgesWidth += width + (b > 0 ? badgeGap : 0);
@@ -3505,19 +4871,16 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
         RECT badge{badgeLeft, badgeTop, badgeLeft + badgeWidths[b], badgeTop + badgeHeight};
         fillRound(badge, badges[b].background,
                   static_cast<float>(S(g_theme.graphBadgeRadius)));
-        RECT iconBoxRect{badge.left, badge.top, badge.left + iconBox, badge.bottom};
-        drawIconVariant(badges[b].icon, iconBoxRect, "active",
-                        g_theme.graphBadgeIconSize);
+        RECT iconBoxRect{badge.left, badge.top, badge.left + iconSize, badge.bottom};
+        drawIconVariant(badges[b].icon, iconBoxRect, "active", g_theme.graphBadgeIconSize);
         if (badges[b].showName) {
-            const float maxWidth =
-                static_cast<float>(S(g_theme.graphBadgeDescriptionMaxWidth));
-            const std::wstring text =
-                elideText(badges[b].name, g_fmtUiSmall, std::min(
-                              maxWidth, static_cast<float>(badgeWidths[b] - iconBox)));
+            const std::wstring text = elideText(
+                badges[b].name, g_fmtUiSmall,
+                static_cast<float>(S(g_theme.graphBadgeDescriptionMaxWidth)));
             drawText(text, g_fmtUiSmall, g_theme.badgeForeground,
-                     static_cast<float>(badge.left + iconBox),
-                     static_cast<float>(badge.top),
-                     static_cast<float>(badgeWidths[b] - iconBox), static_cast<float>(badgeHeight));
+                     static_cast<float>(badge.left + iconSize), static_cast<float>(badge.top),
+                     static_cast<float>(badgeWidths[b] - iconSize),
+                     static_cast<float>(badgeHeight));
         }
         badgeLeft += badgeWidths[b] + badgeGap;
     }
@@ -3527,20 +4890,20 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
         selected ? g_theme.listActiveSelectionForeground : g_theme.foreground;
     const std::wstring subject = widen(commit.subject);
     const float subjectWidth = measureText(g_fmtUi, subject);
+    // The checked-out commit's subject is 600 weight (scm.css:261-263).
     drawText(subject, row.current ? g_fmtUiBold : g_fmtUi, subjectColor,
              static_cast<float>(labelX), static_cast<float>(y),
              static_cast<float>(labelRight - labelX), static_cast<float>(rowHeight));
 
-    // The author is the icon label's description: 0.9em and 0.95 opacity
-    // (iconlabel.css:67-70, :78), or 0.8 when the row is selected (:112-114).
+    // The author is the icon label's description: 0.9em with 0.7 opacity
+    // (iconlabel.css:83-88), 1.0 when the row is selected.
     if (!commit.author.empty()) {
         const float authorX = static_cast<float>(labelX) + subjectWidth + S(6);
         if (authorX < static_cast<float>(labelRight)) {
             nc::Rgba authorColor = subjectColor;
-            authorColor.a = selected ? 204 : 242;
+            authorColor.a = selected ? subjectColor.a : 179;
             drawText(widen(commit.author), g_fmtUiDescription, authorColor, authorX,
-                     static_cast<float>(y),
-                     static_cast<float>(labelRight) - authorX,
+                     static_cast<float>(y), static_cast<float>(labelRight) - authorX,
                      static_cast<float>(rowHeight));
         }
     }
@@ -3548,59 +4911,111 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
 
 // ------------------------------------------------------- Source Control view
 //
-// The left sidebar's Source Control container: a commit message input, a Commit
-// button, the "Staged Changes" / "Changes" groups and, below them, the commit
-// graph that already existed. VS Code puts the input and the change list in the
-// SCM view (scmViewPane.ts) and the graph in a second view of the same container,
-// which is the order painted here.
+// The commit message input, its Commit button and the change groups are one list in
+// VS Code (scmViewPane.ts:693-704): the input row is contentHeight + 10 px, the
+// button row 36 px, then 22 px group and file rows.
 nc::ScmView g_scm;
 HWND g_scmMessageEdit = nullptr;
 WNDPROC g_scmMessageProc = nullptr;
 int g_scmHoverRow = -1;
 int g_scmScroll = 0;
-// Hit boxes in client coordinates, refreshed on every paint.
+// Row boxes in client coordinates, refreshed on every paint so the hit test can
+// never disagree with what was drawn.
+struct ScmRowBox {
+    RECT rect{};
+    int row = -1;
+    RECT actions[3]{};
+    const char *icons[3]{};
+    int actionCount = 0;
+};
+std::vector<ScmRowBox> g_scmRowBoxes;
 RECT g_scmInputRect{};
+RECT g_scmInputEditRect{};
 RECT g_scmCommitButtonRect{};
+RECT g_scmCommitDropdownRect{};
 RECT g_scmListRect{};
-std::vector<RECT> g_scmRowRects;
-std::vector<int> g_scmRowIndices;  // index into g_scm.rows() for each row rect
 bool g_scmCheck = false;
+int g_hoverScmAction = -1;      // index into the hovered row's action list
+int g_hoverScmActionRow = -1;
 
 int scmRowHeight() { return S(g_theme.listRowHeight); }
-int scmInputHeight() { return S(g_theme.quickInputInputHeight); }
+// One line of the commit box is 20 px tall with 2 px padding top and bottom, and the
+// row adds 10 px (scmInput.ts:286, :343-345; scmViewPane.ts:378-380).
+int scmInputRowHeight() {
+    return S(g_theme.scmInputLineHeight) + 2 * S(g_theme.scmInputPaddingY) + S(10);
+}
+int scmButtonRowHeight() { return S(g_theme.scmButtonRowHeight); }
 
-// Height of everything above the first change row: the 4 px gap, the message
-// input, the 4 px gap and the Commit button, then two 4 px gaps before the list.
-// The paint code and the hit-testing share this so a click can never land one row
-// off from what is drawn.
-int scmFixedHeight() {
-    const int gap = S(g_theme.spacingUnit);
-    return S(4) + scmInputHeight() + gap + scmInputHeight() + gap * 2;
+// The change rows start below the pane header, the input row and the button row.
+int scmListTop(const Layout &l) {
+    return l.sidebar.top + S(g_theme.titleBarHeight) + S(g_theme.paneHeaderHeight) +
+           scmInputRowHeight() + scmButtonRowHeight();
 }
 
-// The row rectangle of `rowIndex`, in client coordinates.
 RECT scmRowRect(const Layout &l, int rowIndex) {
-    const int top = l.sidebar.top + S(g_theme.paneHeaderHeight) + scmFixedHeight();
-    const int y = top + rowIndex * scmRowHeight();
-    return RECT{l.sidebar.left, y, l.sidebar.right - 1, y + scmRowHeight()};
+    const int y = scmListTop(l) + rowIndex * scmRowHeight();
+    return RECT{l.sidebar.left, y, l.sidebar.right - S(1), y + scmRowHeight()};
 }
 
-// First y of the graph section (its 22 px header), i.e. the bottom of the SCM block.
-int scmSectionEnd(const Layout &l) {
-    const int rows = static_cast<int>(g_scm.rows().size());
-    return l.sidebar.top + S(g_theme.paneHeaderHeight) + scmFixedHeight() +
-           rows * scmRowHeight() + S(g_theme.spacingUnit);
+// Height of the Source Control pane. VS Code lays the two SCM views out as split
+// view panes, so the change list never pushes the graph out of the sidebar: it is
+// capped and scrolls instead (scmViewPaneContainer.ts registers both views).
+int scmContentTop(const Layout &l) {
+    return scmListTop(l) - scmInputRowHeight() - scmButtonRowHeight();
 }
 
-// Index into g_scm.rows() under `pt`, or -1.
+int scmPaneHeight(const Layout &l) {
+    const int available =
+        std::max(0, static_cast<int>(l.sidebar.bottom - scmContentTop(l)));
+    const int graphRows = std::clamp(static_cast<int>(g_gitGraph.rows().size()), 1, 8);
+    const int graphMin = S(g_theme.paneHeaderHeight) + graphRows * scmRowHeight();
+    const int cap = std::max(scmInputRowHeight() + scmButtonRowHeight(), available - graphMin);
+    const int content = scmInputRowHeight() + scmButtonRowHeight() +
+                        static_cast<int>(g_scm.rows().size()) * scmRowHeight() +
+                        S(g_theme.spacingUnit);
+    return std::min(cap, content);
+}
+
+// Bottom of the Source Control pane, i.e. where the Graph view's header begins.
+int scmSectionEnd(const Layout &l) { return scmContentTop(l) + scmPaneHeight(l); }
+
+// The change rows' viewport (scrollable when the list is longer than the pane).
+int scmRowsViewportHeight(const Layout &l) {
+    return std::max(0, scmSectionEnd(l) - S(g_theme.spacingUnit) - scmListTop(l));
+}
+
+int scmRowsContentHeight() {
+    return static_cast<int>(g_scm.rows().size()) * scmRowHeight();
+}
+
+void clampScmScroll() {
+    const Layout l = computeLayout(g_main);
+    const int maxScroll = std::max(0, scmRowsContentHeight() - scmRowsViewportHeight(l));
+    g_scmScroll = std::clamp(g_scmScroll, 0, maxScroll);
+}
+
 int scmRowAt(const Layout &l, POINT pt) {
-    for (size_t i = 0; i < g_scm.rows().size(); ++i) {
-        const RECT rect = scmRowRect(l, static_cast<int>(i));
-        if (pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom) {
-            return static_cast<int>(i);
-        }
+    (void)l;
+    for (size_t i = 0; i < g_scmRowBoxes.size(); ++i) {
+        if (rectContains(g_scmRowBoxes[i].rect, pt)) return g_scmRowBoxes[i].row;
     }
     return -1;
+}
+
+// Status letters and their colours (ext:git/src/repository.ts:62-155,
+// ext:git/package.json:4161-4258).
+nc::Rgba scmStatusColour(wchar_t letter) {
+    switch (letter) {
+        case L'A': return g_theme.gitAdded;
+        case L'M': return g_theme.gitModified;
+        case L'D': return g_theme.gitDeleted;
+        case L'R': case L'C': return g_theme.gitRenamed;
+        case L'U': return g_theme.gitUntracked;
+        case L'I': return g_theme.gitIgnored;
+        case L'!': return g_theme.gitConflicting;
+        case L'T': return g_theme.gitModified;
+        default: return g_theme.foreground;
+    }
 }
 
 std::wstring scmRepositoryRoot() {
@@ -3634,6 +5049,30 @@ void scmEnsureMessageEdit() {
                     SetFocus(g_editor);
                     return 0;
                 }
+            }
+            if (msg == WM_PAINT) {
+                PAINTSTRUCT paint{};
+                HDC dc = BeginPaint(hwnd, &paint);
+                SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+                if (GetWindowTextLengthW(hwnd) == 0) {
+                    RECT rc{};
+                    GetClientRect(hwnd, &rc);
+                    const HGDIOBJ old = SelectObject(dc, editFont());
+                    SetBkMode(dc, TRANSPARENT);
+                    const nc::Rgba colour = blendColor(g_theme.inputPlaceholderForeground,
+                                                       g_theme.inputBackground);
+                    SetTextColor(dc, RGB(colour.r, colour.g, colour.b));
+                    std::wstring hint = nc::T(nc::Str::CommitMessage);
+                    const size_t slot = hint.find(L"{0}");
+                    if (slot != std::wstring::npos) {
+                        hint.replace(slot, 3, nc::T(nc::Str::CommitHint));
+                    }
+                    DrawTextW(dc, hint.c_str(), -1, &rc,
+                              DT_SINGLELINE | DT_TOP | DT_LEFT | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                }
+                EndPaint(hwnd, &paint);
+                return 0;
             }
             if (msg == WM_KILLFOCUS) {
                 // Push the text back into the model so a commit from anywhere uses it.
@@ -3830,22 +5269,538 @@ void scmShowRowMenu(const nc::ScmRow &row, POINT screen) {
 
 // Click (or right-click) inside the SCM block. Returns true when the click was
 // consumed, so the caller does not fall through to the graph/explorer handling.
+
+// ------------------------------------------------------- view pane header
+//
+// A 22 px header: a 16 px twisty at 8 px with a 6 px right padding (so the title
+// starts at 20 px), an 11 px bold uppercase title, and right-aligned 20 px icon
+// actions that VS Code only shows while the pane is hovered (paneview.css:22-84).
+void paintViewPaneHeader(const RECT &header, const RECT &pane, const std::wstring &title,
+                         std::initializer_list<const char *> icons,
+                         std::vector<TitleAction> *actions, bool showActions) {
+    const int height = header.bottom - header.top;
+    const int twistyLeft = header.left + S(2);
+    RECT twisty{twistyLeft + S(g_theme.listTwistyInset), header.top,
+                twistyLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
+                header.top + height};
+    drawIconVariant("chevron-down", twisty, "normal", 16);
+
+    std::wstring text = title;
+    if (!nc::isChinese()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    drawText(text, g_fmtUiTinyBold, g_theme.sideBarTitleForeground,
+             static_cast<float>(header.left + S(g_theme.graphHeaderTitleInset)),
+             static_cast<float>(header.top),
+             static_cast<float>(header.right - header.left - S(g_theme.graphHeaderTitleInset)),
+             static_cast<float>(height));
+
+    const int box = S(g_theme.partTitleActionSize);
+    const int gap = S(g_theme.spacingUnit);
+    const int count = static_cast<int>(icons.size());
+    const int groupWidth = count * box + std::max(0, count - 1) * gap;
+    int left = header.right - S(g_theme.graphHeaderActionsMarginRight) - groupWidth;
+    actions->clear();
+    const bool hovered = rectContains(pane, g_mousePoint);
+    for (const char *icon : icons) {
+        RECT action{left, header.top + (height - box) / 2, left + box,
+                    header.top + (height - box) / 2 + box};
+        actions->push_back(TitleAction{icon, action});
+        if (showActions && hovered) {
+            paintIconAction(action, icon, rectContains(action, g_mousePoint));
+        }
+        left += box + gap;
+    }
+}
+
+// The Source Control view's own rows (viewport + current scroll), so the hit test
+// and the scrollbar share one number.
+int scmBodyHeight(const Layout &l) {
+    return std::max<int>(0, scmSectionEnd(l) - scmListTop(l));
+}
+
+// Paints the input row, the Commit button row and the change groups; returns the
+// bottom of the pane (where the Graph view's header starts).
+int paintScmBody(const Layout &l) {
+    const int rowLeft = l.sidebar.left + S(g_theme.scmInputLeftPadding);
+    const int rowRight = l.sidebar.right - S(g_theme.graphContentPaddingRight);
+    const int inputHeight = scmInputRowHeight();
+    const int editorHeight = inputHeight - S(10);
+    int y = scmListTop(l);
+    g_scmRowBoxes.clear();
+
+    // --- commit message box ---------------------------------------------------
+    // 1 px border, 4 px radius, inputBackground; text is 13 px on a 20 px line
+    // (scm.css:491-494, scmInput.ts:286-345).
+    g_scmInputRect = RECT{rowLeft, y, rowRight, y + editorHeight};
+    const bool inputFocused = g_scmMessageEdit && GetFocus() == g_scmMessageEdit;
+    paintInputBox(g_scmInputRect, inputFocused);
+    g_scmInputEditRect = RECT{g_scmInputRect.left + S(1), g_scmInputRect.top + S(1),
+                              g_scmInputRect.right - S(1), g_scmInputRect.bottom - S(1)};
+    scmEnsureMessageEdit();
+    if (g_scmMessageEdit) {
+        SendMessageW(g_scmMessageEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+        SetWindowPos(g_scmMessageEdit, HWND_TOP, g_scmInputEditRect.left + S(3),
+                     g_scmInputEditRect.top + S(g_theme.scmInputPaddingY),
+                     std::max(0, static_cast<int>(g_scmInputEditRect.right -
+                                                  g_scmInputEditRect.left) - S(6)),
+                     std::max(0, static_cast<int>(g_scmInputEditRect.bottom -
+                                                  g_scmInputEditRect.top) -
+                                     S(g_theme.scmInputPaddingY) * 2),
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    y += inputHeight;
+
+    // --- Commit button --------------------------------------------------------
+    // 26 px tall (16 px line + 8 px padding + 2 px border), 4 px radius, a 24 px
+    // dropdown half on the right (button.css:6-20, :113-120).
+    const int buttonHeight = S(g_theme.scmButtonHeight);
+    const int buttonTop = y + (scmButtonRowHeight() - buttonHeight) / 2;
+    const int dropdown = S(g_theme.scmDropdownWidth);
+    g_scmCommitButtonRect =
+        RECT{rowLeft, buttonTop, rowRight - dropdown, buttonTop + buttonHeight};
+    g_scmCommitDropdownRect =
+        RECT{rowRight - dropdown, buttonTop, rowRight, buttonTop + buttonHeight};
+    const bool enabled = g_scm.canCommit();
+    const nc::Rgba buttonBackground =
+        enabled ? g_theme.buttonBackground : blendColor(g_theme.buttonBackground,
+                                                        g_theme.sideBarBackground);
+    g_brush->SetColor(toD2D(buttonBackground));
+    g_renderTarget->FillRoundedRectangle(
+        D2D1::RoundedRect(
+            D2D1::RectF(static_cast<float>(g_scmCommitButtonRect.left),
+                        static_cast<float>(g_scmCommitButtonRect.top),
+                        static_cast<float>(g_scmCommitButtonRect.right),
+                        static_cast<float>(g_scmCommitButtonRect.bottom)),
+            static_cast<float>(S(g_theme.scmButtonRadius)),
+            static_cast<float>(S(g_theme.scmButtonRadius))),
+        g_brush);
+    g_brush->SetColor(toD2D(buttonBackground));
+    g_renderTarget->FillRectangle(
+        D2D1::RectF(static_cast<float>(g_scmCommitDropdownRect.left),
+                    static_cast<float>(g_scmCommitDropdownRect.top),
+                    static_cast<float>(g_scmCommitDropdownRect.right),
+                    static_cast<float>(g_scmCommitDropdownRect.bottom)),
+        g_brush);
+    // The two halves are joined by a 1 px buttonBackground separator.
+    RECT separator{g_scmCommitDropdownRect.left, g_scmCommitDropdownRect.top + S(4),
+                   g_scmCommitDropdownRect.left + 1, g_scmCommitDropdownRect.bottom - S(4)};
+    fillRect(separator, blendColor(g_theme.buttonBackground, g_theme.sideBarBackground));
+    {
+        // "$(check) Commit": the check glyph then the label, centred.
+        const std::wstring label = nc::T(nc::Str::Commit);
+        const int check = S(g_theme.listIconSize);
+        const float labelWidth = measureText(g_fmtUiSmall, label);
+        const int contentWidth = check + S(4) + static_cast<int>(labelWidth);
+        const int centre =
+            g_scmCommitButtonRect.left + (g_scmCommitButtonRect.right -
+                                          g_scmCommitButtonRect.left - contentWidth) / 2;
+        RECT glyph{centre, buttonTop + (buttonHeight - check) / 2, centre + check,
+                   buttonTop + (buttonHeight + check) / 2};
+        drawIconVariant("check", glyph, "active", 16);
+        drawText(label, g_fmtUiSmall, g_theme.buttonForeground,
+                 static_cast<float>(centre + check + S(4)), static_cast<float>(buttonTop),
+                 labelWidth + 2.0f, static_cast<float>(buttonHeight));
+    }
+    {
+        RECT glyph{g_scmCommitDropdownRect.left + (dropdown - S(16)) / 2,
+                   buttonTop + (buttonHeight - S(16)) / 2,
+                   g_scmCommitDropdownRect.left + (dropdown + S(16)) / 2,
+                   buttonTop + (buttonHeight + S(16)) / 2};
+        drawIconVariant("chevron-down", glyph, "active", 16);
+    }
+    y += scmButtonRowHeight();
+
+    // --- change groups and files ---------------------------------------------
+    // Groups are depth 1 (twistie at 8, contents at 30), files depth 2 (twistie at
+    // 16, contents at 38); every row is 22 px with a 12 px right padding
+    // (scm.css:21-24, abstractTree.ts:451).
+    const int rowHeight = scmRowHeight();
+    const int listTop = y;
+    const int listBottom = scmSectionEnd(l) - S(g_theme.spacingUnit);
+    g_renderTarget->PushAxisAlignedClip(
+        D2D1::RectF(static_cast<float>(l.sidebar.left), static_cast<float>(listTop),
+                    static_cast<float>(l.sidebar.right), static_cast<float>(listBottom)),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    const int rowOffset = rowHeight > 0 ? g_scmScroll % rowHeight : 0;
+    const size_t firstRow = rowHeight > 0 ? static_cast<size_t>(g_scmScroll / rowHeight) : 0;
+    y -= rowOffset;
+    for (size_t i = firstRow; i < g_scm.rows().size(); ++i) {
+        const nc::ScmRow &row = g_scm.rows()[i];
+        if (y + rowHeight > listBottom) break;
+        const RECT rowRect{l.sidebar.left, y, l.sidebar.right - S(1), y + rowHeight};
+        ScmRowBox box;
+        box.rect = rowRect;
+        box.row = static_cast<int>(i);
+        const bool hovered = static_cast<int>(i) == g_scmHoverRow;
+        if (hovered) fillRect(rowRect, g_theme.listHoverBackground);
+
+        if (row.kind == nc::ScmRow::Kind::GroupHeader) {
+            const bool collapsed =
+                row.stagedGroup ? g_scm.stagedCollapsed() : g_scm.changesCollapsed();
+            const int depth = 1;
+            const int twistieLeft = l.sidebar.left + depth * 0 + S(g_theme.treeIndent);
+            RECT twistie{twistieLeft + S(g_theme.listTwistyInset), y,
+                         twistieLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
+                         y + rowHeight};
+            drawIconVariant(collapsed ? "chevron-right" : "chevron-down", twistie, "normal", 16);
+            const int contents = twistieLeft + S(g_theme.listTwistySize) +
+                                 S(g_theme.listTwistyPadRight);
+            drawText(row.label, g_fmtUi, g_theme.foreground, static_cast<float>(contents),
+                     static_cast<float>(y),
+                     static_cast<float>(rowRight - contents), static_cast<float>(rowHeight));
+            // Count badge: 16 px tall, 11 px semibold digits, radius 4
+            // (scm.css:353-392).
+            const int groupCount = row.stagedGroup ? g_scm.stagedCount() : g_scm.unstagedCount();
+            if (groupCount > 0) {
+                wchar_t count[16]{};
+                swprintf_s(count, L"%d", groupCount);
+                const int badgeWidth =
+                    std::max(S(g_theme.scmStatusBadgeSize),
+                             static_cast<int>(measureText(g_fmtUiTiny, count)) + S(8));
+                const int badgeHeight = S(g_theme.scmStatusBadgeSize);
+                RECT badge{rowRight - S(3) - badgeWidth, y + (rowHeight - badgeHeight) / 2,
+                           rowRight - S(3), y + (rowHeight - badgeHeight) / 2 + badgeHeight};
+                fillRound(badge, g_theme.badgeBackground, static_cast<float>(S(4)));
+                drawText(count, g_fmtUiTiny, g_theme.badgeForeground,
+                         static_cast<float>(badge.left), static_cast<float>(badge.top),
+                         static_cast<float>(badgeWidth), static_cast<float>(badgeHeight));
+            }
+            // Group actions (visible on hover): view changes, discard all, stage /
+            // unstage all (ext:git/package.json:2268-2363).
+            if (hovered) {
+                const char *icons[] = {"diff-multiple",
+                                       row.stagedGroup ? "remove" : "discard",
+                                       row.stagedGroup ? nullptr : "add"};
+                int x = rowRight - S(g_theme.searchActionBarPadRight);
+                for (int a = 2; a >= 0; --a) {
+                    if (!icons[a]) continue;
+                    const int size = S(g_theme.partTitleActionSize);
+                    RECT action{x - size, y + (rowHeight - size) / 2, x,
+                                y + (rowHeight - size) / 2 + size};
+                    paintIconAction(action, icons[a], rectContains(action, g_mousePoint));
+                    if (box.actionCount < 3) {
+                        box.actions[box.actionCount] = action;
+                        box.icons[box.actionCount] = icons[a];
+                        ++box.actionCount;
+                    }
+                    x -= size + S(3);
+                }
+            }
+        } else if (row.kind == nc::ScmRow::Kind::Welcome) {
+            drawText(nc::T(nc::Str::NoRepository), g_fmtUi, g_theme.descriptionForeground,
+                     static_cast<float>(l.sidebar.left + S(20)), static_cast<float>(y),
+                     static_cast<float>(l.sidebar.right - l.sidebar.left - S(40)),
+                     static_cast<float>(rowHeight));
+        } else {
+            const nc::ScmChange &change = g_scm.changes()[static_cast<size_t>(row.change)];
+            // File icon + name + dimmed folder (iconlabel.css:14-88), then the status
+            // letter at the right edge (scm.css:378-392).
+            const int depth = 2;
+            const int iconLeft = l.sidebar.left + depth * S(g_theme.treeIndent) +
+                                 S(g_theme.listTwistySize) + S(g_theme.listTwistyPadRight);
+            RECT icon{iconLeft, y, iconLeft + S(g_theme.listIconSize), y + rowHeight};
+            drawIconBitmap("seti-" + setiDefinitionFor(row.label), icon, hovered);
+            const int nameLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
+            const wchar_t decoration = nc::scmDecoration(change);
+            const int letterWidth = S(g_theme.scmStatusBadgeSize);
+            const int letterLeft = rowRight - S(3) - letterWidth;
+            int textRight = letterLeft - S(2);
+            const float nameWidth = measureText(g_fmtUi, row.label);
+            drawText(row.label, g_fmtUi, g_theme.foreground, static_cast<float>(nameLeft),
+                     static_cast<float>(y), static_cast<float>(std::max(0, textRight - nameLeft)),
+                     static_cast<float>(rowHeight));
+            if (!row.description.empty()) {
+                const int folderLeft = nameLeft + static_cast<int>(nameWidth) + S(6);
+                if (folderLeft < textRight) {
+                    nc::Rgba folderColor = g_theme.foreground;
+                    folderColor.a = 179;
+                    drawText(elideText(row.description, g_fmtUiDescription,
+                                       static_cast<float>(textRight - folderLeft)),
+                             g_fmtUiDescription, folderColor, static_cast<float>(folderLeft),
+                             static_cast<float>(y), static_cast<float>(textRight - folderLeft),
+                             static_cast<float>(rowHeight));
+                }
+            }
+            // The status letter: 16 px box, 11 px semibold, gitDecoration colour.
+            RECT letter{letterLeft, y + (rowHeight - letterWidth) / 2,
+                        letterLeft + letterWidth, y + (rowHeight + letterWidth) / 2};
+            drawText(std::wstring(1, decoration), g_fmtUiTiny, scmStatusColour(decoration),
+                     static_cast<float>(letter.left), static_cast<float>(letter.top),
+                     static_cast<float>(letterWidth), static_cast<float>(letterWidth));
+            // Row hover actions: open file, then stage/unstage and discard
+            // (ext:git/package.json:2499-2577).
+            if (hovered) {
+                const char *icons[] = {"go-to-file",
+                                       row.stagedGroup ? "remove" : "add",
+                                       row.stagedGroup ? nullptr : "discard"};
+                int x = letterLeft - S(2);
+                for (int a = 2; a >= 0; --a) {
+                    if (!icons[a]) continue;
+                    const int size = S(g_theme.partTitleActionSize);
+                    RECT action{x - size, y + (rowHeight - size) / 2, x,
+                                y + (rowHeight - size) / 2 + size};
+                    paintIconAction(action, icons[a], rectContains(action, g_mousePoint));
+                    if (box.actionCount < 3) {
+                        box.actions[box.actionCount] = action;
+                        box.icons[box.actionCount] = icons[a];
+                        ++box.actionCount;
+                    }
+                    x -= size + S(3);
+                }
+            }
+        }
+        g_scmRowBoxes.push_back(box);
+        y += rowHeight;
+    }
+    g_renderTarget->PopAxisAlignedClip();
+    g_scmListRect = RECT{l.sidebar.left, listTop, l.sidebar.right - S(1), listBottom};
+    return scmSectionEnd(l);
+}
+
+// The Graph view: title actions (branch picker, go-to-current, refresh), then the
+// 22 px rows. The picker's label is the ref filter, "Auto" by default
+// (scmHistoryViewPane.ts:112-142).
+void paintGraphPane(const Layout &l, int headerTop, std::vector<TitleAction> *graphActions,
+                    RECT *graphBody) {
+    const int headerHeight = S(g_theme.paneHeaderHeight);
+    const RECT header{l.sidebar.left, headerTop, l.sidebar.right, headerTop + headerHeight};
+    const RECT body{l.sidebar.left, header.top + headerHeight, l.sidebar.right,
+                    l.sidebar.bottom};
+    g_graphHeaderRect = header;
+    *graphBody = body;
+    const wchar_t *title = nc::T(nc::Str::Graph);
+    paintViewPaneHeader(header, body, title, {"git-branch", "target", "refresh"}, graphActions,
+                        true);
+    if (g_graphCollapsed) return;
+
+    const int rowHeight = graphRowHeight();
+    if (g_gitGraph.rows().empty()) {
+        const std::wstring message = g_gitGraph.error().empty()
+                                         ? std::wstring(nc::T(nc::Str::NoRepository))
+                                         : g_gitGraph.error();
+        drawText(elideText(message, g_fmtUi,
+                           static_cast<float>(l.sidebar.right - l.sidebar.left - S(40))),
+                 g_fmtUi, g_theme.descriptionForeground,
+                 static_cast<float>(l.sidebar.left + S(20)), static_cast<float>(body.top),
+                 static_cast<float>(l.sidebar.right - l.sidebar.left - S(40)),
+                 static_cast<float>(rowHeight));
+        return;
+    }
+
+    g_renderTarget->PushAxisAlignedClip(
+        D2D1::RectF(static_cast<float>(body.left), static_cast<float>(body.top),
+                    static_cast<float>(body.right), static_cast<float>(body.bottom)),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    const bool scrollbar = graphScrollbarVisible(l);
+    const int rowRight = body.right - (scrollbar ? S(g_theme.listScrollbarWidth) : 0);
+    const int contentRight = rowRight - S(g_theme.graphContentPaddingRight);
+    const bool focused = GetFocus() == g_main;
+    const int rowOffset = rowHeight > 0 ? g_graphScroll % rowHeight : 0;
+    const int firstRow = rowHeight > 0 ? g_graphScroll / rowHeight : 0;
+    for (int index = firstRow; index < static_cast<int>(g_gitGraph.rows().size()); ++index) {
+        const int y = body.top - rowOffset + (index - firstRow) * rowHeight;
+        if (y >= body.bottom) break;
+        paintGraphRow(l, index, y, rowHeight, rowRight, contentRight, focused);
+    }
+    g_renderTarget->PopAxisAlignedClip();
+}
+
+void paintSourceControlSidebar(const Layout &l) {
+    // The container title (part title, 35 px). VS Code keeps the container's own
+    // actions here; the refresh button is the one action this build implements.
+    paintSidebarTitle(l, nc::T(nc::Str::SourceControl), {"refresh"});
+
+    const int headerHeight = S(g_theme.paneHeaderHeight);
+    const int changesHeaderTop = l.sidebar.top + S(g_theme.titleBarHeight);
+    const RECT changesHeader{l.sidebar.left, changesHeaderTop, l.sidebar.right,
+                             changesHeaderTop + headerHeight};
+    g_scmHeaderRect = changesHeader;
+    const RECT changesBody{l.sidebar.left, changesHeader.top + headerHeight, l.sidebar.right,
+                           l.sidebar.bottom};
+    paintViewPaneHeader(changesHeader, changesBody, nc::T(nc::Str::Changes),
+                        {"list-flat", "collapse-all"}, &g_scmPaneActions, true);
+
+    const int paneBottom = paintScmBody(l);
+    if (paneBottom + headerHeight >= l.sidebar.bottom) return;
+
+    // The Graph view starts where the Source Control pane ends; a 1 px separator
+    // marks the pane boundary (modern split-view, paneview.ts).
+    RECT separator{l.sidebar.left, paneBottom - 1, l.sidebar.right, paneBottom};
+    fillRect(separator, g_theme.border);
+    paintGraphPane(l, paneBottom, &g_graphPaneActions, &g_graphBodyRect);
+}
+
+// ------------------------------------------------------- graph pane helpers
+
+// VS Code hides pane-header title actions until the pane is hovered or focused
+// (paneview.css:79-84). The graph's two are go-to-current and refresh.
+bool graphHeaderActionsVisible() {
+    return g_hoverSidebar || GetFocus() == g_main;
+}
+
+// index 0 = go to current history item, index 1 = refresh (scmHistoryViewPane.ts:
+// 209-252). The boxes come from the last paint.
+RECT graphHeaderActionRect(const Layout &l, int index) {
+    (void)l;
+    if (index < 0 || static_cast<size_t>(index) >= g_graphPaneActions.size()) return RECT{};
+    return g_graphPaneActions[static_cast<size_t>(index)].box;
+}
+
+
+// The Commit button's dropdown half: post-commit commands (ext:git/src/
+// postCommitCommands.ts:64-69). Both entries are real git operations here.
+void scmShowCommitMenu() {
+    std::vector<nc::MenuItem> items;
+    items.push_back({1, nc::T(nc::Str::Commit), L""});
+    items.push_back({2, nc::isChinese() ? L"提交并推送" : L"Commit & Push", L""});
+    POINT anchor{g_scmCommitDropdownRect.left,
+                 g_scmCommitDropdownRect.bottom};
+    ClientToScreen(g_main, &anchor);
+    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    if (chosen == 1) {
+        scmCommit();
+    } else if (chosen == 2) {
+        const std::wstring root = g_scm.repository();
+        scmCommit();
+        if (!root.empty() && g_scm.message().empty()) scmRunAndReload(nc::gitPush(root, false),
+                                                                     nc::T(nc::Str::Committed));
+    }
+}
+
+// ------------------------------------------------------- Source Control clicks
+
 bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
     if (g_activityIndex != 2) return false;
-    // The message input itself is a real EDIT; clicks on it are its own.
-    if (g_scmMessageEdit && PtInRect(&g_scmInputRect, pt)) return false;
 
-    if (!rightClick && PtInRect(&g_scmCommitButtonRect, pt)) {
+    // Part-title refresh.
+    for (const TitleAction &action : g_titleActions) {
+        if (!rectContains(action.box, pt)) continue;
+        if (!rightClick) refreshSourceControlView();
+        return true;
+    }
+
+    // "Changes" pane header: collapse all groups.
+    for (const TitleAction &action : g_scmPaneActions) {
+        if (!rectContains(action.box, pt)) continue;
+        if (!rightClick) {
+            const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
+            g_scm.setStagedCollapsed(collapse);
+            g_scm.setChangesCollapsed(collapse);
+            InvalidateRect(g_main, nullptr, FALSE);
+        }
+        return true;
+    }
+
+    // "Graph" pane header: go to current / refresh.
+    for (size_t i = 0; i < g_graphPaneActions.size(); ++i) {
+        if (!rectContains(g_graphPaneActions[i].box, pt)) continue;
+        if (!rightClick) {
+            if (i == 0) {
+                const int current = g_gitGraph.currentRow();
+                if (current >= 0) {
+                    g_gitGraph.select(current);
+                    revealGraphRow(current);
+                }
+                InvalidateRect(g_main, nullptr, TRUE);
+                focusShellForGraph();
+            } else {
+                refreshSourceControlView();
+            }
+        }
+        return true;
+    }
+
+    // A click on the "Graph" header itself toggles the pane.
+    if (rectContains(g_graphHeaderRect, pt)) {
+        if (!rightClick) {
+            g_graphCollapsed = !g_graphCollapsed;
+            clampGraphScroll();
+            InvalidateRect(g_main, &l.sidebar, FALSE);
+            focusShellForGraph();
+        }
+        return true;
+    }
+    if (rectContains(g_scmHeaderRect, pt)) {
+        if (!rightClick) {
+            const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
+            g_scm.setStagedCollapsed(collapse);
+            g_scm.setChangesCollapsed(collapse);
+            InvalidateRect(g_main, nullptr, FALSE);
+        }
+        return true;
+    }
+
+    // The commit message box is a real EDIT; clicks on it are its own.
+    if (g_scmMessageEdit && rectContains(g_scmInputRect, pt)) return false;
+    if (!rightClick && rectContains(g_scmCommitButtonRect, pt)) {
         scmCommit();
+        return true;
+    }
+    if (!rightClick && rectContains(g_scmCommitDropdownRect, pt)) {
+        scmShowCommitMenu();
         return true;
     }
 
     const int rowIndex = scmRowAt(l, pt);
     if (rowIndex < 0) return false;
     const nc::ScmRow &row = g_scm.rows()[static_cast<size_t>(rowIndex)];
+
+    // Row hover actions first: stage / unstage / discard / open.
+    for (size_t b = 0; b < g_scmRowBoxes.size(); ++b) {
+        const ScmRowBox &box = g_scmRowBoxes[b];
+        if (box.row != rowIndex) continue;
+        for (int a = 0; a < box.actionCount; ++a) {
+            if (!rectContains(box.actions[a], pt)) continue;
+            const std::string icon = box.icons[a] ? box.icons[a] : "";
+            const std::wstring root = g_scm.repository();
+            if (root.empty()) return true;
+            if (row.kind == nc::ScmRow::Kind::GroupHeader) {
+                if (icon == "discard") {
+                    std::vector<std::wstring> paths;
+                    for (const nc::ScmChange &change : g_scm.changes()) {
+                        if (!change.staged()) paths.push_back(change.path);
+                    }
+                    wchar_t question[512]{};
+                    swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), L"*");
+                    if (confirmAction(question, nc::T(nc::Str::DiscardChanges),
+                                      nc::DialogIcon::Warning)) {
+                        scmRunAndReload(nc::gitDiscard(root, paths),
+                                        nc::T(nc::Str::Discarded));
+                    }
+                } else if (icon == "add") {
+                    scmStageAll();
+                } else if (icon == "remove") {
+                    scmUnstageAll();
+                }
+                return true;
+            }
+            if (row.kind != nc::ScmRow::Kind::File) return true;
+            const nc::ScmChange &change = g_scm.changes()[static_cast<size_t>(row.change)];
+            if (icon == "go-to-file") {
+                const std::wstring path = root + L"\\" + change.path;
+                openFile(path);
+                return true;
+            }
+            const std::vector<std::wstring> paths{change.path};
+            if (icon == "add") {
+                scmRunAndReload(nc::gitStage(root, paths), nc::T(nc::Str::Staged));
+            } else if (icon == "remove") {
+                scmRunAndReload(nc::gitUnstage(root, paths), nc::T(nc::Str::Unstaged));
+            } else if (icon == "discard") {
+                wchar_t question[512]{};
+                swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), change.path.c_str());
+                if (confirmAction(question, nc::T(nc::Str::DiscardChanges),
+                                  nc::DialogIcon::Warning)) {
+                    scmRunAndReload(nc::gitDiscard(root, paths),
+                                    nc::T(nc::Str::Discarded));
+                }
+            }
+            return true;
+        }
+    }
+
     if (row.kind == nc::ScmRow::Kind::GroupHeader) {
         if (rightClick) return false;
-        // The whole header row toggles its group, like VS Code's twisty.
         if (row.stagedGroup) {
             g_scm.setStagedCollapsed(!g_scm.stagedCollapsed());
         } else {
@@ -3871,646 +5826,6 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
     return true;
 }
 
-// Paints the SCM block (input, button, groups) into the sidebar and returns the
-// bottom of what it used, so the graph below knows where to start.
-int paintScmSection(const Layout &l, int top) {
-    const int sidebarWidth = l.sidebar.right - l.sidebar.left;
-    const int margin = S(12);
-    const int inputHeight = scmInputHeight();
-    const int buttonHeight = inputHeight;  // the same 26 px control height
-    const int gap = S(g_theme.spacingUnit);
-
-    g_scmInputRect = RECT{l.sidebar.left + margin, top, l.sidebar.right - margin,
-                          top + inputHeight};
-    RECT button{g_scmInputRect.left, g_scmInputRect.bottom + gap, g_scmInputRect.right,
-                g_scmInputRect.bottom + gap + buttonHeight};
-    g_scmCommitButtonRect = button;
-
-    // Input frame: 1 px input border, focusBorder when the EDIT has focus.
-    const bool focused = g_scmMessageEdit && GetFocus() == g_scmMessageEdit;
-    fillRect(g_scmInputRect, g_theme.inputBackground);
-    g_brush->SetColor(toD2D(focused ? g_theme.focusBorder : g_theme.widgetBorder));
-    g_renderTarget->DrawRectangle(
-        D2D1::RectF(static_cast<float>(g_scmInputRect.left),
-                    static_cast<float>(g_scmInputRect.top),
-                    static_cast<float>(g_scmInputRect.right - 1),
-                    static_cast<float>(g_scmInputRect.bottom - 1)),
-        g_brush, 1.0f);
-
-    // Commit button: enabled only with a message and a staged change.
-    const bool enabled = g_scm.canCommit();
-    fillRect(button, enabled ? g_theme.buttonBackground : g_theme.buttonSecondaryBackground);
-    const std::wstring label = nc::T(nc::Str::Commit);
-    const float labelWidth = measureText(g_fmtUi, label);
-    drawText(label, g_fmtUi,
-             enabled ? g_theme.buttonForeground : g_theme.buttonSecondaryForeground,
-             static_cast<float>(button.left) +
-                 ((button.right - button.left) - labelWidth) / 2.0f,
-             static_cast<float>(button.top), labelWidth,
-             static_cast<float>(button.bottom - button.top));
-
-    // Group rows.
-    int y = button.bottom + gap * 2;
-    const int rowHeight = scmRowHeight();
-    g_scmRowRects.clear();
-    g_scmRowIndices.clear();
-    const int listTop = y;
-    for (size_t i = 0; i < g_scm.rows().size(); ++i) {
-        const nc::ScmRow &row = g_scm.rows()[i];
-        if (y + rowHeight > l.sidebar.bottom) break;
-        const RECT rowRect{l.sidebar.left, y, l.sidebar.right - 1, y + rowHeight};
-        g_scmRowRects.push_back(rowRect);
-        g_scmRowIndices.push_back(static_cast<int>(i));
-        const bool hovered = static_cast<int>(i) == g_scmHoverRow;
-        if (hovered) fillRect(rowRect, g_theme.listHoverBackground);
-
-        if (row.kind == nc::ScmRow::Kind::GroupHeader) {
-            // Twisty + 11 px uppercase title, like the pane header rows.
-            const bool collapsed = row.stagedGroup ? g_scm.stagedCollapsed()
-                                                   : g_scm.changesCollapsed();
-            RECT chevron{rowRect.left + S(2), y + (rowHeight - S(16)) / 2,
-                         rowRect.left + S(2) + S(16), y + (rowHeight - S(16)) / 2 + S(16)};
-            drawIconVariant(collapsed ? "chevron-right" : "chevron-down", chevron, "muted");
-            std::wstring title = row.label;
-            CharUpperBuffW(title.data(), static_cast<DWORD>(title.size()));
-            drawText(title, g_fmtUi, g_theme.foreground,
-                     static_cast<float>(rowRect.left + S(g_theme.graphHeaderTitleInset)),
-                     static_cast<float>(y),
-                     static_cast<float>(sidebarWidth - S(g_theme.graphHeaderTitleInset)),
-                     static_cast<float>(rowHeight));
-        } else if (row.kind == nc::ScmRow::Kind::Welcome) {
-            drawText(nc::isChinese() ? L"没有源代码管理存储库" : L"No source control repository",
-                     g_fmtUi, g_theme.descriptionForeground,
-                     static_cast<float>(rowRect.left + S(20)), static_cast<float>(y),
-                     static_cast<float>(sidebarWidth - S(20)),
-                     static_cast<float>(rowHeight));
-        } else {
-            const nc::ScmChange &change = g_scm.changes()[static_cast<size_t>(row.change)];
-            const wchar_t decoration = nc::scmDecoration(change);
-            // Decoration letter: green added/modified, red deleted, grey untracked.
-            nc::Rgba colour = g_theme.foreground;
-            if (decoration == L'D' || decoration == L'!') colour = g_theme.editorErrorForeground;
-            else if (decoration == L'U' || decoration == L'?') colour = g_theme.descriptionForeground;
-            else colour = g_theme.editorInfoForeground;
-            const std::wstring letter(1, decoration);
-            drawText(letter, g_fmtUi, colour, static_cast<float>(rowRect.left + S(20)),
-                     static_cast<float>(y), static_cast<float>(S(14)),
-                     static_cast<float>(rowHeight));
-            // File name, then the dimmed directory.
-            const float nameX = static_cast<float>(rowRect.left + S(36));
-            const std::wstring &name = row.label;
-            drawText(name, g_fmtUi, g_theme.foreground, nameX, static_cast<float>(y),
-                     static_cast<float>(sidebarWidth - S(60)), static_cast<float>(rowHeight));
-            if (!row.description.empty()) {
-                const float nameWidth = measureText(g_fmtUi, name);
-                drawText(row.description, g_fmtUi, g_theme.descriptionForeground,
-                         nameX + nameWidth + S(4), static_cast<float>(y),
-                         static_cast<float>(sidebarWidth - S(60) - nameWidth),
-                         static_cast<float>(rowHeight));
-            }
-            // +N −M on the right, the way VS Code's SCM file row shows it.
-            if (change.added > 0 || change.removed > 0) {
-                wchar_t counts[32]{};
-                swprintf_s(counts, L"+%d \u2212%d", change.added, change.removed);
-                const float width = measureText(g_fmtUi, counts);
-                drawText(counts, g_fmtUi, g_theme.descriptionForeground,
-                         static_cast<float>(rowRect.right - S(12)) - width,
-                         static_cast<float>(y), width, static_cast<float>(rowHeight));
-            }
-        }
-        y += rowHeight;
-    }
-    g_scmListRect = RECT{l.sidebar.left, listTop, l.sidebar.right - 1, y};
-
-    // Place the message EDIT over the input frame.
-    scmEnsureMessageEdit();
-    if (g_scmMessageEdit) {
-        const int inset = S(4);
-        SetWindowPos(g_scmMessageEdit, HWND_TOP, g_scmInputRect.left + inset,
-                     g_scmInputRect.top + inset,
-                     (g_scmInputRect.right - g_scmInputRect.left) - inset * 2,
-                     (g_scmInputRect.bottom - g_scmInputRect.top) - inset * 2,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
-    return y + gap;
-}
-
-void paintSourceControlSidebar(const Layout &l) {
-    const int headerHeight = S(g_theme.paneHeaderHeight);
-    const RECT header{l.sidebar.left, l.sidebar.top, l.sidebar.right,
-                      l.sidebar.top + headerHeight};
-
-    // Pane header: twisty, uppercase 11 px title, title actions on the right.
-    RECT chevron{l.sidebar.left + S(2), l.sidebar.top + (headerHeight - S(16)) / 2,
-                 l.sidebar.left + S(2) + S(16),
-                 l.sidebar.top + (headerHeight - S(16)) / 2 + S(16)};
-    drawIconVariant(g_graphCollapsed ? "chevron-right" : "chevron-down", chevron, "muted");
-    std::wstring title = nc::T(nc::Str::Graph);
-    if (!title.empty()) CharUpperBuffW(title.data(), static_cast<DWORD>(title.size()));
-    drawText(title, g_fmtSection, g_theme.sideBarTitleForeground,
-             static_cast<float>(l.sidebar.left + S(g_theme.graphHeaderTitleInset)),
-             static_cast<float>(l.sidebar.top),
-             static_cast<float>(l.sidebar.right - l.sidebar.left -
-                                S(g_theme.graphHeaderTitleInset)), static_cast<float>(headerHeight));
-
-    if (graphHeaderActionsVisible()) {
-        const nc::Rgba hover = blendColor(g_theme.toolbarHoverBackground,
-                                          g_theme.sideBarBackground);
-        for (int action = 0; action < 2; ++action) {
-            const RECT box = graphHeaderActionRect(l, action);
-            if (action == g_hoverGraphAction) {
-                fillRound(box, hover, static_cast<float>(S(g_theme.actionLabelRadius)));
-            }
-            drawIconVariant(action == 0 ? "refresh" : "target", box, "muted", 16);
-        }
-    }
-
-    // The SCM view owns the space between this header and the graph: the commit
-    // input, the Commit button and the two change groups (scmViewPane.ts).
-    const int scmBottom = paintScmSection(l, l.sidebar.top + headerHeight + S(4));
-    const int graphHeaderTop = scmBottom;
-    if (graphHeaderTop + headerHeight >= l.sidebar.bottom) return;
-
-    // A second 22 px pane header, "GRAPH", for the history below.
-    RECT graphChevron{l.sidebar.left + S(2), graphHeaderTop + (headerHeight - S(16)) / 2,
-                      l.sidebar.left + S(2) + S(16),
-                      graphHeaderTop + (headerHeight - S(16)) / 2 + S(16)};
-    drawIconVariant(g_graphCollapsed ? "chevron-right" : "chevron-down", graphChevron, "muted");
-    RECT separator{l.sidebar.left, graphHeaderTop - 1, l.sidebar.right, graphHeaderTop};
-    fillRect(separator, g_theme.border);
-    std::wstring graphTitle = nc::T(nc::Str::Graph);
-    if (!graphTitle.empty()) CharUpperBuffW(graphTitle.data(), static_cast<DWORD>(graphTitle.size()));
-    drawText(graphTitle, g_fmtSection, g_theme.sideBarTitleForeground,
-             static_cast<float>(l.sidebar.left + S(g_theme.graphHeaderTitleInset)),
-             static_cast<float>(graphHeaderTop),
-             static_cast<float>(l.sidebar.right - l.sidebar.left -
-                                S(g_theme.graphHeaderTitleInset)), static_cast<float>(headerHeight));
-
-    if (g_graphCollapsed) return;
-
-    const RECT body{l.sidebar.left, graphHeaderTop + headerHeight, l.sidebar.right,
-                    l.sidebar.bottom};
-    (void)header;
-    g_renderTarget->PushAxisAlignedClip(
-        D2D1::RectF(static_cast<float>(body.left), static_cast<float>(body.top),
-                    static_cast<float>(body.right), static_cast<float>(body.bottom)),
-        D2D1_ANTIALIAS_MODE_ALIASED);
-
-    const int rowHeight = graphRowHeight();
-    if (g_gitGraph.rows().empty()) {
-        const std::wstring message = g_gitGraph.error().empty()
-                                         ? std::wstring(nc::T(nc::Str::NoRepository))
-                                         : g_gitGraph.error();
-        // A view welcome is a 20 px padded paragraph, 1em below the pane header.
-        const std::wstring text =
-            elideText(message, g_fmtUi,
-                      static_cast<float>(l.sidebar.right - l.sidebar.left - S(40)));
-        drawText(text, g_fmtUi, g_theme.descriptionForeground,
-                 static_cast<float>(l.sidebar.left + S(20)),
-                 static_cast<float>(body.top), static_cast<float>(l.sidebar.right -
-                                                                  l.sidebar.left - S(40)),
-                 static_cast<float>(S(g_theme.uiFontSizePx) + rowHeight));
-        g_renderTarget->PopAxisAlignedClip();
-        return;
-    }
-
-    const bool scrollbar = graphScrollbarVisible(l);
-    const int rowRight =
-        l.sidebar.right - (scrollbar ? S(g_theme.listScrollbarWidth) : 0);
-    const int contentRight = rowRight - S(g_theme.graphContentPaddingRight);
-    const bool focused = GetFocus() == g_main;
-    const int rowOffset = rowHeight > 0 ? g_graphScroll % rowHeight : 0;
-    const int firstRow = rowHeight > 0 ? g_graphScroll / rowHeight : 0;
-    for (int index = firstRow; index < static_cast<int>(g_gitGraph.rows().size()); ++index) {
-        const int y = body.top - rowOffset + (index - firstRow) * rowHeight;
-        if (y >= body.bottom) break;
-        paintGraphRow(l, index, y, rowHeight, rowRight, contentRight, focused);
-    }
-
-    if (focused) {
-        const int selected = g_gitGraph.selected();
-        if (selected >= firstRow) {
-            const int y = body.top - rowOffset + (selected - firstRow) * rowHeight;
-            if (y < body.bottom && y + rowHeight > body.top) {
-                RECT outline{l.sidebar.left, y, rowRight, y + rowHeight};
-                g_brush->SetColor(toD2D(g_theme.focusBorder));
-                g_renderTarget->DrawRectangle(
-                    D2D1::RectF(static_cast<float>(outline.left), static_cast<float>(outline.top),
-                                static_cast<float>(outline.right),
-                                static_cast<float>(outline.bottom)),
-                    g_brush, static_cast<float>(S(g_theme.graphFocusOutlineWidth)),
-                    g_roundStroke);
-            }
-        }
-    }
-
-    g_renderTarget->PopAxisAlignedClip();
-}
-
-// ------------------------------------------------------- Search view inputs
-//
-// VS Code's search view (searchWidget.ts) is four real inputs: the query with its
-// Aa / ab / .* toggles, a replace input behind a twisty, and the "files to include"
-// and "files to exclude" fields behind a second twisty. They are child EDITs here
-// for the same reason the SCM commit box is: IME, caret, selection and clipboard
-// come for free, and the shell never paints over them.
-HWND g_searchQueryEdit = nullptr;
-HWND g_searchReplaceEdit = nullptr;
-HWND g_searchIncludeEdit = nullptr;
-HWND g_searchExcludeEdit = nullptr;
-WNDPROC g_searchEditProc = nullptr;
-bool g_searchReplaceVisible = false;
-bool g_searchFiltersVisible = false;
-// Hit boxes, refreshed on every paint.
-RECT g_searchQueryRect{};
-RECT g_searchReplaceRect{};
-RECT g_searchIncludeRect{};
-RECT g_searchExcludeRect{};
-RECT g_searchCaseRect{};
-RECT g_searchWordRect{};
-RECT g_searchRegexRect{};
-RECT g_searchReplaceAllRect{};
-RECT g_searchToggleReplaceRect{};
-RECT g_searchToggleFiltersRect{};
-// Typing debounces the search; timer 40 fires when the user pauses.
-bool g_searchDebounceArmed = false;
-// Where the result tree starts, cached by paintSidebar so the click hit-test can
-// use the same value the painter used.
-int g_searchTreeTop = 0;
-
-std::wstring searchEditText(HWND edit) {
-    if (!edit) return {};
-    wchar_t buffer[1024]{};
-    const int length = GetWindowTextW(edit, buffer, static_cast<int>(std::size(buffer)));
-    return length > 0 ? std::wstring(buffer, static_cast<size_t>(length)) : std::wstring();
-}
-
-void searchRunFromEdits();
-int paintSearchInputs(const Layout &l, int top);
-// Defined further down, together with the rest of the find-in-files plumbing.
-void runFindInFilesWith(const std::string &query);
-void reloadTabFromDisk(int index);
-
-void searchEnsureEdits() {
-    if (g_searchQueryEdit) return;
-    auto create = [](bool multiline) {
-        return CreateWindowExW(0, L"EDIT", L"",
-                               WS_CHILD | (multiline ? ES_MULTILINE : 0) | ES_AUTOHSCROLL |
-                                   ES_LEFT | WS_TABSTOP,
-                               0, 0, 10, 10, g_main, nullptr, g_instance, nullptr);
-    };
-    g_searchQueryEdit = create(false);
-    g_searchReplaceEdit = create(false);
-    g_searchIncludeEdit = create(false);
-    g_searchExcludeEdit = create(false);
-    g_searchEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-        g_searchQueryEdit, GWLP_WNDPROC,
-        reinterpret_cast<LONG_PTR>(+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-            switch (msg) {
-                case WM_KEYDOWN:
-                    if (wParam == VK_RETURN) {
-                        // Enter searches immediately instead of waiting for the debounce.
-                        if (g_searchDebounceArmed) {
-                            KillTimer(g_main, 40);
-                            g_searchDebounceArmed = false;
-                        }
-                        searchRunFromEdits();
-                        return 0;
-                    }
-                    if (wParam == VK_ESCAPE) {
-                        SetFocus(g_editor);
-                        return 0;
-                    }
-                    break;
-                case WM_CHAR:
-                    // A single-line EDIT would beep on Return; the handler above took it.
-                    if (wParam == VK_RETURN) return 0;
-                    break;
-                case WM_KILLFOCUS:
-                    searchRunFromEdits();
-                    break;
-                default:
-                    break;
-            }
-            return CallWindowProcW(g_searchEditProc ? g_searchEditProc : DefWindowProcW, hwnd, msg,
-                                   wParam, lParam);
-        })));
-    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
-                      g_searchExcludeEdit}) {
-        if (!edit) continue;
-        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),
-                     TRUE);
-        if (edit != g_searchQueryEdit) {
-            SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_searchEditProc));
-        }
-    }
-}
-
-// Reads the four inputs into g_searchQuery and runs the workspace search.
-void searchRunFromEdits() {
-    searchEnsureEdits();
-    const std::wstring query = searchEditText(g_searchQueryEdit);
-    g_searchQuery.text = narrow(query);
-    g_searchQuery.include = narrow(searchEditText(g_searchIncludeEdit));
-    g_searchQuery.exclude = narrow(searchEditText(g_searchExcludeEdit));
-    if (g_searchQuery.text.empty()) {
-        g_searchFiles.clear();
-        g_searchRows.clear();
-        g_searchResults.clear();
-        g_searchSummary.clear();
-        g_showingResults = true;
-        g_activityIndex = 1;
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
-    }
-    runFindInFilesWith(g_searchQuery.text);
-}
-
-void searchToggleReplaceRow() {
-    g_searchReplaceVisible = !g_searchReplaceVisible;
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-void searchToggleFilterRows() {
-    g_searchFiltersVisible = !g_searchFiltersVisible;
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-// Replace All: rewrites the files on disk, then re-runs the search so the tree
-// shows the new state (VS Code does the same).
-void searchReplaceAll() {
-    searchEnsureEdits();
-    const std::string query = narrow(searchEditText(g_searchQueryEdit));
-    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
-    if (query.empty()) return;
-    if (g_rootDir.empty()) {
-        g_statusMessage = nc::isChinese() ? L"请先打开一个文件夹" : L"Open a folder first";
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
-    }
-
-    nc::SearchRequest request;
-    g_searchQuery.text = query;
-    nc::applyQueryToRequest(g_searchQuery, &request);
-    request.query = query;
-    if (request.includeExtensions.empty()) {
-        request.includeExtensions = nc::sourceFileExtensions();
-        request.includeExtensions.push_back(".txt");
-    }
-    request.root = g_rootDir;
-
-    nc::ReplaceOptions options;
-    options.preserveCase = false;
-    options.regexCaptureGroups = g_searchQuery.useRegex;
-    const nc::ReplaceResult result = nc::replaceInFiles(request, replacement, options);
-
-    if (result.patternInvalid) {
-        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
-    } else {
-        wchar_t message[200]{};
-        swprintf_s(message, nc::isChinese() ? L"已替换 %d 处，涉及 %d 个文件" : L"Replaced %d in %d files",
-                   result.replaced, result.filesChanged);
-        g_statusMessage = message;
-        if (!result.failed.empty()) {
-            g_statusMessage += L"  (" +
-                               std::wstring(nc::isChinese() ? L"部分文件失败" : L"some files failed") +
-                               L")";
-        }
-    }
-    // Reload any tab whose file just changed, so the editor never shows stale text.
-    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
-        Tab &tab = g_tabs[static_cast<size_t>(i)];
-        if (tab.mode != EditorText || tab.path.empty()) continue;
-        reloadTabFromDisk(i);
-    }
-    // Re-run the query first: refreshing sets its own status line, which would
-    // otherwise overwrite the "Replaced N in M files" report.
-    const std::wstring report = g_statusMessage;
-    searchRunFromEdits();
-    g_statusMessage = report;
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-// Draws the input rows and returns the y where the results tree starts.
-int paintSearchInputs(const Layout &l, int top) {
-    const int sidebarWidth = l.sidebar.right - l.sidebar.left;
-    const int margin = S(8);
-    const int inputHeight = scmInputHeight();  // the same 26 px control height
-    const int gap = S(g_theme.spacingUnit);
-    const int button = inputHeight;
-
-    auto inputRow = [&](int y) {
-        return RECT{l.sidebar.left + margin, y, l.sidebar.right - margin, y + inputHeight};
-    };
-    auto drawInputFrame = [&](const RECT &rect, HWND edit) {
-        const bool focused = edit && GetFocus() == edit;
-        fillRect(rect, g_theme.inputBackground);
-        g_brush->SetColor(toD2D(focused ? g_theme.focusBorder : g_theme.widgetBorder));
-        g_renderTarget->DrawRectangle(
-            D2D1::RectF(static_cast<float>(rect.left), static_cast<float>(rect.top),
-                        static_cast<float>(rect.right - 1), static_cast<float>(rect.bottom - 1)),
-            g_brush, 1.0f);
-    };
-
-    int y = top;
-
-    // Query row: the input, then Aa / ab / .* inside it, then the replace and filter
-    // twisties at the right edge (VS Code's order).
-    g_searchQueryRect = inputRow(y);
-    g_searchToggleFiltersRect = RECT{g_searchQueryRect.right - button, g_searchQueryRect.top,
-                                     g_searchQueryRect.right, g_searchQueryRect.bottom};
-    g_searchToggleReplaceRect = RECT{g_searchToggleFiltersRect.left - button,
-                                     g_searchQueryRect.top, g_searchToggleFiltersRect.left,
-                                     g_searchQueryRect.bottom};
-    g_searchRegexRect = RECT{g_searchToggleReplaceRect.left - button, g_searchQueryRect.top,
-                             g_searchToggleReplaceRect.left, g_searchQueryRect.bottom};
-    g_searchWordRect = RECT{g_searchRegexRect.left - button, g_searchQueryRect.top,
-                            g_searchRegexRect.left, g_searchQueryRect.bottom};
-    g_searchCaseRect = RECT{g_searchWordRect.left - button, g_searchQueryRect.top,
-                            g_searchWordRect.left, g_searchQueryRect.bottom};
-
-    drawInputFrame(g_searchQueryRect, g_searchQueryEdit);
-    // The EDIT stops before the toggles so they are clickable.
-    RECT queryEdit = g_searchQueryRect;
-    queryEdit.left += S(4);
-    queryEdit.right = g_searchCaseRect.left - S(2);
-    queryEdit.top += S(3);
-    queryEdit.bottom -= S(3);
-    fillRect(g_searchToggleReplaceRect, g_theme.inputBackground);
-    fillRect(g_searchToggleFiltersRect, g_theme.inputBackground);
-    drawIconVariant(g_searchReplaceVisible ? "chevron-down" : "chevron-right",
-                    RECT{g_searchToggleReplaceRect.left + S(2),
-                         g_searchToggleReplaceRect.top + S(5),
-                         g_searchToggleReplaceRect.left + S(2) + S(16),
-                         g_searchToggleReplaceRect.top + S(5) + S(16)},
-                    "muted");
-    drawIconVariant("more",
-                    RECT{g_searchToggleFiltersRect.left + S(2),
-                         g_searchToggleFiltersRect.top + S(5),
-                         g_searchToggleFiltersRect.left + S(2) + S(16),
-                         g_searchToggleFiltersRect.top + S(5) + S(16)},
-                    "muted");
-    // Aa / ab / .* toggles, drawn with the same codicons the find widget uses: the
-    // active variant is the "on" state, the muted one the "off" state.
-    struct Toggle {
-        RECT rect;
-        const char *icon;
-        bool on;
-    };
-    const Toggle toggles[] = {
-        {g_searchCaseRect, "case-sensitive", g_searchQuery.caseSensitive},
-        {g_searchWordRect, "whole-word", g_searchQuery.wholeWord},
-        {g_searchRegexRect, "regex", g_searchQuery.useRegex},
-    };
-    for (const Toggle &toggle : toggles) {
-        if (toggle.on) {
-            RECT box = toggle.rect;
-            box.left += S(2);
-            box.right -= S(2);
-            box.top += S(2);
-            box.bottom -= S(2);
-            fillRound(box, g_theme.inputOptionActiveBackground,
-                      static_cast<float>(S(g_theme.actionLabelRadius)));
-        }
-        drawIconVariant(toggle.icon, toggle.rect, toggle.on ? "active" : "muted", 16);
-    }
-
-    y = g_searchQueryRect.bottom + gap;
-
-    // Replace row (behind the first twisty).
-    if (g_searchReplaceVisible) {
-        g_searchReplaceRect = inputRow(y);
-        g_searchReplaceAllRect = RECT{g_searchReplaceRect.right - S(80), g_searchReplaceRect.top,
-                                      g_searchReplaceRect.right, g_searchReplaceRect.bottom};
-        drawInputFrame(g_searchReplaceRect, g_searchReplaceEdit);
-        RECT replaceEdit = g_searchReplaceRect;
-        replaceEdit.left += S(4);
-        replaceEdit.right = g_searchReplaceAllRect.left - S(4);
-        replaceEdit.top += S(3);
-        replaceEdit.bottom -= S(3);
-        const bool enabled = !g_searchFiles.empty();
-        fillRect(g_searchReplaceAllRect,
-                 enabled ? g_theme.buttonSecondaryBackground : g_theme.buttonSecondaryBackground);
-        const std::wstring label = nc::isChinese() ? L"全部替换" : L"Replace All";
-        const float width = measureText(g_fmtUiSmall, label);
-        drawText(label, g_fmtUiSmall,
-                 enabled ? g_theme.buttonSecondaryForeground : g_theme.descriptionForeground,
-                 static_cast<float>(g_searchReplaceAllRect.left) +
-                     ((g_searchReplaceAllRect.right - g_searchReplaceAllRect.left) - width) / 2.0f,
-                 static_cast<float>(g_searchReplaceAllRect.top), width,
-                 static_cast<float>(g_searchReplaceAllRect.bottom -
-                                    g_searchReplaceAllRect.top));
-        searchEnsureEdits();
-        if (g_searchReplaceEdit) {
-            SetWindowPos(g_searchReplaceEdit, HWND_TOP, replaceEdit.left, replaceEdit.top,
-                         replaceEdit.right - replaceEdit.left,
-                         replaceEdit.bottom - replaceEdit.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        y = g_searchReplaceRect.bottom + gap;
-    } else if (g_searchReplaceEdit) {
-        ShowWindow(g_searchReplaceEdit, SW_HIDE);
-    }
-
-    // Include / exclude rows (behind the second twisty).
-    if (g_searchFiltersVisible) {
-        g_searchIncludeRect = inputRow(y);
-        drawInputFrame(g_searchIncludeRect, g_searchIncludeEdit);
-        const std::wstring includeHint = nc::isChinese() ? L"要包含的文件" : L"files to include";
-        if (searchEditText(g_searchIncludeEdit).empty()) {
-            drawText(includeHint, g_fmtUiSmall, g_theme.descriptionForeground,
-                     static_cast<float>(g_searchIncludeRect.left + S(6)),
-                     static_cast<float>(g_searchIncludeRect.top),
-                     static_cast<float>(g_searchIncludeRect.right - g_searchIncludeRect.left - S(8)),
-                     static_cast<float>(g_searchIncludeRect.bottom - g_searchIncludeRect.top));
-        }
-        y = g_searchIncludeRect.bottom + gap;
-        g_searchExcludeRect = inputRow(y);
-        drawInputFrame(g_searchExcludeRect, g_searchExcludeEdit);
-        const std::wstring excludeHint = nc::isChinese() ? L"要排除的文件" : L"files to exclude";
-        if (searchEditText(g_searchExcludeEdit).empty()) {
-            drawText(excludeHint, g_fmtUiSmall, g_theme.descriptionForeground,
-                     static_cast<float>(g_searchExcludeRect.left + S(6)),
-                     static_cast<float>(g_searchExcludeRect.top),
-                     static_cast<float>(g_searchExcludeRect.right - g_searchExcludeRect.left - S(8)),
-                     static_cast<float>(g_searchExcludeRect.bottom - g_searchExcludeRect.top));
-        }
-        y = g_searchExcludeRect.bottom + gap;
-        searchEnsureEdits();
-        for (auto [edit, rect] : {std::pair<HWND, RECT>{g_searchIncludeEdit, g_searchIncludeRect},
-                                  std::pair<HWND, RECT>{g_searchExcludeEdit, g_searchExcludeRect}}) {
-            if (!edit) continue;
-            SetWindowPos(edit, HWND_TOP, rect.left + S(4), rect.top + S(3),
-                         (rect.right - rect.left) - S(8), (rect.bottom - rect.top) - S(6),
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-    } else {
-        if (g_searchIncludeEdit) ShowWindow(g_searchIncludeEdit, SW_HIDE);
-        if (g_searchExcludeEdit) ShowWindow(g_searchExcludeEdit, SW_HIDE);
-    }
-
-    // Summary line ("N results in M files").
-    if (!g_searchSummary.empty()) {
-        drawText(g_searchSummary, g_fmtUiSmall, g_theme.descriptionForeground,
-                 static_cast<float>(l.sidebar.left + margin), static_cast<float>(y),
-                 static_cast<float>(sidebarWidth - margin * 2),
-                 static_cast<float>(S(g_theme.uiFontSizePx) + S(6)));
-        y += S(g_theme.uiFontSizePx) + S(8);
-    }
-
-    searchEnsureEdits();
-    if (g_searchQueryEdit) {
-        SetWindowPos(g_searchQueryEdit, HWND_TOP, queryEdit.left, queryEdit.top,
-                     queryEdit.right - queryEdit.left, queryEdit.bottom - queryEdit.top,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
-    return y;
-}
-
-// Click handling for the search view's own buttons. Returns true when consumed.
-bool searchHandleClick(const Layout &l, POINT pt) {
-    if (!g_showingResults || g_activityIndex != 1) return false;
-    auto hit = [&pt](const RECT &rect) {
-        return pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top &&
-               pt.y < rect.bottom;
-    };
-    // A click inside any input belongs to that EDIT.
-    for (const RECT *rect : {&g_searchQueryRect, &g_searchReplaceRect, &g_searchIncludeRect,
-                             &g_searchExcludeRect}) {
-        if (hit(*rect)) return false;
-    }
-    if (hit(g_searchCaseRect)) {
-        g_searchQuery.caseSensitive = !g_searchQuery.caseSensitive;
-    } else if (hit(g_searchWordRect)) {
-        g_searchQuery.wholeWord = !g_searchQuery.wholeWord;
-    } else if (hit(g_searchRegexRect)) {
-        g_searchQuery.useRegex = !g_searchQuery.useRegex;
-    } else if (hit(g_searchToggleReplaceRect)) {
-        searchToggleReplaceRow();
-        return true;
-    } else if (hit(g_searchToggleFiltersRect)) {
-        searchToggleFilterRows();
-        return true;
-    } else if (g_searchReplaceVisible && hit(g_searchReplaceAllRect)) {
-        searchReplaceAll();
-        return true;
-    } else {
-        return false;
-    }
-    InvalidateRect(g_main, nullptr, FALSE);
-    // A flag change re-runs the query so the tree matches the toggles.
-    searchRunFromEdits();
-    (void)l;
-    return true;
-}
-
-// Hides every search input; called when another view is shown.
-void searchHideEdits() {
-    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
-                      g_searchExcludeEdit}) {
-        if (edit) ShowWindow(edit, SW_HIDE);
-    }
-}
-
 void paintSidebar(const Layout &l) {
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
@@ -4524,158 +5839,21 @@ void paintSidebar(const Layout &l) {
     // The SCM message input is a child EDIT; keep it hidden outside the SCM view.
     if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
 
-    RECT header = {l.sidebar.left + S(g_theme.partTitlePaddingX), l.sidebar.top, l.sidebar.right,
-                    l.sidebar.top + S(g_theme.paneHeaderHeight)};
-    drawText(g_showingResults ? nc::T(nc::Str::SearchResults) : nc::T(nc::Str::Explorer), g_fmtSection,
-             nc::Rgba{187, 187, 187, 255},
-             static_cast<float>(header.left + S(g_theme.partTitleLabelPadX)),
-             static_cast<float>(header.top), static_cast<float>(header.right - header.left),
-             static_cast<float>(header.bottom - header.top));
-
-    const int row = S(g_theme.listRowHeight);
-    // The list scrolls by pixels, so the first visible row starts partially
-    // above the viewport by (g_listScroll % row).
-    const int firstRow = row > 0 ? g_listScroll / row : 0;
-    const int rowOffset = row > 0 ? g_listScroll % row : 0;
-    // The search view owns the space under its header: query, replace, filters and
-    // the summary line, then the result tree (searchWidget.ts).
-    int treeTop = header.bottom;
-    if (g_showingResults) {
-        treeTop = paintSearchInputs(l, header.bottom + S(4));
-        g_searchTreeTop = treeTop;
+    const bool search = g_showingResults && g_activityIndex == 1;
+    const int contentTop = l.sidebar.top + S(g_theme.titleBarHeight);
+    if (search) {
+        // searchActionsTopBar.ts: refresh, clear, view as tree/list, collapse all.
+        paintSidebarTitle(l, nc::T(nc::Str::SearchViewTitle),
+                          {"refresh", "clear-all", "list-flat", "collapse-all"});
+        paintSearchInputs(l, contentTop);
+        g_searchTreeTop = g_searchFrame.rowsTop;
+        paintSearchRows(l);
     } else {
+        paintSidebarTitle(l, nc::T(nc::Str::Explorer), {"refresh", "collapse-all"});
         searchHideEdits();
-    }
-    int y = treeTop - rowOffset;
-
-    if (g_showingResults) {
-        // Two-level tree: a file header row, then its matches. Indentation and the
-        // match highlight follow VS Code's search results view.
-        for (size_t k = static_cast<size_t>(firstRow); k < g_searchRows.size(); ++k) {
-            if (y + row > l.sidebar.bottom) break;
-            RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
-            if (static_cast<int>(k) == g_selectedTreeRow) {
-                fillRect(item, g_theme.listActiveSelectionBackground);
-            } else if (static_cast<int>(k) == g_hoverTreeRow) {
-                fillRect(item, g_theme.listHoverBackground);
-            }
-            const SearchRow &entry = g_searchRows[k];
-            const nc::SearchFileResult &file = g_searchFiles[static_cast<size_t>(entry.file)];
-            const int indent = S(g_theme.treeIndent);
-            const int gap = S(g_theme.listIconGap);
-            if (entry.header) {
-                RECT chevron{item.left + indent, y, item.left + indent + S(g_theme.listTwistySize),
-                             y + row};
-                drawIconBitmap(file.expanded ? "chevron-down" : "chevron-right", chevron, false);
-                RECT icon{chevron.right, y, chevron.right + S(g_theme.listIconSize), y + row};
-                drawIconBitmap("seti-" + setiDefinitionFor(file.name), icon, false);
-                const int labelLeft = icon.right + gap;
-                const std::wstring label =
-                    file.name + L"  " + std::to_wstring(file.matches.size());
-                drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255},
-                         static_cast<float>(labelLeft), static_cast<float>(item.top),
-                         static_cast<float>(item.right - labelLeft - gap),
-                         static_cast<float>(row));
-            } else {
-                const nc::SearchMatch &match =
-                    file.matches[static_cast<size_t>(entry.match)];
-                const int left = item.left + indent * 2 + S(g_theme.listIconSize);
-                const int lineWidth =
-                    static_cast<int>(measureText(g_fmtUi, std::to_wstring(match.line)));
-                const std::wstring number = std::to_wstring(match.line);
-                drawText(number, g_fmtUi, nc::Rgba{133, 133, 133, 255},
-                         static_cast<float>(left), static_cast<float>(item.top),
-                         static_cast<float>(lineWidth + 2), static_cast<float>(row));
-                const std::wstring preview = widen(match.preview);
-                const float previewLeft =
-                    static_cast<float>(left + lineWidth + S(8));
-                drawText(preview, g_fmtUi, nc::Rgba{204, 204, 204, 255}, previewLeft,
-                         static_cast<float>(item.top),
-                         static_cast<float>(item.right - previewLeft - gap),
-                         static_cast<float>(row));
-                // Match highlight: VS Code colours the matched substring inside the
-                // preview (searchEditor.foreground / editor.findMatchHighlightBackground).
-                const nc::PreviewSpan span = nc::findPreviewSpan(match.preview, g_searchQuery);
-                if (span.found && span.length > 0) {
-                    const std::wstring prefix = widen(match.preview.substr(
-                        0, static_cast<size_t>(span.start)));
-                    const std::wstring matched = widen(match.preview.substr(
-                        static_cast<size_t>(span.start), static_cast<size_t>(span.length)));
-                    const float prefixWidth = measureText(g_fmtUi, prefix);
-                    const float matchedWidth = measureText(g_fmtUi, matched);
-                    if (matchedWidth > 0.5f) {
-                        RECT highlight{static_cast<int>(previewLeft + prefixWidth),
-                                       static_cast<int>(item.top + row / 6),
-                                       static_cast<int>(previewLeft + prefixWidth +
-                                                        matchedWidth),
-                                       static_cast<int>(item.bottom - row / 6)};
-                        fillRect(highlight, g_theme.findMatchBackground);
-                        drawText(matched, g_fmtUi, nc::Rgba{255, 255, 255, 255}, 
-                                 previewLeft + prefixWidth, static_cast<float>(item.top),
-                                 matchedWidth + 2.0f, static_cast<float>(row));
-                    }
-                }
-            }
-            y += row;
-        }
-        if (g_searchRows.empty()) {
-            drawText(nc::T(nc::Str::NoResults), g_fmtUi, nc::Rgba{133, 133, 133, 255},
-                     static_cast<float>(l.sidebar.left + S(g_theme.treeIndent) + S(g_theme.listIconGap)),
-                     static_cast<float>(y),
-                     static_cast<float>(l.sidebar.right - l.sidebar.left - 2 * S(g_theme.listIconGap)),
-                     static_cast<float>(row));
-        }
-    } else {
-        for (size_t k = static_cast<size_t>(firstRow); k < g_treeRows.size(); ++k) {
-            if (y + row > l.sidebar.bottom) break;
-            RECT item = {l.sidebar.left, y, l.sidebar.right, y + row};
-            if (static_cast<int>(k) == g_selectedTreeRow) {
-                fillRect(item, g_theme.listActiveSelectionBackground);
-            } else if (static_cast<int>(k) == g_hoverTreeRow) {
-                // VS Code highlights the row under the pointer with
-                // list.hoverBackground before it is selected.
-                fillRect(item, g_theme.listHoverBackground);
-            }
-
-            const TreeItem &node = g_treeRows[k];
-            const int step = S(g_theme.treeIndent);
-            const int twisty = S(g_theme.listTwistySize);
-            const int iconSize = S(g_theme.listIconSize);
-            const int gap = S(g_theme.listIconGap);
-            const int indent = step + node.depth * step;
-
-            // Twisty (directories only), then the file type icon, then the label.
-            if (node.isDirectory) {
-                RECT chevron{item.left + indent, y, item.left + indent + twisty, y + row};
-                drawIconBitmap(node.expanded ? "chevron-down" : "chevron-right", chevron, false);
-            }
-            RECT icon{item.left + indent + twisty, y, item.left + indent + twisty + iconSize,
-                      y + row};
-            // The bundled Seti theme carries no folder definition (VS Code falls
-            // back to its own folder icon), so use the codicon folder glyph.
-            if (node.isDirectory) {
-                drawIconBitmap(node.expanded ? "folder-opened" : "folder", icon, false);
-            } else {
-                drawIconBitmap("seti-" + setiDefinitionFor(node.name), icon, false);
-            }
-
-            const int labelLeft = indent + twisty + iconSize + gap;
-            drawText(node.name, g_fmtUi, nc::Rgba{204, 204, 204, 255},
-                     static_cast<float>(item.left + labelLeft), static_cast<float>(item.top),
-                     static_cast<float>(item.right - (item.left + labelLeft + gap)),
-                     static_cast<float>(row));
-            y += row;
-        }
-        if (g_treeRows.empty() && !g_rootDir.empty()) {
-            drawText(L"(empty folder)", g_fmtUi, nc::Rgba{133, 133, 133, 255},
-                     static_cast<float>(l.sidebar.left + S(g_theme.treeIndent) + S(g_theme.listIconGap)),
-                     static_cast<float>(y),
-                     static_cast<float>(l.sidebar.right - l.sidebar.left - 2 * S(g_theme.listIconGap)),
-                     static_cast<float>(row));
-        }
+        paintExplorerTree(l, contentTop);
     }
 
-    // 1px separator between sidebar and editor.
     RECT sep = {l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
     fillRect(sep, g_theme.border);
 }
@@ -4810,39 +5988,62 @@ void paintHorizontalScrollbar(const Layout &l) {
 void paintSidebarScrollbar(const Layout &l) {
     if (l.sidebarScroll.right <= l.sidebarScroll.left) return;
     if (l.sidebar.right <= l.sidebar.left) return;
-
-    const bool graph = g_activityIndex == 2;
-    if (graph && g_graphCollapsed) return;
-    const int rowCount = graph ? static_cast<int>(g_gitGraph.rows().size())
-                               : (g_showingResults ? static_cast<int>(g_searchRows.size())
-                                                   : static_cast<int>(g_treeRows.size()));
-    const int rowHeight = graph ? graphRowHeight() : S(g_theme.listRowHeight);
-    const int headerHeight = S(g_theme.paneHeaderHeight);
-    const int viewHeight = (l.sidebar.bottom - l.sidebar.top) - headerHeight;
-    const int contentHeight = rowCount * rowHeight;
-    if (rowHeight <= 0 || contentHeight <= viewHeight || viewHeight <= 0) return;
+    if (g_activityIndex == 2 && g_graphCollapsed && g_scm.rows().empty()) return;
 
     fillRect(l.sidebarScroll, g_theme.sideBarBackground);
+    const int trackPad = S(g_theme.scrollbarTrackPadding);
+    const int left = l.sidebarScroll.left + trackPad;
+    const int right = l.sidebarScroll.right - trackPad;
 
-    int thumbHeight = static_cast<int>(viewHeight * viewHeight / contentHeight);
-    thumbHeight = std::max(thumbHeight, S(g_theme.scrollbarMinSliderSize));
-    thumbHeight = std::min(thumbHeight, viewHeight);
+    // One thumb per scrollable list. The Source Control pane and the graph share the
+    // sidebar strip but scroll independently.
+    struct Thumb {
+        int top = 0;
+        int viewport = 0;
+        int content = 0;
+        int scroll = 0;
+    };
+    std::vector<Thumb> thumbs;
+    if (g_activityIndex == 2) {
+        const int scmTop = scmListTop(l);
+        const int scmViewport = scmRowsViewportHeight(l);
+        if (scmRowsContentHeight() > scmViewport && scmViewport > 0) {
+            thumbs.push_back(Thumb{scmTop, scmViewport, scmRowsContentHeight(), g_scmScroll});
+        }
+        if (!g_graphCollapsed) {
+            const int graphTop = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+            const int graphViewport = std::max(0, static_cast<int>(l.sidebar.bottom - graphTop));
+            if (graphContentHeight() > graphViewport && graphViewport > 0) {
+                thumbs.push_back(Thumb{graphTop, graphViewport, graphContentHeight(),
+                                       g_graphScroll});
+            }
+        }
+    } else {
+        const int rowCount = g_showingResults ? static_cast<int>(g_searchRows.size())
+                                             : static_cast<int>(g_treeRows.size());
+        const int rowHeight = S(g_theme.listRowHeight);
+        const int top = sidebarRowsTop(l);
+        const int viewport = std::max(0, static_cast<int>(l.sidebar.bottom - top));
+        if (rowCount * rowHeight > viewport && viewport > 0) {
+            thumbs.push_back(Thumb{top, viewport, rowCount * rowHeight, g_listScroll});
+        }
+    }
 
-    const int scroll = graph ? g_graphScroll : g_listScroll;
-    const int scrollable = contentHeight - viewHeight;
-    const int travel = viewHeight - thumbHeight;
-    const int thumbTop = l.sidebar.top + headerHeight +
-                         (scrollable > 0
-                              ? static_cast<int>(travel * scroll / scrollable)
-                              : 0);
-
-    RECT thumb{l.sidebarScroll.left + S(g_theme.scrollbarTrackPadding), thumbTop,
-               l.sidebarScroll.right - S(g_theme.scrollbarTrackPadding),
-               thumbTop + thumbHeight};
-    fillRound(thumb, g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider,
-              static_cast<float>(g_theme.scrollbarSliderRadius));
+    const nc::Rgba colour =
+        g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider;
+    for (const Thumb &thumb : thumbs) {
+        int height = static_cast<int>(thumb.viewport * thumb.viewport / thumb.content);
+        height = std::max(height, S(g_theme.scrollbarMinSliderSize));
+        height = std::min(height, thumb.viewport);
+        const int scrollable = thumb.content - thumb.viewport;
+        const int travel = thumb.viewport - height;
+        const int top = thumb.top + (scrollable > 0
+                                         ? static_cast<int>(travel * thumb.scroll / scrollable)
+                                         : 0);
+        RECT bar{left, top, right, top + height};
+        fillRound(bar, colour, static_cast<float>(g_theme.scrollbarSliderRadius));
+    }
 }
-
 
 // Editor minimap. It is painted with GDI straight into the paint DC (the D2D
 // target is bound to the same DC, so the chrome above it is already there), into
@@ -7376,18 +8577,11 @@ void runFindInFilesWith(const std::string &query) {
     g_selectedTreeRow = 0;
     g_listScroll = 0;
 
-    // Build the tree the painter and the hit test share: one header row per file,
-    // then one row per match, exactly like VS Code's search results view.
+    // Build the rows the painter and the hit test share. The list layout (the
+    // search.defaultViewMode default) puts each file at depth 0 with its matches at
+    // depth 1; the tree layout inserts folder rows (buildSearchRows).
     g_searchFiles = nc::groupSearchResults(g_searchResults);
-    g_searchRows.clear();
-    for (size_t file = 0; file < g_searchFiles.size(); ++file) {
-        g_searchRows.push_back(SearchRow{true, static_cast<int>(file), -1});
-        if (!g_searchFiles[file].expanded) continue;
-        for (size_t match = 0; match < g_searchFiles[file].matches.size(); ++match) {
-            g_searchRows.push_back(
-                SearchRow{false, static_cast<int>(file), static_cast<int>(match)});
-        }
-    }
+    buildSearchRows();
     g_searchTruncated = result.truncated;
     g_searchSummary = nc::searchSummary(g_searchFiles, result.truncated);
 
@@ -9114,6 +10308,10 @@ void showSourceControlView(bool reload) {
     }
 
     const bool repositoryChanged = g_gitGraph.repo() != root;
+    if (reload || repositoryChanged) {
+        // Activating the container loads both views: the change list and the graph.
+        scmReload();
+    }
     if (reload || repositoryChanged || g_gitGraph.rows().empty()) {
         std::wstring message;
         g_gitGraph.load(root, &message);
@@ -9131,6 +10329,9 @@ void showSourceControlView(bool reload) {
 }
 
 void refreshSourceControlView() {
+    // Also (re)loads the change list: --git-check opens the container without going
+    // through the activity-bar click that normally calls scmReload().
+    scmReload();
     g_gitGraph.refresh();
     g_statusMessage = g_gitGraph.error();
     clampGraphScroll();
@@ -10657,10 +11858,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const bool visible = g_activityIndex == 2;
                     std::fprintf(file,
                                  "visible=%d commits=%zu selected=%d current=%d rows=%zu "
-                                 "collapsed=%d repo=%s\n",
+                                 "collapsed=%d scm_rows=%zu scm_changes=%zu repo=%s\n",
                                  visible ? 1 : 0, g_gitGraph.commits().size(),
                                  g_gitGraph.selected(), g_gitGraph.currentRow(),
                                  g_gitGraph.rows().size(), g_graphCollapsed ? 1 : 0,
+                                 g_scm.rows().size(), g_scm.changes().size(),
                                  narrow(g_gitGraph.repo()).c_str());
                     for (size_t i = 0; i < g_gitGraph.commits().size() && i < 12; ++i) {
                         const nc::GitCommit &commit = g_gitGraph.commits()[i];
@@ -11258,6 +12460,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_mousePoint = POINT{-1, -1};
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_CTLCOLOREDIT: {
+            // Sidebar EDITs paint with input.background / input.foreground
+            // (inputColors.ts:20-26); the stock control would paint them white.
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, RGB(g_theme.inputForeground.r, g_theme.inputForeground.g,
+                                 g_theme.inputForeground.b));
+            SetBkColor(dc, RGB(g_theme.inputBackground.r, g_theme.inputBackground.g,
+                               g_theme.inputBackground.b));
+            return reinterpret_cast<LRESULT>(editBackgroundBrush());
+        }
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             g_mousePoint = pt;
@@ -11401,6 +12613,33 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int hoverGraphAction = -1;
             const bool overSidebar = PtInRect(&layout.sidebar, pt) != 0;
             if (overSidebar) {
+                // Part-title buttons and result-row hover actions.
+                int titleAction = -1;
+                for (size_t i = 0; i < g_titleActions.size(); ++i) {
+                    if (rectContains(g_titleActions[i].box, pt)) {
+                        titleAction = static_cast<int>(i);
+                        break;
+                    }
+                }
+                if (titleAction != g_hoverTitleAction) {
+                    g_hoverTitleAction = titleAction;
+                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                }
+                int rowAction = -1;
+                int rowActionRow = -1;
+                for (size_t i = 0; i < g_searchRowActionBoxes.size(); ++i) {
+                    if (rectContains(g_searchRowActionBoxes[i], pt)) {
+                        rowAction = static_cast<int>(i);
+                        rowActionRow = g_searchRowActionRows[i];
+                        break;
+                    }
+                }
+                if (rowAction != g_hoverSearchRowAction ||
+                    rowActionRow != g_hoverSearchRowActionRow) {
+                    g_hoverSearchRowAction = rowAction;
+                    g_hoverSearchRowActionRow = rowActionRow;
+                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                }
                 if (g_activityIndex == 2) {
                     if (graphHeaderActionsVisible()) {
                         for (int action = 0; action < 2; ++action) {
@@ -11431,10 +12670,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 } else {
                     // Same origin the painter used: the tree sits under the inputs.
-                    const int top = (g_showingResults && g_activityIndex == 1 &&
-                                     g_searchTreeTop > 0)
-                                        ? g_searchTreeTop
-                                        : layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                    const int top = sidebarRowsTop(layout);
                     const int index = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
                     if (index >= 0) hoverRow = index;
                 }
@@ -11463,20 +12699,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (PtInRect(&layout.sidebar, pt) && !g_showWelcome) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 if (g_activityIndex == 2) {
-                    if (!g_graphCollapsed) {
+                    if (pt.y < scmSectionEnd(layout)) {
+                        const int step = scmRowHeight() * 3 * (delta > 0 ? -1 : 1);
+                        g_scmScroll = std::max(0, g_scmScroll + step);
+                        clampScmScroll();
+                    } else if (!g_graphCollapsed) {
                         const int step = graphRowHeight() * 3 * (delta > 0 ? -1 : 1);
                         g_graphScroll += step;
                         clampGraphScroll();
-                        InvalidateRect(hwnd, &layout.sidebar, FALSE);
                     }
+                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
                     return 0;
                 }
                 const int rowCount = g_showingResults
                                          ? static_cast<int>(g_searchRows.size())
                                          : static_cast<int>(g_treeRows.size());
                 const int rowHeight = S(g_theme.listRowHeight);
-                const int viewHeight = (layout.sidebar.bottom - layout.sidebar.top) -
-                                       S(g_theme.paneHeaderHeight);
+                const int viewHeight = layout.sidebar.bottom - sidebarRowsTop(layout);
                 const int maxScroll = std::max(0, rowCount * rowHeight - viewHeight);
                 const int step = rowHeight * 3 * (delta > 0 ? -1 : 1);
                 g_listScroll = std::max(0, std::min(maxScroll, g_listScroll + step));
@@ -11491,6 +12730,35 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Clicking the shell dismisses the quick input (clicks on Scintilla
             // are handled by the editor focus path).
             if (g_palette.visible()) g_palette.hide();
+
+            // Sidebar part-title actions (searchActionsTopBar.ts order: refresh,
+            // clear, view as tree/list, collapse all).
+            if (!g_titleActions.empty() && PtInRect(&layout.sidebar, pt)) {
+                for (size_t i = 0; i < g_titleActions.size(); ++i) {
+                    if (!rectContains(g_titleActions[i].box, pt)) continue;
+                    if (g_activityIndex == 1) {
+                        if (i == 0) {
+                            searchRunFromEdits();
+                        } else if (i == 1) {
+                            searchClearResults();
+                        } else if (i == 2) {
+                            g_searchTreeLayout = !g_searchTreeLayout;
+                            buildSearchRows();
+                        } else if (i == 3) {
+                            searchToggleCollapseAll();
+                        }
+                    } else if (g_activityIndex == 0) {
+                        if (i == 0) {
+                            rebuildTree();
+                        } else if (i == 1) {
+                            g_expanded.clear();
+                            rebuildTree();
+                        }
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
 
             // Explorer / chat sashes: drag to resize, double-click resets.
             if (PtInRect(&layout.sidebarSash, pt) && layout.sidebarSash.right > layout.sidebarSash.left) {
@@ -11548,12 +12816,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                           : (g_showingResults ? static_cast<int>(g_searchRows.size())
                                               : static_cast<int>(g_treeRows.size()));
                 const int rowHeight = graph ? graphRowHeight() : S(g_theme.listRowHeight);
-                const int headerHeight = S(g_theme.paneHeaderHeight);
-                const int viewHeight = (layout.sidebar.bottom - layout.sidebar.top) - headerHeight;
+                const int rowsTop = sidebarRowsTop(layout);
+                const int viewHeight = layout.sidebar.bottom - rowsTop;
                 const int contentHeight = rowCount * rowHeight;
                 if (contentHeight > viewHeight && viewHeight > 0) {
                     const double ratio =
-                        static_cast<double>(pt.y - layout.sidebar.top - headerHeight) /
+                        static_cast<double>(pt.y - rowsTop) /
                         static_cast<double>(viewHeight);
                     const int offset = std::max(
                         0, std::min(contentHeight - viewHeight,
@@ -11786,50 +13054,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Source Control Graph: pane header actions, collapse, then rows.
+            // Source Control: both pane headers and the change rows consume their
+            // own clicks (scmHandleClick); what is left is the commit graph's rows.
             if (g_activityIndex == 2 && PtInRect(&layout.sidebar, pt)) {
-                // The SCM block (commit input, button, change groups) sits above the
-                // graph and consumes its own clicks.
                 if (scmHandleClick(layout, pt, false)) return 0;
-                const RECT header{layout.sidebar.left, layout.sidebar.top, layout.sidebar.right,
-                                  layout.sidebar.top + S(g_theme.paneHeaderHeight)};
-                if (PtInRect(&header, pt)) {
-                    if (graphHeaderActionsVisible()) {
-                        for (int action = 0; action < 2; ++action) {
-                            const RECT actionRect = graphHeaderActionRect(layout, action);
-                            if (!PtInRect(&actionRect, pt)) continue;
-                            if (action == 0) {
-                                refreshSourceControlView();
-                            } else {
-                                const int current = g_gitGraph.currentRow();
-                                if (current >= 0) {
-                                    g_gitGraph.select(current);
-                                    revealGraphRow(current);
-                                }
-                                InvalidateRect(hwnd, nullptr, TRUE);
-                            }
-                            focusShellForGraph();
-                            return 0;
-                        }
-                    }
-                    g_graphCollapsed = !g_graphCollapsed;
-                    clampGraphScroll();
-                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
-                    focusShellForGraph();
-                    return 0;
-                }
                 if (!g_graphCollapsed) {
                     const int rowHeight = graphRowHeight();
-                    const int top =
-                        scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
-                    const int index = (pt.y - top + g_graphScroll) / rowHeight;
-                    if (index >= 0 && index < static_cast<int>(g_gitGraph.rows().size())) {
-                        g_gitGraph.select(index);
-                        g_hoverGraphRow = index;
-                        InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    const int top = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
+                    if (pt.y >= top) {
+                        const int index = (pt.y - top + g_graphScroll) / rowHeight;
+                        if (index >= 0 && index < static_cast<int>(g_gitGraph.rows().size())) {
+                            g_gitGraph.select(index);
+                            g_hoverGraphRow = index;
+                            InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                        }
+                        focusShellForGraph();
+                        return 0;
                     }
-                    focusShellForGraph();
-                    return 0;
                 }
             }
 
@@ -11840,9 +13081,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (searchHandleClick(layout, pt)) return 0;
                 const int row = S(g_theme.listRowHeight);
                 // The tree starts under the search inputs, not under the pane header.
-                const int top = (g_showingResults && g_activityIndex == 1 && g_searchTreeTop > 0)
-                                    ? g_searchTreeTop
-                                    : layout.sidebar.top + S(g_theme.paneHeaderHeight);
+                const int top = sidebarRowsTop(layout);
                 // The list is drawn from g_listScroll, so the hit test has to add
                 // it back; without this, clicking a scrolled list opened whichever
                 // row happened to sit at that y before scrolling.
@@ -11852,21 +13091,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         static_cast<size_t>(index) < g_searchRows.size()) {
                         g_selectedTreeRow = index;
                         const SearchRow &entry = g_searchRows[static_cast<size_t>(index)];
-                        if (entry.header) {
+                        if (entry.kind == SearchRow::Kind::Folder) {
+                            // Collapse or expand the folder, like VS Code's twisty.
+                            if (!g_collapsedSearchFolders.insert(entry.folderPath).second) {
+                                g_collapsedSearchFolders.erase(entry.folderPath);
+                            }
+                            buildSearchRows();
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        } else if (entry.kind == SearchRow::Kind::File) {
                             // Collapse or expand the file group, like VS Code.
                             nc::SearchFileResult &file =
                                 g_searchFiles[static_cast<size_t>(entry.file)];
                             file.expanded = !file.expanded;
-                            // Rebuild the flat row list from the group flags.
-                            g_searchRows.clear();
-                            for (size_t f = 0; f < g_searchFiles.size(); ++f) {
-                                g_searchRows.push_back(SearchRow{true, static_cast<int>(f), -1});
-                                if (!g_searchFiles[f].expanded) continue;
-                                for (size_t m = 0; m < g_searchFiles[f].matches.size(); ++m) {
-                                    g_searchRows.push_back(SearchRow{
-                                        false, static_cast<int>(f), static_cast<int>(m)});
-                                }
-                            }
+                            buildSearchRows();
                             InvalidateRect(hwnd, nullptr, FALSE);
                         } else {
                             openSearchResult(static_cast<size_t>(entry.file), entry.match);
@@ -11983,10 +13220,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (LOWORD(lParam) == HTCLIENT && g_activityIndex == 2) {
                 const Layout l = computeLayout(hwnd);
-                const RECT header{l.sidebar.left, l.sidebar.top, l.sidebar.right,
-                                  l.sidebar.top + S(g_theme.paneHeaderHeight)};
                 if (g_hoverGraphAction >= 0 || g_hoverGraphRow >= 0 ||
-                    (PtInRect(&header, g_mousePoint) && PtInRect(&l.sidebar, g_mousePoint))) {
+                    (PtInRect(&l.sidebar, g_mousePoint) &&
+                     (rectContains(g_graphHeaderRect, g_mousePoint) ||
+                      rectContains(g_scmHeaderRect, g_mousePoint)))) {
                     SetCursor(LoadCursorW(nullptr, IDC_HAND));
                     return TRUE;
                 }
@@ -12792,6 +14029,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoFind = true;
                 } else if (arg == L"--demo-search") {
                     g_demoSearch = true;
+                } else if (arg == L"--sidebar-check") {
+                    g_sidebarCheck = true;
                 } else if (arg == L"--demo-new") {
                     g_demoNew = true;
                 } else if (arg == L"--demo-split") {
@@ -13602,6 +14841,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
 
     startupTrace("message-loop");
+    if (g_sidebarCheck) {
+        // Force one real paint so every frame rect is filled, then dump and quit.
+        if (!g_searchQueryEdit) searchEnsureEdits();
+        if (g_searchQueryEdit) SetWindowTextW(g_searchQueryEdit, L"alpha");
+        g_showingResults = true;
+        g_activityIndex = 1;
+        runFindInFilesWith("alpha");
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, TRUE);
+        UpdateWindow(g_main);
+        writeSidebarCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+
     int result = runMessageLoop();
 
     Scintilla_ReleaseResources();

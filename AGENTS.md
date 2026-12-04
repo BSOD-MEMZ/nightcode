@@ -40,7 +40,9 @@ src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* help
 src/search.*          Multithreaded "find in files" engine, plus the one matcher
                       (findMatchesInBuffer) and replaceInFiles (temp file + rename)
 src/searchview.*      Search view model: include/exclude globs, results grouped by
-                      file, "N results in M files", preview highlight spans (tested)
+                      file, "N results in M files", preview highlight spans (tested).
+                      The widget rows, toggles and messages are painted by the shell
+                      in main.cpp against the 1.148.0 searchview.css metrics.
 src/autopair.*        Bracket/quote auto-closing rules (VS Code autoClosingPairs);
                       overtype, selection wrapping and pair deletion (tested)
 src/hoverpanel.*      Editor hover widget (VS Code's Quick Info); markdown content
@@ -57,7 +59,8 @@ src/diff.*            Line diff (LCS on line hashes, prefix/suffix stripped, coa
 src/diffview.*        Side-by-side diff editor tab: two read-only Scintilla panes,
                       one display line per diff row, synced scroll, marker backgrounds
 src/gitgraphview.*    Source Control Graph view state for the left sidebar (VS Code
-                      scmGraph swimlanes; painted by the shell, no child window)
+                      scmGraph swimlanes; painted by the shell, no child window; the
+                      row paint is main.cpp's paintGraphRow/paintGraphLanes)
 src/welcomepage.*     Welcome page + empty-editor-group content and recent folders
                       (no Win32; unit tested)
 src/findbar.*         Find / replace / goto overlay (owned popup window over the editor)
@@ -105,16 +108,27 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 188 metrics + 106 colours. The
+2. **Every geometry value comes from `themes/tokens.json`.** 237 metrics + 118 colours. The
    baseline is VS Code **1.104.0** (`f220831`, 2025-09-09); chat/inline-chat/welcome values
-   were refreshed against **1.148.0** while keeping the 1.104 colour palette where the newer
-   theme tokens did not exist. Sources are `file:line`; inferred values are marked
-   `inferred` — keep that honesty. Read them through `Theme`; never add a layout constant to
+   were refreshed against **1.148.0**, and so were the search view, the Source Control view
+   and the commit graph (`search*`, `countBadge*`, `inputOption*`, `scm*` metrics and the
+   `gitDecoration.*` colours), while keeping the 1.104 colour palette where the newer theme
+   tokens did not exist. Sources are `file:line`; inferred values are marked `inferred` —
+   keep that honesty. Read them through `Theme`; never add a layout constant to
    C++. The only allowed literals are inside `paintWelcome`, which is NightCode's own screen,
    not a VS Code one. (`Theme` still carries the values as defaults: `loadTokens()` exists but
    nothing calls it, so editing `tokens.json` alone does not change the binary.) The chat
    modules read the `chat.*` metrics; a few remaining internals (code-fence padding, composer
    growth) are documented as inferred.
+
+   **Which VS Code?** 1.148.0 ships `workbench.experimental.modernUI = true`, which makes the
+   part title 32 px, view pane headers 28 px and header labels 12 px semibold `capitalize`
+   (modernUI/padding.css:51-53, paneHeaders.css:90-96, fontRamp.css:57-60). NightCode keeps the
+   classic metrics (35 px title, 22 px pane header, 11 px uppercase) because the rest of the
+   chrome — tab strip, panel headers, menus — is built on them; mixing 32/28 into one sidebar
+   would look worse than either. The two extraction reports (`docs/ref-1.148-search.md`,
+   `docs/ref-1.148-scm.md`) list both variants; do not apply the modern values to one surface
+   only.
 
 ## Build and test
 
@@ -207,6 +221,11 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   point it at a throwaway repository. `--search-check` fills the search view's inputs, runs
   the query, presses Replace All and writes `build\search-check.txt`; it **rewrites files**,
   so it belongs on a throwaway folder too.
+  `--sidebar-check` forces one real paint of the search view and writes
+  `build\sidebar-check.txt` with the computed boxes (`sidebar`, part title, title actions,
+  query/replace/toggles, the details and message rows, `rowsTop`, `rowRight`) plus the first
+  rows' kind/depth/label. It is how the sidebar geometry is checked against the 1.148.0
+  rules without a screenshot.
   `--touch-check` replays synthetic finger sequences through `dispatchTouch()` — the same
   entry point WM_TOUCH uses — and writes `build\touch-check.txt` with the observable results
   (`pan=1 lines=5`, `tap=1 line=12`, `double_tap=1 word=beta`, `hold=1`, `pinch=1 zoom=2`,
@@ -600,15 +619,18 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   flat list: no Outline view, no breadcrumbs, no kind icons/nesting.
 - Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
   not appear; a hover taller than 340 DIP scrolls rather than growing.
-- Git: the Source Control view (**Ctrl+Shift+G**) has a commit input, a Commit button,
-  "Staged Changes" / "Changes" groups with stage / unstage / discard, a side-by-side
-  read-only diff editor tab, and Push / Pull / branch checkout. Below the change list,
-  the read-only **Source Control Graph** (VS Code's scmHistoryViewPane swimlanes) shows
-  at most 300 commits from the open folder, with no tree/list toggle, no ref filter, no
-  commit detail/file list, no hover actions and no "Outdated" badge; selecting a commit
-  does not expand its changes. No folder tree in the change list, no conflict-resolution
-  UI, no stash/blame/timeline, no incoming/outgoing counts, and the diff editor has no
-  intra-line (word level) highlighting.
+- Git: the Source Control view (**Ctrl+Shift+G**) is a 35 px "SOURCE CONTROL" part title, a
+  22 px "CHANGES" pane header, a commit box (real multiline `EDIT`, placeholder
+  "Message (Ctrl+Enter to commit)"), a Commit button with a dropdown (Commit / Commit & Push),
+  "Staged Changes" / "Changes" groups with counts and hover actions (view changes, discard all,
+  stage/unstage all), and 22 px file rows with icon, name, dimmed folder and the git status
+  letter in its `gitDecoration.*` colour. Below it the read-only **GRAPH** view
+  (scmHistoryViewPane swimlanes: 11 px lanes, 22 px rows, HEAD ring, merge rings, ref badges
+  as pills) shows at most 300 commits. Missing: ref filtering (`scm.graph.badges = filter` only
+  formalised as "current + upstream"), the graph's tree/list toggle and commit detail/file
+  list, expanding a commit into its changes, "Outdated" badge, structural-change rows, the
+  Stash/Timeline views, conflict resolution, no incoming/outgoing counts, and the diff editor
+  has no intra-line (word level) highlighting.
 - **GitHub sign-in is deliberately not implemented.** `git push`/`git pull` run through
   the user's credential helper (Git Credential Manager on Windows), which opens the
   browser and keeps the token in Windows Credential Manager. NightCode must never store
@@ -621,11 +643,18 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   encoding, and characters the target code page cannot represent are written as `?` without a
   warning.** A UTF-16 BOM is required to open a UTF-16 file as text (no-BOM UTF-16 is still
   guessed as binary).
-- Search view: the query, replace, include and exclude fields are real `EDIT`s
-  (`Ctrl+Shift+F` opens the view with the caret's word prefilled and focuses the
-  query), Replace All rewrites files through `replaceInFiles`, and typing debounces
-  for 350 ms. Still missing: single-file replace from a result row, replace preview,
-  search history, "open in editor", and grouping by folder.
+- Search view: a 35 px "SEARCH" part title with refresh / clear / view-as-tree/list /
+  collapse-all, the query field with Aa·ab·.* toggles inside it, a replace row with the
+  preserve-case toggle and the Replace All icon action, "files to include"/"files to exclude"
+  behind the ellipsis button (with the exclude-settings toggle), the
+  "N results in M files - Open in editor" message, and 22 px result rows (twisty, file icon,
+  name, dimmed folder, count badge; matches with the highlighted span). Hover actions per row:
+  Dismiss everywhere, Replace All for a file. `Ctrl+Shift+F` opens the view with the caret's
+  word prefilled; typing debounces for 350 ms; Enter searches immediately. Still missing:
+  replace *preview* inside the rows (the strikethrough variant), per-match replace, search
+  history (Alt+Up/Down), search-in-open-editors / search-in-changed-files, the "Search again"
+  links of the no-results states, and folding of the result tree by folder beyond the flat
+  list + tree toggle.
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
 - No editor session restore. Quick Open (Ctrl+P) scans the workspace on each open
   (5 000-file cap, heavy directories skipped); there is no file watcher or persistent
@@ -723,6 +752,10 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 ## Where to look first
 
 - `docs/status.md` — current feature matrix, known bugs, next steps (start here).
+- `docs/ref-1.148-search.md`, `docs/ref-1.148-scm.md` — the 1.148.0 extraction the sidebar
+  search and Source Control/Graph layouts are built from: every metric with `file:line`, the
+  DOM/box model per row, the codicon ids and the wording. Read these before changing either
+  surface; they are the "真几何" the user asked for.
 - `docs/vscode-feature-gaps.md` — what VS Code 1.104 has that NightCode still lacks,
   grouped by area, with the implemented basics and a suggested order.
 - `docs/languages.md` — how to add a language (registry row, style-role switch, keywords, Ctrl+K M).

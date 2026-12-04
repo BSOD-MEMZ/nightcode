@@ -98,7 +98,7 @@ struct Theme {
     Rgba editorInfoForeground{55, 148, 255, 255};      // VS Code: editorInfo.foreground
     Rgba scrollbarSlider{121, 121, 121, 102};
     Rgba scrollbarSliderHover{121, 121, 121, 170};
-    Rgba badgeBackground{0, 122, 204, 255};
+    Rgba badgeBackground{77, 77, 77, 255};          // badge.background #4D4D4D (miscColors.ts:25)
     Rgba badgeForeground{255, 255, 255, 255};
 
     // Bottom panel and integrated terminal (VS Code 1.104.0 defaults).
@@ -114,7 +114,7 @@ struct Theme {
     Rgba findMatchHighlight{234, 92, 0, 68};            // terminal.findMatchHighlightBackground
     Rgba inputBackground{60, 60, 60, 255};              // input.background
     Rgba inputForeground{204, 204, 204, 255};           // input.foreground
-    Rgba inputPlaceholderForeground{166, 166, 166, 255};
+    Rgba inputPlaceholderForeground{204, 204, 204, 128};  // transparent(foreground, .5) (inputColors.ts:48)
     Rgba toolbarHoverBackground{90, 93, 94, 80};        // toolbar.hoverBackground
     Rgba disabledForeground{204, 204, 204, 128};
     Rgba menuSelectionBackground{0, 120, 212, 255};     // menu.selectionBackground
@@ -131,12 +131,12 @@ struct Theme {
     Rgba chatAvatarForeground{204, 204, 204, 255};       // chat.avatarForeground = foreground
     Rgba chatSlashCommandBackground{38, 71, 120, 102};   // chat.slashCommandBackground #26477866
     Rgba chatSlashCommandForeground{133, 182, 255, 255}; // chat.slashCommandForeground #85B6FF
-    Rgba textLinkForeground{77, 170, 252, 255};          // textLink.foreground (dark default)
+    Rgba textLinkForeground{55, 148, 255, 255};          // textLink.foreground #3794FF (baseColors.ts:56)
     Rgba textPreformatForeground{215, 186, 125, 255};    // textPreformat.foreground #D7BA7D
     Rgba textPreformatBackground{0, 0, 0, 0};            // textPreformat.background (transparent)
     Rgba inputBorder{60, 60, 60, 0};                     // input.border (none until focused)
     Rgba iconForeground{204, 204, 204, 255};             // icon.foreground
-    Rgba buttonBackground{0, 120, 212, 255};             // button.background
+    Rgba buttonBackground{14, 99, 156, 255};             // button.background #0E639C (inputColors.ts:113)
     Rgba buttonForeground{255, 255, 255, 255};           // button.foreground
     Rgba buttonHoverBackground{2, 102, 177, 255};        // button.hoverBackground
     Rgba buttonSecondaryBackground{58, 61, 65, 255};     // button.secondaryBackground
@@ -164,8 +164,12 @@ struct Theme {
     Rgba minimapSliderActive{191, 191, 191, 51};         // transparent(scrollbarSlider.activeBackground, .5)
     Rgba scrollbarShadow{0, 0, 0, 255};                  // scrollbar.shadow (dark default #000000)
     Rgba sideBarTitleForeground{187, 187, 187, 255};     // sideBarTitle.foreground
-    Rgba inputOptionActiveBackground{0, 120, 212, 51};   // inputOption.activeBackground
-    Rgba inputOptionActiveBorder{0, 120, 212, 255};      // inputOption.activeBorder
+    Rgba inputOptionActiveBackground{0, 127, 212, 102};  // transparent(focusBorder, .4) = #007FD466 (inputColors.ts:40)
+    // Search result rows (1.148.0 searchview.css:165, :369, :380).
+    Rgba searchResultsInfoForeground{204, 204, 204, 166};  // transparent(foreground, .65) (searchColors.ts:16)
+    Rgba searchMatchHighlight{234, 92, 0, 85};             // editor.findMatchHighlightBackground #EA5C0055
+    Rgba searchReplaceMatch{156, 204, 44, 51};             // diffEditor.insertedTextBackground #9CCC2C33
+    Rgba inputOptionActiveBorder{0, 122, 204, 255};      // inputOption.activeBorder #007ACC (inputColors.ts:32)
     Rgba inputOptionActiveForeground{255, 255, 255, 255};// inputOption.activeForeground
     // Git graph lanes (charts.* in VS Code: src/vs/platform/theme/common/colors/
     // chartsColors.ts). red/blue/yellow alias editorError/Info/Warning.foreground,
@@ -189,6 +193,16 @@ struct Theme {
     Rgba graphCurrentRef{55, 148, 255, 255};  // scmGraph.historyItemRefColor = charts.blue
     Rgba graphRemoteRef{177, 128, 215, 255};  // scmGraph.historyItemRemoteRefColor = charts.purple
     Rgba graphBaseRef{234, 92, 0, 255};       // scmGraph.historyItemBaseRefColor #EA5C00
+    // gitDecoration.* (the SCM status letters), dark defaults from
+    // extensions/git/package.json:4161-4258.
+    Rgba gitAdded{129, 184, 139, 255};        // #81b88b
+    Rgba gitModified{226, 192, 141, 255};     // #E2C08D
+    Rgba gitDeleted{199, 78, 57, 255};        // #c74e39
+    Rgba gitRenamed{115, 201, 145, 255};      // #73C991
+    Rgba gitUntracked{115, 201, 145, 255};    // #73C991
+    Rgba gitIgnored{140, 140, 140, 255};      // #8C8C8C
+    Rgba gitConflicting{228, 103, 107, 255};  // #e4676b
+    Rgba gitSubmodule{141, 185, 226, 255};    // #8db9e2
 
     // Typography
     std::string uiFont = "Segoe UI";
@@ -281,10 +295,63 @@ struct Theme {
     int touchTapSlop = 30;           // touch.ts:194-203 (< 30 px on both axes)
     int touchTapCountWindow = 400;   // touch.ts:84 CLEAR_TAP_COUNT_TIME
     int touchPinchStepPercent = 20;  // inferred: pinch spread per zoom step
-    int treeIndent = 8;              // VS Code: workbench.tree.indent
-    int listTwistySize = 16;         // VS Code: twisty width
-    int listIconSize = 16;           // VS Code: file icon size
-    int listIconGap = 4;             // gap between icon and label
+    int treeIndent = 8;              // abstractTree.ts:353 TreeRenderer.DefaultIndent
+    int listTwistySize = 16;         // tree.css:50 .monaco-tl-twistie width
+    int listTwistyPadRight = 6;      // tree.css:48 .monaco-tl-twistie padding-right
+    int listTwistyInset = 3;         // tree.css:54 transform: translateX(3px)
+    int listTwistyGlyphSize = 10;    // tree.css:46 .monaco-tl-twistie font-size: 10px
+    int listIconSize = 16;           // iconlabel.css:21-22 ::before 16x16
+    int listIconGap = 6;             // iconlabel.css:20 ::before padding-right: 6px
+    int listDescriptionGap = 6;      // iconlabel.css:85 margin-left: .5em (5.85 px)
+    int listDescriptionFontSize = 12;// iconlabel.css:86 font-size: .9em (11.7 px)
+    // Count badges (search results): countBadge.css:7-12.
+    int countBadgeRadius = 11;       // countBadge.css:8 border-radius: 11px
+    int countBadgePaddingX = 5;      // countBadge.css:7 padding: 3px 5px
+    int countBadgePaddingY = 3;
+    int countBadgeMinSize = 18;      // countBadge.css:10-11 min-width/min-height
+    int countBadgeFontSize = 11;     // countBadge.css:9 font-size: 11px
+    // Search view (1.148.0 src/vs/workbench/contrib/search/browser/media/
+    // searchview.css:19-170, searchWidget.ts:50).
+    int searchWidgetMarginLeft = 2;  // searchview.css:19 margin: 0 12px 0 2px
+    int searchWidgetMarginRight = 12;
+    int searchWidgetPaddingY = 6;    // searchview.css:20-21 padding 6px 0
+    int searchToggleReplaceWidth = 16;  // searchview.css:28 width: 16px
+    int searchInputHeight = 26;      // searchview.css:67 + searchWidget.ts:50
+    int searchInputPaddingX = 6;     // searchview.css:59 padding: 3px 0 3px 6px
+    int searchInputPaddingY = 3;
+    int searchReplaceMarginTop = 6;  // searchview.css:91 .replace-container
+    int searchTextIndent = 18;       // searchview.css:50-53 margin-left: 18px
+    int searchDetailsMoreWidth = 25;// searchview.css:126-129 .more
+    int searchDetailsMoreHeight = 16;
+    int searchDetailsTitleSize = 11;// searchview.css:158 h4 font-size
+    int searchDetailsTitlePadTop = 4;   // searchview.css:156 padding: 4px 0 0
+    int searchDetailsInputHeight = 25;  // searchview.css:141
+    int searchDetailsPadBottom = 4;     // searchview.css:148 .file-types:last-child
+    int searchMessagePadX = 22;      // searchview.css:169 .message padding
+    int searchMessagePadBottom = 8;
+    int searchMessagesOffsetY = 5;   // searchview.css:163 margin-top: -5px (negative)
+    int searchBadgeMarginRight = 12; // searchview.css:333 .monaco-count-badge
+    int searchActionBarPadLeft = 5;  // searchview.css:311 padding-left: .4em (5.2)
+    int searchActionBarPadRight = 10;// searchview.css:311 padding-right: .8em (10.4)
+    int rowActionPadding = 2;        // searchview.css:328 .action-label padding: 2px
+    // In-input option toggles (Aa / ab / .* / preserve case / exclude):
+    // toggle.css:7-19 + findInput.css:16-20.
+    int inputOptionSize = 20;        // toggle.css:11-12 width/height: 20px
+    int inputOptionGap = 2;          // toggle.css:7 margin-left: 2px
+    int inputOptionInset = 1;        // toggle.css:15 padding: 1px
+    int inputOptionRadius = 3;       // toggle.css:13 border-radius: 3px
+    int inputOptionTop = 3;          // findInput.css:18 .controls top: 3px
+    int inputOptionRight = 2;        // findInput.css:19 .controls right: 2px
+    int inputRadius = 4;             // inputBox.css:11 border-radius: 4px
+    // Source Control view (1.148.0 scmViewPane.ts, scmInput.ts, scm.css, button.css).
+    int scmInputLineHeight = 20;     // scmInput.ts:343-345 round(13 * 1.5)
+    int scmInputPaddingY = 2;        // scmInput.ts:286 editor padding top/bottom
+    int scmInputLeftPadding = 11;    // scm.css:454-459 .scm-input padding-left
+    int scmButtonHeight = 26;        // button.css:6-20 (16 line + 8 padding + 2 border)
+    int scmButtonRadius = 4;         // button.css:6-20 border-radius: 4px
+    int scmButtonRowHeight = 36;     // scmViewPane.ts:164-165 (28 + 8)
+    int scmDropdownWidth = 24;       // button.css:113-120 (16 glyph + 2 * 4 padding)
+    int scmStatusBadgeSize = 16;     // scm.css:378-392 min-width/height: 16px
     // Source Control Graph. Sources are scmHistory.ts / scmHistoryViewPane.ts /
     // media/scm.css; the graph uses the same 22 px list row as the explorer.
     int graphSwimlaneWidth = 11;     // scmHistory.ts:15 SWIMLANE_WIDTH
@@ -305,7 +372,11 @@ struct Theme {
     int graphHeaderActionsMarginRight = 8;   // paneview.css:60 margin-right: 8px
     int graphHeaderTitleInset = 20;  // paneview.css:48-50 (16 px twisty + 2 px margins)
     int graphFocusOutlineWidth = 1;  // list focus outline (listWidget.ts)
-    int actionLabelRadius = 5;       // actionbar.css:52 border-radius: 5px
+    int actionLabelRadius = 6;       // actionbar.css:53 cornerRadius-medium
+    // Part-title / pane-header action buttons: 16 px glyph inside 3 px padding
+    // (actionbar.css:41-53), 4 px between items (sidebarpart.css:15-17).
+    int partTitleActionSize = 22;
+    int partTitleActionPadding = 3;
     int tabCloseIconSize = 16;       // VS Code: tab action codicon size
     int scrollbarSliderRadius = 0;   // VS Code: editor slider is a rectangle
     int tabHeightCompact = 22;       // VS Code: EDITOR_TAB_HEIGHT.compact

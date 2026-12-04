@@ -2,7 +2,22 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-Last updated after the "touch input" round: the shell and every Scintilla child register for
+Last updated after the "sidebar search + git" round: the search view and the Source Control
+container were rebuilt against the VS Code **1.148.0** source tree (a local checkout under
+`build/vscode-ref/`, the same version as the installed build), because the user asked for a
+1:1 copy of both surfaces and the earlier versions were approximations. Concretely: the
+sidebar now spends 35 px on a part title (11 px uppercase label + 22 px icon actions) the way
+`part.css`/`sidebarpart.css` describe, the search widget follows `searchview.css`
+(16 px replace twisty, 26 px inputs with the Aa/ab/.* toggles inside, the ellipsis button, the
+"files to include/exclude" fields with the exclude-settings toggle), and result rows are
+22 px with the count badge, the dimmed folder, the highlighted match span and hover actions.
+The Source Control container is a 35 px title over two 22 px pane headers ("CHANGES" and
+"GRAPH"), the change list no longer pushes the graph off-screen (it caps and scrolls, like the
+split-view panes), file rows show the git status letter in its `gitDecoration.*` colour and
+hover actions, and the graph draws VS Code's node radii/rings with 18 px pill badges. All new
+numbers live in `themes/tokens.json` with `1.148.0` sources; `--sidebar-check` dumps the
+computed boxes so the layout can be verified without a screenshot. The previous round was the
+"touch input" one: the shell and every Scintilla child register for
 `WM_TOUCH`, and `src/touch.cpp` recognises VS Code's gestures (tap, 700 ms hold, pan, pinch)
 with the same thresholds and release inertia as `src/vs/base/browser/touch.ts`. Taps are
 replayed as real clicks so every existing hit test keeps working, drags scroll the editor and
@@ -28,7 +43,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Empty editor group when the last tab closes: letterpress + command/keybinding table | ✅ | `--demo-empty` (tabs=0, watermark rows); screenshot |
 | Scintilla editor, Lexilla highlighting for 30 languages + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake) | ✅ | `--diag` style dump; `--language python` proves the per-tab lexer switch; `tests/languages_test.cpp` |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 + 1.148.0 chat/welcome overrides (`themes/tokens.json`) | ✅ 188 metrics / 106 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 + 1.148.0 search/SCM/chat/welcome overrides (`themes/tokens.json`) | ✅ 237 metrics / 118 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
 | New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
@@ -42,7 +57,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Symbol navigation: definition, declaration, implementation, type definition, references (LSP `Location`/`LocationLink`) | ✅ | `--ctx-check`, `tests/lsp_test.cpp` |
 | Rename symbol (F2, `textDocument/rename`, WorkspaceEdit applied per file, one undo step) | ✅ | LSP request path; cross-file writes applied on disk |
 | Multi-cursor and line commands (Ctrl+D/Ctrl+Shift+L, Ctrl+Alt+Up/Down, Shift+Alt+I, Ctrl+Shift+K, Alt+Up/Down, Shift+Alt+Up/Down, Ctrl+/, Ctrl+K Ctrl+X) | ✅ | `Ctrl+D` and the modifiers are wired through `editorSubclass` |
-| Source Control Graph in the left sidebar (Source Control activity item / Ctrl+Shift+G): VS Code `scmGraph` 11 px swimlanes / 22 px rows / `scmGraph.*` colours, current+remote badges, collapsible header, refresh and go-to-current | ✅ | `--git-check`; branched test repo renders 6 commits on 2 lanes; screenshot |
+| Source Control Graph in the left sidebar (Source Control activity item / Ctrl+Shift+G): a second 22 px "GRAPH" pane header with go-to-current and refresh, VS Code `scmGraph` 11 px swimlanes / 22 px rows / `scmGraph.*` colours, node radii from scmHistory.ts (HEAD ring, merge rings), current+remote ref badges as 18 px pills with the author at 0.9em/70 %, wheel scrolling and its own scrollbar | ✅ | `--git-check`; branched test repo renders 82 commits; screenshot |
 | Text encoding: detect UTF-8/UTF-8 BOM/UTF-16 LE/BE/ANSI; Reopen with Encoding / Save with Encoding (UTF-8, UTF-8 BOM, UTF-16 LE/BE, GBK, GB18030, Big5, Shift-JIS, EUC-KR, Windows-1252, System ANSI); status-bar picker | ✅ | GBK/UTF-16 test files open correctly and round-trip through Save with Encoding |
 | Line endings: detect LF/CRLF/CR; status-bar LF/CRLF/CR picker (`SCI_CONVERTEOLS`, marks dirty) | ✅ | CRLF test file shows CRLF and converts without changing the text |
 | Save All (Ctrl+K S) / Revert File | ✅ | File menu, command palette, Ctrl+K S |
@@ -96,10 +111,10 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Colour theme picker (View → Colour Theme) over the bundled 1.104 themes (`dark_plus`, `dark_modern`, `dark_vs`), `include` chains resolved, choice stored in `workbench.colorTheme` | ✅ | `--theme dark_vs` / `--theme "Default Dark Modern"` → diag `theme name=… file=…` |
 | Code actions (`Ctrl+.`): `textDocument/codeAction` with the caret line's diagnostics as context, results in the command palette, `WorkspaceEdit.changes` / `documentChanges` applied through the rename path | ✅ parse+apply | `tests/lsp_test.cpp` (shapes), `--codeaction-check` |
 | Find: preserve case (`Alt+P` + the replace-row toggle), query history (`Alt+Up/Down`), find in selection (`Alt+L`) | ✅ | `--find-check` → `FOO Foo foo` → `BAZ Baz baz`, `whole=8 scoped=1` |
-| Source Control view: commit message input + Commit button, "Staged Changes" / "Changes" groups with counts, status letters, `+N −M`, stage / unstage / discard per file and for everything | ✅ | `--scm-check` (throwaway repo), `tests/scmview_test.cpp`, `tests/scm_test.cpp` |
+| Source Control view: 35 px "SOURCE CONTROL" part title (refresh), 22 px "CHANGES" pane header, commit box (multiline `EDIT` + placeholder) and Commit button with dropdown (Commit / Commit & Push), "Staged Changes" / "Changes" groups with count badges and hover actions (view changes, discard all, stage/unstage all), 22 px file rows with icon, name, dimmed folder, git status letter in its `gitDecoration.*` colour, per-row hover actions (open, stage/unstage, discard), wheel scrolling and its own scrollbar | ✅ | `--scm-check` (throwaway repo: 5 rows, diff, stage → 3, commit → 0), `tests/scmview_test.cpp`, `tests/scm_test.cpp` |
 | Side-by-side diff editor tab (HEAD↔index or index↔worktree), line backgrounds from `diffEditor.*LineBackground`, 1:1 synchronised scrolling | ✅ | `--scm-check` → `diff file=a.txt rows=5 added=2 removed=1`; `tests/diff_test.cpp` |
 | Git remote/branch actions: Push (with `--set-upstream` when the branch has none), Pull, branch picker | ✅ code | committed to no CI; `git push`/`pull` go through the user's credential helper |
-| Search view with real inputs: query box (Aa / ab / .* toggles), replace box behind a twisty, "files to include" / "files to exclude" behind a second twisty, debounced live search, Replace All | ✅ | `--search-check` → `4 results in 2 files`, then `Replaced 4 in 2 files`; `tests/replace_test.cpp` |
+| Search view with real inputs: query box (Aa / ab / .* toggles inside the field), replace box with the preserve-case toggle and the Replace All icon action, "files to include" / "files to exclude" behind the ellipsis (with the exclude-settings toggle), debounced live search, "N results in M files - Open in editor", 22 px rows with count badge and hover actions (Dismiss / Replace All in file) | ✅ | `--search-check` → `4 results in 2 files`, then `Replaced 4 in 2 files`; `--sidebar-check` dumps the boxes; `tests/replace_test.cpp` |
 | Replace in files: literal / whole-word / regex with `$1` capture expansion, preserve case, binary and size skips, temp-file + rename write | ✅ | `tests/replace_test.cpp` |
 
 ## Touch input (2026-12-03)
@@ -601,8 +616,8 @@ The full audit lives in `docs/vscode-feature-gaps.md`. The first five, in order:
 3. Explorer file operations (new file/folder, rename, delete, reveal) and tab management
    (close others/right, drag reorder, draggable split sash).
 4. Folding ranges + Outline/Breadcrumbs from `textDocument/documentSymbol`.
-5. SCM: staging list, commit box, and a read-only side-by-side diff editor (the model already
-   has `gitStatus` / `gitDiffFile`).
+5. SCM leftovers: the graph's ref filter (`scm.graph.badges`), commit detail/file list on
+   selection, and replace *preview* in the search rows.
 
 Then language features (code actions, signature help, completion docs/icons), the remaining
 KanadeAI follow-ups (live-verify providers, diff preview, image input), and finally the
