@@ -5330,7 +5330,8 @@ int paintScmBody(const Layout &l) {
     // --- commit message box ---------------------------------------------------
     // 1 px border, 4 px radius, inputBackground; text is 13 px on a 20 px line
     // (scm.css:491-494, scmInput.ts:286-345).
-    g_scmInputRect = RECT{rowLeft, y, rowRight, y + editorHeight};
+    const int editorTop = y + (inputHeight - editorHeight) / 2;
+    g_scmInputRect = RECT{rowLeft, editorTop, rowRight, editorTop + editorHeight};
     const bool inputFocused = g_scmMessageEdit && GetFocus() == g_scmMessageEdit;
     paintInputBox(g_scmInputRect, inputFocused);
     g_scmInputEditRect = RECT{g_scmInputRect.left + S(1), g_scmInputRect.top + S(1),
@@ -5605,8 +5606,6 @@ void paintGraphPane(const Layout &l, int headerTop, std::vector<TitleAction> *gr
 }
 
 void paintSourceControlSidebar(const Layout &l) {
-    // The container title (part title, 35 px). VS Code keeps the container's own
-    // actions here; the refresh button is the one action this build implements.
     paintSidebarTitle(l, nc::T(nc::Str::SourceControl), {"refresh"});
 
     const int headerHeight = S(g_theme.paneHeaderHeight);
@@ -10308,7 +10307,7 @@ void showSourceControlView(bool reload) {
     }
 
     const bool repositoryChanged = g_gitGraph.repo() != root;
-    if (reload || repositoryChanged) {
+    if (reload || repositoryChanged || g_scm.repository() != root || g_scm.rows().empty()) {
         // Activating the container loads both views: the change list and the graph.
         scmReload();
     }
