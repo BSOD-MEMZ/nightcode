@@ -45,6 +45,27 @@ struct TagContext {
 
 TagContext tagContextAt(const std::string &textBeforeCaret);
 
+// True when the caret sits just after the `=` of an attribute assignment, i.e.
+// VS Code's html.autoClosingQuotes point (htmlMode.ts doAutoInsert 'autoQuote').
+// The caller inserts `""` and leaves the caret between the quotes.
+bool quoteAfterEquals(const std::string &textBeforeCaret);
+
+// One tag name's byte range inside a document.
+struct TagNameRange {
+    size_t start = 0;
+    size_t end = 0;  // exclusive
+    bool valid = false;
+};
+
+// Linked editing (`editor.linkedEditing`): when `position` is inside the name of
+// an opening or closing HTML/XML tag, returns that name's range and the range of
+// its counterpart. `text` is the whole document (or a window around the caret);
+// `maxScan` bounds how far the counterpart search walks so a keystroke can never
+// stall on a huge document. Also used for the tag-name highlight.
+bool linkedTagNames(const std::string &text, size_t position, TagNameRange *current,
+                    TagNameRange *counterpart, size_t maxScan = 512 * 1024,
+                    bool html = true);
+
 // Attribute names for an element (global attributes + element-specific ones).
 // XML has no schema, so its attribute list comes from documentAttributes().
 std::vector<std::string> htmlAttributes(const std::string &tag);

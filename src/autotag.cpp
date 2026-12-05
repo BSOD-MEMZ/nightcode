@@ -525,4 +525,211 @@ const std::vector<std::string> &htmlTags() {
     return kTags;
 }
 
+bool quoteAfterEquals(const std::string &textBeforeCaret) {
+    if (textBeforeCaret.empty() || textBeforeCaret.back() != '=') return false;
+    const TagContext ctx = tagContextAt(textBeforeCaret);
+    return ctx.kind == TagContextKind::AttributeValue && ctx.quote == 0 && ctx.prefix.empty();
+}
+
+namespace {
+
+struct TagToken {
+    size_t open = 0;       // offset of '<'
+    size_t nameStart = 0;
+    size_t nameEnd = 0;    // exclusive
+    size_t end = 0;        // offset just past '>'
+    bool closing = false;
+    bool selfClosing = false;
+};
+
+bool nextTagToken(const std::string &text, size_t from, TagToken *token) {
+    size_t i = from;
+    while (i < text.size()) {
+        const size_t open = text.find('<', i);
+        if (open == std::string::npos) return false;
+        if (open + 3 < text.size() && text.compare(open, 4, "<!--") == 0) {
+            const size_t close = text.find("-->", open + 4);
+            if (close == std::string::npos) return false;
+            i = close + 3;
+            continue;
+        }
+        if (open + 1 < text.size() && (text[open + 1] == '!' || text[open + 1] == '?')) {
+            const size_t close = text.find('>', open + 2);
+            if (close == std::string::npos) return false;
+            i = close + 1;
+            continue;
+        }
+        bool closing = false;
+        size_t p = open + 1;
+        if (p < text.size() && text[p] == '/') {
+            closing = true;
+            ++p;
+        }
+        const size_t nameStart = p;
+        while (p < text.size() && isNameChar(text[p])) ++p;
+        if (p == nameStart) {
+            i = open + 1;
+            continue;
+        }
+        const size_t nameEnd = p;
+        char quote = 0;
+        size_t q = p;
+        for (; q < text.size(); ++q) {
+            const char c = text[q];
+            if (quote) {
+                if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                break;
+            }
+        }
+        if (q >= text.size()) return false;
+        size_t r = q;
+        while (r > nameStart && isSpace(text[r - 1])) --r;
+        token->open = open;
+        token->nameStart = nameStart;
+        token->nameEnd = nameEnd;
+        token->end = q + 1;
+        token->closing = closing;
+        token->selfClosing = r > nameStart && text[r - 1] == '/';
+        return true;
+    }
+    return false;
+}
+
+bool prevTagToken(const std::string &text, size_t before, TagToken *token) {
+    size_t searchEnd = std::min(before, text.size());
+    while (searchEnd > 0) {
+        const size_t gt = text.rfind('>', searchEnd - 1);
+        if (gt == std::string::npos) return false;
+        if (gt >= 2 && text.compare(gt - 2, 3, "-->") == 0) {
+            const size_t open = text.rfind("<!--", gt - 3);
+            if (open == std::string::npos || open == 0) return false;
+            searchEnd = open;
+            continue;
+        }
+        const size_t lt = text.rfind('<', gt);
+        if (lt == std::string::npos) return false;
+        bool closing = false;
+        size_t p = lt + 1;
+        if (p < gt && text[p] == '/') {
+            closing = true;
+            ++p;
+        }
+        const size_t nameStart = p;
+        while (p < gt && isNameChar(text[p])) ++p;
+        if (p == nameStart) {
+            searchEnd = lt;
+            continue;
+        }
+        const size_t nameEnd = p;
+        char quote = 0;
+        bool quotedGt = false;
+        for (size_t k = p; k < gt; ++k) {
+            const char c = text[k];
+            if (quote) {
+                if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '>') {
+                quotedGt = true;
+                break;
+            }
+        }
+        if (quotedGt) {
+            searchEnd = lt;
+            continue;
+        }
+        size_t r = gt;
+        while (r > nameStart && isSpace(text[r - 1])) --r;
+        token->open = lt;
+        token->nameStart = nameStart;
+        token->nameEnd = nameEnd;
+        token->end = gt + 1;
+        token->closing = closing;
+        token->selfClosing = r > nameStart && text[r - 1] == '/';
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool linkedTagNames(const std::string &text, size_t position, TagNameRange *current,
+                    TagNameRange *counterpart, size_t maxScan, bool html) {
+    if (current) *current = TagNameRange{};
+    if (counterpart) *counterpart = TagNameRange{};
+    if (position >= text.size()) return false;
+
+    // The tag around the caret: the nearest '<' before it, with no '>' between.
+    const size_t lt = text.rfind('<', position);
+    if (lt == std::string::npos) return false;
+    const size_t gt = text.find('>', lt);
+    if (gt != std::string::npos && gt < position) return false;
+
+    TagToken token;
+    if (!nextTagToken(text, lt, &token) || token.open != lt) return false;
+    if (position < token.nameStart || position > token.nameEnd) return false;
+
+    TagToken other;
+    bool found = false;
+    if (token.closing) {
+        int depth = 1;
+        size_t cursor = token.open;
+        while (cursor > 0) {
+            if (token.open - cursor > maxScan) break;
+            TagToken previous;
+            if (!prevTagToken(text, cursor, &previous)) break;
+            if (previous.closing) {
+                ++depth;
+            } else if (!previous.selfClosing &&
+                       !(html && isHtmlVoidElement(text.substr(previous.nameStart,
+                                                               previous.nameEnd -
+                                                                   previous.nameStart)))) {
+                --depth;
+                if (depth == 0) {
+                    other = previous;
+                    found = true;
+                    break;
+                }
+            }
+            cursor = previous.open;
+        }
+    } else {
+        int depth = 1;
+        size_t cursor = token.end;
+        while (cursor < text.size()) {
+            if (cursor - token.open > maxScan) break;
+            TagToken next;
+            if (!nextTagToken(text, cursor, &next)) break;
+            if (next.closing) {
+                --depth;
+                if (depth == 0) {
+                    other = next;
+                    found = true;
+                    break;
+                }
+            } else if (!next.selfClosing &&
+                       !(html && isHtmlVoidElement(text.substr(next.nameStart,
+                                                               next.nameEnd - next.nameStart)))) {
+                ++depth;
+            }
+            cursor = next.end;
+        }
+    }
+    if (!found) return false;
+    if (current) {
+        current->start = token.nameStart;
+        current->end = token.nameEnd;
+        current->valid = true;
+    }
+    if (counterpart) {
+        counterpart->start = other.nameStart;
+        counterpart->end = other.nameEnd;
+        counterpart->valid = true;
+    }
+    return true;
+}
+
 }  // namespace nc

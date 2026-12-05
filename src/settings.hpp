@@ -40,6 +40,7 @@ struct EditorSettings {
     bool trimFinalNewlines = false;      // editor.trimFinalNewlines
     bool formatOnSave = false;          // editor.formatOnSave
     bool formatOnType = false;          // editor.formatOnType
+    bool suggestPreview = false;        // editor.suggest.preview (default false)
     bool renderWhitespace = false;      // editor.renderWhitespace != "none" (coarse)
     RenderWhitespace renderWhitespaceMode = RenderWhitespace::Selection;
     bool folding = true;                // editor.folding

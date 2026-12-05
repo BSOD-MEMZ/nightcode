@@ -333,6 +333,61 @@ constexpr Entry kStrings[] = {
     {L"%d results in %d files", L"%d 个结果，共 %d 个文件"},                  // SearchResultsManyMany
     {L"Could not write the file", L"无法写入文件"},                          // ReplaceFailed
     {L"Ctrl+Enter to commit", L"Ctrl+Enter 提交"},                          // CommitHint
+    {L"Toggle Primary Side Bar Visibility", L"切换主侧栏可见性"},             // TogglePrimarySideBar
+    {L"Toggle Panel Visibility", L"切换面板可见性"},                         // TogglePanel
+    {L"Toggle Secondary Side Bar Visibility", L"切换辅助侧栏可见性"},          // ToggleSecondarySideBar
+    {L"Customize Layout...", L"自定义布局..."},                             // CustomizeLayout
+    {L"Hide Primary Side Bar", L"隐藏主侧栏"},                              // HidePrimarySideBar
+    {L"Hide Panel", L"隐藏面板"},                                          // HidePanel
+    {L"Hide Secondary Side Bar", L"隐藏辅助侧栏"},                            // HideSecondarySideBar
+    {L"Visibility", L"可见性"},                                             // LayoutVisibility
+    {L"Primary Side Bar Position", L"主侧栏位置"},                            // LayoutPrimarySideBarPosition
+    {L"Panel Alignment", L"面板对齐"},                                      // LayoutPanelAlignment
+    {L"Quick Input Position", L"快速输入位置"},                              // LayoutQuickInputPosition
+    {L"Modes", L"模式"},                                                    // LayoutModes
+    {L"Left", L"左"},                                                       // LayoutLeft
+    {L"Right", L"右"},                                                      // LayoutRight
+    {L"Center", L"居中"},                                                   // LayoutCenter
+    {L"Justify", L"两端对齐"},                                               // LayoutJustify
+    {L"Top", L"顶部"},                                                      // LayoutTop
+    {L"Full Screen", L"全屏"},                                              // LayoutFullScreen
+    {L"Zen Mode", L"禅模式"},                                               // LayoutZenMode
+    {L"Centered Layout", L"居中布局"},                                       // LayoutCenteredLayout
+    {L"Restore Defaults", L"恢复默认值"},                                    // LayoutRestoreDefaults
+    {L"Menu Bar", L"菜单栏"},                                               // LayoutMenuBar
+    {L"Activity Bar", L"活动栏"},                                           // LayoutActivityBar
+    {L"Status Bar", L"状态栏"},                                             // LayoutStatusBar
+    {L"Back", L"后退"},                                                     // Back
+    {L"Forward", L"前进"},                                                  // Forward
+    {L"Go to Line/Column", L"转到行/列"},                                    // GoToLineColumn
+    {L"Change File Encoding", L"更改文件编码"},                              // ChangeEncoding
+    {L"Select File Encoding to Reopen File", L"选择重新打开文件时使用的编码"},
+    {L"Select File Encoding to Save with", L"选择保存文件时使用的编码"},
+    {L"Select End of Line Sequence", L"选择行尾序列"},                        // SelectEndOfLineSequence
+    {L"Select Indentation", L"选择缩进"},                                    // SelectIndentation
+    {L"Change Indentation Size", L"更改缩进大小"},                            // ChangeIndentationSize
+    {L"Breadcrumbs", L"面包屑导航"},                                         // Breadcrumbs
+    {L"Toggle Breadcrumbs", L"切换面包屑导航"},                              // ToggleBreadcrumbs
+    {L"Toggle Tab Moves Focus", L"切换 Tab 键移动焦点"},                       // ToggleTabFocusMode
+    // extensions/git/src/actionButton.ts (1.104.0).
+    {L"Publish Branch", L"发布分支"},                                        // PublishBranch
+    {L"Sync Changes", L"同步更改"},                                          // SyncChanges
+    {L"Synchronize Changes", L"同步更改"},                                   // SyncChangesTooltip
+    {L"Commit (Amend)", L"提交（修订）"},                                     // CommitAmend
+    {L"Commit & Push", L"提交并推送"},                                       // CommitAndPush
+    {L"Commit & Sync", L"提交并同步"},                                       // CommitAndSync
+    {L"Commit All Changes", L"提交所有更改"},                                 // CommitAllChanges
+    {L"Commit Staged Changes", L"提交已暂存的更改"},                           // CommitStagedChanges
+    {L"Markdown Preview", L"Markdown 预览"},                                // MarkdownPreviewMode
+    {L"Markdown Editor", L"Markdown 编辑器"},                                // MarkdownEditorMode
+    {L"Text Editor", L"文本编辑器"},                                         // TextEditorMode
+    {L"Editor Mode", L"编辑器模式"},                                         // EditorMode
+    {L"Switch Editor", L"切换编辑器"},                                       // SwitchEditor
+    {L"Image", L"图片"},                                                    // ImageMode
+    {L"Open Chat", L"打开聊天"},                                             // ChatSessionOpen
+    {L"Delete Chat", L"删除聊天"},                                           // ChatSessionDelete
+    {L"just now", L"刚刚"},                                                  // ChatAgeJustNow
+    {L"Cannot open link: %s", L"无法打开链接：%s"},                          // LinkOpenFailed
 };
 
 bool g_chinese = false;

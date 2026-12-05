@@ -36,6 +36,11 @@ public:
     // Paints `editor`'s document into `rect` (device pixels).
     void paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine, int visibleLines,
                bool hovered);
+    // The viewport slider's box inside `rect`, in the same coordinates paint()
+    // draws it, so the shell can hit-test and drag it. Returns an empty rect when
+    // the document fits in the minimap (no slider).
+    RECT sliderRect(const RECT &rect, HWND editor, int firstVisibleLine,
+                    int visibleLines) const;
     // Called from SCN_MODIFIED and whenever the document is replaced.
     void invalidate() { dirty_ = true; }
     // Number of glyph pixels the last rebuild wrote; 0 means nothing rendered.
@@ -54,8 +59,6 @@ private:
 
     void ensureAtlas();
     void rebuild(const RECT &rect, HWND editor, int firstVisibleLine, int visibleLines);
-    void paintSlider(HDC dc, const RECT &rect, int firstVisibleLine, int lineCount,
-                     int visibleLines, bool hovered);
 
     Theme theme_{};
     int dpi_ = 96;
@@ -64,6 +67,16 @@ private:
     HFONT atlasFont_ = nullptr;
     int charWidth_ = 1;
     int charHeight_ = 2;
+
+    // Rendered minimap content, one uint32 per device pixel. The DIB section is
+    // only the output frame: each paint copies this buffer into it and composites
+    // the translucent slider on top, so the cache is never mutated.
+    std::vector<uint32_t> content_;
+    int contentWidth_ = 0;
+    int contentHeight_ = 0;
+    // Slider geometry of the last paint, used by paint() itself.
+    RECT slider_{};
+    bool sliderValid_ = false;
 
     HDC memDC_ = nullptr;
     HBITMAP memBitmap_ = nullptr;

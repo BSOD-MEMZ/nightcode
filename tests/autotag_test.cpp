@@ -98,6 +98,49 @@ int main() {
     check(nc::isHtmlVoidElement("BR") && !nc::isHtmlVoidElement("div"), "void element lookup");
     check(nc::htmlTags().size() > 100, "HTML element list is present");
 
+    // html.autoClosingQuotes: only right after an attribute's '='.
+    check(nc::quoteAfterEquals("<img src="), "quote after src=");
+    check(nc::quoteAfterEquals("<img src ="), "quote after spaced src =");
+    check(nc::quoteAfterEquals("<div data-x="), "quote after data- attribute");
+    check(!nc::quoteAfterEquals("<img src=\"a"), "no quote inside a quoted value");
+    check(!nc::quoteAfterEquals("<img src=a"), "no quote when a value is typed");
+    check(!nc::quoteAfterEquals("<img src"), "no quote without '='");
+    check(!nc::quoteAfterEquals("a ="), "no quote in text content");
+    check(!nc::quoteAfterEquals("</div>"), "no quote after a closed tag");
+
+    // linked editing: the tag name under the caret and its counterpart.
+    {
+        const std::string html = "<div>text</div>";
+        nc::TagNameRange current;
+        nc::TagNameRange twin;
+        check(nc::linkedTagNames(html, 2, &current, &twin), "linked: opening tag pairs");
+        check(current.start == 1 && current.end == 4, "linked: opening name range");
+        check(twin.start == 11 && twin.end == 14, "linked: closing name range");
+        nc::TagNameRange backCurrent;
+        nc::TagNameRange backTwin;
+        check(nc::linkedTagNames(html, 12, &backCurrent, &backTwin),
+              "linked: closing tag pairs");
+        check(backTwin.start == 1 && backTwin.end == 4, "linked: closing finds the opener");
+    }
+    {
+        const std::string html = "<div><span></span></div>";
+        nc::TagNameRange current;
+        nc::TagNameRange twin;
+        check(nc::linkedTagNames(html, 2, &current, &twin), "linked: nested opening pairs");
+        check(twin.start == 20 && twin.end == 23, "linked: nested skips the inner pair");
+    }
+    {
+        nc::TagNameRange current;
+        nc::TagNameRange twin;
+        check(!nc::linkedTagNames("<br>", 2, &current, &twin), "linked: void element has no pair");
+        check(!nc::linkedTagNames("<img src=\"x\"/>", 2, &current, &twin),
+              "linked: self-closing tag has no pair");
+        check(!nc::linkedTagNames("plain text", 2, &current, &twin),
+              "linked: plain text has no pair");
+        check(nc::linkedTagNames("<br></br>", 2, &current, &twin, 512 * 1024, false),
+              "linked: XML pairs a void-looking tag");
+    }
+
     if (failures == 0) {
         std::printf("autotag: all checks passed\n");
         return 0;

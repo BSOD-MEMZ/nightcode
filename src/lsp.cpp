@@ -10,16 +10,28 @@ namespace nc {
 namespace {
 
 std::wstring widenAscii(const std::string &text) {
-    std::wstring out;
-    out.reserve(text.size());
-    for (char c : text) out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    // The name is historical: paths are UTF-8 end to end, so this is a real
+    // decode. The old byte-by-byte widening turned a CJK path into a different
+    // path, and the initializer file_ was then never matched.
+    if (text.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                           static_cast<int>(text.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
+                        needed);
     return out;
 }
 
 std::string narrowAscii(const std::wstring &text) {
-    std::string out;
-    out.reserve(text.size());
-    for (wchar_t c : text) out.push_back(static_cast<char>(c));
+    if (text.empty()) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(),
+                                           static_cast<int>(text.size()), nullptr, 0, nullptr,
+                                           nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
+                        needed, nullptr, nullptr);
     return out;
 }
 
@@ -98,16 +110,23 @@ bool LspClient::parseFrames(std::string &buffer, std::vector<std::string> &messa
 std::string LspClient::toUri(const std::wstring &path) {
     std::string narrow = narrowAscii(path);
     std::replace(narrow.begin(), narrow.end(), '\\', '/');
-    if (narrow.size() >= 2 && narrow[1] == ':') {
-        return "file:///" + encodePath(narrow);
-    }
+    // A drive path ("D:/...") needs a third slash to become an absolute URI; a
+    // UNC path ("//server/share") already has one.
+    if (narrow.rfind("//", 0) == 0) return "file:" + encodePath(narrow);
     return "file:///" + encodePath(narrow);
 }
 
 std::wstring LspClient::fromUri(const std::string &uri) {
     std::string path = uri;
     const std::string prefix = "file:///";
-    if (path.rfind(prefix, 0) == 0) path = path.substr(prefix.size());
+    if (path.rfind(prefix, 0) == 0) {
+        path = path.substr(prefix.size());
+    } else if (path.rfind("file://", 0) == 0) {
+        // UNC form "file://server/share" -> keep the two leading slashes that the
+        // Windows path needs ("\\server\share"); dropping them produced a
+        // root-relative path that never matched the document.
+        path = "//" + path.substr(7);
+    }
 
     std::string decoded;
     for (size_t i = 0; i < path.size(); ++i) {
@@ -151,6 +170,30 @@ int LspClient::utf16ToByteOffset(const std::string &utf8Line, int utf16Column) {
 
 bool LspClient::start(const std::wstring &root, const std::wstring &commandLine) {
     if (running_.load()) return false;
+
+    // This object is reused for every server the session ever starts (main.cpp's
+    // g_lsp), so all per-server state must be reset here. Leaving nextId_ alone was
+    // the bug: the initialize reply then carried id 2, 3, ... and the old
+    // `responseId == 1` check never matched again.
+    nextId_ = 0;
+    initialized_ = false;
+    pendingInitialize_ = -1;
+    pendingCompletion_ = -1;
+    pendingDefinition_ = -1;
+    pendingHover_ = -1;
+    pendingNavigation_ = -1;
+    pendingRename_ = -1;
+    pendingFormatting_ = -1;
+    pendingSymbols_ = -1;
+    pendingCodeActions_ = -1;
+    pendingFormattingPath_.clear();
+    documentVersions_.clear();
+    openDocuments_.clear();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inbox_.clear();
+        queue_.clear();
+    }
 
     SECURITY_ATTRIBUTES attributes{};
     attributes.nLength = sizeof(attributes);
@@ -203,8 +246,13 @@ bool LspClient::start(const std::wstring &root, const std::wstring &commandLine)
 
     // initialize -> initialized, the handshake every LSP server expects.
     Json clientCapabilities = Json::makeObject();
+    Json completionItem = Json::makeObject();
+    completionItem.set("snippetSupport", Json::makeBool(false));
+    // ask for commitCharacters so acceptSuggestionOnCommitCharacter can use the
+    // server's own list instead of a guess.
+    completionItem.set("commitCharactersSupport", Json::makeBool(true));
     Json completion = Json::makeObject();
-    completion.set("snippetSupport", Json::makeBool(false));
+    completion.set("completionItem", completionItem);
     // Hover: markdown first, plaintext as the fallback the protocol allows.
     Json hover = Json::makeObject();
     Json formats = Json::makeArray();
@@ -223,7 +271,9 @@ bool LspClient::start(const std::wstring &root, const std::wstring &commandLine)
 
     Json request = Json::makeObject();
     request.set("jsonrpc", Json::makeString("2.0"));
-    request.set("id", Json::makeNumber(nextId()));
+    const int initializeId = nextId();
+    pendingInitialize_ = initializeId;
+    request.set("id", Json::makeNumber(initializeId));
     request.set("method", Json::makeString("initialize"));
     request.set("params", params);
     send(frame(request.dump()));
@@ -410,19 +460,26 @@ void readDocumentSymbols(const Json &item, int depth, std::vector<LspSymbol> *ou
 
 void LspClient::didOpen(const std::wstring &path, const std::string &languageId,
                         const std::string &text) {
+    const std::string uri = toUri(path);
     Json params = Json::makeObject();
     params.set("textDocument", textDocumentItem(path, languageId, text));
     sendNotification("textDocument/didOpen", params);
+    documentVersions_[uri] = 1;
+    openDocuments_.insert(uri);
 }
 
 void LspClient::didChange(const std::wstring &path, const std::string &text) {
+    const std::string uri = toUri(path);
+    // The version must increase for every change; a constant 2 looks like a stale
+    // or duplicate update to servers that track it (pyright warns and ignores).
+    const int version = ++documentVersions_[uri];
     Json change = Json::makeObject();
     change.set("text", Json::makeString(text));
     Json array = Json::makeArray().push(change);
     Json params = Json::makeObject();
     params.set("textDocument", Json::makeObject()
-                                   .set("uri", Json::makeString(toUri(path)))
-                                   .set("version", Json::makeNumber(2)));
+                                   .set("uri", Json::makeString(uri))
+                                   .set("version", Json::makeNumber(version)));
     params.set("contentChanges", array);
     sendNotification("textDocument/didChange", params);
 }
@@ -434,8 +491,14 @@ void LspClient::didSave(const std::wstring &path) {
 }
 
 void LspClient::didClose(const std::wstring &path) {
+    const std::string uri = toUri(path);
+    // didClose for a document that was never opened is a protocol error in strict
+    // servers, so only announce what was announced.
+    if (openDocuments_.find(uri) == openDocuments_.end()) return;
+    openDocuments_.erase(uri);
+    documentVersions_.erase(uri);
     Json params = Json::makeObject();
-    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(toUri(path))));
+    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(uri)));
     sendNotification("textDocument/didClose", params);
 }
 
@@ -691,6 +754,42 @@ std::vector<LspCodeAction> LspClient::parseCodeActions(const std::string &result
     return actions;
 }
 
+std::string LspClient::serverRequestReply(const std::string &method,
+                                          const std::string &paramsJson, bool *known) {
+    if (known) *known = true;
+
+    // workspace/configuration is the one that matters: the server sends
+    // { items: [{section: "python"}, ...] } and blocks until it receives an array
+    // of the same length. Returning {} (what this client used to do for every
+    // request) made pyright and typescript-language-server fail their startup and
+    // turn most features off.
+    if (method == "workspace/configuration") {
+        int count = 0;
+        std::string error;
+        const Json params = Json::parse(paramsJson, &error);
+        if (const Json *items = params.find("items")) {
+            if (items->isArray()) count = static_cast<int>(items->arrayValue.size());
+        }
+        Json result = Json::makeArray();
+        // One null per item: "use your own defaults". That is what VS Code returns
+        // when a section is not configured, and it is the only value every server
+        // accepts without having to know our settings schema.
+        for (int i = 0; i < count; ++i) result.push(Json{});
+        return result.dump();
+    }
+
+    // These are pure acknowledgements; `null` is the protocol's "no value" and
+    // every server accepts it (workDoneProgress/create takes null, the capability
+    // registrations are fire-and-forget).
+    //
+    // workspace/workspaceFolders is deliberately answered with null: the protocol
+    // says null means "the client does not support workspace folders", and this
+    // editor sends a single rootUri instead. Claiming a folder array here would
+    // make multi-root-aware servers look for files outside the open folder.
+    if (known) *known = true;
+    return "null";
+}
+
 void LspClient::readerLoop() {
     char buffer[8192];
     while (running_.load()) {
@@ -760,12 +859,23 @@ LspEvents LspClient::pump() {
                 events.diagnostics.emplace_back(fromUri(uri->stringValue), std::move(list));
                 continue;
             }
-            // Server -> client requests we must answer to keep the session alive.
+            // Server -> client requests. These block the server until answered, so
+            // the reply has to be method-appropriate: workspace/configuration expects
+            // an array with one entry per requested item, and the others accept
+            // null. Answering `{}` to everything (the old behaviour) made pyright,
+            // typescript-language-server, yaml-language-server and
+            // bash-language-server either error out or silently disable features;
+            // clangd happens not to send any of them, which is why only C/C++ ever
+            // looked healthy.
             if (const Json *id = message.find("id")) {
+                const Json *params = message.find("params");
+                bool known = false;
+                const std::string result =
+                    serverRequestReply(name, params ? params->dump() : std::string(), &known);
                 Json response = Json::makeObject();
                 response.set("jsonrpc", Json::makeString("2.0"));
                 response.set("id", *id);
-                response.set("result", Json::makeObject());
+                response.setRaw("result", result);
                 send(frame(response.dump()));
             }
             continue;
@@ -774,6 +884,26 @@ LspEvents LspClient::pump() {
         const Json *id = message.find("id");
         if (!id) continue;
         const int responseId = static_cast<int>(id->numberValue);
+
+        if (responseId == pendingInitialize_ && pendingInitialize_ != -1) {
+            // The initialize reply. Matched by the id this client actually sent
+            // (pendingInitialize_), not the literal 1: this object is reused for
+            // every server, so the old `responseId == 1` test only ever succeeded
+            // for the first one and every later server stayed permanently unready.
+            pendingInitialize_ = -1;
+            const Json *error = message.find("error");
+            if (error) {
+                const Json *text = error->find("message");
+                if (text && text->isString()) events.initializeError = text->stringValue;
+                if (text == nullptr || !text->isString()) events.initializeError = "initialize failed";
+                events.serverExited = true;
+                continue;
+            }
+            initialized_ = true;
+            sendNotification("initialized", Json::makeObject());
+            events.serverReady = true;
+            continue;
+        }
 
         if (responseId == pendingCompletion_ && pendingCompletion_ != -1) {
             pendingCompletion_ = -1;
@@ -794,6 +924,17 @@ LspEvents LspClient::pump() {
                     completion.insertText = completion.label;
                 if (const Json *kind = item.find("kind"))
                     completion.kind = static_cast<int>(kind->numberValue);
+                // client capability commitCharactersSupport: the server names the
+                // characters that accept this item (`.` `(` `;` ...). VS Code's
+                // acceptSuggestionOnCommitCharacter uses exactly this list.
+                if (const Json *chars = item.find("commitCharacters");
+                    chars && chars->isArray()) {
+                    for (const Json &entry : chars->arrayValue) {
+                        if (entry.isString() && !entry.stringValue.empty()) {
+                            completion.commitCharacters.push_back(entry.stringValue[0]);
+                        }
+                    }
+                }
                 if (!completion.label.empty()) {
                     events.completion.push_back(std::move(completion));
                 }
@@ -951,10 +1092,6 @@ LspEvents LspClient::pump() {
             const Json *result = message.find("result");
             if (!result || !result->isArray()) continue;
             events.codeActions = parseCodeActions(result->dump());
-        } else if (responseId == 1) {
-            // Response to `initialize`: announce that we are ready.
-            sendNotification("initialized", Json::makeObject());
-            events.serverReady = true;
         }
     }
     return events;

@@ -210,6 +210,9 @@ void applyEditorSection(const Json &section, EditorSettings *out) {
     if (const Json *s = section.find("showFoldingControls"); s && s->isString()) {
         out->showFoldingControlsOnHover = s->stringValue == "mouseover";
     }
+    if (const Json *suggest = section.find("suggest"); suggest && suggest->isObject()) {
+        out->suggestPreview = boolOr(suggest->find("preview"), out->suggestPreview);
+    }
 }
 
 // Flattens a nested editor section into dotted keys for the raw map.
@@ -395,6 +398,13 @@ bool Settings::saveTo(const std::wstring &path) const {
     bpc.set("enabled", Json::makeBool(editor.bracketPairColorization));
     editorObj.set("bracketPairColorization", bpc);
     editorObj.set("showFoldingControls", Json::makeString(editor.showFoldingControlsOnHover ? "mouseover" : "always"));
+    // editor.suggest.preview: the suggestion preview is the only suggest.* value
+    // NightCode honours, and it lives in a nested object like VS Code's.
+    if (editor.suggestPreview) {
+        Json suggest = Json::makeObject();
+        suggest.set("preview", Json::makeBool(true));
+        editorObj.set("suggest", suggest);
+    }
     root.set("editor", editorObj);
     Json files = Json::makeObject();
     files.set("autoSave", Json::makeString(autoSaveToString(autoSave)));

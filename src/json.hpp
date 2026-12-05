@@ -90,6 +90,14 @@ public:
         objectValue[key] = std::move(value);
         return *this;
     }
+    // Embeds an already-serialised JSON value under `key`. Used where a reply is
+    // produced as text (the LSP server-request answers) and must be spliced into an
+    // envelope without being re-parsed.
+    Json &setRaw(const std::string &key, const std::string &raw) {
+        type = Type::Object;
+        objectValue[key] = parse(raw);
+        return *this;
+    }
     Json &push(Json value) {
         type = Type::Array;
         arrayValue.push_back(std::move(value));

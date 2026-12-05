@@ -23,53 +23,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::wstring envString(const wchar_t *name) {
-    DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
-    if (length == 0) return {};
-    std::wstring value(length, L'\0');
-    GetEnvironmentVariableW(name, value.data(), length);
-    value.resize(length - 1);
-    return value;
-}
-
-fs::path executableDirectory() {
-    wchar_t module[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, module, MAX_PATH);
-    PathRemoveFileSpecW(module);
-    return fs::path(module);
-}
-
-// AppData is the right home in a normal install, but the agent sandbox in this
-// repository denies writes outside the workspace. Pick the first writable
-// candidate so persistence still works in both cases.
-fs::path sessionsDirectory() {
-    static fs::path resolved;
-    if (!resolved.empty()) return resolved;
-    std::vector<fs::path> candidates;
-    const std::wstring appData = envString(L"APPDATA");
-    const std::wstring localAppData = envString(L"LOCALAPPDATA");
-    const std::wstring profile = envString(L"USERPROFILE");
-    if (!appData.empty()) candidates.push_back(fs::path(appData) / L"NightCode" / L"sessions");
-    if (!localAppData.empty()) {
-        candidates.push_back(fs::path(localAppData) / L"NightCode" / L"sessions");
-    }
-    if (!profile.empty()) candidates.push_back(fs::path(profile) / L".nightcode" / L"sessions");
-    candidates.push_back(executableDirectory() / L"sessions");
-    for (const fs::path &candidate : candidates) {
-        std::error_code ec;
-        fs::create_directories(candidate, ec);
-        const fs::path probe = candidate / L".write-probe";
-        HANDLE handle = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) continue;
-        CloseHandle(handle);
-        DeleteFileW(probe.c_str());
-        resolved = candidate;
-        return resolved;
-    }
-    resolved = candidates.back();
-    return resolved;
-}
+// The session directory lives in ChatSessionStore (chatsessions.cpp): the same
+// AppData-then-exe-directory fallback, plus ordering and deletion, unit tested.
+// The panel still reads and writes the file bodies itself, because the JSON keeps
+// provider/model/tool fields the store does not need.
 
 bool readSessionText(const fs::path &path, std::string &text) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -156,6 +113,8 @@ constexpr int kMenuModeAgent = 103;
 constexpr int kMenuModelBase = 200;
 constexpr int kMenuManageModels = 299;
 constexpr int kMenuHistoryBase = 400;
+constexpr int kMenuSessionOpen = 501;
+constexpr int kMenuSessionDelete = 502;
 constexpr int kMenuHideChat = 900;
 constexpr int kMenuNoHistory = 901;
 
@@ -1166,20 +1125,19 @@ void ChatPanel::archiveCurrentSession() { saveSession(); }
 void ChatPanel::saveSession() {
     if (messages_.empty() || !window_) return;
     if (sessionId_.empty()) {
-        sessionId_ = L"session-" + std::to_wstring(fileTimeNow());
+        sessionId_ = ChatSessionStore::newId(fileTimeNow());
     }
-    std::wstring title;
+    // The title is the first user line, whitespace-collapsed and truncated — the
+    // rule VS Code's Copilot Chat uses to name a conversation, and the same one
+    // the history picker shows.
+    std::wstring firstUser;
     for (const Message &message : messages_) {
         if (message.role == Role::User) {
-            title = trimCopy(message.text);
+            firstUser = message.text;
             break;
         }
     }
-    if (title.empty()) title = T(Str::ChatTitle);
-    for (wchar_t &c : title) {
-        if (c == L'\n' || c == L'\r') c = L' ';
-    }
-    if (title.size() > 60) title = title.substr(0, 59) + L"\u2026";
+    const std::wstring title = ChatSessionStore::deriveTitle(firstUser, T(Str::ChatTitle));
 
     Json root = Json::makeObject();
     root.set("version", Json::makeNumber(1));
@@ -1216,33 +1174,25 @@ void ChatPanel::saveSession() {
     const Json history = Json::parse(ai_.exportHistoryJson());
     if (history.isArray()) root.set("history", history);
 
-    const fs::path path = sessionsDirectory() / (sessionId_ + L".json");
+    const fs::path path = ChatSessionStore::pathForId(sessionId_);
     if (!writeSessionText(path, root.dump())) return;
     refreshSessionList();
 }
 
 void ChatPanel::refreshSessionList() {
+    // The store does the scanning, ordering and title parsing (and is unit tested);
+    // the panel only needs the entries for its menu.
+    sessions_.refresh(50);
     history_.clear();
-    std::error_code ec;
-    const fs::path directory = sessionsDirectory();
-    if (!fs::is_directory(directory, ec)) return;
-    for (fs::directory_iterator it(directory, ec), end; it != end && !ec; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
-        if (it->path().extension() != L".json") continue;
-        std::string text;
-        if (!readSessionText(it->path(), text)) continue;
-        const Json json = Json::parse(text);
-        if (!json.isObject()) continue;
+    history_.reserve(sessions_.entries().size());
+    for (const ChatSessionEntry &entry : sessions_.entries()) {
         Session session;
-        session.path = it->path().wstring();
-        session.title = widenUtf8(jsonStringValue(json, "title", "Chat"));
-        session.updated = jsonLongValue(json, "updated", 0);
-        session.mode = static_cast<Mode>(std::clamp(jsonIntValue(json, "mode", 0), 0, 2));
+        session.title = entry.title;
+        session.path = entry.path;
+        session.updated = entry.updated;
+        session.id = entry.id;
         history_.push_back(std::move(session));
     }
-    std::sort(history_.begin(), history_.end(),
-              [](const Session &a, const Session &b) { return a.updated > b.updated; });
-    if (history_.size() > 50) history_.resize(50);
 }
 
 void ChatPanel::loadSessionFile(const std::wstring &path) {
@@ -1356,7 +1306,14 @@ std::wstring ChatPanel::diagnostics() const {
                ai_.busy() ? 1 : 0, ai_.messageCount(),
                messages_.empty() ? 0 : messages_.back().text.size(),
                messages_.empty() ? 0 : messages_.back().tools.size());
-    return buffer;
+    // History state, so a persisted-session round trip is verifiable from
+    // --diag / --demo-chat instead of a screenshot.
+    std::wstring result = buffer;
+    wchar_t history[512]{};
+    swprintf_s(history, L" sessions=%zu sessionId=%ls dir=%ls", sessions_.entries().size(),
+               sessionId_.c_str(), ChatSessionStore::directory().c_str());
+    result += history;
+    return result;
 }
 
 // ---------------------------------------------------------------- painting
@@ -1871,35 +1828,115 @@ void ChatPanel::showMoreMenu() {
     if (input_) SetFocus(input_);
 }
 
-void ChatPanel::showHistoryMenu() {
+// Copilot-style history picker. VS Code's chat view lists previous sessions in
+// the Chat Sessions quick pick, newest first, with the relative age as the
+// description and an inline delete action per row. This is the same shape using
+// the themed popup menu: each row is "<title>   <age>", and a second menu offers
+// Open / Delete for the chosen row.
+void ChatPanel::showHistoryPicker() {
     refreshSessionList();
+    if (history_.empty()) {
+        POINT empty{historyRect_.left, historyRect_.bottom};
+        ClientToScreen(window_, &empty);
+        const MenuItem none[] = {{kMenuNoHistory, T(Str::ChatNoHistory), nullptr}};
+        showMenuPopup(window_, empty.x, empty.y, none, 1, theme_);
+        if (input_) SetFocus(input_);
+        return;
+    }
+    // "just now" / "12m" / "3h" / "5d", the way Copilot ages a chat.
+    auto ageLabel = [](long long ticks) {
+        if (ticks <= 0) return std::wstring();
+        FILETIME fileTime{};
+        ULARGE_INTEGER value{};
+        value.QuadPart = static_cast<ULONGLONG>(ticks);
+        fileTime.dwLowDateTime = value.LowPart;
+        fileTime.dwHighDateTime = value.HighPart;
+        FILETIME nowFile{};
+        GetSystemTimeAsFileTime(&nowFile);
+        ULARGE_INTEGER now{};
+        now.LowPart = nowFile.dwLowDateTime;
+        now.HighPart = nowFile.dwHighDateTime;
+        if (now.QuadPart <= value.QuadPart) return std::wstring(T(Str::ChatAgeJustNow));
+        const long long minutes =
+            static_cast<long long>((now.QuadPart - value.QuadPart) / 600000000LL);
+        wchar_t buffer[32]{};
+        if (minutes < 1) return std::wstring(T(Str::ChatAgeJustNow));
+        if (minutes < 60) {
+            swprintf_s(buffer, L"%lldm", minutes);
+        } else if (minutes < 60 * 24) {
+            swprintf_s(buffer, L"%lldh", minutes / 60);
+        } else {
+            swprintf_s(buffer, L"%lldd", minutes / (60 * 24));
+        }
+        return std::wstring(buffer);
+    };
+
     std::vector<std::wstring> labels;
     labels.reserve(history_.size());
+    for (const Session &session : history_) {
+        std::wstring label = session.title;
+        const std::wstring age = ageLabel(session.updated);
+        if (!age.empty()) label += L"    " + age;
+        labels.push_back(std::move(label));
+    }
     std::vector<MenuItem> items;
-    items.reserve(std::max<size_t>(1, history_.size()));
-    if (history_.empty()) {
-        items.push_back(MenuItem{kMenuNoHistory, T(Str::ChatNoHistory), nullptr});
-    } else {
-        for (const Session &session : history_) labels.push_back(session.title);
-        for (size_t i = 0; i < labels.size(); ++i) {
-            items.push_back(MenuItem{kMenuHistoryBase + static_cast<int>(i), labels[i].c_str(),
-                                     nullptr});
-        }
+    items.reserve(labels.size());
+    for (size_t i = 0; i < labels.size(); ++i) {
+        items.push_back(MenuItem{kMenuHistoryBase + static_cast<int>(i), labels[i].c_str(),
+                                 nullptr});
     }
     POINT point{historyRect_.left, historyRect_.bottom};
     ClientToScreen(window_, &point);
     const int command = showMenuPopup(window_, point.x, point.y, items.data(),
                                       static_cast<int>(items.size()), theme_);
-    if (command >= kMenuHistoryBase &&
-        command < kMenuHistoryBase + static_cast<int>(history_.size())) {
-        const size_t index = static_cast<size_t>(command - kMenuHistoryBase);
-        if (index >= history_.size()) return;
-        if (history_[index].path.empty()) return;
+    if (command < kMenuHistoryBase ||
+        command >= kMenuHistoryBase + static_cast<int>(history_.size())) {
+        if (input_) SetFocus(input_);
+        return;
+    }
+    const size_t index = static_cast<size_t>(command - kMenuHistoryBase);
+    const Session chosen = history_[index];
+
+    // Second step: open it, or delete it (Copilot's per-row action).
+    const MenuItem actions[] = {
+        {kMenuSessionOpen, T(Str::ChatSessionOpen), nullptr},
+        {kMenuSessionDelete, T(Str::ChatSessionDelete), nullptr},
+    };
+    POINT anchor{historyRect_.left, historyRect_.bottom};
+    ClientToScreen(window_, &anchor);
+    const int action = showMenuPopup(window_, anchor.x, anchor.y, actions,
+                                     static_cast<int>(std::size(actions)), theme_);
+    if (action == kMenuSessionOpen) {
+        if (chosen.path.empty()) return;
         saveSession();
-        loadSessionFile(history_[index].path);
+        loadSessionFile(chosen.path);
+    } else if (action == kMenuSessionDelete) {
+        deleteSession(chosen.id);
     }
     if (input_) SetFocus(input_);
 }
+
+// Deletes one stored session. Deleting the open one leaves an empty chat (like
+// VS Code: the transcript goes away with the file).
+void ChatPanel::deleteSession(const std::wstring &id) {
+    if (id.empty()) return;
+    if (!sessions_.remove(id)) return;
+    if (id == sessionId_) {
+        if (streaming_) stopStream();
+        ai_.reset();
+        messages_.clear();
+        layouts_.clear();
+        sessionId_.clear();
+        scroll_ = 0;
+        stickToBottom_ = true;
+        relayoutMessages();
+        layout();
+        InvalidateRect(window_, nullptr, TRUE);
+    }
+    refreshSessionList();
+}
+
+void ChatPanel::showHistoryMenu() { showHistoryPicker(); }
 
 // ---------------------------------------------------------------- hit testing
 

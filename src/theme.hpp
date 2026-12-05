@@ -68,6 +68,21 @@ struct Theme {
     Rgba tabActiveForeground{255, 255, 255, 255};
     Rgba tabInactiveForeground{151, 151, 151, 255};
     Rgba tabHoverBackground{42, 45, 46, 255};
+    Rgba tabActiveBorderTop{0, 122, 204, 255};   // tab.activeBorderTop #007ACC
+    Rgba tabBorder{37, 37, 38, 255};             // tab.border
+    Rgba tabDirtyBorderTop{0, 120, 212, 255};    // tab.dirtyBorderTop, falls back to #0078D4
+    // Title bar (1.104.0 titlebarpart.css). The command centre is
+    // commandCenter.background = white@5 % over the title bar, its border 20 %
+    // of titleBar.activeForeground (workbench/common/theme.ts COMMAND_CENTER_*).
+    Rgba titleBarActiveForeground{204, 204, 204, 255};
+    Rgba titleBarInactiveForeground{157, 157, 157, 255};
+    Rgba titleBarBorder{45, 45, 45, 255};        // titleBar.border
+    // Breadcrumbs (breadcrumbs.ts / breadcrumbscontrol.css).
+    Rgba breadcrumbBackground{30, 30, 30, 255};  // breadcrumb.background = editor.background
+    Rgba breadcrumbForeground{204, 204, 204, 255};
+    Rgba breadcrumbFocusForeground{227, 227, 227, 255};
+    // Status bar item hover / remote colours (statusbarpart.css).
+    Rgba statusBarItemHoverBackground{255, 255, 255, 31};  // 12 % white
     Rgba titleBarBackground{60, 60, 60, 255};
     Rgba border{45, 45, 45, 255};
     Rgba focusBorder{0, 127, 212, 255};
@@ -78,6 +93,16 @@ struct Theme {
     Rgba lineNumberForeground{133, 133, 133, 255};
     Rgba lineNumberActiveForeground{198, 198, 198, 255};
     Rgba selectionBackground{38, 79, 120, 255};
+    Rgba selectionForeground{212, 212, 212, 255};  // editor.selectionForeground (high contrast)
+    // Occurrence highlighting (editorColors.ts: editorSelectionHighlight /
+    // editorWordHighlight). Both are translucent; Scintilla's roundbox indicator
+    // takes the alpha separately (SCI_INDICSETALPHA).
+    Rgba selectionHighlightBackground{38, 79, 120, 64};  // editor.selectionHighlightBackground #264F7840
+    Rgba wordHighlightBackground{87, 87, 87, 184};       // editor.wordHighlightBackground #575757B8
+    Rgba wordHighlightStrongBackground{0, 73, 114, 184}; // editor.wordHighlightStrongBackground #004972B8
+    // editor.linkedEditingBackground is not in the 1.104 registry file this repo
+    // mirrors; selection background at 30 % is the visual the feature needs.
+    Rgba linkedEditingBackground{38, 79, 120, 77};
     Rgba currentLineBackground{40, 40, 40, 255};
     Rgba indentGuide{64, 64, 64, 255};
     Rgba widgetBackground{37, 37, 38, 255};
@@ -98,6 +123,8 @@ struct Theme {
     Rgba editorInfoForeground{55, 148, 255, 255};      // VS Code: editorInfo.foreground
     Rgba scrollbarSlider{121, 121, 121, 102};
     Rgba scrollbarSliderHover{121, 121, 121, 170};
+    // Held while the slider is being dragged (scrollbarSlider.activeBackground).
+    Rgba scrollbarSliderActive{191, 191, 191, 102};
     Rgba badgeBackground{77, 77, 77, 255};          // badge.background #4D4D4D (miscColors.ts:25)
     Rgba badgeForeground{255, 255, 255, 255};
 
@@ -132,6 +159,28 @@ struct Theme {
     Rgba chatSlashCommandBackground{38, 71, 120, 102};   // chat.slashCommandBackground #26477866
     Rgba chatSlashCommandForeground{133, 182, 255, 255}; // chat.slashCommandForeground #85B6FF
     Rgba textLinkForeground{55, 148, 255, 255};          // textLink.foreground #3794FF (baseColors.ts:56)
+    Rgba textLinkActiveForeground{55, 148, 255, 255};    // textLink.activeForeground
+    Rgba editorLinkActiveForeground{78, 148, 206, 255};  // editorLink.activeForeground #4E94CE (editorColors.ts:130)
+    // Editor suggest widget (suggestWidget.ts registerColor block + the registry
+    // defaults it points at). background/border alias editorWidget.*.
+    Rgba suggestBackground{37, 37, 38, 255};             // editorSuggestWidget.background
+    Rgba suggestBorder{69, 69, 69, 255};                 // editorSuggestWidget.border
+    Rgba suggestForeground{212, 212, 212, 255};          // editorSuggestWidget.foreground
+    Rgba suggestSelectedBackground{4, 57, 94, 255};      // quickInputList.focusBackground = list.activeSelectionBackground
+    Rgba suggestSelectedForeground{255, 255, 255, 255};  // quickInputList.focusForeground
+    Rgba suggestSelectedIconForeground{0, 0, 0, 0};      // quickInputList.focusIconForeground (unset -> keep kind colour)
+    Rgba suggestHighlight{42, 170, 255, 255};            // list.highlightForeground #2AAAFF
+    Rgba suggestFocusHighlight{42, 170, 255, 255};       // list.focusHighlightForeground
+    Rgba listFocusOutline{0, 0, 0, 0};                   // list.focusOutline (high contrast draws the focused row as an outline)
+    // symbolIcon.*: the kind colours the suggest widget uses (symbolIcons.ts).
+    Rgba symbolMethodForeground{177, 128, 215, 255};     // #B180D7 method/function/constructor
+    Rgba symbolFieldForeground{117, 190, 255, 255};      // #75BEFF field/variable/interface/enumMember
+    Rgba symbolClassForeground{238, 157, 40, 255};       // #EE9D28 class/enum/event
+    // High contrast (`type: "hc"`): contrastBorder is the extra 1 px outline every
+    // widget gains, and the suggest border doubles to 2 px (suggest.css:33-38).
+    Rgba contrastBorder{0, 0, 0, 0};                     // contrastBorder (hcDark #6FC3DF)
+    Rgba contrastActiveBorder{0, 0, 0, 0};               // contrastActiveBorder (hcDark = focusBorder)
+    bool highContrast = false;
     Rgba textPreformatForeground{215, 186, 125, 255};    // textPreformat.foreground #D7BA7D
     Rgba textPreformatBackground{0, 0, 0, 0};            // textPreformat.background (transparent)
     Rgba inputBorder{60, 60, 60, 0};                     // input.border (none until focused)
@@ -302,6 +351,19 @@ struct Theme {
     int listTwistyGlyphSize = 10;    // tree.css:46 .monaco-tl-twistie font-size: 10px
     int listIconSize = 16;           // iconlabel.css:21-22 ::before 16x16
     int listIconGap = 6;             // iconlabel.css:20 ::before padding-right: 6px
+    // Suggest widget (suggest.css + suggestWidget.ts getLayoutInfo). The row
+    // height is the editor line height (itemHeight = suggestLineHeight ||
+    // fontInfo.lineHeight), so it is not a token of its own.
+    int suggestWidth = 430;          // suggestWidget.ts:748 defaultSize width
+    int suggestMaxRows = 12;         // suggestWidget.ts:748 defaultSize height / itemHeight
+    int suggestIconSize = 16;        // suggest.css:298-305 .icon height/width
+    int suggestIconGap = 4;          // suggest.css:321-325 .suggest-icon margin-right
+    int suggestPaddingLeft = 2;      // suggest.css:205-210 .contents padding-left
+    int suggestPaddingRight = 10;    // suggest.css:172 .monaco-list-row padding-right
+    int suggestDetailGap = 15;       // suggest.css:390-394 .details-label margin-left: 1.1em
+    int suggestDetailFontPercent = 85;  // suggest.css:390-394 font-size: 85%
+    int suggestBorderWidth = 1;      // suggest.css:24-28 border-width: 1px
+    int suggestBorderWidthHighContrast = 2;  // suggest.css:33-38
     int listDescriptionGap = 6;      // iconlabel.css:85 margin-left: .5em (5.85 px)
     int listDescriptionFontSize = 12;// iconlabel.css:86 font-size: .9em (11.7 px)
     // Count badges (search results): countBadge.css:7-12.
@@ -383,6 +445,26 @@ struct Theme {
     int tabActiveBorderTopWidth = 1; // VS Code: active tab border-top
     int tabMinWidth = 50;            // VS Code: tabSizingFixedMinWidth
     int tabMaxWidth = 160;           // VS Code: tabSizingFixedMaxWidth
+    // Default tab sizing is 'fit' (editor.ts:39): a tab is 120 px wide but shrinks
+    // to fit its content (.tab.sizing-fit, multieditortabscontrol.css:159).
+    int tabFitWidth = 120;           // multieditortabscontrol.css:159
+    int tabIconPaddingLeft = 5;      // multieditortabscontrol.css:165 (.has-icon)
+    int tabActionsWidth = 28;        // multieditortabscontrol.css:389 .tab > .tab-actions
+    int tabPinnedWidth = 38;         // multieditortabscontrol.css:216 (.sticky-compact)
+    // Breadcrumbs (1.104.0 breadcrumbscontrol.css).
+    int breadcrumbsHeight = 22;      // breadcrumbscontrol.css:20 .breadcrumbs-control
+    int breadcrumbsFontSize = 12;    // breadcrumbscontrol.css:34 font-size
+    int breadcrumbsPaddingX = 12;    // breadcrumbscontrol.css:28 padding
+    int breadcrumbsIconSize = 16;
+    int breadcrumbsSlasherWidth = 16;  // breadcrumbscontrol.css:99 .codicon-split-horizontal
+    // Breadcrumbs editor-type dropdown (.breadcrumbs-editor-type). VS Code's
+    // breadcrumbs bar carries a right-aligned "Text Editor v / Markdown Preview v"
+    // control that switches between the editors that can open the file
+    // (breadcrumbs.ts BreadcrumbsConfig.ShowEditorType, default true).
+    int breadcrumbsEditorTypeFontSize = 11;    // breadcrumbscontrol.css font-size
+    int breadcrumbsEditorTypeIconSize = 13;    // breadcrumbscontrol.css .codicon
+    int breadcrumbsEditorTypePaddingLeft = 8;  // breadcrumbscontrol.css padding: 0 4px 0 8px
+    int breadcrumbsEditorTypePaddingRight = 4;
     int statusBarItemPadding = 5;    // VS Code: .statusbar-item a { padding: 0 5px }
     int statusBarFirstItemPadding = 7;
     int menuBarItemPadding = 8;      // menubar item horizontal padding

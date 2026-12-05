@@ -12,8 +12,10 @@
 #include <windows.h>
 
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -44,6 +46,9 @@ struct LspCompletionItem {
     std::string detail;
     std::string insertText;
     int kind = 0;
+    // The server's `commitCharacters`: typing one of these accepts the item
+    // (client capability commitCharactersSupport, requested in lsp.cpp).
+    std::string commitCharacters;
 };
 
 // One `TextEdit` from textDocument/formatting. Columns are UTF-16 code units
@@ -142,6 +147,10 @@ struct LspEvents {
     std::vector<LspCodeAction> codeActions;
     bool serverReady = false;
     bool serverExited = false;
+    // Set when the initialize handshake came back as an error (a server that does
+    // not accept our capabilities, a bad root, ...). The message is server-provided
+    // text and is shown as-is.
+    std::string initializeError;
 };
 
 class LspClient {
@@ -196,10 +205,18 @@ public:
     // documentChanges, command-only) without a language server.
     static std::vector<LspCodeAction> parseCodeActions(const std::string &resultJson);
     // file:///D:/path with forward slashes and percent-encoding of the essentials.
+    // Paths are UTF-8 on the wire: a CJK directory name must round-trip, so this
+    // goes through WideCharToMultiByte, not a byte truncation.
     static std::string toUri(const std::wstring &path);
     static std::wstring fromUri(const std::string &uri);
     // Converts a UTF-16 offset (LSP columns) to bytes; clangd uses UTF-16.
     static int utf16ToByteOffset(const std::string &utf8Line, int utf16Column);
+    // Answers a server -> client request. `params` is the request's params (often
+    // absent). Pure, so the reply shapes are unit tested: servers block on
+    // workspace/configuration until they get an array of the same length as
+    // `items`, and answering `{}` to everything made pyright/TS/yaml misbehave.
+    static std::string serverRequestReply(const std::string &method, const std::string &paramsJson,
+                                          bool *known);
 
 private:
     void readerLoop();
@@ -214,7 +231,14 @@ private:
     std::thread reader_;
     std::atomic<bool> running_{false};
     int nextId_ = 0;
+    // True once the `initialized` notification went out. This used to be detected
+    // by matching a hardcoded response id of 1, which only worked for the *first*
+    // server this LspClient started: `g_lsp` is reused across restarts, so on the
+    // second server the initialize reply carried id 2 and nothing ever became
+    // ready. Every request path gated on readiness (completion, hover, formatting,
+    // rename, symbols, code actions) silently did nothing from then on.
     bool initialized_ = false;
+    int pendingInitialize_ = -1;
 
     std::mutex mutex_;
     std::string inbox_;            // raw bytes from the server
@@ -229,6 +253,12 @@ private:
     int pendingSymbols_ = -1;
     int pendingCodeActions_ = -1;
     std::wstring pendingFormattingPath_;
+    // textDocument/didChange carries a version the server expects to increase.
+    // It used to be the literal 2 forever, which some servers treat as a stale
+    // update and drop. Keyed by URI (UTF-8), the same string that goes on the wire.
+    std::map<std::string, int> documentVersions_;
+    // URIs announced with didOpen, so didClose is only sent for one that opened.
+    std::set<std::string> openDocuments_;
 };
 
 }  // namespace nc

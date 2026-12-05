@@ -71,11 +71,13 @@ bool startsWith(const std::string &s, const char *prefix) {
     return true;
 }
 
-void applyColor(const Json &colors, const char *key, Rgba *target) {
+bool applyColor(const Json &colors, const char *key, Rgba *target) {
     const Json *v = colors.find(key);
-    if (!v || !v->isString()) return;
+    if (!v || !v->isString()) return false;
     Rgba parsed;
-    if (parseColor(v->stringValue, &parsed)) *target = parsed;
+    if (!parseColor(v->stringValue, &parsed)) return false;
+    *target = parsed;
+    return true;
 }
 
 }  // namespace
@@ -177,11 +179,24 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
 
     if (const Json *n = root.find("name"); n && n->isString()) name = n->stringValue;
 
+    // High contrast themes declare themselves either through `type` (our own
+    // files) or `uiTheme` (the key VS Code's theme extensions use: "hc-black" /
+    // "hc-light"). Everything that doubles a border reads this flag.
+    highContrast = false;
+    for (const char *key : {"type", "uiTheme"}) {
+        if (const Json *t = root.find(key); t && t->isString()) {
+            if (t->stringValue == "hc" || t->stringValue == "hc-black" ||
+                t->stringValue == "hc-light" || t->stringValue == "highContrast") {
+                highContrast = true;
+            }
+        }
+    }
+
     if (const Json *colors = root.find("colors"); colors && colors->isObject()) {
         applyColor(*colors, "descriptionForeground", &descriptionForeground);
-        applyColor(*colors, "editorErrorForeground", &editorErrorForeground);
-        applyColor(*colors, "editorWarningForeground", &editorWarningForeground);
-        applyColor(*colors, "editorInfoForeground", &editorInfoForeground);
+        applyColor(*colors, "editorError.foreground", &editorErrorForeground);
+        applyColor(*colors, "editorWarning.foreground", &editorWarningForeground);
+        applyColor(*colors, "editorInfo.foreground", &editorInfoForeground);
         // Diff editor line/text backgrounds (VS Code registers them with alpha, so
         // the theme file's 8-digit form is what carries the transparency).
         applyColor(*colors, "diffEditor.insertedLineBackground", &diffInsertedLineBackground);
@@ -205,9 +220,11 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "panel.border", &border);
         applyColor(*colors, "editorGroup.border", &border);
         applyColor(*colors, "list.hoverBackground", &listHoverBackground);
-        applyColor(*colors, "list.activeSelectionBackground", &listActiveSelectionBackground);
+        const bool listActiveSelectionSet =
+            applyColor(*colors, "list.activeSelectionBackground", &listActiveSelectionBackground);
         applyColor(*colors, "list.inactiveSelectionBackground", &listInactiveSelectionBackground);
-        applyColor(*colors, "list.activeSelectionForeground", &listActiveSelectionForeground);
+        const bool listActiveSelectionForegroundSet =
+            applyColor(*colors, "list.activeSelectionForeground", &listActiveSelectionForeground);
         applyColor(*colors, "scmGraph.foreground1", &graphLane1);
         applyColor(*colors, "scmGraph.foreground2", &graphLane2);
         applyColor(*colors, "scmGraph.foreground3", &graphLane3);
@@ -219,6 +236,11 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "editorLineNumber.foreground", &lineNumberForeground);
         applyColor(*colors, "editorLineNumber.activeForeground", &lineNumberActiveForeground);
         applyColor(*colors, "editor.selectionBackground", &selectionBackground);
+        applyColor(*colors, "editor.selectionForeground", &selectionForeground);
+        applyColor(*colors, "editor.selectionHighlightBackground", &selectionHighlightBackground);
+        applyColor(*colors, "editor.wordHighlightBackground", &wordHighlightBackground);
+        applyColor(*colors, "editor.wordHighlightStrongBackground", &wordHighlightStrongBackground);
+        applyColor(*colors, "editor.linkedEditingBackground", &linkedEditingBackground);
         applyColor(*colors, "editor.lineHighlightBackground", &currentLineBackground);
         applyColor(*colors, "editorIndentGuide.background1", &indentGuide);
         applyColor(*colors, "editorIndentGuide.background", &indentGuide);
@@ -226,8 +248,65 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "menu.background", &widgetBackground);
         applyColor(*colors, "widget.border", &widgetBorder);
         applyColor(*colors, "menu.border", &widgetBorder);
+        // Editor links (LinkDetector's underline + Ctrl+hover colour).
+        applyColor(*colors, "textLink.activeForeground", &textLinkActiveForeground);
+        applyColor(*colors, "editorLink.activeForeground", &editorLinkActiveForeground);
+        applyColor(*colors, "editor.selectionHighlightBackground", &selectionHighlightBackground);
+        applyColor(*colors, "editor.wordHighlightBackground", &wordHighlightBackground);
+        applyColor(*colors, "editor.wordHighlightStrongBackground", &wordHighlightStrongBackground);
+        applyColor(*colors, "editor.linkedEditingBackground", &linkedEditingBackground);
+        // Editor suggest widget. VS Code registers each key against another
+        // registry entry, so an unset key follows its source in this order:
+        // editorSuggestWidget.* -> quickInputList.* -> list.* -> dark default.
+        const bool suggestBackgroundSet =
+            applyColor(*colors, "editorSuggestWidget.background", &suggestBackground);
+        const bool suggestBorderSet =
+            applyColor(*colors, "editorSuggestWidget.border", &suggestBorder);
+        const bool suggestForegroundSet =
+            applyColor(*colors, "editorSuggestWidget.foreground", &suggestForeground);
+        const bool suggestSelectedBackgroundSet =
+            applyColor(*colors, "editorSuggestWidget.selectedBackground", &suggestSelectedBackground) ||
+            applyColor(*colors, "quickInputList.focusBackground", &suggestSelectedBackground);
+        const bool suggestSelectedForegroundSet =
+            applyColor(*colors, "editorSuggestWidget.selectedForeground", &suggestSelectedForeground) ||
+            applyColor(*colors, "quickInputList.focusForeground", &suggestSelectedForeground);
+        const bool suggestSelectedIconSet =
+            applyColor(*colors, "editorSuggestWidget.selectedIconForeground",
+                       &suggestSelectedIconForeground) ||
+            applyColor(*colors, "quickInputList.focusIconForeground",
+                       &suggestSelectedIconForeground);
+        const bool suggestHighlightSet =
+            applyColor(*colors, "editorSuggestWidget.highlightForeground", &suggestHighlight) ||
+            applyColor(*colors, "list.highlightForeground", &suggestHighlight);
+        const bool suggestFocusHighlightSet =
+            applyColor(*colors, "editorSuggestWidget.focusHighlightForeground",
+                       &suggestFocusHighlight) ||
+            applyColor(*colors, "list.focusHighlightForeground", &suggestFocusHighlight);
+        applyColor(*colors, "list.focusOutline", &listFocusOutline);
+        applyColor(*colors, "symbolIcon.methodForeground", &symbolMethodForeground);
+        applyColor(*colors, "symbolIcon.fieldForeground", &symbolFieldForeground);
+        applyColor(*colors, "symbolIcon.classForeground", &symbolClassForeground);
+        applyColor(*colors, "contrastBorder", &contrastBorder);
+        applyColor(*colors, "contrastActiveBorder", &contrastActiveBorder);
+        if (!suggestBackgroundSet) suggestBackground = widgetBackground;
+        if (!suggestBorderSet) suggestBorder = widgetBorder;
+        if (!suggestForegroundSet) suggestForeground = editorForeground;
+        if (!suggestSelectedBackgroundSet && listActiveSelectionSet)
+            suggestSelectedBackground = listActiveSelectionBackground;
+        if (!suggestSelectedForegroundSet && listActiveSelectionForegroundSet)
+            suggestSelectedForeground = listActiveSelectionForeground;
+        if (!suggestSelectedIconSet) suggestSelectedIconForeground = Rgba{0, 0, 0, 0};
+        if (!suggestHighlightSet) suggestHighlight = Rgba{42, 170, 255, 255};
+        if (!suggestFocusHighlightSet) suggestFocusHighlight = suggestHighlight;
+        if (highContrast && contrastBorder.a != 0) {
+            // HC themes draw the focused row as an outline instead of a fill
+            // (list.activeSelectionBackground is null in the HC registry).
+            if (!suggestSelectedBackgroundSet) suggestSelectedBackground = Rgba{0, 0, 0, 0};
+            if (listFocusOutline.a == 0) listFocusOutline = contrastActiveBorder;
+        }
         applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
         applyColor(*colors, "scrollbarSlider.hoverBackground", &scrollbarSliderHover);
+        applyColor(*colors, "scrollbarSlider.activeBackground", &scrollbarSliderActive);
         applyColor(*colors, "badge.background", &badgeBackground);
         applyColor(*colors, "badge.foreground", &badgeForeground);
         // Bottom panel + terminal (VS Code 1.104.0 colour registry defaults).
@@ -517,6 +596,16 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("listTwistySize", &listTwistySize);
     metric("listIconSize", &listIconSize);
     metric("listIconGap", &listIconGap);
+    metric("suggestWidth", &suggestWidth);
+    metric("suggestMaxRows", &suggestMaxRows);
+    metric("suggestIconSize", &suggestIconSize);
+    metric("suggestIconGap", &suggestIconGap);
+    metric("suggestPaddingLeft", &suggestPaddingLeft);
+    metric("suggestPaddingRight", &suggestPaddingRight);
+    metric("suggestDetailGap", &suggestDetailGap);
+    metric("suggestDetailFontPercent", &suggestDetailFontPercent);
+    metric("suggestBorderWidth", &suggestBorderWidth);
+    metric("suggestBorderWidthHighContrast", &suggestBorderWidthHighContrast);
     metric("graphSwimlaneWidth", &graphSwimlaneWidth);
     metric("graphNodeRadius", &graphNodeRadius);
     metric("graphNodeStrokeWidth", &graphNodeStrokeWidth);
@@ -542,6 +631,19 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("tabActiveBorderTopWidth", &tabActiveBorderTopWidth);
     metric("tabMinWidth", &tabMinWidth);
     metric("tabMaxWidth", &tabMaxWidth);
+    metric("tabFitWidth", &tabFitWidth);
+    metric("tabIconPaddingLeft", &tabIconPaddingLeft);
+    metric("tabActionsWidth", &tabActionsWidth);
+    metric("tabPinnedWidth", &tabPinnedWidth);
+    metric("breadcrumbsHeight", &breadcrumbsHeight);
+    metric("breadcrumbsFontSize", &breadcrumbsFontSize);
+    metric("breadcrumbsPaddingX", &breadcrumbsPaddingX);
+    metric("breadcrumbsIconSize", &breadcrumbsIconSize);
+    metric("breadcrumbsSlasherWidth", &breadcrumbsSlasherWidth);
+    metric("breadcrumbsEditorTypeFontSize", &breadcrumbsEditorTypeFontSize);
+    metric("breadcrumbsEditorTypeIconSize", &breadcrumbsEditorTypeIconSize);
+    metric("breadcrumbsEditorTypePaddingLeft", &breadcrumbsEditorTypePaddingLeft);
+    metric("breadcrumbsEditorTypePaddingRight", &breadcrumbsEditorTypePaddingRight);
     metric("statusBarItemPadding", &statusBarItemPadding);
     metric("statusBarFirstItemPadding", &statusBarFirstItemPadding);
     metric("menuBarItemPadding", &menuBarItemPadding);
@@ -704,8 +806,29 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "editorIndentGuide.background1", &indentGuide);
         applyColor(*colors, "editorWidget.background", &widgetBackground);
         applyColor(*colors, "widget.border", &widgetBorder);
+        applyColor(*colors, "editorLink.activeForeground", &editorLinkActiveForeground);
+        applyColor(*colors, "editorSuggestWidget.background", &suggestBackground);
+        applyColor(*colors, "editorSuggestWidget.border", &suggestBorder);
+        applyColor(*colors, "editorSuggestWidget.foreground", &suggestForeground);
+        applyColor(*colors, "editorSuggestWidget.selectedBackground", &suggestSelectedBackground);
+        applyColor(*colors, "editorSuggestWidget.selectedForeground", &suggestSelectedForeground);
+        applyColor(*colors, "editorSuggestWidget.selectedIconForeground",
+                   &suggestSelectedIconForeground);
+        applyColor(*colors, "editorSuggestWidget.highlightForeground", &suggestHighlight);
+        applyColor(*colors, "editorSuggestWidget.focusHighlightForeground", &suggestFocusHighlight);
+        applyColor(*colors, "list.focusOutline", &listFocusOutline);
+        applyColor(*colors, "symbolIcon.methodForeground", &symbolMethodForeground);
+        applyColor(*colors, "symbolIcon.fieldForeground", &symbolFieldForeground);
+        applyColor(*colors, "symbolIcon.classForeground", &symbolClassForeground);
+        applyColor(*colors, "editor.selectionHighlightBackground", &selectionHighlightBackground);
+        applyColor(*colors, "editor.wordHighlightBackground", &wordHighlightBackground);
+        applyColor(*colors, "editor.wordHighlightStrongBackground", &wordHighlightStrongBackground);
+        applyColor(*colors, "editor.linkedEditingBackground", &linkedEditingBackground);
+        applyColor(*colors, "contrastBorder", &contrastBorder);
+        applyColor(*colors, "contrastActiveBorder", &contrastActiveBorder);
         applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
         applyColor(*colors, "scrollbarSlider.hoverBackground", &scrollbarSliderHover);
+        applyColor(*colors, "scrollbarSlider.activeBackground", &scrollbarSliderActive);
         applyColor(*colors, "input.background", &inputBackground);
         applyColor(*colors, "input.foreground", &inputForeground);
         applyColor(*colors, "input.placeholderForeground", &inputPlaceholderForeground);

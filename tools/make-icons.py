@@ -114,6 +114,33 @@ CODICONS = {
     "cloud-upload": 0xEAC3,
     "sync": 0xEA77,
     "repo": 0xEA62,
+    # Title bar: navigation history and the layout control (1.104.0
+    # codiconsLibrary.ts). layout-sidebar-left/right and *-off are what VS Code's
+    # LayoutControl toggles swap between when the part is shown or hidden
+    # (layoutActions.ts ToggleSidebarVisibilityAction appendMenuItems).
+    "arrow-left": 0xEA9B,
+    "arrow-right": 0xEA9C,
+    "layout": 0xEBEB,
+    "layout-menubar": 0xEBF6,
+    "layout-activitybar-left": 0xEBEC,
+    "layout-activitybar-right": 0xEBED,
+    "layout-sidebar-left": 0xEBF3,
+    "layout-sidebar-left-off": 0xEC02,
+    "layout-sidebar-right": 0xEBF4,
+    "layout-sidebar-right-off": 0xEC00,
+    "layout-panel": 0xEBF2,
+    "layout-panel-off": 0xEC01,
+    "layout-statusbar": 0xEBF5,
+    "layout-sidebar-left-dock": 0xEC4A,
+    "layout-sidebar-right-dock": 0xEC4B,
+    # "Customize Layout..." quick pick: the eye/eye-closed toggle buttons and the
+    # check mark for single-choice rows (layoutActions.ts CreateToggleLayoutItem).
+    "eye": 0xEA70,
+    "eye-closed": 0xEAE7,
+    "circle": 0xEABC,
+    # Editor tabs and breadcrumbs.
+    "symbol-file": 0xEB60,
+    "fold-down": 0xEAF3,
 }
 
 # VS Code draws chrome icons in the foreground colour; the inactive state uses

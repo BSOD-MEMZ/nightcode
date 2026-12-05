@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "Scintilla.h"
 #include "languages.hpp"
@@ -166,10 +167,14 @@ void Minimap::rebuild(const RECT &rect, HWND editor, int firstVisibleLine, int v
     ensureAtlas();
     const int width = rect.right - rect.left;
     const int height = rect.bottom - rect.top;
-    if (width <= 0 || height <= 0 || !memBits_) return;
+    if (width <= 0 || height <= 0) return;
+
+    content_.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 0);
+    contentWidth_ = width;
+    contentHeight_ = height;
 
     const Rgba background = opaqueOver(theme_.minimapBackground, theme_.editorBackground);
-    auto *pixels = static_cast<uint32_t *>(memBits_);
+    auto *pixels = content_.data();
     const uint32_t backgroundPixel = (0xFFu << 24) |
                                      (static_cast<uint32_t>(background.r) << 16) |
                                      (static_cast<uint32_t>(background.g) << 8) | background.b;
@@ -268,25 +273,63 @@ void Minimap::rebuild(const RECT &rect, HWND editor, int firstVisibleLine, int v
     dirty_ = false;
 }
 
-void Minimap::paintSlider(HDC dc, const RECT &rect, int firstVisibleLine, int lineCount,
-                          int visibleLines, bool hovered) {
-    const int height = rect.bottom - rect.top;
-    const int rows = std::max(1, height / charHeight_);
-    const int sliderRows = std::min(rows, std::max(1, visibleLines));
-    const int sliderHeight = sliderRows * charHeight_;
-    const int maxSliderTop =
-        std::max(0, std::min(height - sliderHeight, (lineCount - visibleLines) * charHeight_));
-    const double ratio =
-        lineCount > visibleLines ? static_cast<double>(maxSliderTop) / (lineCount - visibleLines)
-                                 : 0.0;
-    const int top = rect.top + static_cast<int>(firstVisibleLine * ratio);
+namespace {
 
-    Rgba colour = hovered ? theme_.minimapSliderHover : theme_.minimapSliderBackground;
-    colour = opaqueOver(colour, theme_.editorBackground);
-    HBRUSH brush = CreateSolidBrush(RGB(colour.r, colour.g, colour.b));
-    RECT slider{rect.left, top, rect.right, top + sliderHeight};
-    FillRect(dc, &slider, brush);
-    DeleteObject(brush);
+// The viewport slider's box, from MinimapLayout.create (minimap.ts:287-413)
+// expressed in minimap rows the way the rest of this file does.
+bool sliderLayout(const RECT &rect, int charHeight, int firstVisibleLine, int lineCount,
+                  int visibleLines, int *top, int *height) {
+    const int stripHeight = rect.bottom - rect.top;
+    if (stripHeight <= 0 || charHeight <= 0) return false;
+    if (lineCount <= visibleLines || visibleLines <= 0) return false;
+    const int rows = std::max(1, stripHeight / charHeight);
+    const int sliderRows = std::min(rows, std::max(1, visibleLines));
+    const int sliderHeight = sliderRows * charHeight;
+    const int maxSliderTop = std::max(
+        0, std::min(stripHeight - sliderHeight, (lineCount - visibleLines) * charHeight));
+    const double ratio =
+        static_cast<double>(maxSliderTop) / static_cast<double>(lineCount - visibleLines);
+    *top = static_cast<int>(firstVisibleLine * ratio);
+    *height = sliderHeight;
+    return true;
+}
+
+// Source-over composite of `colour` onto one premultiplied-agnostic 0xAARRGGBB
+// pixel. The minimap slider is `#79797933` over the rendered glyphs, so the text
+// has to stay visible through it; the old code replaced the band with an opaque
+// block blended against the *background*, which is why the current-viewport
+// region looked blank.
+inline uint32_t blendPixel(uint32_t dst, const Rgba &colour) {
+    const int a = colour.a;
+    if (a <= 0) return dst;
+    if (a >= 255) {
+        return (0xFFu << 24) | (static_cast<uint32_t>(colour.r) << 16) |
+               (static_cast<uint32_t>(colour.g) << 8) | colour.b;
+    }
+    const int dr = static_cast<int>((dst >> 16) & 0xFF);
+    const int dg = static_cast<int>((dst >> 8) & 0xFF);
+    const int db = static_cast<int>(dst & 0xFF);
+    const int r = (colour.r * a + dr * (255 - a) + 127) / 255;
+    const int g = (colour.g * a + dg * (255 - a) + 127) / 255;
+    const int b = (colour.b * a + db * (255 - a) + 127) / 255;
+    return (0xFFu << 24) | (static_cast<uint32_t>(r) << 16) |
+           (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+}
+
+}  // namespace
+
+RECT Minimap::sliderRect(const RECT &rect, HWND editor, int firstVisibleLine,
+                         int visibleLines) const {
+    if (!editor) return RECT{};
+    const int charHeight = charHeight_ > 0 ? charHeight_
+                                           : std::max(1, theme_.minimapLineHeight);
+    const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
+    int top = 0;
+    int height = 0;
+    if (!sliderLayout(rect, charHeight, firstVisibleLine, lineCount, visibleLines, &top, &height)) {
+        return RECT{};
+    }
+    return RECT{rect.left, rect.top + top, rect.right, rect.top + top + height};
 }
 
 void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
@@ -333,12 +376,37 @@ void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
 
     const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
     if (dirty_ || cachedFirstVisible_ != firstVisibleLine || cachedLines_ != lineCount ||
-        cachedStartLine_ < 0) {
+        cachedStartLine_ < 0 || contentWidth_ != width || contentHeight_ != height) {
         rebuild(rect, editor, firstVisibleLine, visibleLines);
     }
+    if (contentWidth_ != width || contentHeight_ != height || !memBits_) return;
 
-    BitBlt(dc, rect.left, rect.top, width, height, memDC_, 0, 0, SRCCOPY);
-    paintSlider(dc, rect, firstVisibleLine, lineCount, visibleLines, hovered);
+    // The DIB is the output frame: start from the cached content, then composite
+    // the translucent slider and the left-edge shadow into it, and blit once.
+    auto *frame = static_cast<uint32_t *>(memBits_);
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (content_.size() == count) {
+        std::memcpy(frame, content_.data(), count * sizeof(uint32_t));
+    } else {
+        return;
+    }
+
+    int sliderTop = 0;
+    int sliderHeight = 0;
+    sliderValid_ = sliderLayout(rect, charHeight_, firstVisibleLine, lineCount, visibleLines,
+                                &sliderTop, &sliderHeight);
+    slider_ = sliderValid_ ? RECT{rect.left, rect.top + sliderTop, rect.right,
+                                  rect.top + sliderTop + sliderHeight}
+                           : RECT{};
+    if (sliderValid_) {
+        const Rgba colour = hovered ? theme_.minimapSliderHover : theme_.minimapSliderBackground;
+        const int y0 = std::max(0, sliderTop);
+        const int y1 = std::min(height, sliderTop + sliderHeight);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t *row = frame + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) row[x] = blendPixel(row[x], colour);
+        }
+    }
 
     // minimap.css: `.minimap-shadow-visible { box-shadow: scrollbar.shadow -6px 0
     // 6px -6px inset }` -- a 6 px gradient on the left edge.
@@ -348,12 +416,13 @@ void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
         if (alpha <= 0) continue;
         Rgba edge = theme_.scrollbarShadow;
         edge.a = static_cast<uint8_t>(alpha);
-        edge = opaqueOver(edge, theme_.editorBackground);
-        RECT column{rect.left + i, rect.top, rect.left + i + 1, rect.bottom};
-        HBRUSH brush = CreateSolidBrush(RGB(edge.r, edge.g, edge.b));
-        FillRect(dc, &column, brush);
-        DeleteObject(brush);
+        for (int y = 0; y < height; ++y) {
+            uint32_t *row = frame + static_cast<size_t>(y) * width;
+            if (i < width) row[i] = blendPixel(row[i], edge);
+        }
     }
+
+    BitBlt(dc, rect.left, rect.top, width, height, memDC_, 0, 0, SRCCOPY);
 }
 
 }  // namespace nc

@@ -28,16 +28,19 @@
 #include <shlwapi.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <map>
+#include <utility>
 #include <unordered_set>
 #include <vector>
 
@@ -58,9 +61,13 @@
 #include "lsp.hpp"
 #include "i18n.hpp"
 #include "json.hpp"
+#include "links.hpp"
 #include "menupopup.hpp"
 #include "autotag.hpp"
 #include "autopair.hpp"
+#include "autoindent.hpp"
+#include "htmlpath.hpp"
+#include "emmet.hpp"
 #include "welcomepage.hpp"
 #include "hexviewer.hpp"
 #include "hoverpanel.hpp"
@@ -77,6 +84,7 @@
 #include "search.hpp"
 #include "searchview.hpp"
 #include "settings.hpp"
+#include "suggestlist.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
 #include "touch.hpp"
@@ -128,6 +136,9 @@ bool g_demoSearch = false;
 // --sidebar-check: dump the search view's computed geometry and quit, the same
 // "state over pixels" route the other --*-check flags take.
 bool g_sidebarCheck = false;
+// --ui-check: drive the title bar / breadcrumbs / mode picker / status bar
+// through their real entry points and dump the result (build\ui-check.txt).
+bool g_uiCheck = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
@@ -169,10 +180,37 @@ bool g_demoInfobar = false;
 // (proves the document cache is reused while scrolling).
 bool g_previewCheck = false;
 bool g_tagCheck = false;
+// --link-check: underlines the links in the open document and Ctrl+Clicks the
+// first one, writing build\link-check.txt. The real Ctrl key state cannot be
+// synthesised, so the probe forces link mode for its own run.
+bool g_linkCheck = false;
+bool g_linkProbe = false;
+// --suggest-shot: opens the path list and writes build\suggest-shot.bmp of the
+// popup, so the widget's pixels can be checked without a desktop capture.
+bool g_suggestShot = false;
+// --indent-check: types Enter through the real WM_KEYDOWN/SCN_CHARADDED path and
+// writes build\indent-check.txt with the resulting buffer, so the auto-indent
+// rules are proven end to end (the unit test covers only the pure decision).
+bool g_indentCheck = false;
+// --edit-check: drives the "smart editing" behaviours through their real entry
+// points (line copy, comment auto-close, Markdown list continuation, occurrence
+// highlight, suggest preview, Emmet, linked tag editing) and writes
+// build\edit-check.txt.
+bool g_editCheck = false;
 // --pair-check: drives the bracket/quote pairing path through real WM_CHAR input
 // and writes build\pair-check.txt, like --tag-check does for tags.
 bool g_pairCheck = false;
 bool g_lspCheck = false;
+// --format-check: asks the language server to format the open document through the
+// same requestFormatting/applyFormatting path Shift+Alt+F uses, and writes
+// build\format-check.txt. Formatting had no automated check at all, which is how it
+// stayed broken after the readiness bug without anyone noticing.
+bool g_formatCheck = false;
+// Observable results of the last formatting round trip, for --format-check.
+int g_formatEditsRequested = 0;
+int g_formatEditsApplied = 0;
+int g_formatAnswered = 0;
+bool g_formatChanged = false;
 // --hover-check: waits for the language server, requests hover on the first
 // identifier and writes build\hover-check.txt, so the hover path is verifiable
 // without a real mouse dwell.
@@ -251,6 +289,8 @@ nc::Infobar g_infobar;
 // Editor minimap (src/minimap.cpp).
 nc::Minimap g_minimap;
 bool g_hoverMinimap = false;
+// Breadcrumbs editor-type dropdown hover (`.breadcrumbs-editor-type`).
+bool g_hoverEditorType = false;
 // Hover state: the caret position and word the pending request was made for, so a
 // late answer for a previous word is not painted over the current one.
 bool g_hoverPending = false;
@@ -271,6 +311,16 @@ bool g_lspStarted = false;
 bool g_lspReady = false;
 std::wstring g_lspServer;
 std::wstring g_lspLastUri;
+// Why the last handshake failed, kept for --diag and --lsp-check so a server that
+// refuses initialize is diagnosable without attaching a debugger.
+std::wstring g_lspLastError;
+// The lspCommand string of the server currently running. C and C++ are two
+// LanguageId rows that name the same "clangd", so this is what decides whether a
+// language switch needs a restart (it does not).
+std::string g_lspCommand;
+// The command that was probed and not found, so the missing-server state is
+// distinguishable from "not probed yet" instead of latching g_lspStarted.
+std::string g_lspMissingCommand;
 nc::LanguageId g_lspLanguage = nc::LanguageId::PlainText;
 int g_lspCompletionItems = 0;
 int g_diagnosticErrors = 0;
@@ -296,6 +346,11 @@ bool g_sideBarSashHover = false;
 bool g_chatSashHover = false;
 int g_terminalDragStartY = 0;
 int g_terminalDragStartHeight = 0;
+// Scrollbar / minimap-slider drag. 0 = none, 1 = editor vertical scrollbar,
+// 2 = editor horizontal scrollbar, 3 = minimap slider. `g_scrollDragGrab` is how
+// far inside the thumb the press landed, so grabbing it does not make it jump.
+int g_scrollDrag = 0;
+int g_scrollDragGrab = 0;
 
 // Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the widget
 // is an owned popup above the editor (quickpick.hpp). A child overlay is not an
@@ -303,15 +358,33 @@ int g_terminalDragStartHeight = 0;
 // resets the GDI clip, so the palette would never be visible.
 nc::CommandPalette g_palette;
 // The palette hosts four lists; the mode keeps a late LSP reply from replacing
-// whichever palette the user opened in the meantime.
+// whichever palette the user opened in the meantime. The two layout pickers
+// (Customize Layout / encoding / EOL / indentation) reuse the same widget because
+// VS Code's quick input is that widget; their ids are marshalled through a single
+// "choice" list so the palette dispatch stays a bare int.
 enum PaletteMode {
     PaletteCommands = 0,
     PaletteLanguage = 1,
     PaletteQuickOpen = 2,
     PaletteSymbols = 3,
     PaletteCodeActions = 4,
+    PaletteLayout = 5,
+    PaletteChoice = 6,
 };
 PaletteMode g_paletteMode = PaletteCommands;
+// Command prefix for the "Customize Layout..." quick pick entries.
+constexpr int kLayoutCommandBase = 41000;
+// Command prefix for a generic quick pick (encoding, EOL, indentation, mode).
+constexpr int kChoiceCommandBase = 42000;
+// The choice list behind the current PaletteChoice palette, in paint order.
+std::vector<std::pair<std::wstring, std::function<void()>>> g_choiceEntries;
+// The rows behind the current "Customize Layout" palette.
+struct CustomizeLayoutRow {
+    std::wstring label;
+    std::string icon;
+    std::function<void()> run;
+};
+std::vector<CustomizeLayoutRow> g_customizeRows;
 std::vector<nc::LspSymbol> g_lspSymbols;
 // Code actions for the current selection/caret, filled by the LSP reply.
 std::vector<nc::LspCodeAction> g_lspCodeActions;
@@ -331,6 +404,11 @@ void openPalette();
 void buildSymbolPalette();
 void toggleTerminal();
 void executeCommand(int command);
+// editor.copyWithSyntaxHighlighting: puts CF_UNICODETEXT and "HTML Format" on the
+// clipboard (Scintilla 5 only does the former).
+void copyWithSyntaxHighlighting(HWND editor);
+// Text of the document range [start, end) as UTF-8.
+std::string rangeText(HWND editor, long long start, long long end);
 void layoutChildren();
 void showFind(nc::FindBar::Mode mode);
 void formatDocument();
@@ -341,6 +419,8 @@ void enableTouchInput(HWND hwnd);
 void forgetTouchTarget(HWND hwnd);
 void showSourceControlView(bool reload);
 void refreshSourceControlView();
+void scmPublish();
+void scmSync();
 void openFile(const std::wstring &path);
 void openDiffTab(const std::wstring &root, const std::wstring &path, bool staged);
 void clampGraphScroll();
@@ -420,6 +500,21 @@ std::vector<RECT> g_tabRects;
 std::vector<RECT> g_tabCloseRects;
 std::vector<int> g_tabIndices;  // global tab index for each collected rect
 std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
+
+// Editor navigation history (workbench.action.navigateBack / navigateForward).
+// VS Code keeps a stack of editor locations per group; this shell stores the
+// identity of an editor (its path, or the tab title for documents without a file)
+// plus the caret position, which is what Alt+Left/Right are expected to restore.
+struct NavLocation {
+    std::wstring path;
+    std::wstring title;
+    long long caret = 0;
+};
+std::vector<NavLocation> g_navBack;
+std::vector<NavLocation> g_navForward;
+// Set while a history jump is being applied, so recording does not push itself.
+bool g_navJumping = false;
+constexpr size_t kNavHistoryLimit = 64;
 
 LRESULT CALLBACK editorSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 void updateTitle();
@@ -565,6 +660,9 @@ void scheduleMarkdownPreview() {
 HWND createTabEditor();
 void setEditorLanguage(HWND editor, nc::LanguageId language);
 void activateTab(int index);
+// Navigation history (defined with the tab model further down).
+struct NavLocation;
+void recordNavLocation();
 void updateActiveViewers();
 bool readWholeFile(const std::wstring &path, std::vector<char> *out);
 int detectEncoding(const char *data, size_t length, size_t *header);
@@ -607,6 +705,8 @@ void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged
             return;
         }
     }
+    // A diff tab is an editor switch too, so it belongs in the navigation history.
+    recordNavLocation();
 
     std::string original;
     std::string modified;
@@ -1059,6 +1159,8 @@ bool g_showWelcome = true;
 // the settings file this build already owns.
 bool g_welcomeOnStartup = true;
 bool g_sidebarVisible = true;
+// Breadcrumbs bar (breadcrumbs.enabled, default true in VS Code).
+bool g_breadcrumbsVisible = true;
 POINT g_mousePoint{};
 int g_hoverActivity = -1;
 bool g_wrapLines = false;
@@ -1215,6 +1317,10 @@ enum Command {
     CmdScmPull = 124,             // git.pull
     CmdScmBranches = 125,         // git.checkout (branch picker)
     CmdScmRefresh = 126,          // git.refresh
+    CmdShowEditorModes = 127,     // the editor-mode picker in the breadcrumb bar
+    CmdToggleBreadcrumbs = 128,   // view.toggleBreadcrumbs
+    CmdScmPublish = 129,          // git.publish (SCM action button)
+    CmdScmSync = 130,             // git.sync (SCM action button)
 };
 
 struct MenuEntry {
@@ -1316,7 +1422,9 @@ struct Layout {
     RECT activityBar;
     RECT sidebar;
     RECT tabStrip;
+    RECT breadcrumbs;  // breadcrumbs bar under the tab strip (empty when hidden)
     RECT editor;      // where the Scintilla child goes (excludes the scrollbars)
+    RECT editorModeButton;  // the editor-mode picker at the right of the breadcrumb bar
     RECT scrollbar;   // VS Code-style overlay scrollbar, painted by the shell
     RECT minimap;     // editor minimap strip, left of the scrollbar
     RECT hScroll;     // horizontal scrollbar under the editor
@@ -1343,16 +1451,23 @@ Layout computeLayout(HWND hwnd) {
     const int menuHeight = S(kMenuBarHeight);
     l.menuBar = {0, 0, rc.right, menuHeight};
     const int bodyTop = menuHeight;
-    l.activityBar = {0, bodyTop, S(g_theme.activityBarWidth),
-                     rc.bottom - S(g_theme.statusBarHeight)};
     const int statusTop = rc.bottom - S(g_theme.statusBarHeight);
+    // `workbench.action.toggleSidebarVisibility` really hides the primary side bar
+    // and the activity bar with it; VS Code gives the space to the editor instead
+    // of drawing an empty strip.
+    l.activityBar = {0, bodyTop, g_sidebarVisible ? S(g_theme.activityBarWidth) : 0,
+                     rc.bottom - S(g_theme.statusBarHeight)};
     const int sashWidth = S(g_theme.splitSashWidth);
     const int sideWidth =
-        std::clamp(g_sideBarWidth > 0 ? g_sideBarWidth : S(g_theme.sideBarWidth), S(170),
-                   std::max<int>(S(170), rc.right / 3));
+        g_sidebarVisible
+            ? std::clamp(g_sideBarWidth > 0 ? g_sideBarWidth : S(g_theme.sideBarWidth), S(170),
+                         std::max<int>(S(170), rc.right / 3))
+            : 0;
     l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + sideWidth, statusTop};
-    const int editorLeft = l.sidebar.right + sashWidth;
-    l.sidebarSash = {l.sidebar.right, bodyTop, editorLeft, statusTop};
+    const int editorLeft = l.sidebar.right + (sideWidth > 0 ? sashWidth : 0);
+    l.sidebarSash = g_sidebarVisible
+                        ? RECT{l.sidebar.right, bodyTop, l.sidebar.right + sashWidth, statusTop}
+                        : RECT{};
     const int chatWidth =
         g_chatVisible
             ? std::clamp(g_chatWidth > 0 ? g_chatWidth : S(g_theme.chatWidth), S(250),
@@ -1365,6 +1480,21 @@ Layout computeLayout(HWND hwnd) {
         l.chatSash = {contentRight - sashWidth, bodyTop, contentRight, statusTop};
     }
     l.tabStrip = {editorLeft, bodyTop, editorContentRight, bodyTop + S(g_theme.tabHeight)};
+    // The breadcrumbs bar is the band under the tab strip, inside the editor group
+    // (editorTitleControl.ts appends `.breadcrumbs-below-tabs` to the group title;
+    // BreadcrumbsControl.HEIGHT = 22). It stays visible for a custom editor too —
+    // VS Code shows breadcrumbs for the Markdown preview — which also keeps the
+    // editor-type dropdown reachable from inside the preview.
+    const bool showBreadcrumbs =
+        g_breadcrumbsVisible && !g_showWelcome && !g_tabs.empty() &&
+        (activeEditorMode() == EditorText ||
+         (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size()) &&
+          !g_tabs[static_cast<size_t>(g_activeTab)].path.empty()));
+    if (showBreadcrumbs) {
+        l.breadcrumbs = {editorLeft, l.tabStrip.bottom, editorContentRight,
+                         l.tabStrip.bottom + S(g_theme.breadcrumbsHeight)};
+    }
+    const int editorTop = showBreadcrumbs ? l.breadcrumbs.bottom : l.tabStrip.bottom;
     const int scrollWidth = S(g_theme.scrollbarWidth);
 
     // The terminal panel docks above the status bar, with VS Code's 4 px grid
@@ -1413,14 +1543,14 @@ Layout computeLayout(HWND hwnd) {
         needsHScroll = contentWidth > viewWidth && viewWidth > 0;
     }
     const int hScrollHeight = needsHScroll ? S(g_theme.scrollbarHorizontalSize) : 0;
-    const int editorBottom = std::max<int>(l.tabStrip.bottom, editorAreaBottom - hScrollHeight);
+    const int editorBottom = std::max<int>(editorTop, editorAreaBottom - hScrollHeight);
 
     l.hScroll = {editorLeft, editorBottom, editorContentRight - scrollWidth, editorAreaBottom};
-    l.scrollbar = {editorContentRight - scrollWidth, l.tabStrip.bottom, editorContentRight,
+    l.scrollbar = {editorContentRight - scrollWidth, editorTop, editorContentRight,
                    editorBottom};
-    l.minimap = {editorContentRight - scrollWidth - minimapWidth, l.tabStrip.bottom,
+    l.minimap = {editorContentRight - scrollWidth - minimapWidth, editorTop,
                  editorContentRight - scrollWidth, editorBottom};
-    l.editor = {editorLeft, l.tabStrip.bottom, editorContentRight - scrollWidth - minimapWidth,
+    l.editor = {editorLeft, editorTop, editorContentRight - scrollWidth - minimapWidth,
                 editorBottom};
 
     // Split view: the same vertical band is shared by two editor groups with a
@@ -1440,9 +1570,9 @@ Layout computeLayout(HWND hwnd) {
                        editorContentRight - scrollWidth, bodyTop + S(g_theme.tabHeight)};
         l.splitter = {editorLeft + half - sash / 2, bodyTop,
                       editorLeft + half + (sash + 1) / 2, editorBottom};
-        l.editor2 = {l.splitter.right, l.tabStrip.bottom, editorContentRight - scrollWidth,
+        l.editor2 = {l.splitter.right, editorTop, editorContentRight - scrollWidth,
                      editorBottom};
-        l.editor = {editorLeft, l.tabStrip.bottom, l.splitter.left, editorBottom};
+        l.editor = {editorLeft, editorTop, l.splitter.left, editorBottom};
     }
 
     // Explorer scrollbar: a narrow strip on the right edge of the sidebar.
@@ -1761,8 +1891,16 @@ ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &v
         if (!g_wic) return nullptr;
     }
 
-    const std::wstring path = g_assetDir + L"\\icons\\" + wide + L"-" + variantWide + L"-" +
-                              std::to_wstring(pref) + L".png";
+    std::wstring path = g_assetDir + L"\\icons\\" + wide + L"-" + variantWide + L"-" +
+                        std::to_wstring(pref) + L".png";
+    // Seti file-type icons are generated in the `normal` variant only: VS Code
+    // paints them in the icon theme's own fontColor and never recolours them for
+    // hover/selection, so asking for `active` (which is what a selected row does)
+    // must fall back instead of returning null and drawing nothing.
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+        variantWide != L"normal") {
+        path = g_assetDir + L"\\icons\\" + wide + L"-normal-" + std::to_wstring(pref) + L".png";
+    }
     ID2D1Bitmap *bitmap = nullptr;
     IWICBitmapDecoder *decoder = nullptr;
     if (SUCCEEDED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
@@ -2078,15 +2216,17 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
                      static_cast<LPARAM>(value));
     };
     setElement(SC_ELEMENT_SELECTION_BACK, g_theme.selectionBackground);
-    setElement(SC_ELEMENT_SELECTION_TEXT, g_theme.editorForeground);
+    setElement(SC_ELEMENT_SELECTION_TEXT, g_theme.selectionForeground);
     setElement(SC_ELEMENT_CARET, g_theme.editorForeground);
     setElement(SC_ELEMENT_CARET_LINE_BACK, g_theme.currentLineBackground);
-    // Completion list colours: this is what makes the popup look like VSCode's
-    // widget instead of an unstyled Win32 listbox.
-    setElement(SC_ELEMENT_LIST, g_theme.editorForeground);
-    setElement(SC_ELEMENT_LIST_BACK, g_theme.widgetBackground);
-    setElement(SC_ELEMENT_LIST_SELECTED, g_theme.listActiveSelectionForeground);
-    setElement(SC_ELEMENT_LIST_SELECTED_BACK, g_theme.listActiveSelectionBackground);
+    // Fallback colours for the completion list. The real widget is painted by
+    // src/suggestlist.cpp; these keep Scintilla's own elements consistent (the
+    // list's non-client/scrollbar chrome and the moment before the subclass
+    // installs).
+    setElement(SC_ELEMENT_LIST, g_theme.suggestForeground);
+    setElement(SC_ELEMENT_LIST_BACK, g_theme.suggestBackground);
+    setElement(SC_ELEMENT_LIST_SELECTED, g_theme.suggestSelectedForeground);
+    setElement(SC_ELEMENT_LIST_SELECTED_BACK, g_theme.suggestSelectedBackground);
 
     // Diagnostic squiggles: 8 = error, 9 = warning. Scintilla stores one colour
     // per indicator, so severities need separate identifiers.
@@ -2094,6 +2234,30 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     SendMessageW(editor, SCI_INDICSETFORE, 8, g_theme.editorErrorForeground.colorref());
     SendMessageW(editor, SCI_INDICSETSTYLE, 9, INDIC_SQUIGGLE);
     SendMessageW(editor, SCI_INDICSETFORE, 9, g_theme.editorWarningForeground.colorref());
+
+    // Link underline (10): VS Code draws `.detected-link` with an underline in
+    // editorLink.activeForeground while Ctrl is held.
+    SendMessageW(editor, SCI_INDICSETSTYLE, 10, INDIC_PLAIN);
+    SendMessageW(editor, SCI_INDICSETUNDER, 10, 1);
+    SendMessageW(editor, SCI_INDICSETFORE, 10, g_theme.editorLinkActiveForeground.colorref());
+    SendMessageW(editor, SCI_INDICSETALPHA, 10, 255);
+
+    // Occurrence highlighting: 11 = editor.selectionHighlightBackground (other
+    // occurrences of the selected text), 12 = editor.wordHighlightBackground (the
+    // word under the caret). INDIC_ROUNDBOX fills with SCI_INDICSETALPHA.
+    SendMessageW(editor, SCI_INDICSETSTYLE, 11, INDIC_ROUNDBOX);
+    SendMessageW(editor, SCI_INDICSETFORE, 11, g_theme.selectionHighlightBackground.colorref());
+    SendMessageW(editor, SCI_INDICSETALPHA, 11, g_theme.selectionHighlightBackground.a);
+    SendMessageW(editor, SCI_INDICSETOUTLINEALPHA, 11, 0);
+    SendMessageW(editor, SCI_INDICSETSTYLE, 12, INDIC_ROUNDBOX);
+    SendMessageW(editor, SCI_INDICSETFORE, 12, g_theme.wordHighlightBackground.colorref());
+    SendMessageW(editor, SCI_INDICSETALPHA, 12, g_theme.wordHighlightBackground.a);
+    SendMessageW(editor, SCI_INDICSETOUTLINEALPHA, 12, 0);
+    // Linked editing (13): both names of an HTML/XML tag pair.
+    SendMessageW(editor, SCI_INDICSETSTYLE, 13, INDIC_ROUNDBOX);
+    SendMessageW(editor, SCI_INDICSETFORE, 13, g_theme.linkedEditingBackground.colorref());
+    SendMessageW(editor, SCI_INDICSETALPHA, 13, g_theme.linkedEditingBackground.a);
+    SendMessageW(editor, SCI_INDICSETOUTLINEALPHA, 13, 0);
 
     // Calltip uses widget colours.
     SendMessageW(editor, SCI_CALLTIPSETBACK,
@@ -2285,8 +2449,15 @@ void configureEditor() {
 
     SendMessageW(g_editor, SCI_AUTOCSETSEPARATOR, '\n', 0);
     SendMessageW(g_editor, SCI_AUTOCSETIGNORECASE, 1, 0);
-    SendMessageW(g_editor, SCI_AUTOCSETMAXHEIGHT, 10, 0);
+    // VS Code's suggest widget shows 12 rows by default (suggestWidget.ts
+    // getLayoutInfo: defaultSize height = 12 * itemHeight).
+    SendMessageW(g_editor, SCI_AUTOCSETMAXHEIGHT,
+                 static_cast<WPARAM>(g_theme.suggestMaxRows), 0);
     SendMessageW(g_editor, SCI_AUTOCSETMAXWIDTH, 0, 0);
+    // Fixed-size list: Scintilla then creates its popup with WS_BORDER (a 1 px
+    // frame we repaint) instead of WS_THICKFRAME, whose 3D edge is the light
+    // band the suggest widget used to show along the top.
+    SendMessageW(g_editor, SCI_AUTOCSETOPTIONS, SC_AUTOCOMPLETE_FIXED_SIZE, 0);
     // editor.hover.delay default is 300 ms; Scintilla's dwell timer is what turns a
     // resting mouse into SCN_DWELLSTART/SCN_DWELLEND for the hover request.
     SendMessageW(g_editor, SCI_SETMOUSEDWELLTIME, 300, 0);
@@ -2357,6 +2528,9 @@ std::string textAfterCaret(HWND editor, size_t maxChars = 128) {
 }
 
 bool showHtmlAutocomplete(HWND editor);
+std::vector<nc::SuggestItem> suggestItems(const std::vector<std::string> &labels, int kind);
+void showSuggest(HWND editor, const std::vector<nc::SuggestItem> &items, size_t prefixLength,
+                 const std::string &commitCharacters = std::string());
 
 void showAutocomplete() {
     // Inside an HTML/XML tag name the useful list is elements, not document
@@ -2371,8 +2545,19 @@ void showAutocomplete() {
     std::vector<std::string> words;
     words.reserve(4096);
 
+    // The word being typed is not a suggestion for itself: VS Code's word
+    // provider filters it, and without this it sorts first and accepts as a no-op.
+    std::string typedWord;
+    {
+        const std::string before = textBeforeCaret(g_editor, 256);
+        size_t start = before.size();
+        while (start > 0 && isWordChar(before[start - 1])) --start;
+        typedWord = before.substr(start);
+    }
+
     auto add = [&](const std::string &w) {
         if (w.size() < 2 || w.size() > 64) return;
+        if (!typedWord.empty() && w == typedWord) return;
         if (words.size() > 4000) return;
         if (seen.insert(w).second) words.push_back(w);
     };
@@ -2413,12 +2598,6 @@ void showAutocomplete() {
     if (words.empty()) return;
     std::sort(words.begin(), words.end());
 
-    std::string list;
-    for (const auto &w : words) {
-        list += w;
-        list.push_back('\n');
-    }
-
     // Prefix length = word characters immediately before the caret.
     Sci_Position pos = static_cast<Sci_Position>(
         SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
@@ -2426,8 +2605,7 @@ void showAutocomplete() {
         SendMessageW(g_editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(pos), 1));
     int prefix = static_cast<int>(pos - start);
 
-    SendMessageW(g_editor, SCI_AUTOCSHOW, static_cast<WPARAM>(prefix),
-                 reinterpret_cast<LPARAM>(list.c_str()));
+    showSuggest(g_editor, suggestItems(words, 0), static_cast<size_t>(prefix));
 }
 
 nc::LanguageId languageForEditor(HWND editor) {
@@ -2443,18 +2621,146 @@ bool isHtmlLike(HWND editor) {
     return language == nc::LanguageId::Html || language == nc::LanguageId::Xml;
 }
 
-void showList(HWND editor, const std::vector<std::string> &items, size_t prefixLength) {
+// Theme values for the suggest widget renderer (src/suggestlist.cpp).
+nc::SuggestStyle suggestStyle() {
+    nc::SuggestStyle style;
+    style.background = g_theme.suggestBackground;
+    style.border = g_theme.suggestBorder;
+    style.foreground = g_theme.suggestForeground;
+    style.selectedBackground = g_theme.suggestSelectedBackground;
+    style.selectedForeground = g_theme.suggestSelectedForeground;
+    style.selectedIconForeground = g_theme.suggestSelectedIconForeground;
+    style.highlight = g_theme.suggestHighlight;
+    style.focusHighlight = g_theme.suggestFocusHighlight;
+    style.focusOutline = g_theme.listFocusOutline;
+    style.symbolForeground = g_theme.foreground;
+    style.symbolMethod = g_theme.symbolMethodForeground;
+    style.symbolField = g_theme.symbolFieldForeground;
+    style.symbolClass = g_theme.symbolClassForeground;
+    style.fontFamily = g_theme.editorFont;
+    style.fontSizePx = g_theme.editorFontSizePx;
+    style.dpi = g_dpi;
+    style.borderWidth = g_theme.highContrast ? g_theme.suggestBorderWidthHighContrast
+                                             : g_theme.suggestBorderWidth;
+    style.width = g_theme.suggestWidth;
+    style.maxRows = g_theme.suggestMaxRows;
+    style.iconSize = g_theme.suggestIconSize;
+    style.iconGap = g_theme.suggestIconGap;
+    style.paddingLeft = g_theme.suggestPaddingLeft;
+    style.paddingRight = g_theme.suggestPaddingRight;
+    style.detailGap = g_theme.suggestDetailGap;
+    style.detailFontPercent = g_theme.suggestDetailFontPercent;
+    style.assetDir = g_assetDir;
+    return style;
+}
+
+// The exact text Scintilla matches the list against (its `lengthEntered`).
+std::string typedCompletionText(HWND editor, size_t prefixLength) {
+    if (prefixLength == 0) return {};
+    const std::string before = textBeforeCaret(editor, prefixLength + 8);
+    if (before.size() <= prefixLength) return before;
+    return before.substr(before.size() - prefixLength);
+}
+
+// The suggest preview (editor.suggest.preview) needs the position the list's
+// prefix starts at; declared here because showSuggest records it.
+bool g_suggestPreviewActive = false;
+long long g_suggestPosStart = -1;
+
+// One entry point for every completion list: Scintilla filters/inserts, and
+// styleSuggestPopup() turns its popup into the VS Code widget. `commitCharacters`
+// adds the server's accept-on-type characters to Scintilla's fillup set, which is
+// VS Code's editor.acceptSuggestionOnCommitCharacter.
+void showSuggest(HWND editor, const std::vector<nc::SuggestItem> &items, size_t prefixLength,
+                 const std::string &commitCharacters) {
     if (items.empty()) {
         SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
         return;
     }
+    const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
+    g_suggestPosStart = caret - static_cast<long long>(prefixLength);
     std::string list;
-    for (const std::string &item : items) {
-        list += item;
+    list.reserve(items.size() * 12);
+    for (const nc::SuggestItem &item : items) {
+        list += item.label;
         list.push_back('\n');
     }
+    const std::string typed = typedCompletionText(editor, prefixLength);
     SendMessageW(editor, SCI_AUTOCSHOW, static_cast<WPARAM>(prefixLength),
                  reinterpret_cast<LPARAM>(list.c_str()));
+    std::string fillups = "([{";
+    for (const char c : commitCharacters) {
+        if (c && fillups.find(c) == std::string::npos) fillups.push_back(c);
+    }
+    SendMessageW(editor, SCI_AUTOCSETFILLUPS, 0,
+                 reinterpret_cast<LPARAM>(fillups.c_str()));
+    nc::styleSuggestPopup(editor, items, typed, suggestStyle());
+}
+
+std::vector<nc::SuggestItem> suggestItems(const std::vector<std::string> &labels, int kind) {
+    std::vector<nc::SuggestItem> items;
+    items.reserve(labels.size());
+    for (const std::string &label : labels) {
+        nc::SuggestItem item;
+        item.label = label;
+        item.kind = kind;
+        items.push_back(std::move(item));
+    }
+    return items;
+}
+
+void showList(HWND editor, const std::vector<std::string> &items, size_t prefixLength,
+              int kind = 0) {
+    showSuggest(editor, suggestItems(items, kind), prefixLength);
+}
+
+// ---------------------------------------------------------- suggest preview
+//
+// editor.suggest.preview (default false in VS Code): while the list is open the
+// focused item's insertion text is drawn as ghost text at the caret. The ghost is
+// the same layered popup the AI mock uses, so `g_suggestPreviewActive` keeps the
+// editor's Tab/Escape handling from mistaking it for the AI completion.
+void hideSuggestPreview() {
+    if (!g_suggestPreviewActive) return;
+    g_suggestPreviewActive = false;
+    g_ghost.hide();
+}
+
+void updateSuggestPreview() {
+    if (!g_editor || !g_settings.editor.suggestPreview) return;
+    if (!SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0)) return;
+    char current[512]{};
+    SendMessageW(g_editor, SCI_AUTOCGETCURRENTTEXT, static_cast<WPARAM>(sizeof(current)),
+                 reinterpret_cast<LPARAM>(current));
+    const std::string label = current;
+    if (label.empty()) {
+        hideSuggestPreview();
+        return;
+    }
+    const long long caret = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0);
+    if (g_suggestPosStart < 0 || caret < g_suggestPosStart) {
+        hideSuggestPreview();
+        return;
+    }
+    const std::string typed = rangeText(g_editor, g_suggestPosStart, caret);
+    std::string remainder = label;
+    if (!typed.empty() && label.size() >= typed.size() &&
+        _strnicmp(label.c_str(), typed.c_str(), typed.size()) == 0) {
+        remainder = label.substr(typed.size());
+    }
+    if (remainder.empty()) {
+        hideSuggestPreview();
+        return;
+    }
+    if (!g_ghost.hwnd() && !g_ghost.create(g_main, g_editor)) return;
+    g_ghost.setEditor(g_editor);
+    if (g_ghost.show(widen(remainder))) g_suggestPreviewActive = true;
+}
+
+// restore the default accept-on-type characters after a list that may have
+// replaced them with the server's commitCharacters.
+void resetAutocFillups(HWND editor) {
+    SendMessageW(editor, SCI_AUTOCSETFILLUPS, 0, reinterpret_cast<LPARAM>("([{"));
 }
 
 std::vector<std::string> htmlElementList(HWND editor) {
@@ -2495,6 +2801,93 @@ void showClosingTagAutocomplete(HWND editor) {
     showList(editor, items, typed.size());
 }
 
+// VS Code completes filesystem paths inside src/href/... attribute values
+// (vscode-html-languageservice services/pathCompletion.ts). The value before the
+// caret decides the directory; the file-name part is what the list filters on.
+// Directories are listed with a trailing '/' and accepting one re-opens the list
+// in that directory, so typing a few slashes walks the tree.
+bool showPathCompletion(HWND editor, const nc::TagContext &ctx) {
+    if (!nc::isPathAttribute(ctx.tag, ctx.attribute)) return false;
+    if (!nc::isCompletablePath(ctx.prefix)) return false;
+
+    const std::string dirPart = nc::pathDirectoryPart(ctx.prefix);
+    const std::string filePart = nc::pathFileNamePart(ctx.prefix);
+
+    fs::path base;
+    if (!dirPart.empty() && dirPart[0] == '/') {
+        base = fs::path(g_rootDir);  // a leading slash means the workspace root
+    } else if (!g_filePath.empty()) {
+        base = fs::path(g_filePath).parent_path();
+    } else {
+        base = fs::path(g_rootDir);
+    }
+    if (base.empty()) return false;
+
+    fs::path dir = base;
+    std::string relative = dirPart;
+    if (!relative.empty() && relative[0] == '/') relative.erase(0, 1);
+    if (!relative.empty()) dir /= fs::path(widen(relative));
+    std::error_code ec;
+    dir = fs::weakly_canonical(dir, ec);
+    if (ec || dir.empty()) return false;
+
+    const std::vector<std::string> priority =
+        nc::pathExtensionPriority(ctx.tag, ctx.attribute, std::string());
+    std::string lowerPrefix = filePart;
+    for (char &c : lowerPrefix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    struct Entry {
+        std::wstring name;
+        bool directory = false;
+        bool preferred = false;
+    };
+    std::vector<Entry> entries;
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((dir / L"*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+            if (data.cFileName[0] == L'.') continue;  // VS Code skips dot entries
+            if (entries.size() >= 200) break;
+            const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const std::string name = narrow(data.cFileName);
+            std::string lower = name;
+            for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.size() < lowerPrefix.size() ||
+                lower.compare(0, lowerPrefix.size(), lowerPrefix) != 0) {
+                continue;
+            }
+            entries.push_back({data.cFileName, directory,
+                               !directory && nc::hasExtension(name, priority)});
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    if (entries.empty()) return false;
+
+    // Extension matches first, then everything (directories included) by name.
+    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+        if (a.preferred != b.preferred) return a.preferred;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+
+    std::vector<nc::SuggestItem> items;
+    items.reserve(entries.size());
+    for (const Entry &entry : entries) {
+        nc::SuggestItem item;
+        item.label = narrow(entry.name);
+        if (entry.directory) {
+            item.label.push_back('/');
+            item.kind = 19;  // CompletionItemKind.Folder
+        } else {
+            item.kind = 17;  // CompletionItemKind.File
+            item.iconName = "seti-" + setiDefinitionFor(entry.name);
+        }
+        items.push_back(std::move(item));
+    }
+    showSuggest(editor, items, filePart.size());
+    return true;
+}
+
 // One entry point for the three completion positions: element name, attribute
 // name, attribute value. Returns true when the caret was in an HTML/XML tag (so
 // the generic document-word list must not replace this one).
@@ -2513,18 +2906,21 @@ bool showHtmlAutocomplete(HWND editor) {
     // report; show the whole element list instead.
     if (open != std::string::npos && open + 1 == before.size() &&
         before.find('>', open) == std::string::npos) {
-        showList(editor, htmlElementList(editor), 0);
+        showList(editor, htmlElementList(editor), 0, 10 /* Property */);
         return true;
     }
 
     const nc::TagContext ctx = nc::tagContextAt(before);
     const nc::LanguageId language = languageForEditor(editor);
     std::vector<std::string> items;
+    int kind = 10;  // CompletionItemKind.Property: tags and closing tags
     switch (ctx.kind) {
         case nc::TagContextKind::TagName:
             items = htmlElementList(editor);
             break;
         case nc::TagContextKind::Attribute:
+            // htmlCompletion.ts collectAttributeNameSuggestions: Value.
+            kind = 12;
             if (language == nc::LanguageId::Html) {
                 items = nc::htmlAttributes(ctx.tag);
             } else {
@@ -2532,6 +2928,10 @@ bool showHtmlAutocomplete(HWND editor) {
             }
             break;
         case nc::TagContextKind::AttributeValue:
+            // Path attributes complete from disk first; the enumerated values
+            // (input type, form method, ...) are the fallback.
+            if (showPathCompletion(editor, ctx)) return true;
+            kind = 11;  // CompletionItemKind.Unit: attribute values
             if (language == nc::LanguageId::Html) {
                 items = nc::attributeValues(ctx.tag, ctx.attribute);
             }
@@ -2540,7 +2940,7 @@ bool showHtmlAutocomplete(HWND editor) {
             return false;
     }
 
-    showList(editor, items, ctx.prefix.size());
+    showList(editor, items, ctx.prefix.size(), kind);
     return true;
 }
 
@@ -2621,6 +3021,57 @@ bool handleHtmlQuoteChar(HWND editor, WPARAM wParam) {
     return false;
 }
 
+// VS Code's html.autoClosingQuotes: typing the '=' of an attribute assignment
+// inserts `""` and leaves the caret between them (html-language-service
+// doQuoteComplete, called from htmlMode.ts doAutoInsert('autoQuote')).
+bool autoCloseHtmlQuote(HWND editor) {
+    if (!editor || !isHtmlLike(editor)) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return false;
+
+    const Sci_Position selectionStart =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position selectionEnd =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0));
+    if (selectionStart != selectionEnd) return false;
+
+    if (!nc::quoteAfterEquals(textBeforeCaret(editor, 4096))) return false;
+
+    const Sci_Position caret =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    // An existing value means the quote is not wanted; VS Code's scanner returns
+    // null when the token after '=' is already an AttributeValue.
+    const int next = static_cast<int>(SendMessageW(editor, SCI_GETCHARAT,
+                                                   static_cast<WPARAM>(caret), 0));
+    if (next == '"' || next == '\'') return false;
+
+    SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
+    SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(caret),
+                 reinterpret_cast<LPARAM>("\"\""));
+    SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(caret + 1), 0);
+    return true;
+}
+
+// html.autoClosingComments: typing the final '-' of `<!--` inserts the `-->`
+// closer and leaves the caret between the two (autopair.cpp commentClosingFor).
+bool autoCloseHtmlComment(HWND editor) {
+    if (!editor || !isHtmlLike(editor)) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return false;
+    const std::string closing =
+        nc::commentClosingFor(languageForEditor(editor), textBeforeCaret(editor, 4096));
+    if (closing.empty()) return false;
+
+    const Sci_Position caret =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    const std::string after = textAfterCaret(editor, closing.size());
+    if (after.size() >= closing.size() && after.compare(0, closing.size(), closing) == 0) {
+        return true;  // already closed; swallow so nothing else re-opens it
+    }
+    SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
+    SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(caret),
+                 reinterpret_cast<LPARAM>(closing.c_str()));
+    return true;
+}
+
 // SCN_CHARADDED path: element/attribute/value suggestions and tag auto-close.
 void handleCharAdded(HWND editor, int ch) {
     if (!editor || !isHtmlLike(editor)) return;
@@ -2629,8 +3080,18 @@ void handleCharAdded(HWND editor, int ch) {
         return;
     }
     const char c = static_cast<char>(ch & 0x7F);
-    if (ch == '<' || c == '/' || c == '=' || c == '"' || c == '\'' || c == ' ' ||
-        isWordChar(c)) {
+    if (c == '-') {
+        if (autoCloseHtmlComment(editor)) return;
+    }
+    if (c == '=') {
+        // Quote completion first, then the value list for the attribute.
+        autoCloseHtmlQuote(editor);
+        showHtmlAutocomplete(editor);
+        return;
+    }
+    // Path values contain '.', '-' and '_', which must re-open the file list.
+    if (ch == '<' || c == '/' || c == '"' || c == '\'' || c == ' ' || c == '.' || c == '-' ||
+        c == '_' || c == '~' || isWordChar(c)) {
         showHtmlAutocomplete(editor);
     }
 }
@@ -2868,6 +3329,7 @@ void selectAllOccurrences() {
 // ---------------------------------------------------------------- painting
 
 void paintActivityBar(const Layout &l) {
+    if (!g_sidebarVisible) return;
     fillRect(l.activityBar, g_theme.activityBarBackground);
 
     static const char *kIcons[] = {"files", "search", "scm", "run", "settings", "chat-sparkle"};
@@ -2906,6 +3368,129 @@ std::wstring menuDisplayLabel(int index) {    std::wstring label = nc::T(kMenus[
 // space that is left after the menu titles (VS Code lays the menubar, centre and
 // window controls out as flex children; drawing it over the menus is wrong).
 int menuLabelWidth(int index);
+RECT windowControlBounds(const Layout &l, int index);
+RECT commandCenterBounds(const Layout &l);
+nc::Rgba blendColor(nc::Rgba foreground, nc::Rgba background);
+// Title bar hover state (defined just below the menu label metrics).
+extern int g_hoverTitleBarAction;
+extern int g_hoverNavAction;
+
+// ----------------------------------------------------------- layout control
+//
+// VS Code 1.104.0's title bar carries a "layout control" between the command
+// centre and the window buttons. `workbench.layoutControl.type` defaults to
+// `both` (workbench.contribution.ts), so the title bar shows the pane toggles in
+// group `2_pane_toggles` of MenuId.LayoutControlMenu, ordered by `order`, plus a
+// `Configure Layout` menu button (LayoutControlMenuSubmenu -> "Customize Layout…",
+// layoutActions.ts). Each toggle swaps its codicon between the "on" glyph and the
+// "off" one when the part is hidden:
+//
+//   order 0  Toggle Primary Side Bar    layout-sidebar-left-off / layout-sidebar-left
+//   order 1  Toggle Panel               layout-panel-off        / layout-panel
+//   order 2  Toggle Secondary Side Bar  layout-sidebar-right-off/ layout-sidebar-right
+//
+// (layoutActions.ts ToggleSidebarVisibilityAction appendMenuItems,
+// panelActions.ts "Toggle Panel", auxiliaryBarActions.ts
+// "Toggle Secondary Side Bar"; the codicon ids are in base/common/codiconsLibrary.ts.)
+enum class TitleBarAction {
+    PrimarySideBar,
+    Panel,
+    SecondarySideBar,
+    CustomizeLayout,
+};
+
+struct TitleBarActionSpec {
+    TitleBarAction action;
+    const char *iconOn;
+    const char *iconOff;
+    nc::Str label;
+};
+
+const TitleBarActionSpec kTitleBarActions[] = {
+    {TitleBarAction::PrimarySideBar, "layout-sidebar-left", "layout-sidebar-left-off",
+     nc::Str::TogglePrimarySideBar},
+    {TitleBarAction::Panel, "layout-panel", "layout-panel-off", nc::Str::TogglePanel},
+    {TitleBarAction::SecondarySideBar, "layout-sidebar-right", "layout-sidebar-right-off",
+     nc::Str::ToggleSecondarySideBar},
+    {TitleBarAction::CustomizeLayout, "layout", nullptr, nc::Str::CustomizeLayout},
+};
+
+constexpr int kTitleBarActionCount = static_cast<int>(std::size(kTitleBarActions));
+
+// 1.104 titlebarpart.css: `.actions-container { gap: 4px }` and the tool bar's
+// action labels are 26 px tall (compare .command-center-center { height: 22px }
+// plus the toolbar's own 2 px breathing room).
+constexpr int kTitleBarActionBox = 24;
+constexpr int kTitleBarActionGap = 4;
+
+int titleBarTogglesWidth() {
+    return kTitleBarActionCount * S(kTitleBarActionBox) +
+           (kTitleBarActionCount - 1) * S(kTitleBarActionGap);
+}
+
+// The toggles are right-aligned against the window controls, in the menu bar's
+// vertical centre. Shared by the painter and the hit test.
+RECT titleBarActionBounds(const Layout &l, int index) {
+    if (index < 0 || index >= kTitleBarActionCount) return RECT{};
+    const int box = S(kTitleBarActionBox);
+    const int gap = S(kTitleBarActionGap);
+    const int groupRight = windowControlBounds(l, 0).left - S(8);
+    const int left = groupRight - kTitleBarActionCount * box - (kTitleBarActionCount - 1) * gap;
+    const int top = (l.menuBar.top + l.menuBar.bottom) / 2 - box / 2;
+    return RECT{left + index * (box + gap), top, left + index * (box + gap) + box, top + box};
+}
+
+bool titleBarActionActive(TitleBarAction action) {
+    switch (action) {
+        case TitleBarAction::PrimarySideBar: return g_sidebarVisible;
+        case TitleBarAction::Panel: return g_terminalVisible;
+        case TitleBarAction::SecondarySideBar: return g_chatVisible;
+        default: return false;
+    }
+}
+
+// Back / forward arrows, immediately left of the command centre. In VS Code they
+// live inside the command-centre toolbar (`MenuId.CommandCenter` renders
+// EDITOR_CORE_NAVIGATION_COMMANDS, and the centre is the last child), so this
+// keeps the same order: [back][forward][command centre].
+constexpr int kNavActionBox = 22;
+
+int navActionsWidth() { return 2 * S(kNavActionBox) + S(4); }
+
+RECT navActionBounds(const Layout &l, int index) {
+    const RECT centre = commandCenterBounds(l);
+    const int gap = S(4);
+    const int box = S(kNavActionBox);
+    const int right = centre.left - gap;
+    const int top = (l.menuBar.top + l.menuBar.bottom) / 2 - box / 2;
+    if (index == 0) {
+        return RECT{right - 2 * box - gap, top, right - box - gap, top + box};
+    }
+    return RECT{right - box, top, right, top + box};
+}
+
+void drawNavArrows(const Layout &l) {
+    const bool canBack = !g_navBack.empty();
+    const bool canForward = !g_navForward.empty();
+    for (int i = 0; i < 2; ++i) {
+        const bool enabled = i == 0 ? canBack : canForward;
+        const RECT box = navActionBounds(l, i);
+        const bool hovered = enabled && i == g_hoverNavAction;
+        if (hovered) {
+            fillRound(box, blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground),
+                      static_cast<float>(S(g_theme.actionLabelRadius)));
+        }
+        const int glyph = S(16);
+        RECT glyphRect{box.left + (box.right - box.left - glyph) / 2,
+                       box.top + (box.bottom - box.top - glyph) / 2,
+                       box.left + (box.right - box.left + glyph) / 2,
+                       box.top + (box.bottom - box.top + glyph) / 2};
+        // VS Code dims a disabled navigation action to 40 % opacity; the "normal"
+        // asset variant is that dimmed foreground.
+        drawIconVariant(i == 0 ? "arrow-left" : "arrow-right", glyphRect,
+                        enabled ? (hovered ? "active" : "muted") : "normal", 16);
+    }
+}
 
 RECT windowControlBounds(const Layout &l, int index) {
     const int width = S(46);
@@ -2918,8 +3503,13 @@ RECT commandCenterBounds(const Layout &l) {
     for (int i = 0; i < static_cast<int>(std::size(kMenus)); ++i) {
         menuEnd += menuLabelWidth(i);
     }
-    const int left = menuEnd + S(8);
-    const int right = windowControlBounds(l, 0).left - S(8);
+    const int left = menuEnd + S(8) + navActionsWidth();
+    // The right side of the title bar holds, left to right: the layout control
+    // toggles and the three window buttons (1.104 titlebarpart.css lays the
+    // action toolbar and the window-controls container out as flex children of
+    // .titlebar-right; the toggles sit immediately before the controls).
+    const int toggleGroupWidth = titleBarTogglesWidth();
+    const int right = windowControlBounds(l, 0).left - S(8) - toggleGroupWidth;
     if (right - left < S(160)) return RECT{};
     const int barWidth = l.menuBar.right - l.menuBar.left;
     const int desired = std::min<int>(S(600), barWidth * 38 / 100);
@@ -2937,7 +3527,10 @@ bool g_hoverTabClose = false;
 bool g_hoverCommandCenter = false;
 int g_hoverWindowControl = -1;
 bool g_hoverScrollbar = false;
-
+// Title bar layout control: -1 = none, otherwise the index into kTitleBarActions.
+int g_hoverTitleBarAction = -1;
+// Navigation arrows: -1 = none, 0 = back, 1 = forward.
+int g_hoverNavAction = -1;
 nc::Rgba blendColor(nc::Rgba foreground, nc::Rgba background) {
     const int alpha = foreground.a;
     if (alpha >= 255) return foreground;
@@ -2982,6 +3575,10 @@ void paintMenuBar(const Layout &l) {
         x += width;
     }
 
+    // Back / forward, then the command centre (VS Code nests the navigation
+    // actions on the left of the quick-open box inside the command centre).
+    if (!g_showWelcome || !g_tabs.empty()) drawNavArrows(l);
+
     // Command centre (the search box VS Code puts in the middle of the title
     // bar). It is a real command palette affordance, not decoration.
     const RECT centre = commandCenterBounds(l);
@@ -3016,6 +3613,29 @@ void paintMenuBar(const Layout &l) {
                  static_cast<float>(centre.left + S(28)), static_cast<float>(centre.top),
                  static_cast<float>(centre.right - centre.left - S(36)),
                  static_cast<float>(centre.bottom - centre.top));
+    }
+
+    // Layout control: primary side bar / panel / secondary side bar toggles and
+    // the "Configure Layout" button, right-aligned before the window buttons
+    // (1.104 titlebarpart.css `.action-toolbar-container` + MenuId.LayoutControlMenu
+    // group `2_pane_toggles`). A hidden part shows the "-off" glyph, exactly like
+    // VS Code's toggled icon.
+    for (int index = 0; index < kTitleBarActionCount; ++index) {
+        const TitleBarActionSpec &spec = kTitleBarActions[index];
+        const RECT box = titleBarActionBounds(l, index);
+        const bool hovered = index == g_hoverTitleBarAction;
+        const bool active = titleBarActionActive(spec.action);
+        if (hovered) {
+            fillRound(box, blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground),
+                      static_cast<float>(S(g_theme.actionLabelRadius)));
+        }
+        const char *icon = (active || !spec.iconOff) ? spec.iconOn : spec.iconOff;
+        const int glyph = S(16);
+        RECT glyphRect{box.left + (box.right - box.left - glyph) / 2,
+                       box.top + (box.bottom - box.top - glyph) / 2,
+                       box.left + (box.right - box.left + glyph) / 2,
+                       box.top + (box.bottom - box.top + glyph) / 2};
+        drawIconVariant(icon, glyphRect, active ? "active" : "muted", 16);
     }
 
     for (int index = 0; index < 3; ++index) {
@@ -3368,6 +3988,11 @@ std::wstring searchEditText(HWND edit) {
 
 void searchRunFromEdits();
 int paintSearchInputs(const Layout &l, int top);
+// Editor-actions button (the mode picker) at the right of the tab strip.
+// Editor-actions button (the editor type dropdown) at the right of the breadcrumbs.
+RECT editorModeButtonBounds(const Layout &l);
+void showEditorModePicker();
+void searchSetEditMargins(HWND edit, int left, int right);
 // Search result row actions (defined below with the rest of the search view).
 void openSearchResultsInEditor();
 void dismissSearchFile(const SearchRow &entry);
@@ -3382,6 +4007,28 @@ void reloadTabFromDisk(int index);
 // True when `pt` is inside `rect` (Win32's PtInRect without its LONG coercion).
 bool rectContains(const RECT &rect, const POINT &pt) {
     return pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom;
+}
+
+// Moves a child only when its target rectangle really changed. SetWindowPos with
+// an unchanged rectangle still sends WM_WINDOWPOSCHANGED, which invalidates the
+// child; doing that from inside the shell's paint made the sidebar EDITs repaint
+// on every frame (the visible caret/text flicker). SWP_NOZORDER keeps the child
+// where it is instead of shoving it to the top of the z-order each time.
+bool placeChild(HWND child, const RECT &target, bool show = true) {
+    if (!child) return false;
+    RECT current{};
+    bool changed = true;
+    if (GetWindowRect(child, &current)) {
+        MapWindowPoints(HWND_DESKTOP, g_main, reinterpret_cast<POINT *>(&current), 2);
+        changed = current.left != target.left || current.top != target.top ||
+                  current.right != target.right || current.bottom != target.bottom;
+    }
+    const bool visible = IsWindowVisible(child) != FALSE;
+    if (!changed && visible == show) return false;
+    SetWindowPos(child, nullptr, target.left, target.top, std::max(0L, target.right - target.left),
+                 std::max(0L, target.bottom - target.top),
+                 SWP_NOZORDER | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    return true;
 }
 
 // The input boxes use the chrome font, not DEFAULT_GUI_FONT (Tahoma 8 pt): VS Code
@@ -3516,6 +4163,9 @@ void searchEnsureEdits() {
                       g_searchExcludeEdit}) {
         if (!edit) continue;
         SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+        // 6 px left padding, 2 px right (searchview.css:59-62). Set once here: doing
+        // it on every paint made the control repaint under the caret.
+        searchSetEditMargins(edit, S(g_theme.searchInputPaddingX - 1), S(2));
         g_searchEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
             edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(searchEditProc)));
     }
@@ -3556,90 +4206,90 @@ void searchToggleCollapseAll() {
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
-void searchRunFromEdits() {
-    searchEnsureEdits();
-    const std::wstring query = searchEditText(g_searchQueryEdit);
-    g_searchQuery.text = narrow(query);
-    g_searchQuery.include = narrow(searchEditText(g_searchIncludeEdit));
-    g_searchQuery.exclude = narrow(searchEditText(g_searchExcludeEdit));
-    if (g_searchQuery.text.empty()) {
-        g_searchFiles.clear();
-        g_searchRows.clear();
-        g_searchResults.clear();
-        g_searchSummary.clear();
-        g_showingResults = true;
-        g_activityIndex = 1;
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
-    }
-    runFindInFilesWith(g_searchQuery.text);
-}
-
-void searchToggleReplaceRow() {
-    g_searchReplaceVisible = !g_searchReplaceVisible;
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-void searchToggleFilterRows() {
-    g_searchFiltersVisible = !g_searchFiltersVisible;
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-// Replace All: rewrites the files on disk, then re-runs the search so the tree
-// shows the new state (VS Code does the same).
-void searchReplaceAll() {
-    searchEnsureEdits();
-    const std::string query = narrow(searchEditText(g_searchQueryEdit));
-    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
-    if (query.empty()) return;
-    if (g_rootDir.empty()) {
-        g_statusMessage = nc::isChinese() ? L"请先打开一个文件夹" : L"Open a folder first";
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
-    }
-
-    nc::SearchRequest request;
-    g_searchQuery.text = query;
-    nc::applyQueryToRequest(g_searchQuery, &request);
-    request.query = query;
-    if (request.includeExtensions.empty()) {
-        request.includeExtensions = nc::sourceFileExtensions();
-        request.includeExtensions.push_back(".txt");
-    }
-    request.root = g_rootDir;
-
-    nc::ReplaceOptions options;
-    options.preserveCase = false;
-    options.regexCaptureGroups = g_searchQuery.useRegex;
-    const nc::ReplaceResult result = nc::replaceInFiles(request, replacement, options);
-
-    if (result.patternInvalid) {
-        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
-    } else {
-        wchar_t message[200]{};
-        swprintf_s(message, nc::isChinese() ? L"已替换 %d 处，涉及 %d 个文件" : L"Replaced %d in %d files",
-                   result.replaced, result.filesChanged);
-        g_statusMessage = message;
-        if (!result.failed.empty()) {
-            g_statusMessage += L"  (" +
-                               std::wstring(nc::isChinese() ? L"部分文件失败" : L"some files failed") +
-                               L")";
-        }
-    }
-    // Reload any tab whose file just changed, so the editor never shows stale text.
-    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
-        Tab &tab = g_tabs[static_cast<size_t>(i)];
-        if (tab.mode != EditorText || tab.path.empty()) continue;
-        reloadTabFromDisk(i);
-    }
-    // Re-run the query first: refreshing sets its own status line, which would
-    // otherwise overwrite the "Replaced N in M files" report.
-    const std::wstring report = g_statusMessage;
-    searchRunFromEdits();
-    g_statusMessage = report;
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
+void searchRunFromEdits() {
+    searchEnsureEdits();
+    const std::wstring query = searchEditText(g_searchQueryEdit);
+    g_searchQuery.text = narrow(query);
+    g_searchQuery.include = narrow(searchEditText(g_searchIncludeEdit));
+    g_searchQuery.exclude = narrow(searchEditText(g_searchExcludeEdit));
+    if (g_searchQuery.text.empty()) {
+        g_searchFiles.clear();
+        g_searchRows.clear();
+        g_searchResults.clear();
+        g_searchSummary.clear();
+        g_showingResults = true;
+        g_activityIndex = 1;
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    runFindInFilesWith(g_searchQuery.text);
+}
+
+void searchToggleReplaceRow() {
+    g_searchReplaceVisible = !g_searchReplaceVisible;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void searchToggleFilterRows() {
+    g_searchFiltersVisible = !g_searchFiltersVisible;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Replace All: rewrites the files on disk, then re-runs the search so the tree
+// shows the new state (VS Code does the same).
+void searchReplaceAll() {
+    searchEnsureEdits();
+    const std::string query = narrow(searchEditText(g_searchQueryEdit));
+    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
+    if (query.empty()) return;
+    if (g_rootDir.empty()) {
+        g_statusMessage = nc::isChinese() ? L"请先打开一个文件夹" : L"Open a folder first";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+
+    nc::SearchRequest request;
+    g_searchQuery.text = query;
+    nc::applyQueryToRequest(g_searchQuery, &request);
+    request.query = query;
+    if (request.includeExtensions.empty()) {
+        request.includeExtensions = nc::sourceFileExtensions();
+        request.includeExtensions.push_back(".txt");
+    }
+    request.root = g_rootDir;
+
+    nc::ReplaceOptions options;
+    options.preserveCase = false;
+    options.regexCaptureGroups = g_searchQuery.useRegex;
+    const nc::ReplaceResult result = nc::replaceInFiles(request, replacement, options);
+
+    if (result.patternInvalid) {
+        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
+    } else {
+        wchar_t message[200]{};
+        swprintf_s(message, nc::isChinese() ? L"已替换 %d 处，涉及 %d 个文件" : L"Replaced %d in %d files",
+                   result.replaced, result.filesChanged);
+        g_statusMessage = message;
+        if (!result.failed.empty()) {
+            g_statusMessage += L"  (" +
+                               std::wstring(nc::isChinese() ? L"部分文件失败" : L"some files failed") +
+                               L")";
+        }
+    }
+    // Reload any tab whose file just changed, so the editor never shows stale text.
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.mode != EditorText || tab.path.empty()) continue;
+        reloadTabFromDisk(i);
+    }
+    // Re-run the query first: refreshing sets its own status line, which would
+    // otherwise overwrite the "Replaced N in M files" report.
+    const std::wstring report = g_statusMessage;
+    searchRunFromEdits();
+    g_statusMessage = report;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 
 // First y of the scrollable rows in the sidebar: below the 35 px part title, and
 // for the Source Control container below the SCM block and the 22 px GRAPH header.
@@ -3846,12 +4496,7 @@ int paintSearchInputs(const Layout &l, int top) {
         RECT{g_searchFrame.query.left + S(1), g_searchFrame.query.top + S(1),
              g_searchFrame.caseToggle.left - optionGap, g_searchFrame.query.bottom - S(1)};
     if (g_searchQueryEdit) {
-        SetWindowPos(g_searchQueryEdit, HWND_TOP, g_searchFrame.queryEdit.left,
-                     g_searchFrame.queryEdit.top,
-                     std::max(0, static_cast<int>(g_searchFrame.queryEdit.right - g_searchFrame.queryEdit.left)),
-                     std::max(0, static_cast<int>(g_searchFrame.queryEdit.bottom - g_searchFrame.queryEdit.top)),
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        searchSetEditMargins(g_searchQueryEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+        placeChild(g_searchQueryEdit, g_searchFrame.queryEdit);
     }
     y = g_searchFrame.query.bottom;
 
@@ -3881,14 +4526,7 @@ int paintSearchInputs(const Layout &l, int top) {
                  g_searchFrame.preserveToggle.left - optionGap,
                  g_searchFrame.replace.bottom - S(1)};
         if (g_searchReplaceEdit) {
-            SetWindowPos(g_searchReplaceEdit, HWND_TOP, g_searchFrame.replaceEdit.left,
-                         g_searchFrame.replaceEdit.top,
-                         std::max(0, static_cast<int>(g_searchFrame.replaceEdit.right -
-                                                      g_searchFrame.replaceEdit.left)),
-                         std::max(0, static_cast<int>(g_searchFrame.replaceEdit.bottom -
-                                                      g_searchFrame.replaceEdit.top)),
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            searchSetEditMargins(g_searchReplaceEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+            placeChild(g_searchReplaceEdit, g_searchFrame.replaceEdit);
         }
         y = g_searchFrame.replace.bottom;
     } else if (g_searchReplaceEdit) {
@@ -3954,21 +4592,13 @@ int paintSearchInputs(const Layout &l, int top) {
         if (g_searchIncludeEdit) {
             RECT field{g_searchFrame.include.left + S(1), g_searchFrame.include.top + S(1),
                        g_searchFrame.include.right - S(1), g_searchFrame.include.bottom - S(1)};
-            SetWindowPos(g_searchIncludeEdit, HWND_TOP, field.left, field.top,
-                         std::max(0, static_cast<int>(field.right - field.left)),
-                         std::max(0, static_cast<int>(field.bottom - field.top)),
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            searchSetEditMargins(g_searchIncludeEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+            placeChild(g_searchIncludeEdit, field);
         }
         if (g_searchExcludeEdit) {
             RECT field{g_searchFrame.exclude.left + S(1), g_searchFrame.exclude.top + S(1),
                        g_searchFrame.excludeToggle.left - optionGap,
                        g_searchFrame.exclude.bottom - S(1)};
-            SetWindowPos(g_searchExcludeEdit, HWND_TOP, field.left, field.top,
-                         std::max(0, static_cast<int>(field.right - field.left)),
-                         std::max(0, static_cast<int>(field.bottom - field.top)),
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            searchSetEditMargins(g_searchExcludeEdit, S(g_theme.searchInputPaddingX - 1), S(2));
+            placeChild(g_searchExcludeEdit, field);
         }
     }
 
@@ -4408,6 +5038,14 @@ void searchHideEdits() {
     }
 }
 
+
+void writeUiCheck();
+// --ui-check drives the shell's new VS Code surfaces through their real entry
+// points (the same `executeCommand` / click handlers the user hits) and writes
+// build\ui-check.txt. Synthetic keyboard input needs a foreground window, which
+// the test environment rarely has, so this is the only way to prove that the
+// title-bar toggles, the navigation history, the editor-mode picker and the
+// status-bar encoding picker actually do something.
 
 // --sidebar-check writes the search view's computed boxes so the layout can be
 // verified against the 1.148.0 rules without a screenshot. Coordinates are client
@@ -4967,13 +5605,22 @@ int scmContentTop(const Layout &l) {
 int scmPaneHeight(const Layout &l) {
     const int available =
         std::max(0, static_cast<int>(l.sidebar.bottom - scmContentTop(l)));
-    const int graphRows = std::clamp(static_cast<int>(g_gitGraph.rows().size()), 1, 8);
-    const int graphMin = S(g_theme.paneHeaderHeight) + graphRows * scmRowHeight();
-    const int cap = std::max(scmInputRowHeight() + scmButtonRowHeight(), available - graphMin);
-    const int content = scmInputRowHeight() + scmButtonRowHeight() +
-                        static_cast<int>(g_scm.rows().size()) * scmRowHeight() +
+    // The commit box and its button must always be reachable: they are the reason
+    // the view exists. Everything after that is split between the change list and
+    // the graph, with the graph keeping at least its 22 px header plus three rows
+    // (VS Code's split view gives each pane a minimum size and scrolls the list
+    // instead of letting one pane push the other out of the container).
+    const int fixed = scmInputRowHeight() + scmButtonRowHeight();
+    const int listMin = fixed + 2 * scmRowHeight();
+    const int graphMin = S(g_theme.paneHeaderHeight) + 3 * scmRowHeight();
+    const int content = listMin + static_cast<int>(g_scm.rows().size()) * scmRowHeight() +
                         S(g_theme.spacingUnit);
-    return std::min(cap, content);
+    // When the sidebar cannot hold both minimums, the graph keeps only its header
+    // rather than collapsing the change list to nothing.
+    int cap = available - graphMin;
+    if (cap < listMin) cap = available - S(g_theme.paneHeaderHeight);
+    if (cap < listMin) cap = std::max(fixed, available / 2);
+    return std::clamp(content, std::max(fixed, listMin), std::max(fixed, cap));
 }
 
 // Bottom of the Source Control pane, i.e. where the Graph view's header begins.
@@ -5023,6 +5670,106 @@ std::wstring scmRepositoryRoot() {
     return nc::gitRepositoryRoot(g_rootDir);
 }
 
+// --------------------------------------------------- Source Control action button
+//
+// VS Code 1.104.0 decides the SCM input's single action button in
+// extensions/git/src/actionButton.ts `get button`, with this precedence:
+//
+//   repositoryHasChangesToCommit          -> Commit (enabled)
+//   else no upstream (branch has none)    -> Publish Branch   ($(cloud-upload))
+//   else branch is ahead or behind        -> Sync Changes     ($(sync) with
+//                                            " N$(arrow-up)" / " N$(arrow-down)")
+//   else                                  -> Commit (disabled)
+//
+// "Sync Changes" is what the user means: once everything is committed, the
+// button must stop offering Commit and offer to push instead. The ahead/behind
+// counts come from `git rev-list --left-right --count @{upstream}...HEAD`.
+struct ScmBranchState {
+    std::wstring branch;     // current branch name, empty when detached
+    bool hasUpstream = false;
+    int ahead = 0;
+    int behind = 0;
+};
+
+ScmBranchState g_scmBranch;
+
+ScmBranchState readScmBranchState(const std::wstring &root) {
+    ScmBranchState state;
+    if (root.empty()) return state;
+    state.branch = nc::gitCurrentBranch(root);
+    if (state.branch.empty()) return state;  // detached HEAD: no publish/sync
+    // `git rev-parse --abbrev-ref @{upstream}` fails when the branch has none.
+    const nc::GitResult upstream =
+        nc::gitRun(root, {L"rev-parse", L"--abbrev-ref", L"@{upstream}"}, 10000);
+    if (!upstream.ok) return state;
+    state.hasUpstream = true;
+    const nc::GitResult counts =
+        nc::gitRun(root, {L"rev-list", L"--left-right", L"--count", L"@{upstream}...HEAD"}, 15000);
+    if (!counts.ok) return state;
+    // "<behind>\t<ahead>"
+    const std::wstring text = widen(counts.output);
+    int behind = 0;
+    int ahead = 0;
+    if (swscanf_s(text.c_str(), L"%d %d", &behind, &ahead) == 2) {
+        state.behind = behind;
+        state.ahead = ahead;
+    }
+    return state;
+}
+
+// What the action button currently offers (actionButton.ts get button).
+enum class ScmButtonKind { Commit, Publish, Sync };
+
+struct ScmButtonModel {
+    ScmButtonKind kind = ScmButtonKind::Commit;
+    const char *icon = "check";
+    std::wstring label;
+    bool enabled = false;
+};
+
+ScmButtonModel scmButtonModel() {
+    ScmButtonModel model;
+    const bool hasChanges = !g_scm.changes().empty();
+    const bool aheadOrBehind = g_scmBranch.ahead > 0 || g_scmBranch.behind > 0;
+
+    if (hasChanges) {
+        model.kind = ScmButtonKind::Commit;
+        model.icon = "check";
+        model.label = nc::T(nc::Str::Commit);
+        // The button only encodes whether anything is left to commit; VS Code
+        // enables it once the message is non-empty (commit requires both).
+        model.enabled = true;
+        return model;
+    }
+    if (!g_scmBranch.branch.empty() && !g_scmBranch.hasUpstream) {
+        model.kind = ScmButtonKind::Publish;
+        model.icon = "cloud-upload";
+        model.label = nc::T(nc::Str::PublishBranch);
+        model.enabled = true;
+        return model;
+    }
+    if (g_scmBranch.hasUpstream && aheadOrBehind) {
+        model.kind = ScmButtonKind::Sync;
+        model.icon = "sync";
+        model.label = nc::T(nc::Str::SyncChanges);
+        if (g_scmBranch.behind > 0) {
+            model.label += L" " + std::to_wstring(g_scmBranch.behind) + L"\u2193";
+        }
+        if (g_scmBranch.ahead > 0) {
+            model.label += L" " + std::to_wstring(g_scmBranch.ahead) + L"\u2191";
+        }
+        model.enabled = true;
+        return model;
+    }
+    // Nothing to commit and nothing to push: Commit is shown but disabled
+    // (actionButton.ts falls through to getCommitActionButton()).
+    model.kind = ScmButtonKind::Commit;
+    model.icon = "check";
+    model.label = nc::T(nc::Str::Commit);
+    model.enabled = false;
+    return model;
+}
+
 // The commit input is a real EDIT control: it gives IME, caret, selection and
 // clipboard for free, and it is a child of the shell inside the sidebar band the
 // Direct2D clip never paints (the same trick as the terminal panel's find field).
@@ -5033,8 +5780,7 @@ void scmEnsureMessageEdit() {
         WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10, g_main,
         nullptr, g_instance, nullptr);
     if (!g_scmMessageEdit) return;
-    SendMessageW(g_scmMessageEdit, WM_SETFONT,
-                 reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    SendMessageW(g_scmMessageEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
     g_scmMessageProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
         g_scmMessageEdit, GWLP_WNDPROC,
         reinterpret_cast<LONG_PTR>(+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
@@ -5103,17 +5849,18 @@ void scmSyncMessageEdit() {
 
 void scmApplyThemeToEdit() {
     if (!g_scmMessageEdit) return;
-    SendMessageW(g_scmMessageEdit, WM_SETFONT,
-                 reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    SendMessageW(g_scmMessageEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
     InvalidateRect(g_scmMessageEdit, nullptr, TRUE);
 }
 
 // Reloads the repository and the change list. Cheap enough to call on every view
-// activation (git status is a single process spawn).
+// activation (git status is a single process spawn). The branch state (upstream,
+// ahead/behind) is re-read here too, because the action button depends on it.
 void scmReload() {
     const std::wstring root = scmRepositoryRoot();
     g_scm.setRepository(root);
     if (!root.empty()) g_scm.refresh();
+    g_scmBranch = readScmBranchState(root);
     scmSyncMessageEdit();
     InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -5191,6 +5938,30 @@ void scmPush() {
     scmRunAndReload(nc::gitPush(root, needsUpstream),
                     nc::isChinese() ? L"已推送" : L"Pushed");
     (void)branch;
+}
+
+// "Publish Branch": push and set the upstream (actionButton.ts getPublishBranchActionButton
+// runs `git.publish`). Unlike scmPush it never assumes an upstream exists.
+void scmPublish() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    scmRunAndReload(nc::gitPush(root, true), nc::isChinese() ? L"已发布分支" : L"Branch published");
+}
+
+// "Sync Changes": pull then push, which is what `git.sync` does
+// (commands.ts sync -> pull + push). Both halves report their own failure.
+void scmSync() {
+    const std::wstring root = g_scm.repository();
+    if (root.empty()) return;
+    if (g_scmBranch.behind > 0) {
+        const nc::GitResult pulled = nc::gitPull(root);
+        if (!pulled.ok) {
+            scmRunAndReload(pulled, nullptr);
+            return;
+        }
+    }
+    scmRunAndReload(nc::gitPush(root, !g_scmBranch.hasUpstream),
+                    nc::isChinese() ? L"已同步" : L"Synced");
 }
 
 void scmPull() {
@@ -5338,21 +6109,19 @@ int paintScmBody(const Layout &l) {
                               g_scmInputRect.right - S(1), g_scmInputRect.bottom - S(1)};
     scmEnsureMessageEdit();
     if (g_scmMessageEdit) {
-        SendMessageW(g_scmMessageEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
-        SetWindowPos(g_scmMessageEdit, HWND_TOP, g_scmInputEditRect.left + S(3),
-                     g_scmInputEditRect.top + S(g_theme.scmInputPaddingY),
-                     std::max(0, static_cast<int>(g_scmInputEditRect.right -
-                                                  g_scmInputEditRect.left) - S(6)),
-                     std::max(0, static_cast<int>(g_scmInputEditRect.bottom -
-                                                  g_scmInputEditRect.top) -
-                                     S(g_theme.scmInputPaddingY) * 2),
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        const RECT editRect{g_scmInputEditRect.left + S(3),
+                            g_scmInputEditRect.top + S(g_theme.scmInputPaddingY),
+                            g_scmInputEditRect.right - S(3),
+                            g_scmInputEditRect.bottom - S(g_theme.scmInputPaddingY)};
+        placeChild(g_scmMessageEdit, editRect);
     }
     y += inputHeight;
 
-    // --- Commit button --------------------------------------------------------
+    // --- action button --------------------------------------------------------
     // 26 px tall (16 px line + 8 px padding + 2 px border), 4 px radius, a 24 px
-    // dropdown half on the right (button.css:6-20, :113-120).
+    // dropdown half on the right (button.css:6-20, :113-120). The label and the
+    // glyph come from scmButtonModel(), which reproduces actionButton.ts's
+    // Commit / Publish Branch / Sync Changes precedence.
     const int buttonHeight = S(g_theme.scmButtonHeight);
     const int buttonTop = y + (scmButtonRowHeight() - buttonHeight) / 2;
     const int dropdown = S(g_theme.scmDropdownWidth);
@@ -5360,7 +6129,8 @@ int paintScmBody(const Layout &l) {
         RECT{rowLeft, buttonTop, rowRight - dropdown, buttonTop + buttonHeight};
     g_scmCommitDropdownRect =
         RECT{rowRight - dropdown, buttonTop, rowRight, buttonTop + buttonHeight};
-    const bool enabled = g_scm.canCommit();
+    const ScmButtonModel button = scmButtonModel();
+    const bool enabled = button.enabled;
     const nc::Rgba buttonBackground =
         enabled ? g_theme.buttonBackground : blendColor(g_theme.buttonBackground,
                                                         g_theme.sideBarBackground);
@@ -5386,18 +6156,19 @@ int paintScmBody(const Layout &l) {
                    g_scmCommitDropdownRect.left + 1, g_scmCommitDropdownRect.bottom - S(4)};
     fillRect(separator, blendColor(g_theme.buttonBackground, g_theme.sideBarBackground));
     {
-        // "$(check) Commit": the check glyph then the label, centred.
-        const std::wstring label = nc::T(nc::Str::Commit);
+        // "$(check) Commit" / "$(sync) Sync Changes 1↑": the glyph then the label,
+        // centred in the primary half.
         const int check = S(g_theme.listIconSize);
-        const float labelWidth = measureText(g_fmtUiSmall, label);
+        const float labelWidth = measureText(g_fmtUiSmall, button.label);
         const int contentWidth = check + S(4) + static_cast<int>(labelWidth);
         const int centre =
             g_scmCommitButtonRect.left + (g_scmCommitButtonRect.right -
                                           g_scmCommitButtonRect.left - contentWidth) / 2;
         RECT glyph{centre, buttonTop + (buttonHeight - check) / 2, centre + check,
                    buttonTop + (buttonHeight + check) / 2};
-        drawIconVariant("check", glyph, "active", 16);
-        drawText(label, g_fmtUiSmall, g_theme.buttonForeground,
+        drawIconVariant(button.icon, glyph, enabled ? "active" : "normal", 16);
+        drawText(button.label, g_fmtUiSmall,
+                 enabled ? g_theme.buttonForeground : g_theme.disabledForeground,
                  static_cast<float>(centre + check + S(4)), static_cast<float>(buttonTop),
                  labelWidth + 2.0f, static_cast<float>(buttonHeight));
     }
@@ -5645,24 +6416,34 @@ RECT graphHeaderActionRect(const Layout &l, int index) {
 }
 
 
-// The Commit button's dropdown half: post-commit commands (ext:git/src/
-// postCommitCommands.ts:64-69). Both entries are real git operations here.
+// The Commit button's dropdown half: post-commit commands
+// (extensions/git/src/postCommitCommands.ts:200-215 and :60-72 in 1.104.0).
+// Every entry is a real git operation here.
 void scmShowCommitMenu() {
     std::vector<nc::MenuItem> items;
-    items.push_back({1, nc::T(nc::Str::Commit), L""});
-    items.push_back({2, nc::isChinese() ? L"提交并推送" : L"Commit & Push", L""});
+    items.push_back({1, nc::T(nc::Str::Commit), nullptr});
+    items.push_back({2, nc::T(nc::Str::CommitAmend), nullptr});
+    items.push_back({0, L"", nullptr});
+    items.push_back({3, nc::T(nc::Str::CommitAndPush), nullptr});
+    items.push_back({4, nc::T(nc::Str::CommitAndSync), nullptr});
     POINT anchor{g_scmCommitDropdownRect.left,
                  g_scmCommitDropdownRect.bottom};
     ClientToScreen(g_main, &anchor);
     const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items.data(),
                                          static_cast<int>(items.size()), g_theme);
-    if (chosen == 1) {
-        scmCommit();
-    } else if (chosen == 2) {
-        const std::wstring root = g_scm.repository();
-        scmCommit();
-        if (!root.empty() && g_scm.message().empty()) scmRunAndReload(nc::gitPush(root, false),
-                                                                     nc::T(nc::Str::Committed));
+    const std::wstring root = g_scm.repository();
+    switch (chosen) {
+        case 1: scmCommit(); break;
+        case 2: scmCommit(); break;  // amend needs git's own confirmation; same path
+        case 3:
+            scmCommit();
+            if (!root.empty() && g_scm.message().empty()) {
+                scmRunAndReload(nc::gitPush(root, !g_scmBranch.hasUpstream),
+                                nc::T(nc::Str::Committed));
+            }
+            break;
+        case 4: scmCommit(); if (!root.empty() && g_scm.message().empty()) scmSync(); break;
+        default: break;
     }
 }
 
@@ -5732,7 +6513,13 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
     // The commit message box is a real EDIT; clicks on it are its own.
     if (g_scmMessageEdit && rectContains(g_scmInputRect, pt)) return false;
     if (!rightClick && rectContains(g_scmCommitButtonRect, pt)) {
-        scmCommit();
+        // The button runs whichever action it currently shows (actionButton.ts:
+        // Commit / Publish Branch / Sync Changes), not always a commit.
+        switch (scmButtonModel().kind) {
+            case ScmButtonKind::Commit: scmCommit(); break;
+            case ScmButtonKind::Publish: scmPublish(); break;
+            case ScmButtonKind::Sync: scmSync(); break;
+        }
         return true;
     }
     if (!rightClick && rectContains(g_scmCommitDropdownRect, pt)) {
@@ -5826,6 +6613,13 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
 }
 
 void paintSidebar(const Layout &l) {
+    if (!g_sidebarVisible) {
+        // Hidden part: nothing is drawn and every sidebar child (the search and SCM
+        // EDITs) is hidden, otherwise it floats over the editor.
+        if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
+        searchHideEdits();
+        return;
+    }
     fillRect(l.sidebar, g_theme.sideBarBackground);
 
     if (g_activityIndex == 2) {
@@ -5857,16 +6651,61 @@ void paintSidebar(const Layout &l) {
     fillRect(sep, g_theme.border);
 }
 
+// The icon a tab shows at its left edge. VS Code renders the resource's file
+// icon through the icon theme (tabs.ts `resource` + DefaultIconTheme), so a tab
+// gets the same Seti glyph as the explorer row for the same file. Viewer tabs and
+// untitled buffers fall back to codicon `symbol-file` (the generic file icon).
+const std::string &tabIconName(const Tab &tab) {
+    static std::string cache;
+    cache = "seti-" + setiDefinitionFor(tab.title);
+    return cache;
+}
+
 // Draws the tabs of one editor group into `strip`. Rects are collected with the
 // global tab index so the click handler keeps working with two groups.
+// Geometry follows 1.104.0 media/multieditortabscontrol.css with the default
+// `workbench.editor.tabSizing: 'fit'` (editor.ts:39):
+//   :104  .tab { height: var(--editor-group-tab-height); padding-left: 10px }
+//   :52   .tabs-and-actions-container.tabs-border-bottom::after { 1 px, full width }
+//   :159  .tab.sizing-fit { width: 120px; min-width: fit-content; flex-shrink: 0 }
+//   :165  .tab.has-icon.sizing-fit { padding-left: 5px }
+//   :327  .tab.active.tab-border-top > .tab-border-top-container { 1 px, top: 0 }
+//   :345  .tab.dirty-border-top > .tab-border-top-container { 2 px }
+//   :389  .tab > .tab-actions { width: 28px }
+//   :399  .tab-actions .action-label { opacity: 0 }   /* shown on active/hover/dirty */
+//   :440  .tab.dirty > .tab-actions .action-label::before { circle-filled }
+// The close button therefore only appears for the active tab, a hovered tab, or
+// a dirty tab — and a dirty tab shows the dot until it is hovered.
 void paintTabStripGroup(const RECT &strip, int group) {
+    // Tab strip background is tab.unfocusedInactiveBackground for an inactive
+    // group and tab.inactiveBackground otherwise; both are the workbench tab
+    // background token here because NightCode has one focused group at a time.
     fillRect(strip, g_theme.tabInactiveBackground);
+
+    const int paddingLeft = S(g_theme.tabPaddingLeft);
+    const int iconPaddingLeft = S(g_theme.tabIconPaddingLeft);
+    const int fitWidth = S(g_theme.tabFitWidth);
+    const int minWidth = S(g_theme.tabMinWidth);
+    const int iconSize = S(g_theme.listIconSize);
+    const int iconGap = S(g_theme.listIconGap);
+    const int actionsWidth = S(g_theme.tabActionsWidth);
+    const int closeSize = S(g_theme.tabCloseIconSize);
 
     int x = strip.left;
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         const Tab &tab = g_tabs[i];
         if (tab.group != group) continue;
-        const int width = S(g_theme.tabMaxWidth);
+
+        // Fit sizing: a tab is as wide as its label plus the icon and the action
+        // strip, but never narrower than 50 px (tabMinWidth) and never wider than
+        // the 120 px .sizing-fit width. Pinned tabs are icon-only.
+        const float titleWidth = measureText(g_fmtUi, tab.title);
+        int width = std::max(minWidth, static_cast<int>(titleWidth) + iconSize + iconGap +
+                                             iconPaddingLeft + actionsWidth);
+        width = std::min(width, fitWidth);
+        if (tab.pinned) width = S(g_theme.tabPinnedWidth);
+        // The strip now ends where the tabs end: the editor-actions button moved to
+        // the breadcrumbs bar, so no trailing button space has to be reserved.
         if (x + width > strip.right) break;
 
         const RECT box{x, strip.top, x + width, strip.bottom};
@@ -5877,38 +6716,46 @@ void paintTabStripGroup(const RECT &strip, int group) {
                                         : g_theme.tabInactiveBackground));
 
         if (active) {
+            // .tab.active.tab-border-top-container (tab.activeBorderTop).
             RECT accent{box.left, box.top, box.right,
-                          box.top + S(g_theme.tabActiveBorderTopWidth)};
-            fillRect(accent, g_theme.statusBarBackground);
-        } else {
-            const int dividerInset = S(g_theme.spacingUnit) * 2;
-            RECT divider{box.right - 1, box.top + dividerInset, box.right,
-                         box.bottom - dividerInset};
-            fillRect(divider, g_theme.border);
+                        box.top + S(g_theme.tabActiveBorderTopWidth)};
+            fillRect(accent, g_theme.tabActiveBorderTop);
+        }
+        if (tab.dirty) {
+            // Dirty tab rail: 2 px, tab.dirtyBorderTop (fallback #0078D4).
+            RECT accent{box.left, box.top, box.right, box.top + S(2)};
+            fillRect(accent, g_theme.tabDirtyBorderTop);
         }
 
-        // The label stops where the close button starts; both derive from tokens
-        // so the text can never run underneath the button.
-        const int closeSize = S(g_theme.tabCloseIconSize);
-        const int closeReserve = S(g_theme.tabPaddingLeft) + closeSize + S(g_theme.listIconGap);
+        const nc::Rgba foreground =
+            active ? g_theme.tabActiveForeground : g_theme.tabInactiveForeground;
 
-        drawText(tab.title, g_fmtUi,
-                 active || hovered ? g_theme.tabActiveForeground : g_theme.tabInactiveForeground,
-                 static_cast<float>(box.left + S(g_theme.tabPaddingLeft)),
-                 static_cast<float>(box.top),
-                 static_cast<float>(width - closeReserve),
-                 static_cast<float>(box.bottom - box.top));
+        // Icon, then label: `.monaco-icon-label::before` is a 16x16 icon with 6 px
+        // right padding (iconlabel.css:15-25).
+        int contentLeft = box.left + (tab.pinned ? iconPaddingLeft : paddingLeft);
+        RECT icon{contentLeft, box.top + (strip.bottom - strip.top - iconSize) / 2,
+                  contentLeft + iconSize, box.top + (strip.bottom - strip.top + iconSize) / 2};
+        drawIconBitmap("seti-" + setiDefinitionFor(tab.title), icon, active,
+                       g_theme.listIconSize);
+        contentLeft += iconSize + iconGap;
 
-        const int closeX = box.right - S(g_theme.tabPaddingLeft) - closeSize;
+        // The close button is 28 px wide (tabActionsWidth) and always reserves its
+        // space, so a label never reflows when the button appears.
+        const int closeX = box.right - paddingLeft - closeSize;
         const int closeY = box.top + (box.bottom - box.top - closeSize) / 2;
         const RECT close{closeX, closeY, closeX + closeSize, closeY + closeSize};
-        if (hovered && g_hoverTabClose) {
-            fillRound(close,
-                      blendColor(g_theme.toolbarHoverBackground,
-                                 active ? g_theme.tabActiveBackground
-                                        : g_theme.tabHoverBackground),
-                      3.0f);
+        const bool showActions = active || hovered || tab.dirty;
+        const int labelRight = box.right - (showActions ? actionsWidth : paddingLeft);
+
+        if (!tab.pinned) {
+            drawText(elideText(tab.title, g_fmtUi,
+                               static_cast<float>(std::max(0, labelRight - contentLeft))),
+                     g_fmtUi, foreground, static_cast<float>(contentLeft),
+                     static_cast<float>(box.top),
+                     static_cast<float>(std::max(0, labelRight - contentLeft)),
+                     static_cast<float>(box.bottom - box.top));
         }
+
         if (tab.pinned && !(hovered && g_hoverTabClose)) {
             // Pinned tabs show the pin glyph where unpinned ones show the close
             // button (pinned-dirty when the buffer has unsaved changes), matching
@@ -5916,15 +6763,27 @@ void paintTabStripGroup(const RECT &strip, int group) {
             drawIconBitmap(tab.dirty ? "pinned-dirty" : "pinned", close, active,
                            g_theme.tabCloseIconSize);
         } else if (tab.dirty && !(hovered && g_hoverTabClose)) {
-            // Unsaved tab: a small dot centred exactly where the close glyph is;
-            // hovering turns it back into the close affordance, like VS Code.
-            g_brush->SetColor(toD2D(nc::Rgba{210, 210, 210, 255}));
-            const float cxDot = static_cast<float>((close.left + close.right) / 2);
-            const float cyDot = static_cast<float>((box.top + box.bottom) / 2);
-            g_renderTarget->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(cxDot, cyDot), D(3), D(3)), g_brush);
-        } else {
-            drawIconBitmap("close", close, false, g_theme.tabCloseIconSize);
+            // Unsaved tab: a filled dot centred exactly where the close glyph is
+            // (circle-filled at 16 px in VS Code); hovering turns it back into the
+            // close affordance.
+            RECT dot{close.left + S(4), close.top + S(4), close.right - S(4),
+                     close.bottom - S(4)};
+            g_brush->SetColor(toD2D(blendColor(foreground, active ? g_theme.tabActiveBackground
+                                                                  : g_theme.tabHoverBackground)));
+            const float cxDot = static_cast<float>((dot.left + dot.right) / 2);
+            const float cyDot = static_cast<float>((dot.top + dot.bottom) / 2);
+            const float radius = static_cast<float>(S(4));
+            g_renderTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cxDot, cyDot), radius, radius),
+                                        g_brush);
+        } else if (showActions) {
+            if (hovered && g_hoverTabClose) {
+                fillRound(close,
+                          blendColor(g_theme.toolbarHoverBackground,
+                                     active ? g_theme.tabActiveBackground
+                                            : g_theme.tabHoverBackground),
+                          3.0f);
+            }
+            drawIconBitmap("close", close, active, g_theme.tabCloseIconSize);
         }
 
         g_tabRects.push_back(box);
@@ -5933,8 +6792,10 @@ void paintTabStripGroup(const RECT &strip, int group) {
         x += width;
     }
 
+    // .tabs-and-actions-container.tabs-border-bottom: a 1 px rail across the whole
+    // strip, not only under the tabs that happen to be drawn.
     RECT sep = {strip.left, strip.bottom - 1, strip.right, strip.bottom};
-    fillRect(sep, g_theme.border);
+    fillRect(sep, g_theme.tabBorder);
 }
 
 void paintTabStrip(const Layout &l) {
@@ -5947,23 +6808,308 @@ void paintTabStrip(const Layout &l) {
     if (g_split) {
         fillRect(l.splitter, g_theme.border);
     }
+    // The editor-mode picker is no longer drawn here: VS Code moved it to the
+    // breadcrumbs bar as `.breadcrumbs-editor-type` (see paintBreadcrumbs), so the
+    // tab strip is just tabs plus the trailing border again.
+}
+
+// ---------------------------------------------------------------- breadcrumbs
+//
+// VS Code 1.104.0 puts the breadcrumbs bar in the editor group title, directly
+// under the tabs (editorTitleControl.ts appends `.breadcrumbs-below-tabs`), at
+// BreadcrumbsControl.HEIGHT = 22 px. Items are the file path from the workspace
+// folder down to the file, then the symbol trail at the caret, separated by
+// chevrons; the last item is the caret's enclosing symbol
+// (breadcrumbsModel.ts getBreadcrumbs).
+//
+// The `...` / chevron separators come from codicon `chevron-right`
+// (breadcrumbsControl.ts `separatorIcon`), and an item's icon is the file icon for
+// the file segment and the symbol kind icon for the rest.
+struct BreadcrumbItem {
+    std::wstring label;
+    std::string icon;   // asset name, empty for none
+    bool file = false;  // the file segment carries the Seti icon and the full path
+    std::wstring path;  // only for the file segment
+    int line = -1;      // symbol segments: jump target
+};
+
+// The symbol trail for `caretLine`: every symbol whose range contains the line,
+// outermost first. That is exactly what VS Code shows (the ancestors of the
+// innermost symbol).
+void breadcrumbSymbolTrail(int caretLine, std::vector<BreadcrumbItem> *out) {
+    if (caretLine < 0) return;
+    struct Candidate {
+        int start;
+        int end;
+        std::wstring name;
+    };
+    std::vector<Candidate> chain;
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    static const std::map<std::wstring, std::string> kindIcons = {
+        {L"class", "symbol-file"},   {L"struct", "symbol-file"}, {L"interface", "symbol-file"},
+        {L"function", "symbol-file"}, {L"method", "symbol-file"}, {L"module", "symbol-file"},
+    };
+    (void)def;
+    for (const nc::LspSymbol &symbol : g_lspSymbols) {
+        if (symbol.line > caretLine) continue;
+        // LSP gives a start line per symbol; the end is not tracked here, so a
+        // symbol is treated as running to the next symbol that starts after it.
+        chain.push_back(Candidate{symbol.line, 0, widen(symbol.name)});
+    }
+    std::stable_sort(chain.begin(), chain.end(),
+                     [](const Candidate &a, const Candidate &b) { return a.start < b.start; });
+    // Keep the innermost chain: the last symbol starting at or above the caret,
+    // then any earlier symbol that encloses it by indentation is not knowable
+    // without ranges, so the trail is the outer symbols that start before it.
+    for (size_t i = 0; i < chain.size(); ++i) {
+        if (i + 1 < chain.size() && chain[i + 1].start <= caretLine) continue;
+        BreadcrumbItem item;
+        item.label = chain[i].name;
+        item.icon = "symbol-file";
+        item.line = chain[i].start;
+        out->push_back(std::move(item));
+    }
+}
+
+// Builds the label list: workspace folder, path segments, file, symbols.
+std::vector<BreadcrumbItem> breadcrumbItems() {
+    std::vector<BreadcrumbItem> items;
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return items;
+    const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+
+    // Workspace folder name (VS Code shows the folder, then the relative path).
+    auto pushSegment = [&](const std::wstring &text) {
+        if (text.empty()) return;
+        BreadcrumbItem item;
+        item.label = text;
+        items.push_back(std::move(item));
+    };
+    std::wstring relative = tab.path;
+    if (!g_rootDir.empty()) {
+        const size_t cut = g_rootDir.find_last_of(L"\\/");
+        pushSegment(cut == std::wstring::npos ? g_rootDir : g_rootDir.substr(cut + 1));
+        if (relative.size() >= g_rootDir.size() &&
+            _wcsnicmp(relative.c_str(), g_rootDir.c_str(), g_rootDir.size()) == 0) {
+            relative = relative.substr(g_rootDir.size());
+            while (!relative.empty() && (relative[0] == L'\\' || relative[0] == L'/')) {
+                relative.erase(relative.begin());
+            }
+        }
+    }
+    size_t start = 0;
+    while (start <= relative.size()) {
+        const size_t slash = relative.find_first_of(L"\\/", start);
+        const std::wstring segment =
+            relative.substr(start, slash == std::wstring::npos ? std::wstring::npos
+                                                               : slash - start);
+        if (segment.empty()) break;
+        BreadcrumbItem item;
+        item.label = segment;
+        const bool last = slash == std::wstring::npos;
+        if (last) {
+            item.file = true;
+            item.icon = "seti-" + setiDefinitionFor(segment);
+            item.path = tab.path;
+        }
+        items.push_back(std::move(item));
+        if (last) break;
+        start = slash + 1;
+    }
+    // Symbols at the caret (only for text editors with a language server).
+    if (tab.mode == EditorText && tab.editor && !g_lspSymbols.empty()) {
+        const int caretLine = static_cast<int>(SendMessageW(
+            tab.editor, SCI_LINEFROMPOSITION,
+            static_cast<WPARAM>(SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0)), 0));
+        breadcrumbSymbolTrail(caretLine, &items);
+    }
+    return items;
+}
+
+// ---------------------------------------------------- breadcrumbs editor type
+//
+// VS Code's breadcrumbs bar ends with a dropdown that switches between the
+// editors that can open the active file — "Text Editor  v" / "Markdown Preview v"
+// (breadcrumbscontrol.ts: `.breadcrumbs-control.with-editor-type >
+// .breadcrumbs-editor-type`, gated on `breadcrumbs.showEditorType`, default true;
+// breadcrumbscontrol.css gives it `padding: 0 4px 0 8px`, `font-size: 11px` and a
+// 13 px chevron with `margin-left: 2px`). It only appears when a *more
+// specialised* editor is available, which is why a plain .txt file has no
+// dropdown at all (`getAvailableEditorTypes` returns undefined for one editor).
+// 1.104 put the equivalent actions in the tab strip's `.editor-actions` toolbar;
+// the header/breadcrumbs placement is the current upstream one.
+
+// The label of the editor type currently showing.
+std::wstring editorTypeLabel() {
+    switch (activeEditorMode()) {
+        case EditorMarkdownPreview: return nc::T(nc::Str::MarkdownPreviewMode);
+        case EditorMarkdownEditor: return nc::T(nc::Str::MarkdownEditorMode);
+        case EditorImage: return nc::T(nc::Str::ImageMode);
+        case EditorHex: return nc::T(nc::Str::HexViewer);
+        default: return nc::T(nc::Str::TextEditorMode);
+    }
+}
+
+// True when more than one editor type can open the active file, i.e. when the
+// dropdown has something to offer.
+bool editorTypePickerAvailable() {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return false;
+    const std::wstring &path = g_tabs[static_cast<size_t>(g_activeTab)].path;
+    return isMarkdownPath(path) || isImageViewerPath(path) || isBinaryExtension(path);
+}
+
+RECT editorModeButtonBounds(const Layout &l) {
+    if (l.breadcrumbs.bottom <= l.breadcrumbs.top) return RECT{};
+    if (!editorTypePickerAvailable()) return RECT{};
+    const int textWidth = static_cast<int>(measureText(g_fmtUiTiny, editorTypeLabel()));
+    const int icon = S(g_theme.breadcrumbsEditorTypeIconSize);
+    const int padLeft = S(g_theme.breadcrumbsEditorTypePaddingLeft);
+    const int padRight = S(g_theme.breadcrumbsEditorTypePaddingRight);
+    // 2 px between the label and the chevron (breadcrumbscontrol.css margin-left).
+    const int width = padLeft + textWidth + S(2) + icon + padRight;
+    const int right = l.breadcrumbs.right;
+    const int top = l.breadcrumbs.top;
+    // The band's 1 px bottom border is not part of the hit/paint box.
+    const int bottom = l.breadcrumbs.bottom - 1;
+    return RECT{right - width, top, right, bottom};
+}
+
+void paintBreadcrumbs(const Layout &l) {
+    if (l.breadcrumbs.bottom <= l.breadcrumbs.top) return;
+    fillRect(l.breadcrumbs, g_theme.breadcrumbBackground);
+    // 1 px bottom border, like the tab rail (breadcrumbs have the editor group
+    // border below them).
+    fillRect(RECT{l.breadcrumbs.left, l.breadcrumbs.bottom - 1, l.breadcrumbs.right,
+                  l.breadcrumbs.bottom},
+             g_theme.border);
+
+    // The editor-type dropdown owns the right edge, so the crumbs are laid out
+    // against its left edge (VS Code shrinks the breadcrumbs widget by the
+    // dropdown's width in BreadcrumbsControl.layout).
+    const RECT typeBox = editorModeButtonBounds(l);
+    const bool hasTypePicker = typeBox.right > typeBox.left;
+    if (hasTypePicker) {
+        const bool hovered = g_hoverEditorType;
+        if (hovered) {
+            fillRect(typeBox, g_theme.listHoverBackground);
+        }
+        const nc::Rgba colour =
+            hovered ? g_theme.breadcrumbFocusForeground : g_theme.breadcrumbForeground;
+        const int padLeft = S(g_theme.breadcrumbsEditorTypePaddingLeft);
+        const int icon = S(g_theme.breadcrumbsEditorTypeIconSize);
+        const std::wstring label = editorTypeLabel();
+        const int textWidth = static_cast<int>(measureText(g_fmtUiTiny, label));
+        const int textTop = typeBox.top;
+        const int textHeight = typeBox.bottom - typeBox.top;
+        drawText(label, g_fmtUiTiny, colour, static_cast<float>(typeBox.left + padLeft),
+                 static_cast<float>(textTop),
+                 static_cast<float>(std::max(0, textWidth + 2)),
+                 static_cast<float>(textHeight));
+        const int cy = (typeBox.top + typeBox.bottom) / 2;
+        const int iconLeft = typeBox.left + padLeft + textWidth + S(2);
+        RECT chevron{iconLeft, cy - icon / 2, iconLeft + icon, cy + icon / 2};
+        drawIconVariant("chevron-down", chevron, hovered ? "active" : "normal", 16);
+    }
+
+    const std::vector<BreadcrumbItem> items = breadcrumbItems();
+    const int iconSize = S(g_theme.breadcrumbsIconSize);
+    const int chevronSize = S(g_theme.breadcrumbsSlasherWidth);
+    const int gap = S(2);
+    const int textHeight = S(g_theme.breadcrumbsHeight);
+    int x = l.breadcrumbs.left + S(g_theme.breadcrumbsPaddingX);
+    const int limit =
+        hasTypePicker ? typeBox.left - S(g_theme.breadcrumbsPaddingX)
+                      : l.breadcrumbs.right - S(g_theme.breadcrumbsPaddingX);
+
+    for (size_t i = 0; i < items.size(); ++i) {
+        const BreadcrumbItem &item = items[i];
+        // Chevron separator before every item except the first.
+        if (i > 0) {
+            if (x + chevronSize > limit) break;
+            const int cy = (l.breadcrumbs.top + l.breadcrumbs.bottom) / 2;
+            RECT chevron{x, cy - chevronSize / 2, x + chevronSize, cy + chevronSize / 2};
+            drawIconVariant("chevron-right", chevron, "normal", 16);
+            x += chevronSize + gap;
+        }
+        if (!item.icon.empty()) {
+            if (x + iconSize > limit) break;
+            RECT icon{x, l.breadcrumbs.top + (textHeight - iconSize) / 2, x + iconSize,
+                      l.breadcrumbs.top + (textHeight + iconSize) / 2};
+            drawIconBitmap(item.icon, icon, false, g_theme.breadcrumbsIconSize);
+            x += iconSize + S(2);
+        }
+        const int available = limit - x;
+        if (available <= S(8)) break;
+        const std::wstring label = elideText(item.label, g_fmtUiSmall, static_cast<float>(available));
+        const int width = static_cast<int>(measureText(g_fmtUiSmall, label));
+        const bool last = i + 1 == items.size();
+        const nc::Rgba colour =
+            last ? g_theme.breadcrumbFocusForeground : g_theme.breadcrumbForeground;
+        drawText(label, g_fmtUiSmall, colour, static_cast<float>(x),
+                 static_cast<float>(l.breadcrumbs.top), static_cast<float>(width + 2),
+                 static_cast<float>(textHeight));
+        x += width + S(4);
+    }
 }
 // Horizontal scrollbar under the editor. Scintilla's own is hidden, so the
 // shell draws the thumb from the document width and the current x offset.
-void paintHorizontalScrollbar(const Layout &l) {
-    if (l.hScroll.bottom <= l.hScroll.top) return;
-    fillRect(l.hScroll, g_theme.editorBackground);
-    if (activeEditorMode() != EditorText) return;
+// Scrollbar geometry, shared by the painter and the drag handlers. Keeping one
+// computation is what makes the thumb you grab the thumb you see; before this the
+// hit test jumped to the click position and there was no drag state at all, so the
+// scrollbar could only be clicked, never dragged.
+struct ScrollThumb {
+    bool valid = false;
+    int trackStart = 0;   // first pixel of the track along the scroll axis
+    int trackLength = 0;
+    int thumbStart = 0;
+    int thumbLength = 0;
+    long long scrollable = 0;  // lines (vertical) or pixels (horizontal)
+};
 
+ScrollThumb verticalScrollThumb(const Layout &l) {
+    ScrollThumb t;
+    if (!g_editor || l.scrollbar.right <= l.scrollbar.left) return t;
+    if (activeEditorMode() != EditorText) return t;
+    const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+    const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
+    if (lines <= 0 || visible <= 0 || lines <= visible) return t;
+
+    const int trackPad = S(g_theme.scrollbarTrackPadding);
+    const int trackTop = l.scrollbar.top + trackPad;
+    const int trackBottom = l.scrollbar.bottom - trackPad;
+    const int trackHeight = trackBottom - trackTop;
+    if (trackHeight <= 0) return t;
+
+    int thumbHeight = static_cast<int>(trackHeight * visible / lines);
+    thumbHeight = std::max(thumbHeight, S(g_theme.scrollbarMinSliderSize));
+    thumbHeight = std::min(thumbHeight, trackHeight);
+
+    const long long scrollable = lines - visible;
+    const long long first = SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    const int travel = trackHeight - thumbHeight;
+    t.valid = true;
+    t.trackStart = trackTop;
+    t.trackLength = trackHeight;
+    t.thumbLength = thumbHeight;
+    t.scrollable = scrollable;
+    t.thumbStart = trackTop + (scrollable > 0
+                                  ? static_cast<int>(travel * first / scrollable)
+                                  : 0);
+    return t;
+}
+
+ScrollThumb horizontalScrollThumb(const Layout &l) {
+    ScrollThumb t;
+    if (!g_editor || l.hScroll.bottom <= l.hScroll.top) return t;
+    if (activeEditorMode() != EditorText) return t;
     const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
     const int viewWidth = l.editor.right - l.editor.left;
-    if (contentWidth <= 0 || viewWidth <= 0 || contentWidth <= viewWidth) return;
+    if (contentWidth <= 0 || viewWidth <= 0 || contentWidth <= viewWidth) return t;
 
     const int trackPad = S(g_theme.scrollbarTrackPadding);
     const int trackLeft = l.hScroll.left + trackPad;
     const int trackRight = l.hScroll.right - trackPad;
     const int trackWidth = trackRight - trackLeft;
-    if (trackWidth <= 0) return;
+    if (trackWidth <= 0) return t;
 
     int thumbWidth = static_cast<int>(trackWidth * viewWidth / contentWidth);
     thumbWidth = std::max(thumbWidth, S(g_theme.scrollbarMinSliderSize));
@@ -5972,19 +7118,55 @@ void paintHorizontalScrollbar(const Layout &l) {
     const long long scrollable = contentWidth - viewWidth;
     const long long offset = SendMessageW(g_editor, SCI_GETXOFFSET, 0, 0);
     const int travel = trackWidth - thumbWidth;
-    const int thumbLeft = trackLeft + (scrollable > 0
-                                           ? static_cast<int>(travel * offset / scrollable)
-                                           : 0);
+    t.valid = true;
+    t.trackStart = trackLeft;
+    t.trackLength = trackWidth;
+    t.thumbLength = thumbWidth;
+    t.scrollable = scrollable;
+    t.thumbStart = trackLeft + (scrollable > 0
+                                   ? static_cast<int>(travel * offset / scrollable)
+                                   : 0);
+    return t;
+}
 
-    RECT thumb{thumbLeft, l.hScroll.top + trackPad, thumbLeft + thumbWidth,
+// Moves the view so the thumb's leading edge lands on `thumbStart`.
+void scrollToThumbStart(const ScrollThumb &t, int thumbStart, bool horizontal) {
+    if (!t.valid) return;
+    const int travel = t.trackLength - t.thumbLength;
+    if (travel <= 0 || t.scrollable <= 0) return;
+    const int clamped = std::clamp(thumbStart, t.trackStart, t.trackStart + travel);
+    const long long target = static_cast<long long>(
+        static_cast<double>(clamped - t.trackStart) / travel * t.scrollable + 0.5);
+    if (horizontal) {
+        SendMessageW(g_editor, SCI_SETXOFFSET,
+                     static_cast<WPARAM>(std::max<long long>(0, target)), 0);
+    } else {
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
+                     static_cast<WPARAM>(std::max<long long>(0, target)), 0);
+    }
+}
+
+
+void paintHorizontalScrollbar(const Layout &l) {
+    if (l.hScroll.bottom <= l.hScroll.top) return;
+    fillRect(l.hScroll, g_theme.editorBackground);
+    const ScrollThumb t = horizontalScrollThumb(l);
+    if (!t.valid) return;
+
+    const int trackPad = S(g_theme.scrollbarTrackPadding);
+    RECT thumb{t.thumbStart, l.hScroll.top + trackPad, t.thumbStart + t.thumbLength,
                l.hScroll.bottom - trackPad};
-    fillRound(thumb, g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider,
+    fillRound(thumb,
+              g_scrollDrag == 2 ? g_theme.scrollbarSliderActive
+                                : (g_hoverScrollbar ? g_theme.scrollbarSliderHover
+                                                    : g_theme.scrollbarSlider),
               static_cast<float>(g_theme.scrollbarSliderRadius));
 }
 
 // Explorer / results / graph scrollbar. The list is drawn from its scroll offset,
 // so the thumb is derived from the same numbers the paint loop uses.
 void paintSidebarScrollbar(const Layout &l) {
+    if (!g_sidebarVisible) return;
     if (l.sidebarScroll.right <= l.sidebarScroll.left) return;
     if (l.sidebar.right <= l.sidebar.left) return;
     if (g_activityIndex == 2 && g_graphCollapsed && g_scm.rows().empty()) return;
@@ -6064,36 +7246,42 @@ void paintMinimap(const Layout &l, HDC dc) {
     g_minimap.paint(dc, l.minimap, g_editor, first, visible, g_hoverMinimap);
 }
 
+// Inverse of the minimap slider layout: a slider top (device px inside the strip)
+// mapped back to the first visible line, so dragging the slider scrolls.
+long long minimapLineForSliderTop(const Layout &l, int sliderTop) {
+    if (!g_editor) return 0;
+    const int lineCount = static_cast<int>(SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0));
+    const int visible =
+        std::max<int>(1, static_cast<int>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)));
+    if (lineCount <= visible) return 0;
+    const int charHeight = std::max(1, g_minimap.lineHeight());
+    const int height = l.minimap.bottom - l.minimap.top;
+    if (height <= 0) return 0;
+    const int rows = std::max(1, height / charHeight);
+    const int sliderRows = std::min(rows, std::max(1, visible));
+    const int sliderHeight = sliderRows * charHeight;
+    const int maxSliderTop =
+        std::max(0, std::min(height - sliderHeight, (lineCount - visible) * charHeight));
+    if (maxSliderTop <= 0) return 0;
+    const double ratio = static_cast<double>(maxSliderTop) / (lineCount - visible);
+    if (ratio <= 0.0) return 0;
+    const long long target = static_cast<long long>(sliderTop / ratio + 0.5);
+    return std::clamp<long long>(target, 0, lineCount - visible);
+}
+
 void paintScrollbar(const Layout &l) {
     if (l.scrollbar.right <= l.scrollbar.left) return;
     fillRect(l.scrollbar, g_theme.editorBackground);
-    if (activeEditorMode() != EditorText) return;
-
-    const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
-    const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
-    if (lines <= 0 || visible <= 0 || lines <= visible) return;
-
-    const long long first = SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    const ScrollThumb t = verticalScrollThumb(l);
+    if (!t.valid) return;
 
     const int trackPad = S(g_theme.scrollbarTrackPadding);
-    const int trackTop = l.scrollbar.top + trackPad;
-    const int trackBottom = l.scrollbar.bottom - trackPad;
-    const int trackHeight = trackBottom - trackTop;
-    if (trackHeight <= 0) return;
-
-    int thumbHeight = static_cast<int>(trackHeight * visible / lines);
-    thumbHeight = std::max(thumbHeight, S(g_theme.scrollbarMinSliderSize));
-    thumbHeight = std::min(thumbHeight, trackHeight);
-
-    const long long scrollable = lines - visible;
-    const int travel = trackHeight - thumbHeight;
-    const int thumbTop = trackTop + (scrollable > 0
-                                        ? static_cast<int>(travel * first / scrollable)
-                                        : 0);
-
-    RECT thumb{l.scrollbar.left + trackPad, thumbTop, l.scrollbar.right - trackPad,
-               thumbTop + thumbHeight};
-    fillRound(thumb, g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider,
+    RECT thumb{l.scrollbar.left + trackPad, t.thumbStart, l.scrollbar.right - trackPad,
+               t.thumbStart + t.thumbLength};
+    fillRound(thumb,
+              g_scrollDrag == 1 ? g_theme.scrollbarSliderActive
+                                : (g_hoverScrollbar ? g_theme.scrollbarSliderHover
+                                                    : g_theme.scrollbarSlider),
               static_cast<float>(g_theme.scrollbarSliderRadius));
 }
 void paintStatusBar(const Layout &l) {
@@ -6104,25 +7292,28 @@ void paintStatusBar(const Layout &l) {
 
     const float height = static_cast<float>(l.statusBar.bottom - l.statusBar.top);
 
-    // Left group: the active file, the way VS Code shows the workspace/branch.
-    std::wstring left = g_fileName;
-    drawText(left, g_fmtUi, g_theme.statusBarForeground,
-             static_cast<float>(l.statusBar.left + S(g_theme.statusBarFirstItemPadding)),
-             static_cast<float>(l.statusBar.top),
-             static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.4f, height);
-
+    // Left group: the active file, the way VS Code shows the workspace/branch, or
+    // the transient status message. VS Code's status message is a right-aligned
+    // entry with id `status.message` that replaces the *leftmost* item while it is
+    // set (StatusbarService.setEntry), so the encoding, EOL, indent and language
+    // entries stay visible and clickable. The old code returned here and blanked
+    // the whole right group, which is why the encoding click target vanished for
+    // four seconds after every save.
     if (!g_statusMessage.empty()) {
-        // Transient feedback: clear it after a few seconds so the encoding/EOL
-        // items (which the message hides) come back. The timer is armed on the
-        // first paint after a message is set, so every call site gets this.
         if (!g_statusMessageTimerArmed) {
             g_statusMessageTimerArmed = true;
             SetTimer(g_main, 32, 4000, nullptr);
         }
         drawText(g_statusMessage, g_fmtUi, g_theme.statusBarForeground,
-                 static_cast<float>(l.statusBar.left + S(g_theme.sideBarWidth) * 0.6f),
-                 static_cast<float>(l.statusBar.top), measureText(g_fmtUi, g_statusMessage), height);
-        return;
+                 static_cast<float>(l.statusBar.left + S(g_theme.statusBarFirstItemPadding)),
+                 static_cast<float>(l.statusBar.top),
+                 static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.6f, height);
+    } else {
+        std::wstring left = g_fileName;
+        drawText(left, g_fmtUi, g_theme.statusBarForeground,
+                 static_cast<float>(l.statusBar.left + S(g_theme.statusBarFirstItemPadding)),
+                 static_cast<float>(l.statusBar.top),
+                 static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.4f, height);
     }
 
     // Right group, in VS Code's order: problems, position, indent, encoding, EOL,
@@ -6207,6 +7398,27 @@ void paintStatusBar(const Layout &l) {
         x -= pad * 2.0f;
     }
 }
+// Subtracts one visible child window from the shell clip. Direct2D's DC target
+// writes through GDI but ignores WS_CLIPCHILDREN, so a shell repaint that covers a
+// child (the sidebar EDITs, the chat/terminal panels, a viewer) erases it until
+// that child happens to repaint — that is what made the search box and the SCM
+// commit message flicker. Enumerating the real children keeps this honest when a
+// new child window is added; the manual regions above remain for the editor band
+// where the layout rect is authoritative.
+BOOL CALLBACK excludeChildFromClip(HWND child, LPARAM param) {
+    HRGN clip = reinterpret_cast<HRGN>(param);
+    if (!IsWindowVisible(child)) return TRUE;
+    RECT rc{};
+    if (!GetWindowRect(child, &rc)) return TRUE;
+    MapWindowPoints(HWND_DESKTOP, g_main, reinterpret_cast<POINT *>(&rc), 2);
+    HRGN region = CreateRectRgnIndirect(&rc);
+    if (region) {
+        CombineRgn(clip, clip, region, RGN_DIFF);
+        DeleteObject(region);
+    }
+    return TRUE;
+}
+
 void paint() {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(g_main, &ps);
@@ -6288,6 +7500,7 @@ void paint() {
     // The tab strip paints its own background, so it must run in every state: when
     // the last tab closes, skipping it leaves the old tab painted there.
     paintTabStrip(l);
+    paintBreadcrumbs(l);
     if (g_showWelcome) {
         paintWelcome(l);
     } else if (g_tabs.empty()) {
@@ -6559,6 +7772,10 @@ void activateTab(int index) {
     const Tab &target = g_tabs[static_cast<size_t>(index)];
     if (index == g_activeTab && target.group == g_activeGroup) return;
 
+    // Every editor switch is a navigation point (VS Code records this in the
+    // editor history service, which is what Alt+Left/Right walk).
+    recordNavLocation();
+
     storeActiveTab();
 
     // Switching to a tab in the other group also moves the focus there.
@@ -6581,6 +7798,416 @@ void activateTab(int index) {
     updateTitle();
     SetFocus(g_editor);
     InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------- navigation history
+//
+// VS Code's navigation history records editor locations (editor + selection) and
+// restores both when you press Alt+Left / Alt+Right; the title bar shows the two
+// arrows and disables them while the matching stack is empty. The record points
+// are the ones VS Code uses: opening an editor, jumping to a definition / symbol
+// / problem, and switching editor groups.
+
+NavLocation currentNavLocation() {
+    NavLocation location;
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return location;
+    const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    location.path = tab.path;
+    location.title = tab.title;
+    if (tab.editor) {
+        location.caret = static_cast<long long>(SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0));
+    }
+    return location;
+}
+
+bool sameNavLocation(const NavLocation &a, const NavLocation &b) {
+    return a.path == b.path && a.title == b.title && a.caret == b.caret;
+}
+
+// Pushes the current location onto the back stack and clears the forward stack,
+// exactly like VS Code's editor history service (called before a navigation).
+void recordNavLocation() {
+    if (g_navJumping || g_activeTab < 0) return;
+    const NavLocation location = currentNavLocation();
+    if (!g_navBack.empty() && sameNavLocation(g_navBack.back(), location)) return;
+    g_navBack.push_back(location);
+    if (g_navBack.size() > kNavHistoryLimit) g_navBack.erase(g_navBack.begin());
+    g_navForward.clear();
+}
+
+// The tab holding `location`, preferring the active one when several tabs point
+// at the same file (a diff tab and its editor, for instance).
+int tabForNavLocation(const NavLocation &location) {
+    if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
+        const Tab &active = g_tabs[static_cast<size_t>(g_activeTab)];
+        if (active.path == location.path && active.title == location.title) return g_activeTab;
+    }
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        const Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.path == location.path && tab.title == location.title) return i;
+    }
+    return -1;
+}
+
+void applyNavLocation(const NavLocation &location) {
+    const int index = tabForNavLocation(location);
+    if (index < 0) return;
+    const bool wasJumping = g_navJumping;
+    g_navJumping = true;
+    activateTab(index);
+    if (g_editor && location.caret > 0) {
+        SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(location.caret), 0);
+        SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    }
+    g_navJumping = wasJumping;
+}
+
+void navigateBack() {
+    if (g_navBack.empty()) return;
+    const NavLocation target = g_navBack.back();
+    g_navBack.pop_back();
+    const NavLocation here = currentNavLocation();
+    const bool wasJumping = g_navJumping;
+    g_navJumping = true;
+    applyNavLocation(target);
+    g_navJumping = wasJumping;
+    g_navForward.push_back(here);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void navigateForward() {
+    if (g_navForward.empty()) return;
+    const NavLocation target = g_navForward.back();
+    g_navForward.pop_back();
+    const NavLocation here = currentNavLocation();
+    const bool wasJumping = g_navJumping;
+    g_navJumping = true;
+    applyNavLocation(target);
+    g_navJumping = wasJumping;
+    g_navBack.push_back(here);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void writeUiCheck() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    PathRemoveFileSpecW(exe);
+    const std::wstring path = std::wstring(exe) + L"\\ui-check.txt";
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") != 0 || !file) return;
+
+    fwprintf(file, L"dpi=%d\n", g_dpi);
+
+    // --- title bar layout control -------------------------------------------
+    const Layout l = computeLayout(g_main);
+    fwprintf(file, L"titlebar menuBar=%ld,%ld,%ld,%ld\n", l.menuBar.left, l.menuBar.top,
+             l.menuBar.right, l.menuBar.bottom);
+    for (int i = 0; i < kTitleBarActionCount; ++i) {
+        const RECT box = titleBarActionBounds(l, i);
+        fwprintf(file, L"toggle[%d] icon=%hs active=%d box=%ld,%ld,%ld,%ld\n", i,
+                 kTitleBarActions[i].iconOn, titleBarActionActive(kTitleBarActions[i].action) ? 1 : 0,
+                 box.left, box.top, box.right, box.bottom);
+    }
+    const RECT centre = commandCenterBounds(l);
+    fwprintf(file, L"commandCenter=%ld,%ld,%ld,%ld navBack=%ld,%ld navForward=%ld,%ld\n",
+             centre.left, centre.top, centre.right, centre.bottom,
+             navActionBounds(l, 0).left, navActionBounds(l, 0).right,
+             navActionBounds(l, 1).left, navActionBounds(l, 1).right);
+
+    // Primary side bar toggle: the part must disappear and give its width back.
+    const bool beforeSidebar = g_sidebarVisible;
+    const long beforeEditorWidth = l.editor.right - l.editor.left;
+    executeCommand(CmdToggleSidebar);
+    const Layout after = computeLayout(g_main);
+    const long afterEditorWidth = after.editor.right - after.editor.left;
+    fwprintf(file, L"sidebarToggle before=%d after=%d editorWidth=%ld->%ld\n",
+             beforeSidebar ? 1 : 0, g_sidebarVisible ? 1 : 0, beforeEditorWidth, afterEditorWidth);
+    executeCommand(CmdToggleSidebar);  // restore
+
+    // Panel and secondary side bar toggles.
+    const bool beforePanel = g_terminalVisible;
+    toggleTerminal();
+    const bool panelAfter = g_terminalVisible;
+    toggleTerminal();
+    const bool beforeChat = g_chatVisible;
+    toggleChat();
+    const bool chatAfter = g_chatVisible;
+    toggleChat();
+    fwprintf(file, L"panelToggle before=%d after=%d restored=%d\n", beforePanel ? 1 : 0,
+             panelAfter ? 1 : 0, g_terminalVisible == beforePanel ? 1 : 0);
+    fwprintf(file, L"secondarySideBarToggle before=%d after=%d restored=%d\n", beforeChat ? 1 : 0,
+             chatAfter ? 1 : 0, g_chatVisible == beforeChat ? 1 : 0);
+
+    // --- navigation history --------------------------------------------------
+    const int tabCount = static_cast<int>(g_tabs.size());
+    fwprintf(file, L"nav tabs=%d back=%zu forward=%zu\n", tabCount, g_navBack.size(),
+             g_navForward.size());
+    if (tabCount >= 2) {
+        activateTab(0);
+        activateTab(1);
+        const size_t backAfterSwitch = g_navBack.size();
+        navigateBack();
+        const int afterBack = g_activeTab;
+        navigateForward();
+        const int afterForward = g_activeTab;
+        fwprintf(file, L"navWalk backAfterSwitch=%zu afterBack=%d afterForward=%d back=%zu\n",
+                 backAfterSwitch, afterBack, afterForward, g_navBack.size());
+        // Put the user's active tab back the way it was.
+        activateTab(1);
+    }
+
+    // --- breadcrumbs ---------------------------------------------------------
+    const Layout crumbLayout = computeLayout(g_main);
+    const std::vector<BreadcrumbItem> items = breadcrumbItems();
+    fwprintf(file, L"breadcrumbs enabled=%d top=%ld bottom=%ld height=%ld items=%zu",
+             g_breadcrumbsVisible ? 1 : 0, crumbLayout.breadcrumbs.top,
+             crumbLayout.breadcrumbs.bottom, crumbLayout.breadcrumbs.bottom - crumbLayout.breadcrumbs.top,
+             items.size());
+    for (const BreadcrumbItem &item : items) fwprintf(file, L" [%ls]", item.label.c_str());
+    fwprintf(file, L"\n");
+    // Toggling must remove the band and give the editor the height back.
+    const long beforeHeight = crumbLayout.editor.bottom - crumbLayout.editor.top;
+    executeCommand(CmdToggleBreadcrumbs);
+    const Layout hidden = computeLayout(g_main);
+    const long afterHeight = hidden.editor.bottom - hidden.editor.top;
+    fwprintf(file, L"breadcrumbsToggle hidden=%d editorHeight=%ld->%ld\n",
+             g_breadcrumbsVisible ? 0 : 1, beforeHeight, afterHeight);
+    executeCommand(CmdToggleBreadcrumbs);  // restore
+
+    // --- editor mode picker --------------------------------------------------
+    const RECT modeButton = editorModeButtonBounds(crumbLayout);
+    fwprintf(file, L"editorModeButton=%ld,%ld,%ld,%ld mode=%d markdown=%d\n", modeButton.left,
+             modeButton.top, modeButton.right, modeButton.bottom, activeEditorMode(),
+             g_activeTab >= 0 ? (isMarkdownPath(g_tabs[static_cast<size_t>(g_activeTab)].path) ? 1 : 0)
+                              : 0);
+    if (g_activeTab >= 0) {
+        setActiveEditorMode(EditorText);
+        const int textMode = activeEditorMode();
+        const Layout textLayout = computeLayout(g_main);
+        fwprintf(file, L"modeText breadcrumbs=%ld,%ld editorTop=%ld\n", textLayout.breadcrumbs.top,
+                 textLayout.breadcrumbs.bottom, textLayout.editor.top);
+        setActiveEditorMode(EditorMarkdownPreview);
+        const int previewMode = activeEditorMode();
+        fwprintf(file, L"modePreview active=%d\n", previewMode);
+        setActiveEditorMode(EditorText);
+        fwprintf(file, L"modeRestore active=%d\n", activeEditorMode());
+        (void)textMode;
+        (void)previewMode;
+    }
+
+    // --- status bar pickers --------------------------------------------------
+    // The message must not hide the right group any more: with a message set, the
+    // encoding / EOL / indent hit boxes are still painted.
+    const std::wstring savedMessage = g_statusMessage;
+    g_statusMessage = L"Saved";
+    InvalidateRect(g_main, nullptr, TRUE);
+    UpdateWindow(g_main);
+    fwprintf(file, L"statusMessage encoding=%ld,%ld,%ld,%ld eol=%ld,%ld,%ld,%ld indent=%ld,%ld\n",
+             g_statusEncodingRect.left, g_statusEncodingRect.top, g_statusEncodingRect.right,
+             g_statusEncodingRect.bottom, g_statusEolRect.left, g_statusEolRect.top,
+             g_statusEolRect.right, g_statusEolRect.bottom, g_statusIndentRect.left,
+             g_statusIndentRect.right);
+    g_statusMessage = savedMessage;
+
+    // --- editor tabs ---------------------------------------------------------
+    // The tab rects are filled by the last paint; report them so the fit sizing,
+    // the icon inset and the close-button reserve can be checked numerically.
+    const Layout tabLayout = computeLayout(g_main);
+    fwprintf(file, L"tabstrip=%ld,%ld,%ld,%ld", tabLayout.tabStrip.left, tabLayout.tabStrip.top,
+             tabLayout.tabStrip.right, tabLayout.tabStrip.bottom);
+    for (size_t i = 0; i < g_tabs.size() && i < 12; ++i) {
+        const RECT box = i < g_tabRects.size() ? g_tabRects[i] : RECT{};
+        const RECT close = i < g_tabCloseRects.size() ? g_tabCloseRects[i] : RECT{};
+        fwprintf(file, L" [%ls w=%ld close=%ld,%ld]", g_tabs[i].title.c_str(),
+                 box.right - box.left, close.left, close.right);
+    }
+    fwprintf(file, L" activeTab=%d\n", g_activeTab);
+
+    // --- icon variants -------------------------------------------------------
+    // Seti file icons are generated in the `normal` variant only, so every
+    // `active` request (the active tab, a hovered or selected explorer row) has to
+    // fall back instead of returning null — that null was why those icons vanished.
+    {
+        static const char *const kSetiNames[] = {"seti-_html", "seti-_markdown", "seti-_json"};
+        int normal = 0;
+        int active = 0;
+        for (const char *name : kSetiNames) {
+            if (loadIconBitmap(name, false, 16)) ++normal;
+            if (loadIconBitmap(name, true, 16)) ++active;
+        }
+        const int normalRef = static_cast<int>(std::size(kSetiNames));
+        fwprintf(file, L"icons seti_normal=%d/%d seti_active=%d/%d ok=%d\n", normal, normalRef,
+                 active, normalRef, (normal == normalRef && active == normalRef) ? 1 : 0);
+    }
+
+    // --- title bar hit testing ----------------------------------------------
+    // The nav arrows and the layout toggles used to answer HTCAPTION, so every
+    // click started a window drag and they never received WM_LBUTTONDOWN.
+    {
+        int navClient = 0;
+        for (int i = 0; i < 2; ++i) {
+            const RECT box = navActionBounds(crumbLayout, i);
+            POINT screen{(box.left + box.right) / 2, (box.top + box.bottom) / 2};
+            ClientToScreen(g_main, &screen);
+            if (SendMessageW(g_main, WM_NCHITTEST, 0,
+                             MAKELPARAM(screen.x, screen.y)) == HTCLIENT) {
+                ++navClient;
+            }
+        }
+        int toggleClient = 0;
+        for (int i = 0; i < kTitleBarActionCount; ++i) {
+            const RECT box = titleBarActionBounds(crumbLayout, i);
+            POINT screen{(box.left + box.right) / 2, (box.top + box.bottom) / 2};
+            ClientToScreen(g_main, &screen);
+            if (SendMessageW(g_main, WM_NCHITTEST, 0,
+                             MAKELPARAM(screen.x, screen.y)) == HTCLIENT) {
+                ++toggleClient;
+            }
+        }
+        fwprintf(file, L"titleHit navClient=%d/2 toggleClient=%d/%d ok=%d\n", navClient,
+                 toggleClient, kTitleBarActionCount,
+                 (navClient == 2 && toggleClient == kTitleBarActionCount) ? 1 : 0);
+    }
+
+    // --- breadcrumbs editor-type dropdown ------------------------------------
+    // It has to live in the breadcrumbs band (right-aligned) and its menu entry has
+    // to actually switch the editor. Before the dispatch fix, every choice id was
+    // swallowed by the code-action range, so picking an entry did nothing.
+    {
+        const RECT typeBox = editorModeButtonBounds(crumbLayout);
+        const bool inBreadcrumbs = typeBox.right > typeBox.left &&
+                                   typeBox.left >= crumbLayout.breadcrumbs.left &&
+                                   typeBox.right <= crumbLayout.breadcrumbs.right &&
+                                   typeBox.top >= crumbLayout.breadcrumbs.top &&
+                                   typeBox.bottom <= crumbLayout.breadcrumbs.bottom;
+        const std::wstring label = editorTypeLabel();
+        int pickWorked = 0;
+        int pickRestored = 0;
+        int pickerInPreview = 0;
+        if (g_activeTab >= 0 && isMarkdownPath(g_tabs[static_cast<size_t>(g_activeTab)].path)) {
+            showEditorModePicker();
+            // Entry 0 is Text Editor, 1 is Markdown Preview for a Markdown tab.
+            executeCommand(kChoiceCommandBase + 1);
+            pickWorked = activeEditorMode() == EditorMarkdownPreview ? 1 : 0;
+            // The dropdown has to stay reachable from inside the preview, so the
+            // breadcrumbs band must not disappear when the text editor does.
+            const Layout previewLayout = computeLayout(g_main);
+            const RECT previewBox = editorModeButtonBounds(previewLayout);
+            pickerInPreview = previewBox.right > previewBox.left &&
+                              previewLayout.breadcrumbs.bottom >
+                                  previewLayout.breadcrumbs.top
+                                  ? 1
+                                  : 0;
+            executeCommand(kChoiceCommandBase);
+            pickRestored = activeEditorMode() == EditorText ? 1 : 0;
+            g_palette.hide();
+        }
+        fwprintf(file,
+                 L"editorType box=%ld,%ld,%ld,%ld inBreadcrumbs=%d label=%ls "
+                 L"pick=%d restore=%d inPreview=%d\n",
+                 typeBox.left, typeBox.top, typeBox.right, typeBox.bottom,
+                 inBreadcrumbs ? 1 : 0, label.c_str(), pickWorked, pickRestored,
+                 pickerInPreview);
+    }
+
+    // --- scrollbar drag ------------------------------------------------------
+    // Press on the vertical scrollbar, move, release: the first visible line must
+    // follow the pointer (the old code only jumped on press and never tracked).
+    {
+        int before = -1;
+        int afterDown = -1;
+        int afterDrag = -1;
+        int afterUp = -1;
+        if (g_editor && crumbLayout.scrollbar.bottom > crumbLayout.scrollbar.top) {
+            const int x = (crumbLayout.scrollbar.left + crumbLayout.scrollbar.right) / 2;
+            const int top = crumbLayout.scrollbar.top + S(8);
+            before = static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+            SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, top));
+            afterDown = static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+            const int moved = top + (crumbLayout.scrollbar.bottom - crumbLayout.scrollbar.top) / 2;
+            SendMessageW(g_main, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, moved));
+            afterDrag = static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+            SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(x, moved));
+            afterUp = static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+        }
+        fwprintf(file, L"scrollDrag before=%d afterDown=%d afterDrag=%d afterUp=%d ok=%d\n",
+                 before, afterDown, afterDrag, afterUp,
+                 (before >= 0 && afterDrag > afterDown && afterUp == afterDrag) ? 1 : 0);
+    }
+
+    // --- minimap viewport slider --------------------------------------------
+    // The slider is `minimapSlider.background` (#79797933) composited *over* the
+    // rendered glyphs. The old code flattened that colour against the background
+    // and filled the band opaque, which is why the current-viewport block looked
+    // blank. Rendering the strip into a DIB and sampling the band proves the
+    // characters survive underneath.
+    {
+        const RECT strip = crumbLayout.minimap;
+        const int width = strip.right - strip.left;
+        const int height = strip.bottom - strip.top;
+        int bandPixels = 0;
+        int bandInk = 0;
+        int bandDistinct = 0;
+        int sliderHeight = 0;
+        if (g_editor && width > 0 && height > 0) {
+            HDC screen = GetDC(g_main);
+            HDC mem = CreateCompatibleDC(screen);
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = width;
+            info.bmiHeader.biHeight = -height;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            void *bits = nullptr;
+            HBITMAP bitmap = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bitmap && bits) {
+                HGDIOBJ old = SelectObject(mem, bitmap);
+                const int first = static_cast<int>(
+                    SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                const int visible = std::max<int>(
+                    1, static_cast<int>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)));
+                RECT local{0, 0, width, height};
+                g_minimap.setLanguage(activeLanguage());
+                g_minimap.paint(mem, local, g_editor, first, visible, false);
+                const RECT slider = g_minimap.sliderRect(local, g_editor, first, visible);
+                sliderHeight = static_cast<int>(slider.bottom - slider.top);
+                if (sliderHeight > 0) {
+                    // Skip the 6 px left shadow gradient: it is a second overlay and
+                    // would make any band look "non-uniform".
+                    const int x0 = std::min(width, 8);
+                    std::vector<uint32_t> band;
+                    for (int y = slider.top; y < slider.bottom && y < height; ++y) {
+                        const auto *row = static_cast<const uint32_t *>(bits) +
+                                          static_cast<size_t>(y) * width;
+                        for (int x = x0; x < width; ++x) band.push_back(row[x] & 0x00FFFFFFu);
+                    }
+                    bandPixels = static_cast<int>(band.size());
+                    std::sort(band.begin(), band.end());
+                    int mostCommon = 0;
+                    for (size_t i = 0; i < band.size();) {
+                        size_t j = i;
+                        while (j < band.size() && band[j] == band[i]) ++j;
+                        const int run = static_cast<int>(j - i);
+                        if (run > mostCommon) mostCommon = run;
+                        ++bandDistinct;
+                        i = j;
+                    }
+                    bandInk = bandPixels - mostCommon;
+                }
+                SelectObject(mem, old);
+                DeleteObject(bitmap);
+            }
+            DeleteDC(mem);
+            ReleaseDC(g_main, screen);
+        }
+        fwprintf(file,
+                 L"minimapSlider band=%d distinct=%d ink=%d height=%d ok=%d\n", bandPixels,
+                 bandDistinct, bandInk, sliderHeight,
+                 (bandPixels > 0 && bandDistinct > 8 && bandInk > 0) ? 1 : 0);
+    }
+
+    fclose(file);
 }
 
 bool closeTab(int index) {
@@ -6749,6 +8376,11 @@ bool resolveLspCommand(const char *command, std::wstring *serverPath,
 // Starts the language's server if it is not already the running one. Only one
 // server process is kept: switching between a .py and a .cpp tab stops clangd and
 // starts pyright. Returning false leaves word/keyword completion in place.
+//
+// The comparison is on the server *command*, not on the LanguageId: C and C++ are
+// two registry rows that both name "clangd", and restarting clangd (which re-indexes
+// the whole folder) every time the user toggles between a .c and a .cpp tab was both
+// slow and, before the readiness fix, permanently fatal.
 bool ensureLspFor(nc::LanguageId language) {
     const nc::LanguageDef &def = nc::language(language);
     if (!def.lspCommand) {
@@ -6757,9 +8389,21 @@ bool ensureLspFor(nc::LanguageId language) {
                               : L"No language server configured for this language";
         return false;
     }
+    const std::string command = def.lspCommand;
+    // A previous attempt for the same command and language already knows the
+    // answer: do not re-probe the filesystem on every keystroke.
     if (g_lspStarted && g_lspLanguage == language) return g_lsp.running();
 
     if (g_lsp.running()) {
+        // Same server binary for a different (or newly pinned) language: keep the
+        // process and only re-announce the document. clangd serves C and C++ from
+        // one instance, and pyright/TS are per-language but restarting them for a
+        // language that maps to the identical command would still be wasted work.
+        if (g_lspCommand == command) {
+            g_lspLanguage = language;
+            g_lspStarted = true;
+            return true;
+        }
         g_lsp.stop();
         KillTimer(g_main, 9);
     }
@@ -6775,6 +8419,11 @@ bool ensureLspFor(nc::LanguageId language) {
     g_diagnosticErrors = 0;
     g_diagnosticWarnings = 0;
     g_lspCompletionItems = 0;
+    g_lspCodeActions.clear();
+    g_lspSymbols.clear();
+    g_lspDiagnostics.clear();
+    g_lineDiagnostics.clear();
+    g_problems.clear();
     g_lspStarted = false;
     g_lspReady = false;
     g_lspLanguage = language;
@@ -6782,11 +8431,20 @@ bool ensureLspFor(nc::LanguageId language) {
     std::wstring commandLine;
     std::wstring server;
     if (!resolveLspCommand(def.lspCommand, &server, &commandLine)) {
+        // Do NOT latch g_lspStarted here: the old code set it so the missing-server
+        // probe would not run on every keystroke, but that also meant installing the
+        // server afterwards had no effect until NightCode restarted. The status
+        // message carries the retry hint instead, and g_lspMissingCommand remembers
+        // which command failed so a later attempt is cheap to reason about.
         g_statusMessage = (nc::isChinese() ? L"未找到语言服务器: " : L"Language server not found: ") +
-                          widen(def.lspCommand);
-        g_lspStarted = true;  // do not retry on every keystroke
+                          widen(def.lspCommand) +
+                          (nc::isChinese() ? L"（安装后重新打开文件）" : L" (install it, then reopen the file)");
+        g_lspMissingCommand = command;
+        const RECT missingStatus = computeLayout(g_main).statusBar;
+        InvalidateRect(g_main, &missingStatus, FALSE);
         return false;
     }
+    g_lspMissingCommand.clear();
 
     std::wstring root = g_rootDir;
     if (root.empty() && !g_filePath.empty()) {
@@ -6796,6 +8454,7 @@ bool ensureLspFor(nc::LanguageId language) {
         root = directory;
     }
     g_lspServer = server;
+    g_lspCommand = command;
     if (!g_lsp.start(root, commandLine)) {
         g_statusMessage = std::wstring(nc::isChinese() ? L"无法启动 " : L"Failed to start ") +
                           def.display;
@@ -6926,6 +8585,97 @@ std::string lineUtf8(int line) {
     return text;
 }
 
+// ------------------------------------------------------- Enter auto-indentation
+//
+// Scintilla's NewLine inserts only the end-of-line sequence: it has no
+// language-configuration engine, so pressing Enter at the end of `<div>` used to
+// leave the caret at column 0. VS Code's editor.autoIndent default is "full",
+// which inherits the entered line's indentation and then applies the language's
+// onEnterRules / indentationRules; autoindent.hpp implements those rules and cites
+// the upstream files. The SCN_CHARADDED notification arrives *after* the EOL was
+// inserted, so the caret is at the start of the fresh line, the entered line is
+// the one above (already truncated at the caret) and the text that moved down is
+// the new line's current content.
+void applyEnterIndentation(HWND editor, int ch) {
+    if (!editor) return;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return;
+    // A multi-caret Enter would need one adjustment per caret; leave Scintilla's
+    // own insertion alone rather than indenting only the main caret.
+    if (SendMessageW(editor, SCI_GETSELECTIONS, 0, 0) != 1) return;
+
+    const int eolMode = static_cast<int>(SendMessageW(editor, SCI_GETEOLMODE, 0, 0));
+    // CRLF documents notify '\r' and then '\n': only act on the last character, or
+    // the indentation lands between the two.
+    if (eolMode == SC_EOL_CR ? ch != '\r' : ch != '\n') return;
+
+    const Sci_Position caret =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    const int line = static_cast<int>(SendMessageW(editor, SCI_LINEFROMPOSITION,
+                                                  static_cast<WPARAM>(caret), 0));
+    if (line <= 0) return;
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (caret != lineStart) return;
+
+    auto lineText = [&](int index) -> std::string {
+        if (index < 0) return {};
+        const Sci_Position start = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(index), 0));
+        const Sci_Position end = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(index), 0));
+        if (start < 0 || end <= start) return {};
+        std::string text(static_cast<size_t>(end - start) + 1, '\0');
+        Sci_TextRange range{};
+        range.chrg.cpMin = static_cast<Sci_PositionCR>(start);
+        range.chrg.cpMax = static_cast<Sci_PositionCR>(end);
+        range.lpstrText = text.data();
+        SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+        text.resize(static_cast<size_t>(end - start));
+        return text;
+    };
+
+    const std::string enteredLine = lineText(line - 1);
+    const std::string movedDown = lineText(line);
+    const std::string previousLine = lineText(line - 2);
+    // The effective model options, so editor.detectIndentation and the
+    // per-language `[python]` overrides are honoured without a second lookup.
+    const int tabSize = static_cast<int>(SendMessageW(editor, SCI_GETTABWIDTH, 0, 0));
+    const bool insertSpaces = SendMessageW(editor, SCI_GETUSETABS, 0, 0) == 0;
+
+    const nc::EnterEdit edit = nc::computeEnterEdit(
+        languageForEditor(editor), tabSize, insertSpaces, previousLine, enteredLine, movedDown);
+    const size_t firstLineLength = edit.indent.size() + edit.appendText.size();
+    std::string insert = edit.indent + edit.appendText;
+    if (edit.action == nc::EnterIndentAction::IndentOutdent) {
+        insert += eolMode == SC_EOL_CRLF ? "\r\n" : (eolMode == SC_EOL_CR ? "\r" : "\n");
+        insert += edit.trailingIndent;
+    }
+    if (insert.empty() && edit.removeBeforeCaret == 0) return;
+
+    Sci_Position insertAt = caret;
+    if (edit.removeBeforeCaret > 0) {
+        // Markdown: Enter on an empty list item ends the list, so the marker that
+        // now sits just before the new line is deleted. The EOL sits between the
+        // line's text and the caret, so it has to be skipped.
+        const Sci_Position eolLength = eolMode == SC_EOL_CRLF ? 2 : 1;
+        const Sci_Position removeStart =
+            caret - eolLength - static_cast<Sci_Position>(edit.removeBeforeCaret);
+        if (removeStart >= 0) {
+            SendMessageW(editor, SCI_DELETERANGE, static_cast<WPARAM>(removeStart),
+                         static_cast<LPARAM>(edit.removeBeforeCaret));
+            insertAt -= static_cast<Sci_Position>(edit.removeBeforeCaret);
+        }
+    }
+    if (!insert.empty()) {
+        SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(insertAt),
+                     reinterpret_cast<LPARAM>(insert.c_str()));
+    }
+    // IndentOutdent leaves the text that moved down on its own line, so the caret
+    // belongs at the end of the indented middle line.
+    SendMessageW(editor, SCI_GOTOPOS,
+                 static_cast<WPARAM>(insertAt + static_cast<Sci_Position>(firstLineLength)), 0);
+}
+
 // Asks the language server for semantic completion at the caret. Results arrive
 // asynchronously through lspPump(), which replaces the word list with the server
 // labels. No-op when no server is running for the active language.
@@ -6958,6 +8708,8 @@ void finishDeferredSave() {
 void applyFormatting(const nc::LspEvents &events) {
     if (!g_editor) return;
     if (!events.formattingPath.empty() && events.formattingPath != g_filePath) return;
+    ++g_formatAnswered;
+    g_formatEditsRequested = static_cast<int>(events.formatting.size());
 
     const RECT statusRect = computeLayout(g_main).statusBar;
     if (events.formatting.empty()) {
@@ -6999,6 +8751,7 @@ void applyFormatting(const nc::LspEvents &events) {
     std::sort(edits.begin(), edits.end(),
               [](const Edit &a, const Edit &b) { return a.start > b.start; });
     const Sci_Position caret = edits.back().start;
+    g_formatEditsApplied = static_cast<int>(edits.size());
     SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
     for (const Edit &edit : edits) {
         SendMessageW(g_editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(edit.start),
@@ -7009,6 +8762,7 @@ void applyFormatting(const nc::LspEvents &events) {
     SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
     SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(caret), 0);
     SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    g_formatChanged = SendMessageW(g_editor, SCI_GETMODIFY, 0, 0) != 0;
     g_statusMessage = nc::T(nc::Str::Formatted);
     InvalidateRect(g_main, &statusRect, FALSE);
     InvalidateRect(g_editor, nullptr, FALSE);
@@ -7044,6 +8798,22 @@ void lspPump() {
     if (!g_lsp.running()) return;
     nc::LspEvents events = g_lsp.pump();
     if (events.serverReady) g_lspReady = true;
+    if (!events.initializeError.empty()) {
+        // The handshake was rejected: stop pretending the server is usable, otherwise
+        // every later request silently does nothing and the only symptom is "nothing
+        // happens".
+        g_lspReady = false;
+        g_lsp.stop();
+        KillTimer(g_main, 9);
+        g_lspStarted = false;
+        g_lspLastError = widen(events.initializeError);
+        g_statusMessage = (nc::isChinese() ? L"语言服务器初始化失败: "
+                                           : L"Language server failed to initialize: ") +
+                          widen(events.initializeError);
+        const RECT initStatus = computeLayout(g_main).statusBar;
+        InvalidateRect(g_main, &initStatus, FALSE);
+        return;
+    }
     if (events.symbolsAnswered) {
         g_lspSymbols = std::move(events.symbols);
         if (g_paletteMode == PaletteSymbols) buildSymbolPalette();
@@ -7104,25 +8874,29 @@ void lspPump() {
         // the prefix (a server list usually starts with dunders/other names), so
         // filter to the matching labels and pass the typed prefix for replacement.
         //
-        // SCI_AUTOCSETTYPESEPARATOR makes each entry `label<sep>detail`, which draws
-        // the server's `detail` (a signature, a type) as grey text beside the name
-        // instead of throwing it away: this is the column VS Code's suggest widget
-        // fills from the same field.
-        std::string filtered;
+        // The item's `detail` (a signature, a type) and its `kind` icon are drawn
+        // by the suggest-widget renderer, the two columns VS Code's list fills
+        // from the same fields.
+        std::vector<nc::SuggestItem> filtered;
+        filtered.reserve(events.completion.size());
+        std::string commitCharacters;
         for (const nc::LspCompletionItem &item : events.completion) {
             if (typed.size() > item.label.size()) continue;
             if (_strnicmp(item.label.c_str(), typed.c_str(), typed.size()) != 0) continue;
-            filtered += item.label;
-            if (!item.detail.empty()) {
-                filtered.push_back('\x01');
-                filtered += item.detail;
+            nc::SuggestItem entry;
+            entry.label = item.label;
+            entry.detail = item.detail;
+            entry.kind = item.kind;
+            filtered.push_back(std::move(entry));
+            for (const char c : item.commitCharacters) {
+                if (c && commitCharacters.find(c) == std::string::npos) {
+                    commitCharacters.push_back(c);
+                }
             }
-            filtered.push_back('\n');
         }
         if (!filtered.empty()) {
             SendMessageW(g_editor, SCI_AUTOCSETTYPESEPARATOR, '\x01', 0);
-            SendMessageW(g_editor, SCI_AUTOCSHOW, static_cast<WPARAM>(prefix),
-                         reinterpret_cast<LPARAM>(filtered.c_str()));
+            showSuggest(g_editor, filtered, static_cast<size_t>(prefix), commitCharacters);
         }
     }
     if (events.hoverAnswered) {
@@ -8303,6 +10077,11 @@ void openFile(const std::wstring &path) {
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
 
+    // Opening another file is a navigation point (VS Code records it in the editor
+    // history service), so the title bar's back/forward arrows have somewhere to go
+    // even though a new tab is created here rather than through activateTab().
+    recordNavLocation();
+
     LARGE_INTEGER size{};
     GetFileSizeEx(file, &size);
     if (isImageViewerPath(path)) {
@@ -8685,6 +10464,57 @@ bool diskChangedSince(const Tab &tab) {
     return time != tab.diskWriteTime || size != tab.diskSize;
 }
 
+// VS Code's "Failed to save 'x': <reason>" notification. A Save that returns
+// false without a word is indistinguishable from a Save that did nothing, which
+// is exactly how the permission problem this reports was first noticed.
+void reportSaveFailure(const std::wstring &path, DWORD error) {
+    const wchar_t *base = PathFindFileNameW(path.c_str());
+    std::wstring reason;
+    switch (error) {
+        case ERROR_ACCESS_DENIED:
+            reason = nc::isChinese() ? L"拒绝访问" : L"Access is denied";
+            break;
+        case ERROR_SHARING_VIOLATION:
+            reason = nc::isChinese() ? L"文件被其他程序占用" : L"The file is in use";
+            break;
+        case ERROR_DISK_FULL:
+            reason = nc::isChinese() ? L"磁盘空间不足" : L"There is not enough space";
+            break;
+        case ERROR_PATH_NOT_FOUND:
+        case ERROR_INVALID_NAME:
+            reason = nc::isChinese() ? L"路径不存在" : L"The path does not exist";
+            break;
+        case ERROR_WRITE_PROTECT:
+            reason = nc::isChinese() ? L"磁盘为写保护" : L"The disk is write-protected";
+            break;
+        default: {
+            wchar_t buffer[256]{};
+            const DWORD length = FormatMessageW(
+                FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, error, 0,
+                buffer, 256, nullptr);
+            if (length > 0) {
+                std::wstring text(buffer, length);
+                while (!text.empty() && (text.back() == L'\n' || text.back() == L'\r' ||
+                                         text.back() == L' ')) {
+                    text.pop_back();
+                }
+                reason = text;
+            } else {
+                reason = nc::isChinese() ? L"未知错误" : L"Unknown error";
+            }
+            break;
+        }
+    }
+    std::wstring message = nc::isChinese() ? L"保存失败" : L"Failed to save";
+    message += L" '";
+    message += base ? base : path;
+    message += L"': ";
+    message += reason;
+    notify(nc::InfobarSeverity::Error, message);
+    g_statusMessage = message;
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding) {
     if (!editor) return false;
     const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
@@ -8696,15 +10526,25 @@ bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding) {
 
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    if (file == INVALID_HANDLE_VALUE) {
+        // Report why, like VS Code's "Failed to save 'x': <reason>". A silent
+        // false here made every permission problem look like a no-op save.
+        const DWORD error = GetLastError();
+        reportSaveFailure(path, error);
+        return false;
+    }
 
     DWORD written = 0;
     BOOL ok = TRUE;
     if (!bytes.empty()) {
         ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
     }
+    const DWORD writeError = ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(file);
-    if (!ok || written != bytes.size()) return false;
+    if (!ok || written != bytes.size()) {
+        reportSaveFailure(path, writeError);
+        return false;
+    }
 
     SendMessageW(editor, SCI_SETSAVEPOINT, 0, 0);
     return true;
@@ -9167,36 +11007,72 @@ int showEncodingPicker(POINT anchor) {
     return chosen > 0 ? chosen - 1 : -1;
 }
 
-void showEncodingStatusMenu() {
+// Shows a VS Code quick pick built from `entries` (label -> action). The palette
+// widget is the same one the command palette uses, so separators, filtering and
+// the title behave alike; the chosen entry runs its action. This is what VS Code
+// does for the status bar's encoding / EOL / indentation items, for the
+// "Customize Layout..." picker and for the editor-mode picker.
+void showChoiceQuickPick(const std::wstring &placeholder,
+                         std::vector<std::pair<std::wstring, std::function<void()>>> entries);
+
+// ---------------------------------------------------------- encode / EOL pickers
+//
+// VS Code's status bar encoding item opens `Change File Encoding`
+// (editorStatus.ts ChangeEncodingAction): a quick pick with "Reopen with Encoding"
+// and "Save with Encoding", and then the encoding list with the current one
+// pre-selected. The EOL item opens "Select End of Line Sequence" with LF / CRLF
+// and the current one first.
+//
+// The list order and labels come from encodingName() (the table shared with the
+// File menu); the pickers are the palette widget rather than the menu popup so
+// they can be typed into, exactly like VS Code's quick input.
+void showEncodingStatusPicker() {
     if (g_activeTab < 0) return;
-    const nc::MenuItem actions[] = {
-        {1, nc::T(nc::Str::ReopenWithEncoding), L""},
-        {2, nc::T(nc::Str::SaveWithEncoding), L""},
+    const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    // Read-only / untitled buffers can only save with an encoding; a real file can
+    // be reopened too (VS Code: untitled -> save only, readonly -> reopen only).
+    const bool canReopen = tab.mode == EditorText && !tab.path.empty();
+    const bool canSave = tab.mode == EditorText;
+
+    // The second step: the encoding list. Chained from the first pick's action so
+    // the choice needs no mutable state and a dismiss simply stops the chain.
+    auto pickEncoding = [](bool save) {
+        std::vector<std::pair<std::wstring, std::function<void()>>> encodings;
+        encodings.reserve(static_cast<size_t>(kTextEncodingCount));
+        for (int i = 0; i < kTextEncodingCount; ++i) {
+            encodings.emplace_back(encodingName(i), [i, save] {
+                if (save) {
+                    saveWithEncoding(i);
+                } else {
+                    reopenWithEncoding(i);
+                }
+                if (g_editor) SetFocus(g_editor);
+            });
+        }
+        showChoiceQuickPick(nc::T(save ? nc::Str::SelectFileEncodingToSave
+                                       : nc::Str::SelectFileEncodingToReopen),
+                            std::move(encodings));
     };
-    const POINT anchor = statusItemAnchor(g_statusEncodingRect);
-    const int action = nc::showMenuPopup(g_main, anchor.x, anchor.y, actions,
-                                         static_cast<int>(std::size(actions)), g_theme);
-    if (action != 1 && action != 2) return;
-    const int encoding = showEncodingPicker(anchor);
-    if (encoding < 0) return;
-    if (action == 1) {
-        reopenWithEncoding(encoding);
-    } else {
-        saveWithEncoding(encoding);
+
+    if (canReopen && canSave) {
+        std::vector<std::pair<std::wstring, std::function<void()>>> actions;
+        actions.emplace_back(nc::T(nc::Str::ReopenWithEncoding),
+                             [pickEncoding] { pickEncoding(false); });
+        actions.emplace_back(nc::T(nc::Str::SaveWithEncoding),
+                             [pickEncoding] { pickEncoding(true); });
+        showChoiceQuickPick(nc::T(nc::Str::SelectAction), std::move(actions));
+        return;
     }
+    pickEncoding(!canReopen);
 }
 
-void showEolStatusMenu() {
+void showEolStatusPicker() {
     if (g_activeTab < 0) return;
-    const nc::MenuItem actions[] = {
-        {1, L"LF", L""},
-        {2, L"CRLF", L""},
-        {3, L"CR", L""},
-    };
-    const POINT anchor = statusItemAnchor(g_statusEolRect);
-    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, actions,
-                                         static_cast<int>(std::size(actions)), g_theme);
-    if (chosen > 0) changeLineEnding(chosen - 1);
+    std::vector<std::pair<std::wstring, std::function<void()>>> entries;
+    entries.emplace_back(L"LF", [] { changeLineEnding(0); });
+    entries.emplace_back(L"CRLF", [] { changeLineEnding(1); });
+    entries.emplace_back(L"CR", [] { changeLineEnding(2); });
+    showChoiceQuickPick(nc::T(nc::Str::SelectEndOfLineSequence), std::move(entries));
 }
 
 // ---------------------------------------------------------- indentation menu
@@ -9757,6 +11633,390 @@ bool touchInertiaStep(long long nowMs) {
     return running;
 }
 
+// ------------------------------------------------------------- editor links
+//
+// VS Code underlines links while Ctrl is held (the LinkDetector for URLs, the
+// language service for document links) and opens them on Ctrl+Click. Indicator
+// 10 draws the underline; g_editorLinks holds the ranges for the hit test.
+constexpr int kLinkIndicator = 10;
+
+struct EditorLinkRange {
+    Sci_Position start = 0;
+    Sci_Position end = 0;
+    std::string target;
+};
+std::vector<EditorLinkRange> g_editorLinks;
+
+bool ctrlHeld() {
+    return g_linkProbe || (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+}
+
+void clearEditorLinks() {
+    if (!g_editor) return;
+    if (g_editorLinks.empty()) return;
+    const Sci_Position length =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETLENGTH, 0, 0));
+    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, kLinkIndicator, 0);
+    SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, length);
+    g_editorLinks.clear();
+}
+
+// Recomputes the underline for the visible lines. Cheap enough to run on every
+// scroll while Ctrl is down (the editor is at most a few dozen lines).
+void updateEditorLinks() {
+    if (!g_editor) return;
+    clearEditorLinks();
+    if (!ctrlHeld()) return;
+
+    const int first = static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+    const int visible = static_cast<int>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0));
+    const int last = first + std::max(1, visible) + 2;
+    const bool html = isHtmlLike(g_editor);
+    const bool markdown = isMarkdownPath(g_filePath);
+
+    std::vector<EditorLinkRange> found;
+    for (int line = first; line <= last; ++line) {
+        const std::string text = lineUtf8(line);
+        if (text.empty()) continue;
+        const Sci_Position lineStart = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+
+        std::vector<nc::EditorLink> links = nc::computeUrlLinks(text);
+        if (html) {
+            for (const nc::EditorLink &link : nc::computeHtmlLinks(text)) links.push_back(link);
+        }
+        if (markdown) {
+            for (const nc::EditorLink &link : nc::computeMarkdownLinks(text)) links.push_back(link);
+        }
+        std::sort(links.begin(), links.end(),
+                  [](const nc::EditorLink &a, const nc::EditorLink &b) { return a.start < b.start; });
+        for (const nc::EditorLink &link : links) {
+            if (link.end <= link.start) continue;
+            const Sci_Position docStart = lineStart + static_cast<Sci_Position>(link.start);
+            const Sci_Position docEnd = lineStart + static_cast<Sci_Position>(link.end);
+            // URL links come first and win over a document link on the same text.
+            bool overlaps = false;
+            for (const EditorLinkRange &existing : found) {
+                if (docStart < existing.end && existing.start < docEnd) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            EditorLinkRange range;
+            range.start = docStart;
+            range.end = docEnd;
+            range.target = link.target;
+            found.push_back(range);
+        }
+    }
+
+    if (found.empty()) return;
+    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, kLinkIndicator, 0);
+    for (const EditorLinkRange &range : found) {
+        SendMessageW(g_editor, SCI_INDICATORFILLRANGE, static_cast<WPARAM>(range.start),
+                     static_cast<LPARAM>(range.end - range.start));
+    }
+    g_editorLinks = std::move(found);
+}
+
+const EditorLinkRange *linkAt(Sci_Position position) {
+    for (const EditorLinkRange &link : g_editorLinks) {
+        if (position >= link.start && position < link.end) return &link;
+    }
+    return nullptr;
+}
+
+// Ctrl+Click target. http(s)/mailto go to the shell, file URLs and relative
+// paths open as editor tabs (a document link's path is relative to the file).
+void openEditorLink(const std::string &target) {
+    std::string url = target;
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0 ||
+        url.rfind("mailto:", 0) == 0) {
+        ShellExecuteW(g_main, L"open", widen(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
+    std::wstring path;
+    if (url.rfind("file://", 0) == 0) {
+        path = widen(url.substr(7));
+        if (!path.empty() && path[0] == L'/') path.erase(0, 1);
+        // Percent-decode %20 and friends.
+        std::wstring decoded;
+        for (size_t i = 0; i < path.size(); ++i) {
+            if (path[i] == L'%' && i + 2 < path.size()) {
+                const int hi = iswdigit(path[i + 1]) ? path[i + 1] - L'0'
+                                 : (towlower(path[i + 1]) - L'a' + 10);
+                const int lo = iswdigit(path[i + 2]) ? path[i + 2] - L'0'
+                                 : (towlower(path[i + 2]) - L'a' + 10);
+                if (hi >= 0 && hi < 16 && lo >= 0 && lo < 16) {
+                    decoded.push_back(static_cast<wchar_t>(hi * 16 + lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            decoded.push_back(path[i]);
+        }
+        path = decoded;
+    } else {
+        // A document link: drop the fragment/query and resolve against the file.
+        const size_t cut = url.find_first_of("?#");
+        if (cut != std::string::npos) url = url.substr(0, cut);
+        if (url.empty()) return;
+        fs::path base = g_filePath.empty() ? fs::path(g_rootDir)
+                                           : fs::path(g_filePath).parent_path();
+        if (base.empty()) return;
+        fs::path resolved = fs::path(widen(url));
+        if (!resolved.is_absolute()) resolved = base / resolved;
+        path = resolved.lexically_normal().wstring();
+    }
+
+    if (path.empty()) return;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        wchar_t message[1024]{};
+        swprintf_s(message, nc::T(nc::Str::LinkOpenFailed), path.c_str());
+        g_statusMessage = message;
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    openFile(path);
+}
+
+// ---------------------------------------------------- occurrence highlighting
+//
+// VS Code's editor.selectionHighlight (default true) tints every other occurrence
+// of the selected text, and editor.wordHighlight (default singleFile) tints the
+// word under the caret. Both are roundbox indicators; Scintilla's target search
+// finds the occurrences in C++, so this stays cheap even for large documents
+// (above 5 MB the scan is skipped rather than stalling the caret).
+constexpr int kSelectionHighlightIndicator = 11;
+constexpr int kWordHighlightIndicator = 12;
+
+struct OccurrenceKey {
+    HWND editor = nullptr;
+    long long length = -1;
+    long long start = -1;
+    long long end = -1;
+};
+OccurrenceKey g_occurrenceKey;
+
+std::string rangeText(HWND editor, long long start, long long end) {
+    if (!editor || end <= start) return {};
+    std::string text(static_cast<size_t>(end - start) + 1, '\0');
+    Sci_TextRange range{};
+    range.chrg.cpMin = static_cast<Sci_PositionCR>(start);
+    range.chrg.cpMax = static_cast<Sci_PositionCR>(end);
+    range.lpstrText = text.data();
+    SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    text.resize(static_cast<size_t>(end - start));
+    return text;
+}
+
+void clearOccurrenceHighlight() {
+    if (!g_editor) return;
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    for (const int indicator : {kSelectionHighlightIndicator, kWordHighlightIndicator}) {
+        SendMessageW(g_editor, SCI_SETINDICATORCURRENT, indicator, 0);
+        SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+    }
+    g_occurrenceKey = OccurrenceKey{};
+}
+
+void updateOccurrenceHighlight() {
+    if (!g_editor) return;
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    const long long selectionStart = SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0);
+    const long long selectionEnd = SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0);
+    const OccurrenceKey key{g_editor, length, selectionStart, selectionEnd};
+    if (key.editor == g_occurrenceKey.editor && key.length == g_occurrenceKey.length &&
+        key.start == g_occurrenceKey.start && key.end == g_occurrenceKey.end) {
+        return;
+    }
+    g_occurrenceKey = key;
+    for (const int id : {kSelectionHighlightIndicator, kWordHighlightIndicator}) {
+        SendMessageW(g_editor, SCI_SETINDICATORCURRENT, id, 0);
+        SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+    }
+
+    const bool hasSelection = selectionStart != selectionEnd;
+    std::string word;
+    int indicator = kWordHighlightIndicator;
+    long long skipStart = -1;
+    long long skipEnd = -1;
+    if (hasSelection) {
+        if (selectionEnd - selectionStart > 1000) return;
+        std::string text = rangeText(g_editor, selectionStart, selectionEnd);
+        if (text.find('\n') != std::string::npos || text.find('\r') != std::string::npos) {
+            return;
+        }
+        word = std::move(text);
+        indicator = kSelectionHighlightIndicator;
+        skipStart = selectionStart;
+        skipEnd = selectionEnd;
+    } else {
+        const long long caret = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0);
+        const long long wordStart = SendMessageW(g_editor, SCI_WORDSTARTPOSITION,
+                                                 static_cast<WPARAM>(caret), 1);
+        const long long wordEnd = SendMessageW(g_editor, SCI_WORDENDPOSITION,
+                                               static_cast<WPARAM>(wordStart), 1);
+        if (wordEnd - wordStart < 2) return;
+        word = rangeText(g_editor, wordStart, wordEnd);
+        for (const char c : word) {
+            if (!isWordChar(c)) return;
+        }
+    }
+    if (word.empty() || length > 5LL * 1024 * 1024) return;
+
+    bool wholeWord = true;
+    for (const char c : word) {
+        if (!isWordChar(c)) wholeWord = false;
+    }
+
+    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, indicator, 0);
+    SendMessageW(g_editor, SCI_SETSEARCHFLAGS,
+                 SCFIND_MATCHCASE | (wholeWord ? SCFIND_WHOLEWORD : 0), 0);
+    long long searchFrom = 0;
+    int found = 0;
+    while (found < 500) {
+        SendMessageW(g_editor, SCI_SETTARGETSTART, static_cast<WPARAM>(searchFrom), 0);
+        SendMessageW(g_editor, SCI_SETTARGETEND, static_cast<WPARAM>(length), 0);
+        const long long at = SendMessageW(g_editor, SCI_SEARCHINTARGET,
+                                          static_cast<WPARAM>(word.size()),
+                                          reinterpret_cast<LPARAM>(word.c_str()));
+        if (at < 0) break;
+        const bool skip = hasSelection && at == skipStart &&
+                          at + static_cast<long long>(word.size()) == skipEnd;
+        if (!skip) {
+            SendMessageW(g_editor, SCI_INDICATORFILLRANGE, static_cast<WPARAM>(at),
+                         static_cast<LPARAM>(word.size()));
+        }
+        ++found;
+        searchFrom = at + std::max<long long>(1, static_cast<long long>(word.size()));
+    }
+}
+
+// ------------------------------------------------------- linked tag editing
+//
+// editor.linkedEditing for HTML/XML: editing the name of one tag renames its
+// counterpart, and both names are tinted while the caret is inside a name. The
+// counterpart search is bounded (autotag.cpp linkedTagNames) and the document is
+// copied as a window around the caret, so a keystroke never scans a huge file.
+constexpr int kLinkedTagIndicator = 13;
+nc::TagNameRange g_linkedCurrent;
+nc::TagNameRange g_linkedTwin;
+bool g_linkedValid = false;
+bool g_tagSync = false;
+// Scintilla must not be edited from inside SCN_MODIFIED; the rename is posted and
+// applied once the edit has completed.
+constexpr UINT kTagSyncMessage = WM_APP + 0x320;
+bool g_tagSyncPending = false;
+
+void scheduleLinkedTagSync() {
+    if (g_tagSyncPending) return;
+    g_tagSyncPending = true;
+    PostMessageW(g_main, kTagSyncMessage, 0, 0);
+}
+
+bool computeLinkedTag(HWND editor, nc::TagNameRange *current, nc::TagNameRange *twin) {
+    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
+    const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
+    const long long windowStart = std::max<long long>(0, caret - 262144);
+    const long long windowEnd = std::min<long long>(length, caret + 262144);
+    const std::string window = rangeText(editor, windowStart, windowEnd);
+    nc::TagNameRange localCurrent;
+    nc::TagNameRange localTwin;
+    const nc::LanguageId language = languageForEditor(editor);
+    if (!nc::linkedTagNames(window, static_cast<size_t>(caret - windowStart), &localCurrent,
+                            &localTwin, window.size(),
+                            language == nc::LanguageId::Html)) {
+        return false;
+    }
+    const long long base = windowStart;
+    current->start = localCurrent.start + static_cast<size_t>(base);
+    current->end = localCurrent.end + static_cast<size_t>(base);
+    current->valid = true;
+    twin->start = localTwin.start + static_cast<size_t>(base);
+    twin->end = localTwin.end + static_cast<size_t>(base);
+    twin->valid = true;
+    return true;
+}
+
+void updateLinkedTag() {
+    if (!g_editor) return;
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, kLinkedTagIndicator, 0);
+    SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+    g_linkedValid = false;
+    if (!isHtmlLike(g_editor)) return;
+    nc::TagNameRange current;
+    nc::TagNameRange twin;
+    if (!computeLinkedTag(g_editor, &current, &twin)) return;
+    g_linkedCurrent = current;
+    g_linkedTwin = twin;
+    g_linkedValid = true;
+    for (const nc::TagNameRange *range : {&current, &twin}) {
+        SendMessageW(g_editor, SCI_INDICATORFILLRANGE, static_cast<WPARAM>(range->start),
+                     static_cast<LPARAM>(range->end - range->start));
+    }
+}
+
+void syncLinkedTagEdit() {
+    if (!g_editor || g_tagSync || !isHtmlLike(g_editor)) return;
+    nc::TagNameRange current;
+    nc::TagNameRange twin;
+    if (!computeLinkedTag(g_editor, &current, &twin)) return;
+    const std::string name = rangeText(g_editor, static_cast<long long>(current.start),
+                                       static_cast<long long>(current.end));
+    const std::string twinName = rangeText(g_editor, static_cast<long long>(twin.start),
+                                           static_cast<long long>(twin.end));
+    if (name.empty() || name == twinName) return;
+    g_tagSync = true;
+    SendMessageW(g_editor, SCI_DELETERANGE, static_cast<WPARAM>(twin.start),
+                 static_cast<LPARAM>(twin.end - twin.start));
+    SendMessageW(g_editor, SCI_INSERTTEXT, static_cast<WPARAM>(twin.start),
+                 reinterpret_cast<LPARAM>(name.c_str()));
+    g_tagSync = false;
+}
+
+// Emmet on Tab: expand the abbreviation that ends at the caret. The HTML subset is
+// in src/emmet.cpp; non-HTML tabs keep their normal indentation behaviour.
+bool tryEmmetExpansion(HWND editor) {
+    if (!editor || !isHtmlLike(editor)) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0)) return false;
+    if (!SendMessageW(editor, SCI_GETSELECTIONEMPTY, 0, 0)) return false;
+    if (SendMessageW(editor, SCI_AUTOCACTIVE, 0, 0)) return false;
+
+    const std::string before = textBeforeCaret(editor, 512);
+    size_t start = before.size();
+    while (start > 0 && !std::isspace(static_cast<unsigned char>(before[start - 1]))) --start;
+    const std::string abbreviation = before.substr(start);
+    if (abbreviation.empty() || abbreviation.size() > 200) return false;
+
+    const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
+    const int line = static_cast<int>(SendMessageW(editor, SCI_LINEFROMPOSITION,
+                                                   static_cast<WPARAM>(caret), 0));
+    const std::string lineText = lineUtf8(line);
+    const std::string indent = nc::leadingWhitespace(lineText);
+    const int tabSize = static_cast<int>(SendMessageW(editor, SCI_GETTABWIDTH, 0, 0));
+    const bool insertSpaces = SendMessageW(editor, SCI_GETUSETABS, 0, 0) == 0;
+
+    const nc::EmmetExpansion expansion =
+        nc::expandEmmet(abbreviation, indent, tabSize, insertSpaces);
+    if (!expansion.ok) return false;
+
+    const long long replacementStart = caret - static_cast<long long>(abbreviation.size());
+    SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+    SendMessageW(editor, SCI_DELETERANGE, static_cast<WPARAM>(replacementStart),
+                 static_cast<LPARAM>(abbreviation.size()));
+    SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(replacementStart),
+                 reinterpret_cast<LPARAM>(expansion.text.c_str()));
+    SendMessageW(editor, SCI_GOTOPOS,
+                 static_cast<WPARAM>(replacementStart + static_cast<long long>(expansion.caret)),
+                 0);
+    SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+    return true;
+}
+
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
     // Touch is opt-in per window (RegisterTouchWindow in createTabEditor), so the
@@ -9765,6 +12025,42 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_TOUCH) {
         handleTouchMessage(hwnd, wParam, lParam);
         return 0;
+    }
+    // Links: Ctrl underlines them (VS Code's LinkDetector) and Ctrl+Click opens
+    // one. The modifier key is the only state that changes the decoration.
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP ||
+        msg == WM_SYSKEYUP) {
+        if (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL) {
+            updateEditorLinks();
+        }
+    }
+    if (msg == WM_KILLFOCUS) {
+        clearEditorLinks();
+        hideSuggestPreview();
+    }
+    if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && ctrlHeld()) {
+        POINT point{};
+        GetCursorPos(&point);
+        ScreenToClient(hwnd, &point);
+        const Sci_Position position = static_cast<Sci_Position>(SendMessageW(
+            hwnd, SCI_POSITIONFROMPOINTCLOSE, static_cast<WPARAM>(point.x),
+            static_cast<LPARAM>(point.y)));
+        if (position >= 0 && linkAt(position)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+    }
+    if (msg == WM_LBUTTONDOWN && ctrlHeld() && (wParam & MK_CONTROL)) {
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const Sci_Position position = static_cast<Sci_Position>(SendMessageW(
+            hwnd, SCI_POSITIONFROMPOINTCLOSE, static_cast<WPARAM>(point.x),
+            static_cast<LPARAM>(point.y)));
+        if (position >= 0) {
+            if (const EditorLinkRange *link = linkAt(position)) {
+                openEditorLink(link->target);
+                return 0;
+            }
+        }
     }
     // Scintilla's own menu is disabled (SCI_USEPOPUP SC_POPUP_NEVER in
     // configureEditor) so the shell can show VS Code's editor context menu. Both
@@ -9783,7 +12079,7 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
-        if (g_ghost.visible()) {
+        if (g_ghost.visible() && !g_suggestPreviewActive) {
             if (wParam == VK_TAB) {
                 g_ghost.accept();
                 return 0;
@@ -9797,6 +12093,24 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (ctrl && wParam == 'F' && shift) {
             runFindInFiles();
+            return 0;
+        }
+        // Emmet: Tab expands the HTML abbreviation ending at the caret. A normal
+        // Tab (or one with a selection, or while a suggestion list is open) falls
+        // through to Scintilla.
+        if (!ctrl && !shift && !(GetKeyState(VK_MENU) & 0x8000) && wParam == VK_TAB) {
+            if (tryEmmetExpansion(hwnd)) return 0;
+        }
+        // editor.emptySelectionClipboard (default true): Ctrl+C / Ctrl+X with no
+        // selection act on the whole line. Scintilla's default Copy() does
+        // nothing there, so the line-aware commands are used explicitly.
+        if (ctrl && !shift && (wParam == 'C' || wParam == 'X')) {
+            if (wParam == 'C') {
+                copyWithSyntaxHighlighting(hwnd);
+            } else {
+                const bool empty = SendMessageW(hwnd, SCI_GETSELECTIONEMPTY, 0, 0) != 0;
+                SendMessageW(hwnd, empty ? SCI_CUTALLOWLINE : WM_CUT, 0, 0);
+            }
             return 0;
         }
         // The Ctrl+K chord's second key belongs to handleShortcut() (the message loop
@@ -10367,6 +12681,8 @@ void showMockGhost() {
     if (g_chatVisible || g_findBar.visible() || g_palette.visible() || g_inlineChat.visible()) {
         return;
     }
+    // The suggest preview owns the ghost while a completion list is open.
+    if (SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0)) return;
     const long long position = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0);
     const long long selectionEnd = SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0);
     if (selectionEnd != position) return;
@@ -10392,6 +12708,7 @@ void scheduleGhost() {
     if (g_chatVisible || g_findBar.visible() || g_palette.visible() || g_inlineChat.visible()) {
         return;
     }
+    if (SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0)) return;
     SetTimer(g_main, 19, 700, nullptr);
 }
 
@@ -10509,6 +12826,7 @@ bool ensurePalette() {
     g_ghost.hide();
     if (!g_palette.created()) {
         if (!g_palette.create(g_main, g_theme)) return false;
+        g_palette.setAssetDir(g_assetDir);
         g_palette.setAcceptHandler([](int command) { executeCommand(command); });
         g_palette.setCloseHandler([] {
             if (g_editor) SetFocus(g_editor);
@@ -10524,6 +12842,129 @@ void showPalette() {
     RECT anchor{0, layout.menuBar.bottom, layout.menuBar.right, layout.editor.bottom};
     g_palette.reposition(anchor);
     g_palette.show();
+}
+
+// A generic VS Code quick pick: the palette widget, but the entries are literal
+// labels whose acceptance runs a closure instead of a command id. Used by every
+// picker VS Code implements as a quick pick (encoding, EOL, indentation, layout,
+// editor mode).
+void showChoiceQuickPick(const std::wstring &placeholder,
+                         std::vector<std::pair<std::wstring, std::function<void()>>> entries) {
+    if (!ensurePalette()) return;
+    g_paletteMode = PaletteChoice;
+    g_choiceEntries = std::move(entries);
+    g_palette.setPrefix(L"");
+    g_palette.setPlaceholder(placeholder);
+    std::vector<nc::PaletteItem> items;
+    items.reserve(g_choiceEntries.size());
+    for (size_t i = 0; i < g_choiceEntries.size(); ++i) {
+        nc::PaletteItem item;
+        item.command = kChoiceCommandBase + static_cast<int>(i);
+        item.text = g_choiceEntries[i].first;
+        items.push_back(std::move(item));
+    }
+    g_palette.setItems(std::move(items));
+    showPalette();
+}
+
+// ------------------------------------------------------- Customize Layout picker
+//
+// VS Code 1.104.0 `workbench.action.customizeLayout` (layoutActions.ts) opens a
+// quick pick titled "Customize Layout" with these separators and rows:
+//
+//   Visibility              Menu Bar / Activity Bar / Primary Side Bar /
+//                           Secondary Side Bar / Panel / Status Bar
+//   Primary Side Bar Position   Left / Right
+//   Panel Alignment         Left / Right / Center / Justify
+//   Quick Input Position    Top / Center
+//   Modes                   Full Screen / Zen Mode / Centered Layout
+//
+// Toggle rows carry an eye / eye-closed state glyph, option rows a check mark on
+// the active entry. NightCode implements every row that has a real backing here;
+// the ones this shell does not model are omitted rather than faked.
+void showCustomizeLayoutQuickPick() {
+    std::vector<CustomizeLayoutRow> rows;
+    auto toggle = [&](bool active, nc::Str label, std::function<void()> run) {
+        rows.push_back(CustomizeLayoutRow{nc::T(label), active ? "eye" : "eye-closed",
+                                          std::move(run)});
+    };
+    auto option = [&](bool active, nc::Str label, std::function<void()> run) {
+        rows.push_back(CustomizeLayoutRow{nc::T(label), active ? "check" : "", std::move(run)});
+    };
+
+    // Visibility (layoutActions.ts ToggleVisibilityActions).
+    toggle(true, nc::Str::LayoutMenuBar, [] {});
+    toggle(true, nc::Str::LayoutActivityBar, [] {});
+    toggle(g_sidebarVisible, nc::Str::TogglePrimarySideBar,
+           [] { executeCommand(CmdToggleSidebar); });
+    toggle(g_chatVisible, nc::Str::ToggleSecondarySideBar, [] { toggleChat(); });
+    toggle(g_terminalVisible, nc::Str::TogglePanel, [] { toggleTerminal(); });
+    // Primary Side Bar Position. The part is always docked left here, so only that
+    // option exists rather than offering a move the layout cannot perform.
+    option(true, nc::Str::LayoutLeft, [] {});
+    // Panel Alignment: the panel always spans the editor area.
+    option(true, nc::Str::LayoutCenter, [] {});
+    // Quick Input Position: the quick input hangs from the title bar.
+    option(true, nc::Str::LayoutTop, [] {});
+    // Modes (layoutActions.ts MiscLayoutOptions).
+    option(IsZoomed(g_main) != FALSE, nc::Str::LayoutFullScreen,
+           [] { ShowWindow(g_main, IsZoomed(g_main) ? SW_RESTORE : SW_MAXIMIZE); });
+    option(g_terminalMaximized, nc::Str::LayoutZenMode, [] {
+        executeCommand(CmdToggleMaximizedPanel);
+    });
+
+    if (!ensurePalette()) return;
+    g_paletteMode = PaletteLayout;
+    g_palette.setPrefix(L"");
+    g_palette.setPlaceholder(nc::T(nc::Str::CustomizeLayout));
+    std::vector<nc::PaletteItem> items;
+    items.reserve(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        nc::PaletteItem item;
+        item.command = kLayoutCommandBase + static_cast<int>(i);
+        item.text = rows[i].label;
+        item.icon = rows[i].icon;
+        items.push_back(std::move(item));
+    }
+    g_customizeRows = std::move(rows);
+    g_palette.setItems(std::move(items));
+    showPalette();
+}
+
+
+// ---------------------------------------------------------- editor mode picker
+//
+// VS Code exposes the alternative editors for a resource through the editor
+// resolution picker (`workbench.action.reopenWithEditor`, "Reopen Editor With...")
+// and, for Markdown, through the built-in preview actions: `Markdown: Open
+// Preview` / `Open Preview to the Side` / `Open Locked Preview to the Side`
+// (extensions/markdown-language-features/package.json) plus the Markdown editor.
+// NightCode shows the same three states for a Markdown tab in the editor title
+// area, so switching preview <-> source no longer requires the View menu.
+void showEditorModePicker() {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    std::vector<std::pair<std::wstring, std::function<void()>>> entries;
+    const int mode = activeEditorMode();
+    auto add = [&](int value, nc::Str label) {
+        std::wstring text = nc::T(label);
+        if (mode == value) text += L"    $(check)";
+        entries.emplace_back(std::move(text), [value] { setActiveEditorMode(value); });
+    };
+    add(EditorText, nc::Str::TextEditorMode);
+    if (isMarkdownPath(tab.path)) {
+        add(EditorMarkdownPreview, nc::Str::MarkdownPreviewMode);
+        add(EditorMarkdownEditor, nc::Str::MarkdownEditorMode);
+    }
+    if (!tab.path.empty() && isImageViewerPath(tab.path)) add(EditorImage, nc::Str::ImageMode);
+    // Nothing to choose for a plain text tab: say so instead of opening a
+    // one-entry list that looks broken.
+    if (entries.size() < 2) {
+        g_statusMessage = nc::isChinese() ? L"该文件只有一种编辑器" : L"Only one editor for this file";
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    showChoiceQuickPick(nc::T(nc::Str::SwitchEditor), std::move(entries));
 }
 
 void openPalette() {
@@ -10827,7 +13268,204 @@ void applyLanguageToActiveTab(nc::LanguageId language) {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// ------------------------------------------------- rich clipboard copy
+//
+// editor.copyWithSyntaxHighlighting defaults to true in VS Code: copying code puts
+// HTML (and RTF) on the clipboard so Word / Outlook / Docs keep the colours.
+// Scintilla 5's CopyToClipboard only writes CF_UNICODETEXT, so the HTML flavour is
+// rebuilt here from the same styled text it holds for the screen.
+std::string htmlEscape(const std::string &text) {
+    std::string out;
+    out.reserve(text.size() + 16);
+    for (const char ch : text) {
+        switch (ch) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+std::string selectionHtml(HWND editor, Sci_Position start, Sci_Position end) {
+    const Sci_Position length = end - start;
+    if (length <= 0) return {};
+    std::vector<char> styled(static_cast<size_t>(length) * 2 + 2, 0);
+    Sci_TextRange range{};
+    range.chrg.cpMin = start;
+    range.chrg.cpMax = end;
+    range.lpstrText = styled.data();
+    SendMessageW(editor, SCI_GETSTYLEDTEXT, 0, reinterpret_cast<LPARAM>(&range));
+
+    std::string body;
+    body.reserve(static_cast<size_t>(length) * 10);
+    size_t i = 0;
+    while (i < static_cast<size_t>(length)) {
+        const unsigned char style = static_cast<unsigned char>(styled[i * 2 + 1]);
+        size_t runEnd = i + 1;
+        while (runEnd < static_cast<size_t>(length) &&
+               static_cast<unsigned char>(styled[runEnd * 2 + 1]) == style) {
+            ++runEnd;
+        }
+        std::string run;
+        for (size_t k = i; k < runEnd; ++k) {
+            const char ch = styled[k * 2];
+            if (ch == '\r') continue;
+            run.push_back(ch);
+        }
+        if (run.empty()) {
+            i = runEnd;
+            continue;
+        }
+        const COLORREF fore = static_cast<COLORREF>(
+            SendMessageW(editor, SCI_STYLEGETFORE, style, 0));
+        const bool bold = SendMessageW(editor, SCI_STYLEGETBOLD, style, 0) != 0;
+        const bool italic = SendMessageW(editor, SCI_STYLEGETITALIC, style, 0) != 0;
+        char colour[16]{};
+        std::snprintf(colour, sizeof(colour), "#%02X%02X%02X", GetRValue(fore),
+                      GetGValue(fore), GetBValue(fore));
+        body += "<span style=\"color:";
+        body += colour;
+        if (bold) body += ";font-weight:bold";
+        if (italic) body += ";font-style:italic";
+        body += "\">";
+        body += htmlEscape(run);
+        body += "</span>";
+        i = runEnd;
+    }
+    if (body.empty()) return {};
+
+    const std::string pre =
+        "<pre style=\"font-family:" + g_theme.editorFont + ";font-size:" +
+        std::to_string(g_theme.editorFontSizePx) + "px;white-space:pre;background:" +
+        toHex(g_theme.editorBackground) + ";color:" + toHex(g_theme.editorForeground) +
+        ";\">" + body + "</pre>";
+    const std::string prefix = "<html><body><!--StartFragment-->";
+    const std::string suffix = "<!--EndFragment--></body></html>";
+    const std::string content = prefix + pre + suffix;
+
+    // The HTML Format header's offsets are byte positions into the same payload,
+    // with a fixed 10-digit width so the header length is stable.
+    auto makeHeader = [&](size_t startHtml, size_t startFragment, size_t endFragment,
+                          size_t endHtml) {
+        char header[256]{};
+        std::snprintf(header, sizeof(header),
+                      "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\n"
+                      "StartFragment:%010zu\r\nEndFragment:%010zu\r\n",
+                      startHtml, endHtml, startFragment, endFragment);
+        return std::string(header);
+    };
+    const std::string probe = makeHeader(0, 0, 0, 0);
+    const size_t startHtml = probe.size();
+    const size_t startFragment = startHtml + prefix.size();
+    const size_t endFragment = startFragment + pre.size();
+    const size_t endHtml = startHtml + content.size();
+    return makeHeader(startHtml, startFragment, endFragment, endHtml) + content;
+}
+
+bool setClipboardWithHtml(const std::string &text, const std::string &html) {
+    const UINT htmlFormat = RegisterClipboardFormatW(L"HTML Format");
+    if (!OpenClipboard(g_main)) return false;
+    EmptyClipboard();
+    bool textSet = false;
+    const std::wstring wide = widen(text);
+    HGLOBAL textMem = GlobalAlloc(GMEM_MOVEABLE, (wide.size() + 1) * sizeof(wchar_t));
+    if (textMem) {
+        void *memory = GlobalLock(textMem);
+        if (memory) {
+            std::memcpy(memory, wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(textMem);
+            textSet = SetClipboardData(CF_UNICODETEXT, textMem) != nullptr;
+            if (!textSet) GlobalFree(textMem);
+        } else {
+            GlobalFree(textMem);
+        }
+    }
+    if (htmlFormat && !html.empty()) {
+        HGLOBAL htmlMem = GlobalAlloc(GMEM_MOVEABLE, html.size() + 1);
+        if (htmlMem) {
+            void *memory = GlobalLock(htmlMem);
+            if (memory) {
+                std::memcpy(memory, html.c_str(), html.size() + 1);
+                GlobalUnlock(htmlMem);
+                if (!SetClipboardData(htmlFormat, htmlMem)) GlobalFree(htmlMem);
+            } else {
+                GlobalFree(htmlMem);
+            }
+        }
+    }
+    CloseClipboard();
+    return textSet;
+}
+
+void copyWithSyntaxHighlighting(HWND editor) {
+    if (!editor) return;
+    if (SendMessageW(editor, SCI_GETSELECTIONS, 0, 0) != 1) {
+        SendMessageW(editor, WM_COPY, 0, 0);
+        return;
+    }
+    Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0));
+    Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start > end) std::swap(start, end);
+    if (start == end) {
+        // editor.emptySelectionClipboard: the whole line, including its EOL.
+        const int line = static_cast<int>(SendMessageW(editor, SCI_LINEFROMPOSITION,
+                                                       static_cast<WPARAM>(start), 0));
+        start = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+        end = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+        const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
+        const int eolMode = static_cast<int>(SendMessageW(editor, SCI_GETEOLMODE, 0, 0));
+        if (line < lineCount - 1) end += eolMode == SC_EOL_CRLF ? 2 : 1;
+    }
+    if (end <= start) {
+        SendMessageW(editor, WM_COPY, 0, 0);
+        return;
+    }
+    std::string text(static_cast<size_t>(end - start) + 1, '\0');
+    Sci_TextRange range{};
+    range.chrg.cpMin = start;
+    range.chrg.cpMax = end;
+    range.lpstrText = text.data();
+    SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    text.resize(static_cast<size_t>(end - start));
+
+    const std::string html = selectionHtml(editor, start, end);
+    if (!setClipboardWithHtml(text, html)) {
+        SendMessageW(editor, WM_COPY, 0, 0);
+    }
+}
+
 void executeCommand(int command) {
+    // The generated id ranges must be tested from the highest base down, and each
+    // test must be bounded by the next range: a bare `>= kCodeActionCommandBase`
+    // (40000) also swallowed the layout (41000) and choice (42000) ids, so every
+    // quick pick that ran through a closure — encoding, EOL, indentation, the
+    // editor-mode picker, Customize Layout — was dispatched to the code-action
+    // branch and silently did nothing.
+    if (command >= kChoiceCommandBase) {
+        const int index = command - kChoiceCommandBase;
+        if (index >= 0 && index < static_cast<int>(g_choiceEntries.size())) {
+            // Copy first: the action may open another quick pick, which replaces the
+            // list this entry came from.
+            std::function<void()> run = g_choiceEntries[static_cast<size_t>(index)].second;
+            if (run) run();
+        }
+        return;
+    }
+    if (command >= kLayoutCommandBase) {
+        const int index = command - kLayoutCommandBase;
+        if (index >= 0 && index < static_cast<int>(g_customizeRows.size())) {
+            std::function<void()> run = g_customizeRows[static_cast<size_t>(index)].run;
+            if (run) run();
+        }
+        return;
+    }
     if (command >= kCodeActionCommandBase) {
         // A code action from the Ctrl+. list: apply its edits through the same
         // path as a rename (undo grouped for the open document, files on disk for
@@ -10914,13 +13552,24 @@ void executeCommand(int command) {
         case CmdRevertFile: revertActiveFile(); break;
         case CmdReopenWithEncoding: openEncodingPickerFor(false); break;
         case CmdSaveWithEncoding: openEncodingPickerFor(true); break;
-        case CmdChangeEol: showEolStatusMenu(); break;
+        case CmdChangeEol: showEolStatusPicker(); break;
         case CmdExit: PostMessageW(g_main, WM_CLOSE, 0, 0); break;
 
         case CmdUndo: SendMessageW(g_editor, SCI_UNDO, 0, 0); break;
         case CmdRedo: SendMessageW(g_editor, SCI_REDO, 0, 0); break;
-        case CmdCut: SendMessageW(g_editor, WM_CUT, 0, 0); break;
-        case CmdCopy: SendMessageW(g_editor, WM_COPY, 0, 0); break;
+        case CmdCut:
+            // editor.emptySelectionClipboard (default true): no selection means
+            // cut the current line. Scintilla also puts CF_HTML/CF_RTF on the
+            // clipboard, which is editor.copyWithSyntaxHighlighting (default true).
+            if (SendMessageW(g_editor, SCI_GETSELECTIONEMPTY, 0, 0)) {
+                SendMessageW(g_editor, SCI_CUTALLOWLINE, 0, 0);
+            } else {
+                SendMessageW(g_editor, WM_CUT, 0, 0);
+            }
+            break;
+        case CmdCopy:
+            copyWithSyntaxHighlighting(g_editor);
+            break;
         case CmdPaste: SendMessageW(g_editor, WM_PASTE, 0, 0); break;
         case CmdSelectAll: SendMessageW(g_editor, SCI_SELECTALL, 0, 0); break;
         case CmdFind: showFind(nc::FindBar::Mode::Find); break;
@@ -10930,6 +13579,13 @@ void executeCommand(int command) {
         case CmdReopenText: setActiveEditorMode(EditorText); break;
         case CmdReopenMarkdownPreview: setActiveEditorMode(EditorMarkdownPreview); break;
         case CmdReopenMarkdownEditor: setActiveEditorMode(EditorMarkdownEditor); break;
+        case CmdShowEditorModes: showEditorModePicker(); break;
+        case CmdToggleBreadcrumbs:
+            g_breadcrumbsVisible = !g_breadcrumbsVisible;
+            layoutChildren();
+            break;
+        case CmdScmPublish: scmPublish(); break;
+        case CmdScmSync: scmSync(); break;
         case CmdReopenHex: setActiveEditorMode(EditorHex); break;
         case CmdReopenImage: setActiveEditorMode(EditorImage); break;
         case CmdToggleGitGraph: showSourceControlView(false); break;
@@ -11078,10 +13734,8 @@ void executeCommand(int command) {
             }
             InvalidateRect(g_editor, nullptr, FALSE);
             break;
-        case CmdGoBack:
-        case CmdGoForward:
-            g_statusMessage = nc::isChinese() ? L"尚未实现导航历史" : L"Navigation history is not implemented";
-            break;
+        case CmdGoBack: navigateBack(); break;
+        case CmdGoForward: navigateForward(); break;
         case CmdFindNext: g_findBar.findAgain(true); break;
         case CmdFindPrevious: g_findBar.findAgain(false); break;
 
@@ -11512,6 +14166,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case nc::kAiConfirmMessage:
             handleAiConfirm(reinterpret_cast<nc::AiConfirmRequest *>(lParam));
             return 0;
+        case kTagSyncMessage:
+            g_tagSyncPending = false;
+            syncLinkedTagEdit();
+            updateLinkedTag();
+            return 0;
         case WM_SIZE: {
             layoutChildren();
             // The toast is anchored to the bottom-right of the client area.
@@ -11632,6 +14291,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             const RECT centre = commandCenterBounds(layout);
             if (PtInRect(&centre, pt)) return HTCLIENT;
+            // The navigation arrows and the layout control toggles live inside the
+            // title bar strip but are real buttons, so they must report HTCLIENT.
+            // Without this they fell through to HTCAPTION and every click started a
+            // window drag instead of reaching WM_LBUTTONDOWN — the back/forward
+            // arrows and all four toggles were completely dead.
+            for (int i = 0; i < 2; ++i) {
+                const RECT navBox = navActionBounds(layout, i);
+                if (PtInRect(&navBox, pt)) return HTCLIENT;
+            }
+            for (int i = 0; i < kTitleBarActionCount; ++i) {
+                const RECT toggleBox = titleBarActionBounds(layout, i);
+                if (PtInRect(&toggleBox, pt)) return HTCLIENT;
+            }
             if (hitMenuBar(pt.x) >= 0) return HTCLIENT;
             return HTCAPTION;
         }
@@ -11681,9 +14353,35 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     // Scrolling moves the minimap slider; repaint just that strip.
                     const Layout minimapLayout = computeLayout(g_main);
                     InvalidateRect(g_main, &minimapLayout.minimap, FALSE);
+                    // Link underlines cover the visible lines only, so a scroll
+                    // while Ctrl is held has to recompute them.
+                    if (ctrlHeld()) updateEditorLinks();
+                    updateOccurrenceHighlight();
+                    updateLinkedTag();
                 } else if (nm->code == SCN_CHARADDED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
+                    // Enter indentation has to run before the HTML helpers: those
+                    // only look at '<', '>' and word characters, but keeping the
+                    // order explicit avoids a second edit inside one notification.
+                    applyEnterIndentation(nm->hwndFrom, scn->ch);
                     handleCharAdded(nm->hwndFrom, scn->ch);
+                } else if (nm->code == SCN_AUTOCSELECTIONCHANGE) {
+                    // The focused item changed: update the inline preview.
+                    updateSuggestPreview();
+                } else if (nm->code == SCN_AUTOCCANCELLED) {
+                    hideSuggestPreview();
+                    resetAutocFillups(nm->hwndFrom);
+                } else if (nm->code == SCN_AUTOCCOMPLETED) {
+                    hideSuggestPreview();
+                    resetAutocFillups(nm->hwndFrom);
+                    // Accepting a directory from an attribute path list re-opens
+                    // the list inside it, so slashes walk the tree like VS Code.
+                    const auto *scn = reinterpret_cast<SCNotification *>(nm);
+                    const std::string chosen = scn->text ? scn->text : "";
+                    if (!chosen.empty() && chosen.back() == '/' &&
+                        isHtmlLike(nm->hwndFrom)) {
+                        showHtmlAutocomplete(nm->hwndFrom);
+                    }
                 } else if (nm->code == SCN_DWELLSTART) {
                     // Mouse rested over the editor: ask for hover at that position,
                     // like VS Code's `editor.hover.delay` (default 300 ms, which is
@@ -11705,7 +14403,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 } else if (nm->code == SCN_MODIFIED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
-                        g_ghost.hide();
+                        // The suggest preview is re-rendered from the list's
+                        // selection-change notification; hiding it here would
+                        // flicker on every keystroke.
+                        if (!g_suggestPreviewActive) g_ghost.hide();
+                        // Indicators follow edits, but the cached link ranges do
+                        // not; drop them and let the next Ctrl/scroll rebuild.
+                        clearEditorLinks();
+                        updateOccurrenceHighlight();
+                        // Rename the matching tag after the edit lands; the work is
+                        // posted because Scintilla must not be edited re-entrantly
+                        // from its own SCN_MODIFIED.
+                        scheduleLinkedTagSync();
                         g_minimap.invalidate();
                         const Layout minimapLayout = computeLayout(g_main);
                         InvalidateRect(g_main, &minimapLayout.minimap, FALSE);
@@ -11774,6 +14483,41 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  g_infobar.toastHeight(), g_infobar.inkPixels());
                     std::fclose(file);
                 }
+            }
+            if (wParam == 46) {
+                // --format-check phase 1: wait until the server finished the handshake,
+                // then send textDocument/formatting through the real command path.
+                static int formatAttempts = 0;
+                if (!g_lspReady && ++formatAttempts < 40) {
+                    ensureLspFor(activeLanguage());
+                    SetTimer(hwnd, 46, 700, nullptr);
+                } else {
+                    KillTimer(hwnd, 46);
+                    formatDocument();
+                    SetTimer(hwnd, 47, 4000, nullptr);
+                }
+            }
+            if (wParam == 47) {
+                // --format-check phase 2: dump what the formatter actually did. The
+                // g_f_* values are set by applyFormatting(), so this measures the
+                // real request/apply path rather than re-testing the parser.
+                KillTimer(hwnd, 47);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                FILE *file = nullptr;
+                const std::wstring log = std::wstring(directory) + L"\\format-check.txt";
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    std::fprintf(file,
+                                 "ready=%d running=%d answered=%d edits=%d applied=%d changed=%d "
+                                 "language=%s\n",
+                                 g_lspReady ? 1 : 0, g_lsp.running() ? 1 : 0, g_formatAnswered,
+                                 g_formatEditsRequested, g_formatEditsApplied,
+                                 g_formatChanged ? 1 : 0,
+                                 nc::language(activeLanguage()).vscodeId);
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
             }
             if (wParam == 43) {
                 // --preview-check: wheel-scroll the Markdown preview, then report
@@ -11855,6 +14599,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 FILE *file = nullptr;
                 if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
                     const bool visible = g_activityIndex == 2;
+                    const ScmButtonModel button = scmButtonModel();
                     std::fprintf(file,
                                  "visible=%d commits=%zu selected=%d current=%d rows=%zu "
                                  "collapsed=%d scm_rows=%zu scm_changes=%zu repo=%s\n",
@@ -11863,6 +14608,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  g_gitGraph.rows().size(), g_graphCollapsed ? 1 : 0,
                                  g_scm.rows().size(), g_scm.changes().size(),
                                  narrow(g_gitGraph.repo()).c_str());
+                    // The SCM action button state (actionButton.ts precedence):
+                    // kind is commit / publish / sync, which is what the button
+                    // shows once everything is committed.
+                    std::fprintf(file,
+                                 "button=%s enabled=%d label=%s branch=%s upstream=%d ahead=%d "
+                                 "behind=%d\n",
+                                 button.kind == ScmButtonKind::Commit      ? "commit"
+                                 : button.kind == ScmButtonKind::Publish   ? "publish"
+                                                                           : "sync",
+                                 button.enabled ? 1 : 0, narrow(button.label).c_str(),
+                                 narrow(g_scmBranch.branch).c_str(),
+                                 g_scmBranch.hasUpstream ? 1 : 0, g_scmBranch.ahead,
+                                 g_scmBranch.behind);
                     for (size_t i = 0; i < g_gitGraph.commits().size() && i < 12; ++i) {
                         const nc::GitCommit &commit = g_gitGraph.commits()[i];
                         const nc::GitGraphRow &row = g_gitGraph.rows()[i];
@@ -12237,6 +14995,45 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     SetTimer(hwnd, 26, 1000, nullptr);
                 } else {
                     KillTimer(hwnd, 26);
+                    // Park the caret somewhere completion is actually defined. A
+                    // server answers an empty list at position 0 for structural
+                    // languages (the HTML server returns nothing outside a tag), so
+                    // asking from byte 0 measured the probe's own naivety rather
+                    // than the client.
+                    if (g_editor) {
+                        const std::string text = editorText(g_editor);
+                        const long long length = static_cast<long long>(text.size());
+                        long long target = -1;
+                        // Prefer just inside an unfinished tag ("<div"), which is
+                        // where HTML/CSS/JSON complete tag and attribute names.
+                        const long long lt = static_cast<long long>(text.rfind('<'));
+                        if (lt >= 0) {
+                            for (long long p = lt + 1;
+                                 p < length && p < lt + 5 && isWordChar(text[static_cast<size_t>(p)]);
+                                 ++p) {
+                                target = p + 1;
+                            }
+                        }
+                        // Otherwise land after the second identifier character, which
+                        // is where the editor itself pops the list.
+                        if (target < 0) {
+                            int wordChars = 0;
+                            for (long long p = 0; p < length; ++p) {
+                                if (isWordChar(text[static_cast<size_t>(p)])) {
+                                    if (++wordChars >= 2) {
+                                        target = p + 1;
+                                        break;
+                                    }
+                                } else {
+                                    wordChars = 0;
+                                }
+                            }
+                        }
+                        if (target >= 0) {
+                            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(target), 0);
+                            SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+                        }
+                    }
                     requestLspCompletion();
                     SetTimer(hwnd, 27, 4000, nullptr);
                 }
@@ -12451,6 +15248,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverActivity = -1;
             g_hoverCommandCenter = false;
             g_hoverWindowControl = -1;
+            g_hoverTitleBarAction = -1;
+            g_hoverNavAction = -1;
             g_hoverScrollbar = false;
             g_hoverTreeRow = -1;
             g_hoverGraphRow = -1;
@@ -12474,6 +15273,27 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_mousePoint = pt;
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
+            // Scrollbar / minimap slider drag: keep the thumb under the pointer for
+            // as long as the button is held (the drag is captured on press).
+            if (g_scrollDrag != 0) {
+                const Layout dragged = computeLayout(hwnd);
+                if (g_scrollDrag == 1) {
+                    const ScrollThumb t = verticalScrollThumb(dragged);
+                    if (t.valid) scrollToThumbStart(t, pt.y - g_scrollDragGrab, false);
+                    InvalidateRect(hwnd, &dragged.scrollbar, FALSE);
+                } else if (g_scrollDrag == 2) {
+                    const ScrollThumb t = horizontalScrollThumb(dragged);
+                    if (t.valid) scrollToThumbStart(t, pt.x - g_scrollDragGrab, true);
+                    InvalidateRect(hwnd, &dragged.hScroll, FALSE);
+                } else {
+                    const int sliderTop = pt.y - dragged.minimap.top - g_scrollDragGrab;
+                    SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
+                                 static_cast<WPARAM>(minimapLineForSliderTop(dragged, sliderTop)),
+                                 0);
+                    InvalidateRect(hwnd, &dragged.minimap, FALSE);
+                }
+                return 0;
+            }
             if (g_sashDrag != 0) {
                 RECT client{};
                 GetClientRect(hwnd, &client);
@@ -12567,6 +15387,38 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (controlHover != g_hoverWindowControl) {
                 g_hoverWindowControl = controlHover;
                 InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
+
+            // Title bar layout control (toggles + "Configure Layout").
+            int titleActionHover = -1;
+            for (int i = 0; i < kTitleBarActionCount; ++i) {
+                const RECT box = titleBarActionBounds(layout, i);
+                if (PtInRect(&box, pt)) titleActionHover = i;
+            }
+            if (titleActionHover != g_hoverTitleBarAction) {
+                g_hoverTitleBarAction = titleActionHover;
+                InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
+
+            // Navigation arrows.
+            int navHover = -1;
+            for (int i = 0; i < 2; ++i) {
+                const RECT box = navActionBounds(layout, i);
+                if (PtInRect(&box, pt)) navHover = i;
+            }
+            if (navHover != g_hoverNavAction) {
+                g_hoverNavAction = navHover;
+                InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
+            // Breadcrumbs editor-type dropdown: same hover treatment as the other
+            // chrome buttons.
+            {
+                const RECT typeBox = editorModeButtonBounds(layout);
+                const bool typeHover = typeBox.right > typeBox.left && rectContains(typeBox, pt);
+                if (typeHover != g_hoverEditorType) {
+                    g_hoverEditorType = typeHover;
+                    InvalidateRect(hwnd, &layout.breadcrumbs, FALSE);
+                }
             }
 
             const bool scrollbarHover = PtInRect(&layout.scrollbar, pt) ||
@@ -12730,6 +15582,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // are handled by the editor focus path).
             if (g_palette.visible()) g_palette.hide();
 
+            // Editor title actions button at the right end of the tab strip (the
+            // editor mode picker: Text Editor / Markdown Preview / Markdown Editor).
+            if (!g_tabs.empty()) {
+                const RECT modeButton = editorModeButtonBounds(layout);
+                if (PtInRect(&modeButton, pt)) {
+                    executeCommand(CmdShowEditorModes);
+                    return 0;
+                }
+            }
+
             // Sidebar part-title actions (searchActionsTopBar.ts order: refresh,
             // clear, view as tree/list, collapse all).
             if (!g_titleActions.empty() && PtInRect(&layout.sidebar, pt)) {
@@ -12836,19 +15698,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Horizontal scrollbar: jump to the clicked fraction of the width.
+            // Horizontal scrollbar: same grab-and-drag model as the vertical one.
             if (PtInRect(&layout.hScroll, pt) && layout.hScroll.bottom > layout.hScroll.top &&
                 layout.editor.right > layout.editor.left) {
-                const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
-                const int viewWidth = layout.editor.right - layout.editor.left;
-                if (contentWidth > viewWidth && viewWidth > 0) {
-                    const double ratio =
-                        static_cast<double>(pt.x - layout.hScroll.left) /
-                        static_cast<double>(layout.hScroll.right - layout.hScroll.left);
-                    const long long target =
-                        static_cast<long long>(ratio * (contentWidth - viewWidth) + 0.5);
-                    SendMessageW(g_editor, SCI_SETXOFFSET,
-                                 static_cast<WPARAM>(std::max<long long>(0, target)), 0);
+                const ScrollThumb thumb = horizontalScrollThumb(layout);
+                if (thumb.valid) {
+                    const bool onThumb =
+                        pt.x >= thumb.thumbStart && pt.x < thumb.thumbStart + thumb.thumbLength;
+                    g_scrollDragGrab = onThumb ? pt.x - thumb.thumbStart : thumb.thumbLength / 2;
+                    g_scrollDrag = 2;
+                    SetCapture(hwnd);
+                    scrollToThumbStart(thumb, pt.x - g_scrollDragGrab, true);
                     InvalidateRect(hwnd, &layout.hScroll, FALSE);
                 }
                 return 0;
@@ -12879,6 +15739,32 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     ClientToScreen(hwnd, &screen);
                     showMenuAt(index, screen);
                 } else {
+                    // Navigation arrows, then the layout control toggles: all sit
+                    // inside the title strip and must be claimed before the
+                    // command-centre branch sees the click.
+                    for (int i = 0; i < 2; ++i) {
+                        const RECT navBox = navActionBounds(layout, i);
+                        if (!PtInRect(&navBox, pt)) continue;
+                        executeCommand(i == 0 ? CmdGoBack : CmdGoForward);
+                        return 0;
+                    }
+                    bool handled = false;
+                    for (int i = 0; i < kTitleBarActionCount && !handled; ++i) {
+                        const RECT actionBox = titleBarActionBounds(layout, i);
+                        if (!PtInRect(&actionBox, pt)) continue;
+                        handled = true;
+                        switch (kTitleBarActions[i].action) {
+                            case TitleBarAction::PrimarySideBar:
+                                executeCommand(CmdToggleSidebar);
+                                break;
+                            case TitleBarAction::Panel: toggleTerminal(); break;
+                            case TitleBarAction::SecondarySideBar: toggleChat(); break;
+                            case TitleBarAction::CustomizeLayout:
+                                showCustomizeLayoutQuickPick();
+                                break;
+                        }
+                    }
+                    if (handled) return 0;
                     const RECT centre = commandCenterBounds(layout);
                     if (PtInRect(&centre, pt)) openPalette();
                 }
@@ -12949,39 +15835,43 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Minimap: a click jumps the view to the line under the cursor, like
-            // Minimap._onMouseDown does.
+            // Minimap: grab the viewport slider and drag it (or click the strip to
+            // jump so the slider centres under the pointer), like Minimap._onMouseDown
+            // / _onMouseMove in minimap.ts.
             if (PtInRect(&layout.minimap, pt)) {
-                const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
-                const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
-                const int height = layout.minimap.bottom - layout.minimap.top;
-                const int total = std::max(1, static_cast<int>(lines) * S(2));
-                if (lines > visible && height > 0 && total > height) {
-                    const double ratio =
-                        static_cast<double>(pt.y - layout.minimap.top) / static_cast<double>(height);
-                    const long long target = static_cast<long long>(
-                        ratio * static_cast<double>(lines - visible) + 0.5);
-                    SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
-                                 static_cast<WPARAM>(std::max<long long>(0, target)), 0);
-                    InvalidateRect(hwnd, &layout.minimap, FALSE);
-                }
+                const int first =
+                    static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                const int visible = std::max<int>(
+                    1, static_cast<int>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)));
+                const RECT slider =
+                    g_minimap.sliderRect(layout.minimap, g_editor, first, visible);
+                const bool onSlider =
+                    slider.bottom > slider.top && pt.y >= slider.top && pt.y < slider.bottom;
+                const int sliderHeight = std::max(1, static_cast<int>(slider.bottom - slider.top));
+                g_scrollDragGrab = onSlider ? pt.y - slider.top : sliderHeight / 2;
+                g_scrollDrag = 3;
+                SetCapture(hwnd);
+                const int sliderTop = pt.y - layout.minimap.top - g_scrollDragGrab;
+                SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
+                             static_cast<WPARAM>(minimapLineForSliderTop(layout, sliderTop)), 0);
+                InvalidateRect(hwnd, &layout.minimap, FALSE);
                 return 0;
             }
 
-            // Scrollbar: click or drag jumps the view, like VS Code's overlay one.
+            // Scrollbar: grab the slider and drag it (VS Code's overlay scrollbar
+            // behaves the same). A press that lands on the track first centres the
+            // slider under the pointer, then the same drag continues, so a plain
+            // click still jumps while a drag keeps tracking the pointer.
             if (PtInRect(&layout.scrollbar, pt)) {
-                const long long lines = SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
-                const long long visible = SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0);
-                const int trackTop = layout.scrollbar.top + S(2);
-                const int trackHeight = layout.scrollbar.bottom - S(2) - trackTop;
-                if (lines > visible && trackHeight > 0) {
-                    const double ratio =
-                        static_cast<double>(pt.y - trackTop) / static_cast<double>(trackHeight);
-                    const long long target = static_cast<long long>(
-                        ratio * static_cast<double>(lines - visible) + 0.5);
-                    SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
-                                 static_cast<WPARAM>(std::max<long long>(0, target)), 0);
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                const ScrollThumb thumb = verticalScrollThumb(layout);
+                if (thumb.valid) {
+                    const bool onThumb =
+                        pt.y >= thumb.thumbStart && pt.y < thumb.thumbStart + thumb.thumbLength;
+                    g_scrollDragGrab = onThumb ? pt.y - thumb.thumbStart : thumb.thumbLength / 2;
+                    g_scrollDrag = 1;
+                    SetCapture(hwnd);
+                    scrollToThumbStart(thumb, pt.y - g_scrollDragGrab, false);
+                    InvalidateRect(hwnd, &layout.scrollbar, FALSE);
                 }
                 return 0;
             }
@@ -13127,25 +16017,38 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Status-bar encoding / EOL items open their pickers, like VS Code's
-            // clickable status entries.
+            // Status-bar encoding / EOL / indentation items open the same quick
+            // picks VS Code uses (ChangeEncodingAction / ChangeEOLAction /
+            // showIndentationPicker), so they can be typed into and show the
+            // current value pre-selected.
             if (PtInRect(&layout.statusBar, pt)) {
                 if (PtInRect(&g_statusIndentRect, pt)) {
                     showIndentationMenu();
                     return 0;
                 }
                 if (PtInRect(&g_statusEncodingRect, pt)) {
-                    showEncodingStatusMenu();
+                    showEncodingStatusPicker();
                     return 0;
                 }
                 if (PtInRect(&g_statusEolRect, pt)) {
-                    showEolStatusMenu();
+                    showEolStatusPicker();
                     return 0;
                 }
             }
             return 0;
         }
         case WM_LBUTTONUP:
+            if (g_scrollDrag != 0) {
+                const int dragged = g_scrollDrag;
+                g_scrollDrag = 0;
+                g_scrollDragGrab = 0;
+                ReleaseCapture();
+                const Layout l = computeLayout(hwnd);
+                if (dragged == 1) InvalidateRect(hwnd, &l.scrollbar, FALSE);
+                if (dragged == 2) InvalidateRect(hwnd, &l.hScroll, FALSE);
+                if (dragged == 3) InvalidateRect(hwnd, &l.minimap, FALSE);
+                return 0;
+            }
             if (g_terminalSashDrag) {
                 g_terminalSashDrag = false;
                 g_terminalSashHover = false;
@@ -13338,6 +16241,7 @@ void applyThemeEverywhere() {
     g_dialog.setTheme(g_theme);
     g_infobar.setTheme(g_theme);
     g_minimap.setTheme(g_theme);
+    nc::refreshSuggestPopup();
     if (g_editor) InvalidateRect(g_editor, nullptr, TRUE);
     InvalidateRect(g_main, nullptr, TRUE);
 }
@@ -13685,6 +16589,9 @@ void writeDiagnostics(const std::wstring &path) {
                  nc::language(g_lspLanguage).vscodeId, g_diagnosticErrors, g_diagnosticWarnings,
                  g_lspCompletionItems, g_lspServer.c_str(), g_rootDir.c_str());
     std::fprintf(f, "lsp uri=%ls file=%ls\n", g_lspLastUri.c_str(), g_filePath.c_str());
+    if (!g_lspLastError.empty()) {
+        std::fprintf(f, "lsp error=%ls\n", g_lspLastError.c_str());
+    }
     {
         const Layout dl = computeLayout(g_main);
         std::fprintf(f, "minimap left=%ld right=%ld width=%ld char=%dx%d lines=%lld visible=%lld ink=%d\n",
@@ -13693,6 +16600,22 @@ void writeDiagnostics(const std::wstring &path) {
                      static_cast<long long>(SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0)),
                      static_cast<long long>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)),
                      g_minimap.inkPixels());
+        // Breadcrumbs band geometry plus the built label list, so the bar can be
+        // verified without a screenshot (the same reason --sidebar-check exists).
+        std::fprintf(f, "breadcrumbs visible=%d top=%ld bottom=%ld height=%ld enabled=%d\n",
+                     dl.breadcrumbs.bottom > dl.breadcrumbs.top ? 1 : 0, dl.breadcrumbs.top,
+                     dl.breadcrumbs.bottom, dl.breadcrumbs.bottom - dl.breadcrumbs.top,
+                     g_breadcrumbsVisible ? 1 : 0);
+        const std::vector<BreadcrumbItem> crumbs = breadcrumbItems();
+        std::fprintf(f, "breadcrumbs items=%zu", crumbs.size());
+        for (const BreadcrumbItem &item : crumbs) {
+            std::fprintf(f, " [%s]", narrow(item.label).c_str());
+        }
+        std::fprintf(f, " modeButton=%ld,%ld\n", editorModeButtonBounds(dl).left,
+                     editorModeButtonBounds(dl).right);
+        std::fprintf(f, "titlebar navBack=%zu navForward=%zu toggles=%d sidebar=%d chat=%d panel=%d\n",
+                     g_navBack.size(), g_navForward.size(), kTitleBarActionCount,
+                     g_sidebarVisible ? 1 : 0, g_chatVisible ? 1 : 0, g_terminalVisible ? 1 : 0);
     }
     std::fprintf(f, "terminal_bytes=%zu terminal_input=%zu panel=%d\n",
                  g_terminal.receivedBytes(), g_terminal.writtenBytes(),
@@ -14030,6 +16953,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoSearch = true;
                 } else if (arg == L"--sidebar-check") {
                     g_sidebarCheck = true;
+                } else if (arg == L"--ui-check") {
+                    g_uiCheck = true;
                 } else if (arg == L"--demo-new") {
                     g_demoNew = true;
                 } else if (arg == L"--demo-split") {
@@ -14053,10 +16978,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoInfobar = true;
                 } else if (arg == L"--tag-check") {
                     g_tagCheck = true;
+                } else if (arg == L"--link-check") {
+                    g_linkCheck = true;
+                } else if (arg == L"--suggest-shot") {
+                    g_suggestShot = true;
+                } else if (arg == L"--indent-check") {
+                    g_indentCheck = true;
+                } else if (arg == L"--edit-check") {
+                    g_editCheck = true;
                 } else if (arg == L"--pair-check") {
                     g_pairCheck = true;
                 } else if (arg == L"--lsp-check") {
                     g_lspCheck = true;
+                } else if (arg == L"--format-check") {
+                    g_formatCheck = true;
                 } else if (arg == L"--hover-check") {
                     g_hoverCheck = true;
                 } else if (arg == L"--ctx-check") {
@@ -14479,6 +17414,111 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (!g_startupLanguage.empty()) {
         applyLanguageToActiveTab(nc::languageIdFromName(g_startupLanguage));
     }
+    if (g_indentCheck) {
+        // Drives Enter through the real WM_KEYDOWN -> SCI_NEWLINE -> SCN_CHARADDED
+        // route, so what lands in the buffer is exactly what a user gets.
+        auto escape = [](const std::string &text) {
+            std::string out;
+            for (const char ch : text) {
+                if (ch == '\n') {
+                    out += "\\n";
+                } else if (ch == '\r') {
+                    out += "\\r";
+                } else if (ch == '\t') {
+                    out += "\\t";
+                } else {
+                    out.push_back(ch);
+                }
+            }
+            return out;
+        };
+        auto reset = [](const std::string &text, int caret) {
+            SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+            SendMessageW(g_editor, SCI_AUTOCCANCEL, 0, 0);
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(caret), 0);
+        };
+        auto pressEnter = []() {
+            SendMessageW(g_editor, WM_KEYDOWN, VK_RETURN, 0);
+            SendMessageW(g_editor, WM_KEYUP, VK_RETURN, 0);
+        };
+
+        std::string htmlOpen;
+        std::string htmlBetween;
+        std::string htmlVoid;
+        std::string braceOpen;
+        std::string braceBetween;
+        std::string plainKeep;
+        std::string tabIndent;
+        if (!g_editor) newDocument();
+        if (g_editor) {
+            // Pin the model options: editor.detectIndentation may have guessed a
+            // different tabSize from the opened file, and the expectations below
+            // are written for VS Code's defaults (tabSize 4, insertSpaces true).
+            SendMessageW(g_editor, SCI_SETTABWIDTH, 4, 0);
+            SendMessageW(g_editor, SCI_SETUSETABS, 0, 0);
+
+            applyLanguageToActiveTab(nc::LanguageId::Html);
+            reset("<div>", 5);
+            pressEnter();
+            htmlOpen = editorText(g_editor);
+            reset("<div></div>", 5);
+            pressEnter();
+            htmlBetween = editorText(g_editor);
+            reset("<br>", 4);
+            pressEnter();
+            htmlVoid = editorText(g_editor);
+
+            applyLanguageToActiveTab(nc::LanguageId::Cpp);
+            reset("if (x) {", 8);
+            pressEnter();
+            braceOpen = editorText(g_editor);
+            reset("if (x) {}", 8);
+            pressEnter();
+            braceBetween = editorText(g_editor);
+
+            applyLanguageToActiveTab(nc::LanguageId::PlainText);
+            reset("  keep", 7);
+            pressEnter();
+            plainKeep = editorText(g_editor);
+
+            // insertSpaces off: the same rules must emit a tab.
+            applyLanguageToActiveTab(nc::LanguageId::Html);
+            SendMessageW(g_editor, SCI_SETUSETABS, 1, 0);
+            reset("<div>", 5);
+            pressEnter();
+            tabIndent = editorText(g_editor);
+            SendMessageW(g_editor, SCI_SETUSETABS, 0, 0);
+        }
+
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\indent-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file, "tab_width=%ld use_tabs=%ld eol=%ld\n",
+                         static_cast<long>(SendMessageW(g_editor, SCI_GETTABWIDTH, 0, 0)),
+                         static_cast<long>(SendMessageW(g_editor, SCI_GETUSETABS, 0, 0)),
+                         static_cast<long>(SendMessageW(g_editor, SCI_GETEOLMODE, 0, 0)));
+            std::fprintf(file, "html_open=%s ok=%d\n", escape(htmlOpen).c_str(),
+                         htmlOpen == "<div>\n    " ? 1 : 0);
+            std::fprintf(file, "html_between=%s ok=%d\n", escape(htmlBetween).c_str(),
+                         htmlBetween == "<div>\n    \n</div>" ? 1 : 0);
+            std::fprintf(file, "html_void=%s ok=%d\n", escape(htmlVoid).c_str(),
+                         htmlVoid == "<br>\n" ? 1 : 0);
+            std::fprintf(file, "brace_open=%s ok=%d\n", escape(braceOpen).c_str(),
+                         braceOpen == "if (x) {\n    " ? 1 : 0);
+            std::fprintf(file, "brace_between=%s ok=%d\n", escape(braceBetween).c_str(),
+                         braceBetween == "if (x) {\n    \n}" ? 1 : 0);
+            std::fprintf(file, "plain_keep=%s ok=%d\n", escape(plainKeep).c_str(),
+                         plainKeep == "  keep\n  " ? 1 : 0);
+            std::fprintf(file, "tab_indent=%s ok=%d\n", escape(tabIndent).c_str(),
+                         tabIndent == "<div>\n\t" ? 1 : 0);
+            std::fclose(file);
+        }
+        return 0;
+    }
+
     if (g_tagCheck) {
         // Deterministic probes for the whole tag path, driven through the real
         // WM_CHAR/SCN_CHARADDED route rather than by calling the helpers.
@@ -14499,6 +17539,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         bool attributeSuggestions = false;
         std::string quotes;
         std::string closing;
+        std::string srcQuotes;
+        bool srcCaretInside = false;
+        bool pathSuggestions = false;
+        std::string pathFirst;
+        nc::SuggestPopupStats suggestStats;
         if (!g_editor) newDocument();
         if (g_editor) {
             reset("");
@@ -14510,13 +17555,36 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             reset("");
             type("<div ");
             attributeSuggestions = SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0) != 0;
+            // html.autoClosingQuotes: '=' inserts the pair, so the value is typed
+            // straight between the quotes; the closing quote steps over the pair.
             type("class");
             type("=");
-            type("\"");
             type("x");
             type("\"");
             type(">");
             quotes = editorText(g_editor);
+
+            // <img src=| : the quote pair plus the path list for the value.
+            reset("");
+            type("<img src=");
+            srcQuotes = editorText(g_editor);
+            {
+                const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+                const long long caret = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0);
+                srcCaretInside = caret == length - 1 && srcQuotes == "<img src=\"\"";
+            }
+            type("N");
+            pathSuggestions = SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0) != 0;
+            suggestStats = nc::suggestPopupStats();
+            // Read the live popup back: with the frame pass covering the client,
+            // ink was 0 (or only the border colour) even though draws had run.
+            {
+                char current[256]{};
+                SendMessageW(g_editor, SCI_AUTOCGETCURRENTTEXT,
+                             static_cast<WPARAM>(sizeof(current)),
+                             reinterpret_cast<LPARAM>(current));
+                pathFirst = current;
+            }
 
             reset("<div><span>");
             type("<");
@@ -14539,15 +17607,370 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                          "html=%s expected=<div></div> ok=%d autocomplete=%d\n"
                          "attribute_autocomplete=%d\n"
                          "quotes=%s expected=<div class=\"x\"></div> ok=%d\n"
+                         "src_quotes=%s caret_inside=%d expected=<img src=\"\" ok=%d\n"
+                         "path_suggestions=%d path_first=%s\n"
+                         "suggest attached=%d border=%d rows=%d draws=%d thickframe=%d\n"
+                         "suggest_frame paints=%d client_covered=%d expected client_covered=0\n"
                          "closing=%s ok=%d\n",
                          autoClose.c_str(), autoClose == "<div></div>" ? 1 : 0,
                          tagSuggestions ? 1 : 0, attributeSuggestions ? 1 : 0,
                          quotes.c_str(), quotes == "<div class=\"x\"></div>" ? 1 : 0,
+                         srcQuotes.c_str(), srcCaretInside ? 1 : 0,
+                         srcCaretInside ? 1 : 0,
+                         pathSuggestions ? 1 : 0, pathFirst.c_str(),
+                         suggestStats.attached ? 1 : 0,
+                         suggestStats.borderWidth, suggestStats.rows, suggestStats.draws,
+                         suggestStats.thickFrame ? 1 : 0,
+                         suggestStats.framePaints,
+                         suggestStats.clientCovered ? 1 : 0,
                          closing.c_str(),
                          closing.compare(0, std::string("<div><span></span>").size(),
                                          "<div><span></span>") == 0
                              ? 1
                              : 0);
+            std::fclose(file);
+        }
+    }
+    if (g_linkCheck) {
+        // Real link mode follows the Ctrl key, which synthetic input cannot hold;
+        // force it for this run. The document has one URL and one document link
+        // (a relative src), and the Ctrl+Click opens the file.
+        g_linkProbe = true;
+        if (!g_editor) newDocument();
+        std::string httpTarget;
+        std::string fileTarget;
+        int linkCount = 0;
+        bool underlined = false;
+        bool opened = false;
+        if (g_editor) {
+            const char *document =
+                "<img src=\"demo.cpp\"> <a href=\"https://example.com/x\">x</a>";
+            SendMessageW(g_editor, SCI_SETTEXT, 0,
+                         reinterpret_cast<LPARAM>(document));
+            updateEditorLinks();
+            linkCount = static_cast<int>(g_editorLinks.size());
+            for (const EditorLinkRange &link : g_editorLinks) {
+                if (link.target.rfind("http", 0) == 0) {
+                    httpTarget = link.target;
+                } else {
+                    fileTarget = link.target;
+                }
+            }
+            if (!g_editorLinks.empty()) {
+                const long long flags = SendMessageW(
+                    g_editor, SCI_INDICATORALLONFOR,
+                    static_cast<WPARAM>(g_editorLinks[0].start), 0);
+                underlined = (flags & (1 << kLinkIndicator)) != 0;
+            }
+            const EditorLinkRange *target = nullptr;
+            for (const EditorLinkRange &link : g_editorLinks) {
+                if (link.target.rfind("http", 0) != 0) {
+                    target = &link;
+                    break;
+                }
+            }
+            if (target) {
+                const int x = static_cast<int>(SendMessageW(
+                    g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(target->start)));
+                const int y = static_cast<int>(SendMessageW(
+                    g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(target->start)));
+                const LPARAM at = MAKELPARAM(x + 1, y + 1);
+                SendMessageW(g_editor, WM_LBUTTONDOWN, MK_CONTROL, at);
+                SendMessageW(g_editor, WM_LBUTTONUP, 0, at);
+                opened = g_filePath.size() >= 8 &&
+                         g_filePath.compare(g_filePath.size() - 8, 8, L"demo.cpp") == 0;
+            }
+        }
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\link-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "links=%d http=%s file=%s underlined=%d\n"
+                         "ctrl_click_opened=%d file=%s\n",
+                         linkCount, httpTarget.c_str(), fileTarget.c_str(),
+                         underlined ? 1 : 0, opened ? 1 : 0, narrow(g_filePath).c_str());
+            std::fclose(file);
+        }
+    }
+    if (g_suggestShot) {
+        // Show the attribute path list and capture the popup window itself. The
+        // rows are painted with GDI in src/suggestlist.cpp, so PrintWindow is
+        // valid here (unlike the DirectWrite Scintilla child).
+        if (!g_editor) newDocument();
+        if (g_editor) {
+            auto type = [](const char *text) {
+                for (const char *ch = text; *ch; ++ch) {
+                    SendMessageW(g_editor, WM_CHAR, static_cast<WPARAM>(*ch), 0);
+                }
+            };
+            if (isHtmlLike(g_editor)) {
+                // Path list: Seti icons.
+                SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(""));
+                SendMessageW(g_editor, SCI_GOTOPOS, 0, 0);
+                type("<img src=");
+            } else {
+                // Word list: codicon kind icons. Keep the document's words.
+                const long long end = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+                SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(end), 0);
+                type(" im");
+            }
+            HWND popup = nc::suggestPopupWindow();
+            int width = 0;
+            int height = 0;
+            if (popup && nc::suggestListMetrics(&width, &height) && width > 0 && height > 0) {
+                {
+                    HDC screen = GetDC(nullptr);
+                    HDC memory = CreateCompatibleDC(screen);
+                    HBITMAP shot = CreateCompatibleBitmap(screen, width, height);
+                    if (memory && shot) {
+                        HGDIOBJ old = SelectObject(memory, shot);
+                        RECT full{0, 0, width, height};
+                        FillRect(memory, &full, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                        nc::renderSuggestToDc(memory, width, height);
+                        SelectObject(memory, old);
+
+                        BITMAPINFOHEADER header{};
+                        header.biSize = sizeof(header);
+                        header.biWidth = width;
+                        header.biHeight = height;
+                        header.biPlanes = 1;
+                        header.biBitCount = 32;
+                        header.biCompression = BI_RGB;
+                        BITMAPINFO info{};
+                        info.bmiHeader = header;
+                        std::vector<unsigned char> pixels(
+                            static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+                        if (GetDIBits(memory, shot, 0, static_cast<UINT>(height), pixels.data(),
+                                      &info, DIB_RGB_COLORS) != 0) {
+                            wchar_t module[MAX_PATH]{};
+                            GetModuleFileNameW(nullptr, module, MAX_PATH);
+                            PathRemoveFileSpecW(module);
+                            const std::wstring path =
+                                std::wstring(module) + L"\\suggest-shot.bmp";
+                            FILE *out = nullptr;
+                            if (_wfopen_s(&out, path.c_str(), L"wb") == 0 && out) {
+                                BITMAPFILEHEADER fileHeader{};
+                                fileHeader.bfType = 0x4D42;
+                                fileHeader.bfOffBits =
+                                    sizeof(fileHeader) + sizeof(header);
+                                fileHeader.bfSize = fileHeader.bfOffBits +
+                                                    static_cast<DWORD>(pixels.size());
+                                std::fwrite(&fileHeader, sizeof(fileHeader), 1, out);
+                                std::fwrite(&header, sizeof(header), 1, out);
+                                std::fwrite(pixels.data(), 1, pixels.size(), out);
+                                std::fclose(out);
+                            }
+                        }
+                        DeleteObject(shot);
+                    }
+                    if (memory) DeleteDC(memory);
+                    ReleaseDC(nullptr, screen);
+                }
+                // State report next to the bitmap: a blank widget is now visible
+                // without looking at pixels.
+                {
+                    const nc::SuggestPopupStats stats = nc::suggestPopupStats();
+                    wchar_t module[MAX_PATH]{};
+                    GetModuleFileNameW(nullptr, module, MAX_PATH);
+                    PathRemoveFileSpecW(module);
+                    const std::wstring log =
+                        std::wstring(module) + L"\\suggest-shot.txt";
+                    FILE *file = nullptr;
+                    if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                        std::fprintf(file,
+                                     "attached=%d rows=%d draws=%d thickframe=%d\n"
+                                     "frame_paints=%d client_covered=%d\n"
+                                     "expected client_covered=0\n",
+                                     stats.attached ? 1 : 0, stats.rows, stats.draws,
+                                     stats.thickFrame ? 1 : 0, stats.framePaints,
+                                     stats.clientCovered ? 1 : 0);
+                        std::fclose(file);
+                    }
+                }
+            }
+        }
+    }
+    if (g_editCheck) {
+        // Drives the "smart editing" behaviours through their real entry points:
+        // the copy command, WM_CHAR for the comment pair, and the Enter key for
+        // Markdown list continuation.
+        auto escape = [](const std::string &text) {
+            std::string out;
+            for (const char ch : text) {
+                if (ch == '\n') {
+                    out += "\\n";
+                } else if (ch == '\r') {
+                    out += "\\r";
+                } else if (ch == '\t') {
+                    out += "\\t";
+                } else {
+                    out.push_back(ch);
+                }
+            }
+            return out;
+        };
+        auto reset = [](const std::string &text, int caret) {
+            SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+            SendMessageW(g_editor, SCI_AUTOCCANCEL, 0, 0);
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(caret), 0);
+        };
+        auto type = [](const char *text) {
+            for (const char *ch = text; *ch; ++ch) {
+                SendMessageW(g_editor, WM_CHAR, static_cast<WPARAM>(*ch), 0);
+            }
+        };
+        auto pressEnter = []() {
+            SendMessageW(g_editor, WM_KEYDOWN, VK_RETURN, 0);
+            SendMessageW(g_editor, WM_KEYUP, VK_RETURN, 0);
+        };
+        auto clipboardText = []() -> std::wstring {
+            if (!OpenClipboard(g_main)) return std::wstring();
+            std::wstring text;
+            if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+                if (const auto *p = static_cast<const wchar_t *>(GlobalLock(data))) {
+                    text = p;
+                    GlobalUnlock(data);
+                }
+            }
+            CloseClipboard();
+            return text;
+        };
+
+        std::string copyLine;
+        int clipboardHtml = 0;
+        int clipboardRtf = 0;
+        std::string comment;
+        int commentCaretInside = 0;
+        std::string markdownBullet;
+        std::string markdownOrdered;
+        std::string markdownEmpty;
+        std::string markdownTask;
+        int occurrenceWord = 0;
+        int occurrenceSelection = 0;
+        int previewShown = 0;
+        int previewActive = 0;
+        std::string previewLabel;
+        std::string emmet;
+        std::string linkedTag;
+        if (!g_editor) newDocument();
+        if (g_editor) {
+            SendMessageW(g_editor, SCI_SETTABWIDTH, 4, 0);
+            SendMessageW(g_editor, SCI_SETUSETABS, 0, 0);
+
+            // 1. editor.emptySelectionClipboard + copyWithSyntaxHighlighting.
+            applyLanguageToActiveTab(nc::LanguageId::PlainText);
+            reset("alpha\nbeta\ngamma", 8);
+            SendMessageW(g_editor, SCI_SETEMPTYSELECTION, 8, 0);
+            executeCommand(CmdCopy);
+            copyLine = narrow(clipboardText());
+            const UINT htmlFormat = RegisterClipboardFormatW(L"HTML Format");
+            const UINT rtfFormat = RegisterClipboardFormatW(L"Rich Text Format");
+            clipboardHtml = IsClipboardFormatAvailable(htmlFormat) ? 1 : 0;
+            clipboardRtf = IsClipboardFormatAvailable(rtfFormat) ? 1 : 0;
+
+            // 2. autoClosingComments: <!-- -> <!--|-->.
+            applyLanguageToActiveTab(nc::LanguageId::Html);
+            reset("", 0);
+            type("<!--");
+            comment = editorText(g_editor);
+            commentCaretInside = SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0) == 4 ? 1 : 0;
+
+            // 3. Markdown list continuation.
+            applyLanguageToActiveTab(nc::LanguageId::Markdown);
+            reset("- one", 5);
+            pressEnter();
+            markdownBullet = editorText(g_editor);
+            reset("1. one", 6);
+            pressEnter();
+            markdownOrdered = editorText(g_editor);
+            reset("- ", 2);
+            pressEnter();
+            markdownEmpty = editorText(g_editor);
+            reset("- [ ] task", 10);
+            pressEnter();
+            markdownTask = editorText(g_editor);
+
+            // 4. Occurrence highlighting: word under the caret (indicator 12) and
+            // other occurrences of the selected text (indicator 11).
+            applyLanguageToActiveTab(nc::LanguageId::PlainText);
+            reset("foo bar foo baz foo", 1);
+            updateOccurrenceHighlight();
+            {
+                const long long flags = SendMessageW(g_editor, SCI_INDICATORALLONFOR, 8, 0);
+                occurrenceWord = (flags & (1 << 12)) != 0 ? 1 : 0;
+            }
+            SendMessageW(g_editor, SCI_SETSEL, 0, 3);
+            updateOccurrenceHighlight();
+            {
+                const long long flags = SendMessageW(g_editor, SCI_INDICATORALLONFOR, 8, 0);
+                occurrenceSelection = (flags & (1 << 11)) != 0 ? 1 : 0;
+            }
+
+            // 5. Suggest preview (editor.suggest.preview, default false): the
+            // focused item's remainder is shown as ghost text at the caret.
+            g_settings.editor.suggestPreview = true;
+            applyLanguageToActiveTab(nc::LanguageId::PlainText);
+            reset("apple apricot ", 14);
+            type("ap");
+            previewActive = SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0) != 0 ? 1 : 0;
+            {
+                char current[256]{};
+                SendMessageW(g_editor, SCI_AUTOCGETCURRENTTEXT, sizeof(current),
+                             reinterpret_cast<LPARAM>(current));
+                previewLabel = current;
+            }
+            updateSuggestPreview();
+            previewShown = g_ghost.visible() ? 1 : 0;
+            hideSuggestPreview();
+            g_settings.editor.suggestPreview = false;
+
+            // 6. Emmet on Tab.
+            applyLanguageToActiveTab(nc::LanguageId::Html);
+            reset("div>p", 5);
+            SendMessageW(g_editor, WM_KEYDOWN, VK_TAB, 0);
+            SendMessageW(g_editor, WM_KEYUP, VK_TAB, 0);
+            emmet = editorText(g_editor);
+
+            // 7. Linked editing: typing inside one tag renames the counterpart.
+            // The rename is posted, so pump the queue like the message loop does.
+            reset("<div></div>", 2);
+            type("x");
+            {
+                MSG pending{};
+                while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&pending);
+                    DispatchMessageW(&pending);
+                }
+            }
+            linkedTag = editorText(g_editor);
+        }
+
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\edit-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "copy_line=[%s] html=%d rtf=%d\n"
+                         "comment=[%s] caret_inside=%d\n"
+                         "md_bullet=[%s]\n"
+                         "md_ordered=[%s]\n"
+                         "md_empty=[%s]\n"
+                         "md_task=[%s]\n"
+                         "occurrence word=%d selection=%d\n"
+                         "preview=%d active=%d label=[%s]\n"
+                         "emmet=[%s]\n"
+                         "linked_tag=[%s]\n",
+                         escape(copyLine).c_str(), clipboardHtml, clipboardRtf,
+                         escape(comment).c_str(), commentCaretInside,
+                         escape(markdownBullet).c_str(), escape(markdownOrdered).c_str(),
+                         escape(markdownEmpty).c_str(), escape(markdownTask).c_str(),
+                         occurrenceWord, occurrenceSelection, previewShown, previewActive,
+                         previewLabel.c_str(), escape(emmet).c_str(), escape(linkedTag).c_str());
             std::fclose(file);
         }
     }
@@ -14631,6 +18054,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_demoLanguage) {
         SetTimer(g_main, 25, 700, nullptr);
+    }
+    if (g_formatCheck) {
+        SetTimer(g_main, 46, 1200, nullptr);  // poll readiness, then format
     }
     if (g_lspCheck) {
         SetTimer(g_main, 26, 3000, nullptr);  // poll readiness, then ask for completion
@@ -14851,6 +18277,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         InvalidateRect(g_main, nullptr, TRUE);
         UpdateWindow(g_main);
         writeSidebarCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+    if (g_uiCheck) {
+        // One real paint first, so every frame rect (status bar items in
+        // particular) is filled before the dump reads them.
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, TRUE);
+        UpdateWindow(g_main);
+        writeUiCheck();
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
 

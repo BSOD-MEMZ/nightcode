@@ -156,4 +156,23 @@ AutoPairAction decideAutoPair(const AutoPairInput &input) {
     return AutoPairAction::None;
 }
 
+std::string commentClosingFor(LanguageId language, const std::string &beforeCaret) {
+    if (language != LanguageId::Html && language != LanguageId::Xml) return {};
+    if (beforeCaret.size() < 4 || beforeCaret.compare(beforeCaret.size() - 4, 4, "<!--") != 0) {
+        return {};
+    }
+    // Only a new comment is opened when every earlier opener is already closed;
+    // otherwise the caret is inside an existing comment and the pair is noise.
+    size_t opens = 0;
+    size_t closes = 0;
+    for (size_t pos = 0; (pos = beforeCaret.find("<!--", pos)) != std::string::npos; pos += 4) {
+        ++opens;
+    }
+    for (size_t pos = 0; (pos = beforeCaret.find("-->", pos)) != std::string::npos; pos += 3) {
+        ++closes;
+    }
+    if (opens != closes + 1) return {};
+    return "-->";
+}
+
 }  // namespace nc

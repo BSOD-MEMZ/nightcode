@@ -113,6 +113,22 @@ int main() {
     check(!nc::deletesEmptyPair('(', ']'), "backspace: (] is not a pair");
     check(!nc::deletesEmptyPair('a', 'b'), "backspace: letters are not a pair");
 
+    // autoClosingComments: the HTML/XML `<!--` / `-->` pair.
+    check(nc::commentClosingFor(nc::LanguageId::Html, "<!--") == "-->",
+          "html comment opener closes");
+    check(nc::commentClosingFor(nc::LanguageId::Xml, "  <!--") == "-->",
+          "xml comment opener closes");
+    check(nc::commentClosingFor(nc::LanguageId::Html, "<!-- x --><!--") == "-->",
+          "a second comment closes");
+    check(nc::commentClosingFor(nc::LanguageId::Html, "<!-- x ").empty(),
+          "inside a comment does not close again");
+    check(nc::commentClosingFor(nc::LanguageId::Html, "<!-").empty(),
+          "an incomplete opener does not close");
+    check(nc::commentClosingFor(nc::LanguageId::Cpp, "/*").empty(),
+          "other languages have no comment pair");
+    check(nc::commentClosingFor(nc::LanguageId::Html, "<div>").empty(),
+          "a normal tag is not a comment");
+
     if (failures == 0) {
         std::printf("all autopair tests passed\n");
         return 0;

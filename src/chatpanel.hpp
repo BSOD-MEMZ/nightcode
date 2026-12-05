@@ -20,6 +20,7 @@
 
 #include "ai.hpp"
 #include "chatmarkdown.hpp"
+#include "chatsessions.hpp"
 #include "mentionpopup.hpp"
 #include "theme.hpp"
 
@@ -87,6 +88,7 @@ private:
     };
 
     struct Session {
+        std::wstring id;
         std::wstring title;
         std::wstring path;
         long long updated = 0;
@@ -131,7 +133,12 @@ private:
     void saveSession();
     void loadSessionFile(const std::wstring &path);
     void refreshSessionList();
-    void startNewSession();    void showHistoryMenu();
+    void startNewSession();
+    void showHistoryMenu();
+    // Copilot-style history: the entries are listed newest-first with their title
+    // and relative age; picking one loads it, and the row menu deletes it.
+    void showHistoryPicker();
+    void deleteSession(const std::wstring &id);
     void showModeMenu();
     void showModelMenu();
     void showMoreMenu();
@@ -178,6 +185,9 @@ private:
     std::wstring activity_;
     std::vector<Message> messages_;
     std::vector<MessageLayout> layouts_;
+    // The history store owns the directory, ordering and deletion rules; the panel
+    // keeps its own copy of the parsed messages only for the active session.
+    ChatSessionStore sessions_;
     std::vector<Session> history_;
     std::wstring sessionId_;
     int dpi_ = 96;

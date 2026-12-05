@@ -61,4 +61,10 @@ bool deletesEmptyPair(char open, char close);
 // Quotes are only meaningful outside strings and comments.
 bool isCodeRole(TokenRole role);
 
+// VS Code's `autoClosingComments` for the HTML/XML language configuration pair
+// `{ "open": "<!--", "close": "-->" }`: when the typed text just completed the
+// opener (and every earlier opener is already closed), returns the closer to
+// insert while keeping the caret inside. Empty otherwise.
+std::string commentClosingFor(LanguageId language, const std::string &beforeCaret);
+
 }  // namespace nc

@@ -8,6 +8,7 @@
 #include <iterator>
 
 #include "i18n.hpp"
+#include "icons.hpp"
 
 namespace nc {
 namespace {
@@ -359,6 +360,15 @@ void CommandPalette::paint(HDC dc) {
                 toColor(selected ? theme_.listActiveSelectionForeground : theme_.editorForeground);
             SetTextColor(target, foreground);
             RECT label{row.left + px(10), row.top, row.right - px(110), row.bottom};
+            if (!item.icon.empty()) {
+                // Asset icon (e.g. VS Code's eye / check buttons on a quick pick
+                // entry), then the label starts after it.
+                RECT glyph{row.left + px(10), row.top + (rowHeight - px(16)) / 2,
+                           row.left + px(10) + px(16), row.top + (rowHeight + px(16)) / 2};
+                drawAssetIcon(target, assetDir_, item.icon.c_str(),
+                              selected ? "active" : "normal", glyph, 16, dpi_);
+                label.left += px(16) + px(6);
+            }
             DrawTextW(target, item.text.empty() ? T(item.label) : item.text.c_str(), -1, &label,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 

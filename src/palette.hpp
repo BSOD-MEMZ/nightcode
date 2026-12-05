@@ -21,6 +21,11 @@ struct PaletteItem {
     // Literal label for entries that are not i18n enum values (the language
     // picker). When set it is used for filtering and painting instead of `label`.
     std::wstring text;
+    // Optional asset icon drawn before the label (a name from assets/icons, e.g.
+    // "eye", "eye-closed", "check"). This is how the layout quick pick renders
+    // VS Code's toggle state buttons; the label stays clean so filtering is not
+    // affected by the icon markup.
+    std::string icon;
 };
 
 // Returns a score for matching `query` against `text`, or -1 when `query` is not

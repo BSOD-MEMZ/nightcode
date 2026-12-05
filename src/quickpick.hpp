@@ -25,6 +25,9 @@ public:
 
     bool create(HWND owner, const Theme &theme);
     void setTheme(const Theme &theme);
+    // Directory holding assets/icons (for the quick-pick entry icons). Optional:
+    // without it entries simply draw their label only.
+    void setAssetDir(std::wstring dir) { assetDir_ = std::move(dir); }
     void setItems(std::vector<PaletteItem> items);
 
     // Called with the command id when the user accepts an entry.
@@ -79,6 +82,7 @@ private:
     int hover_ = -1;
     std::wstring prefix_ = L">";
     std::wstring placeholder_;
+    std::wstring assetDir_;
     HFONT uiFont_ = nullptr;
     HFONT smallFont_ = nullptr;
     HBRUSH editBrush_ = nullptr;
