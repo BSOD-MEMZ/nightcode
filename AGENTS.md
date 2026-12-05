@@ -32,6 +32,20 @@ src/languages.*       Language registry: extension/filename -> Lexilla lexer, ke
                       lexer properties, and per-lexer style id -> TokenRole mapping
 src/autotag.*         HTML/XML tag rules: closing tag for a typed '>', tag-name context,
                       document/HTML tag lists (no Win32; unit tested)
+src/htmlpath.*        HTML attribute path-completion rules (vscode-html-languageservice
+                      services/pathCompletion.ts + languageFacts/dataManager.ts): which
+                      attributes take a URL, the directory/file split and the per-tag
+                      extension priority (no Win32; unit tested)
+src/emmet.*           Small Emmet for HTML (tag.class#id, >, +, *, {}, [], !) expanded
+                      on Tab; parser + renderer are pure (unit tested)
+src/suggestlist.*     VS Code suggest-widget renderer: subclasses the ListBoxX popup
+                      Scintilla creates for SCI_AUTOCSHOW, paints the kind icon
+                      (codicon or Seti), the label with a bold match highlight, the
+                      dimmed detail column and the 1 px editorSuggestWidget.border,
+                      and reports its state for --tag-check / --suggest-shot
+src/links.*           Editor link scanner: VS Code's LinkComputer state machine for
+                      http(s)/file URLs plus HTML attribute and Markdown document
+                      links (no Win32; unit tested)
 src/syntax.hpp        C/C++ style id -> TokenRole mapping (reused by languages.cpp)
 src/i18n.*            String table (en/zh), follows the Windows UI language
 src/settings.*        VS Code settings model: editor.* / files.* / workbench.colorTheme,
@@ -45,6 +59,11 @@ src/searchview.*      Search view model: include/exclude globs, results grouped 
                       in main.cpp against the 1.148.0 searchview.css metrics.
 src/autopair.*        Bracket/quote auto-closing rules (VS Code autoClosingPairs);
                       overtype, selection wrapping and pair deletion (tested)
+src/autoindent.*      Enter indentation: VS Code's onEnterRules (HTML tag
+                      indent/indentOutdent, `{`/`}` pairs, Python `:` blocks) and
+                      indentationRules (increase/decrease patterns) restated as
+                      structural checks (no regex engine in the key path); unit
+                      tested, wired from SCN_CHARADDED
 src/hoverpanel.*      Editor hover widget (VS Code's Quick Info); markdown content
                       laid out by chatmarkdown
 src/gitgraph.*        Git model: `git log` parsing, lane assignment for the commit
@@ -72,6 +91,8 @@ src/mentionpopup.*    @ workspace-file picker for the chat composer
 src/chatpanel.*       KanadeAI chat sidebar (child window, VS Code 1.104/1.148 layout, real
                       streaming backend via ai.hpp)
 src/chatmarkdown.*    Chat markdown model + GDI layout/paint (headings, lists, task lists, pipe tables, images, inline math, inline code, fenced code)
+src/chatsessions.*    KanadeAI chat history store: session directory probe, title from the
+                      first request, recency ordering, delete (no Win32; unit tested)
 src/markdownpreview.* Markdown Preview window (custom editor for .md)
 src/hexviewer.*       Read-only hex viewer child window (mmap, virtual rows, ASCII gutter)
 src/imageviewer.*     Read-only image viewer child window (WIC decode, zoom/pan, checkerboard)
@@ -95,7 +116,9 @@ src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / 
 src/lsp.*             LSP client: JSON-RPC framing, child process, diagnostics/completion/
                       definition/formatting (server command chosen by languages.cpp)
 tests/                Standalone checks, built and run by tests/run.ps1
-themes/               dark_plus.json and tokens.json (design tokens)
+themes/               dark_plus.json / dark_vs.json / dark_modern.json, the two high
+                      contrast themes (hc_black.json, hc_light.json, `type: "hc"`) and
+                      tokens.json (design tokens)
 prompts/              Runtime system prompts; kanade.md is the editable persona
 docs/                 Design notes; see "Where to look first"
 tools/make-icons.py   Rasterises codicon.ttf and seti.ttf into assets/icons
@@ -171,12 +194,32 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   active tab's language at startup, which is how the per-lexer style path is verified
   without synthetic keystrokes. `--tag-check` types `<div>` through the real
   `WM_CHAR`/`SCN_CHARADDED` path in the opened HTML file and writes `build\tag-check.txt`
-  (`html=<div></div> ok=1`, plus attribute/quote/closing-tag probes). `--lsp-check` waits
+  (`html=<div></div> ok=1`, plus attribute/quote/closing-tag probes). It also proves
+  `html.autoClosingQuotes` (`src_quotes=<img src="" caret_inside=1`) and the attribute path
+  list (`path_suggestions=1 path_first=…`), and reports the suggest widget
+  (`suggest attached=1 border=1 rows=29 draws=22 thickframe=0`): `thickframe=0` is the proof
+  that Scintilla's 3D sizing edge (the light band along the top) is gone, `draws` that the
+  VS Code renderer painted the rows, and `border` that high contrast doubles the frame.
+  `--link-check` opens `samples\link-check.html`, underlines its two links and Ctrl+Clicks
+  the relative one, writing `build\link-check.txt`
+  (`links=2 underlined=1 ctrl_click_opened=1 file=samples\demo.cpp`); the real Ctrl key
+  cannot be synthesised, so that probe forces link mode for its own run. `--suggest-shot`
+  renders the open list into `build\suggest-shot.bmp` through the same `drawItem` path —
+  PrintWindow cannot capture an owner-draw listbox, and this is how the icons, selection
+  bar and detail column are checked without a desktop capture. `--edit-check` drives the
+  small smart-editing behaviours through their real entry points and writes
+  `build\edit-check.txt`: line copy (`copy_line=[beta\n] html=1 rtf=0`), the comment pair
+  (`comment=[<!---->] caret_inside=1`), Markdown lists (`md_bullet`, `md_ordered`,
+  `md_task`, `md_empty`), occurrence highlights (`occurrence word=1 selection=1`), the
+  suggestion preview (`preview=1 active=1 label=[apple]`, needs
+  `editor.suggest.preview`), Emmet (`emmet=[<div>\n    <p></p>\n</div>]`) and linked editing
+  (`linked_tag=[<dxiv></dxiv>]`). `--lsp-check` waits
   for the active language server, requests completion, then writes `build\nightcode-diag.txt`
-  with `lsp ... errors=N completion=N` (use a Python file with pyright installed).
-  `--preview-md` and `--markdown-editor-md` open the first file directly in the corresponding
-  Markdown custom-editor mode (see the View menu entries for Text Editor / Markdown Preview /
-  Markdown Editor).
+  with `lsp ... errors=N completion=N`; it parks the caret inside the last `<` first, because a
+  structural server rightly answers nothing at byte 0. `--format-check` runs the real
+  `formatDocument()` path and writes `build\format-check.txt` (`ready= answered= edits= applied=
+  changed=`) — the only automated coverage of formatting; use a deliberately messy file.
+  `--preview-md` / `--markdown-editor-md` open the first file in that Markdown editor mode.
   `--demo-terminal` opens the panel with two sessions (the tab list is hidden for a single
   one, like VS Code); `--demo-terminal-find` additionally opens the find widget with a query.
   `--demo-chat` seeds a markdown conversation; `--demo-chat-welcome` opens the empty state.
@@ -231,6 +274,17 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   (`pan=1 lines=5`, `tap=1 line=12`, `double_tap=1 word=beta`, `hold=1`, `pinch=1 zoom=2`,
   `inertia=1 frames=15`, `shell_tap=1`). There is no digitizer in the test environment, so
   this is the only proof that the gestures reach the editor and the shell hit tests.
+  `--ui-check` drives the chrome through its real entry points and writes `build\ui-check.txt`:
+  the four title-bar layout toggles (icon, active state, box), the command centre and nav-arrow
+  boxes, the primary-sidebar toggle's effect on the editor width, the panel and secondary
+  sidebar toggles, a back/forward walk (`backAfterSwitch=… afterBack=… afterForward=…`), the
+  breadcrumbs band (`top/bottom/height`, the built label list, its toggle's effect on the
+  editor height), the editor-mode button box and a Text -> Preview -> Text round trip, and the
+  status-bar encoding/EOL/indent hit boxes **while a status message is set**. Use it instead of
+  hand-clicking: nothing here needs real keyboard input.
+  `--git-check` additionally reports the SCM action button
+  (`button=publish|commit|sync enabled=… label=… branch=… upstream=… ahead=… behind=…`), which
+  is how the "shows Commit when everything is committed" bug is verified.
   Add a flag whenever you add a feature that is otherwise hard to reach without keyboard
   input (synthetic keys need a foreground window, which the test environment rarely has).
 
@@ -249,6 +303,19 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `git checkout -- assets/icons/caption-*.png assets/icons/letterpress-*.png`.
 
 **Git / Source Control**
+- **The SCM action button is not "always Commit".** `scmButtonModel()` reproduces
+  `extensions/git/src/actionButton.ts` `get button` (1.104.0): with changes -> Commit;
+  nothing to commit but the branch has no upstream -> **Publish Branch** (`cloud-upload`);
+  nothing to commit and the branch is ahead/behind its upstream -> **Sync Changes** with
+  ` N$(arrow-up)` / ` N$(arrow-down)` counts (`sync`); otherwise Commit, disabled. The
+  ahead/behind numbers come from `git rev-list --left-right --count @{upstream}...HEAD`
+  in `readScmBranchState()`, refreshed by `scmReload()`. This is the "all my changes are
+  committed, so VS Code shows Sync Changes and NightCode still showed Commit" bug.
+- **The SCM pane must keep the commit box reachable.** `scmPaneHeight()` reserves the input
+  row + button row first, then gives the change list at least two rows and the graph at least
+  its 22 px header plus three rows; when the sidebar is too short the graph yields before the
+  change list. The old `available - graphMin` cap could go to zero and collapsed the whole
+  pane, which is the "layout collapse" the user reported.
 - **Invoke `git.exe` directly, never through `cmd.exe`.** A path containing `&`, `%`,
   `^` or a quote is reinterpreted by `cmd`, which turned a file name into a shell
   command in an early version. `src/scm.cpp` resolves the executable (PATH, then Git
@@ -266,9 +333,29 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `DefWindowProcW` when the pointer is null — dereferencing it crashed the whole app on
   startup with `0xC000041D` (an exception inside a user callback). The same pattern
   applies to every child window this codebase creates.
+- **Never `SetWindowPos` / `WM_SETFONT` / `EM_SETMARGINS` a live EDIT from inside the paint
+  path.** Each of those sends `WM_WINDOWPOSCHANGED` / an invalidate, so the control repaints
+  while the shell is painting: the sidebar search box and the SCM commit message flickered
+  on every frame because `paintSearchInputs` and `paintScmBody` re-positioned them each time.
+  `placeChild()` compares the target rect with the real rect (`GetWindowRect` +
+  `MapWindowPoints`) and only moves the child when it changed, with `SWP_NOZORDER`; the
+  margins and the font are applied once at creation (and on a theme/DPI change).
+- **The shell clip must subtract every visible child, not a hand-written list.**
+  `excludeChildFromClip()` enumerates the real children in `WM_PAINT` and cuts them out of
+  the D2D clip; the manual `layout.editor` / chat / viewer regions stay for the parts where the
+  computed rect is authoritative. Without this, any repaint erased the overlay children —
+  the second half of the same flicker bug.
 - **Scintilla markers take an opaque `COLORREF`.** The `diffEditor.*LineBackground`
   colours are translucent in VS Code, so `diffview.cpp` blends them over the editor
   background before handing them to `SCI_MARKERSETBACK`.
+
+**Command dispatch**
+- **Test the generated command-id ranges from the highest base down, and bound each
+  test.** `executeCommand()` used to begin with `if (command >= kCodeActionCommandBase)`
+  (40000) and the layout (41000) and choice (42000) ranges sat *above* it, so every entry of
+  every closure-based quick pick — encoding, EOL, indentation, the editor-type picker,
+  Customize Layout — was dispatched to the code-action branch and silently did nothing. A
+  bare `>=` chain only works if the bases are tested in descending order.
 
 **Search / replace**
 - **One matcher, used by both directions.** `findMatchesInBuffer()` is what
@@ -325,7 +412,42 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **Lexilla's `SciLexer.h` must precede Scintilla's on the include path.**
 - **Scintilla must be built with RTTI** (`-fno-rtti` breaks `std::dynamic_pointer_cast`).
 - **`SCI_SETREDRAW` does not exist in Scintilla 5.** Send `WM_SETREDRAW`.
-- **Completion list colours come from `SCI_SETELEMENTCOLOUR` + `SC_ELEMENT_LIST*`.**
+- **The completion popup is a Scintilla `ListBoxX` window the shell re-draws.**
+  Scintilla creates it `WS_POPUP|WS_THICKFRAME`, and DefWindowProc paints that sizing frame
+  with the system 3D colours — the light band along the top on a dark theme. `SCI_AUTOCSETOPTIONS
+  (SC_AUTOCOMPLETE_FIXED_SIZE)` in `configureEditor()` switches it to `WS_BORDER`;
+  `src/suggestlist.cpp` then subclasses the HWND (owner = the editor, class `ListBoxX`, found
+  with `EnumThreadWindows`), paints the 1 px `editorSuggestWidget.border`, the kind icon
+  (codicon glyph, or the Seti PNG for path entries), the label with the prefix in
+  `editorSuggestWidget.highlightForeground`, the dimmed `detail` column and the
+  `list.activeSelectionBackground` bar. Row height is Scintilla's line height, which is also
+  VS Code's suggest itemHeight. High contrast doubles the frame to 2 px and draws the focused
+  row as a `list.focusOutline` outline (its selection background is transparent).
+- **The frame pass may never paint inside the popup's client rectangle.** `WM_NCPAINT` gets a
+  `GetWindowDC`, which reaches the whole window, not just the frame. Filling `{0,0,w,h}` there
+  covered the owner-draw list child — and because `WM_NCPAINT` is *queued*, the fill landed
+  after the rows were drawn and erased them: the completion list came up completely blank with
+  only the native scrollbar strip left, which is exactly what the user reported as "补全列表
+  总是为空白". The frame is now painted as four bands clipped to the client box, each routed
+  through `fillFrameRect()`, which records `clientCovered` and refuses any rectangle that
+  intersects the client. `--tag-check` prints `suggest_frame … client_covered=0` and
+  `--suggest-shot` writes `build\suggest-shot.txt`, so this is checked as state, not pixels
+  (desktop captures of the popup are unreliable here — they came back identical for every run).
+- **Do not encode completion detail through `SCI_AUTOCSETTYPESEPARATOR`.** The type field is
+  parsed as a *numeric* image id (`ListBox.cxx AppendListItem`), so a signature or type string
+  there only corrupted the icon lookup and never rendered. `SuggestItem` carries
+  label/detail/kind/iconName to the renderer instead.
+- **Smart-edit features share indicators 11/12/13 and must not edit inside SCN_MODIFIED.**
+  11 = `editor.selectionHighlightBackground`, 12 = `editor.wordHighlightBackground` (word
+  under the caret), 13 = `editor.linkedEditingBackground` (both names of a tag pair); all are
+  `INDIC_ROUNDBOX` with the fill alpha from `SCI_INDICSETALPHA`. Occurrences use
+  `SCI_SEARCHINTARGET` over the whole document (skipped above 5 MB, capped at 500 hits).
+  `editor.suggest.preview` reuses `GhostText`; `g_suggestPreviewActive` keeps the editor's
+  Tab/Escape handler from accepting the preview as the AI ghost. A linked tag rename is
+  POSTED (`kTagSyncMessage` + `PostMessage`) because editing the document from inside
+  SCN_MODIFIED silently does nothing. Rich copy builds the "HTML Format" flavour itself
+  (Scintilla 5 writes only CF_UNICODETEXT) from `SCI_GETSTYLEDTEXT`, with the 10-digit
+  StartHTML/EndHTML header offsets the format requires.
 - **Diagnostics need one indicator per severity.** Scintilla stores one colour per indicator
   id, so errors use 8 and warnings 9; changing the colour mid-loop colours everything the same.
 - **Tag completion/auto-close runs on `SCN_CHARADDED` in `WM_NOTIFY`, not in the WM_CHAR
@@ -339,6 +461,28 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   checks `isBinaryExtension()` + `looksBinary()` (first 8 KB NUL scan) and opens a HexViewer
   tab instead; images go straight to ImageViewer via WIC. Viewer tabs keep an empty Scintilla
   document, so `saveTab()` refuses to save them (otherwise Ctrl+S would truncate the file).
+- **Every failed write must report why.** `writeDocumentFor()` returned a bare `false`, so a
+  Save blocked by Windows permissions looked like a Save that did nothing — the user saw the
+  shell's own "你没有权限在此位置中保存文件" and nothing in NightCode. It now calls
+  `reportSaveFailure(path, GetLastError())`, which raises the error toast and the status line
+  with VS Code's wording ("Failed to save 'x': <reason>"). Keep it that way: a silent `false`
+  on the write path is indistinguishable from success that did not happen.
+- **A Low-integrity-labelled exe cannot save anywhere, and the label is easy to inherit.**
+  Windows runs an image at the integrity level written on the file object, not at the
+  caller's level; a `Mandatory Label\Low Mandatory Level:(NW)` on `NightCode.exe` made every
+  Save As fail with `ERROR_ACCESS_DENIED` even in `%USERPROFILE%`, while the same bytes
+  copied to a Medium directory (`%TEMP%`) saved fine. `icacls <exe>` shows the label and
+  `GetTokenInformation(TokenIntegrityLevel)` on the running process is the check — high
+  contrast with `explorer.exe` at `S-1-16-8192` proves it is the image, not the user. If it
+  ever reappears, the fix is to rebuild the exe in a directory that is not itself
+  Low-labelled; `icacls /setintegritylevel` cannot lower a label that a deny ACE on the
+  parent protects. Symptom to recognise: the shell's Save dialog refuses a path the user
+  can clearly write to, and a copied exe elsewhere works.
+- **A Low label also breaks the test suite and the release artifacts it writes.** The four
+  tests that write files (`replace_test`, `settings_test`, and any `%TEMP%` writer) failed
+  with "the file was rewritten" style assertions purely because their exes inherited the
+  label. Rebuilding `build\` restored `ALL TESTS PASSED`. Do not "fix" those tests before
+  checking `icacls` on the test exe and the process integrity level.
 - **HexViewer/ImageViewer are child windows over the editor area**, created once in
   `wWinMain` like MarkdownPreview. `layoutChildren()` hides Scintilla and positions the
   active viewer; `paint()`'s clip subtracts `g_hexViewerRect` / `g_imageViewerRect`.
@@ -381,6 +525,22 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   menu row is the title bar, with command centre and three window-control buttons. Empty
   title-bar space returns `HTCAPTION` from `WM_NCHITTEST` for dragging/snap; menu titles,
   command centre and buttons must return `HTCLIENT` or they stop receiving clicks.
+  The bar now also carries VS Code's **layout control** (primary side bar / panel / secondary
+  side bar toggles plus "Configure Layout", `kTitleBarActions` in main.cpp) and the
+  **back/forward** arrows. `workbench.layoutControl.type` defaults to `both`
+  (workbench.contribution.ts), so the toggles are drawn, not just the menu; each one swaps to
+  its `-off` codicon when the part is hidden (`layoutActions.ts`, `panelActions.ts`,
+  `auxiliaryBarActions.ts` appendMenuItems on `MenuId.LayoutControlMenu`). The toggles live in
+  the strip between the command centre and the window buttons; `commandCenterBounds` subtracts
+  `titleBarTogglesWidth()` and `navActionsWidth()` so the centre never overlaps them.
+  Click order in `WM_LBUTTONDOWN` matters: window controls, then nav arrows, then the layout
+  toggles, and only then the command centre — the strip is one rectangle for all of them.
+- **Hiding the primary side bar must change the layout, not just the painting.** VS Code's
+  `workbench.action.toggleSidebarVisibility` gives the space back to the editor;
+  `computeLayout` therefore sets `activityBar`/`sidebar` widths to 0 when `g_sidebarVisible` is
+  false (and clears `sidebarSash`), `paintActivityBar`/`paintSidebar`/`paintSidebarScrollbar`
+  return early, and the sidebar's child EDITs (`searchHideEdits`, `g_scmMessageEdit`) are
+  hidden — otherwise they float over the editor. `--ui-check` asserts the editor width grows.
 - **`WM_NCACTIVATE` and `WM_NCPAINT` are swallowed (`return TRUE` / `0`).** The window has no
   system caption, so `DefWindowProc` must never paint one. It does: every owned popup that
   takes activation - the menu bar's `MenuPopup` calls `SetForegroundWindow`, and so do the
@@ -430,6 +590,35 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **`newDocument()` must create a tab, never clear the current editor.** It used to
   `SCI_CLEARALL` the open document and drop the undo collection: clicking "New" looked like
   destroying the user's file. Regression check: `--demo-new` → `tabs=2`, `tab[0]` unchanged.
+- **Tabs use VS Code's default `tabSizing: 'fit'`** (editor.ts:39), not a fixed 160 px width.
+  `paintTabStripGroup` computes each tab as `max(tabMinWidth, label + icon + iconGap +
+  iconPaddingLeft + tabActionsWidth)` capped at `tabFitWidth` (120), and `tabPinnedWidth` (38)
+  for pinned tabs. Every tab draws its Seti file icon at the left (.monaco-icon-label::before:
+  16 px + 6 px), the active tab draws `tab.activeBorderTop`, and a dirty tab draws a 2 px
+  `tab.dirtyBorderTop` rail. The close button is 28 px wide and **reserved whether or not it is
+  drawn** (`.tab > .tab-actions { width: 28px }`), so the label never reflows when it appears;
+  it is only painted for the active tab, a hovered tab or a dirty tab
+  (`.tab-actions .action-label { opacity: 0 }` + the hover/dirty rules), and a dirty tab shows a
+  filled dot instead until hovered. Do not go back to "close button always visible and the tab
+  is 160 px": that was the state the user reported as "tab style and function are wrong".
+- **Tab click handling must claim the strip before the editor.** The strip is tabs only —
+  the editor-type dropdown moved out of it (see the breadcrumbs note below) — so the tab loop
+  owns the whole `tabStrip` width and `WM_LBUTTONDOWN` tests the breadcrumbs dropdown before
+  the tab rects.
+- **The editor-type dropdown lives in the breadcrumbs bar.** Current VS Code renders
+  `.breadcrumbs-editor-type` as the right-aligned child of `.breadcrumbs-control.with-editor-type`
+  (`breadcrumbscontrol.ts` + `breadcrumbscontrol.css`, gated on `breadcrumbs.showEditorType`,
+  default true) and only when a *more specialised* editor can open the file. NightCode draws
+  it at the right edge of the breadcrumbs band with an 11 px label and a 13 px chevron, and
+  keeps the breadcrumbs band visible for the Markdown preview so the way back stays reachable.
+  1.104 put the equivalent actions in the tab strip's `.editor-actions` toolbar; do not move it
+  back there thinking it is the 1.104 layout.
+- **Navigation history is recorded in `activateTab`, and on the open paths that create a tab
+  directly** (`openFile`, `openDiffTab`): a new tab is appended without going through
+  `activateTab`, so recording only there left the back/forward stacks empty and the arrows
+  looked dead. `g_navJumping` suppresses the push while `applyNavLocation` runs so a jump
+  cannot record itself. The location is `path + title + caret`, and matching prefers the
+  active tab first (`tabForNavLocation`) because a diff tab and its editor share the path.
 
 **Terminal (ConPTY)**
 - **ConPTY output needs `STARTF_USESTDHANDLES`; input must NOT be redirected.** With no std
@@ -535,6 +724,12 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   resolves the executable on `PATH` and in npm/pnpm/Node directories; `.cmd`/`.bat` shims
   (pyright/typescript-language-server) are launched through `cmd.exe /c` with a quoted
   command line. `LspClient::start()` takes the finished command line, not an exe name.
+- **`LspClient` is reused across servers: `start()` resets every per-server field, and the
+  initialize reply is matched by `pendingInitialize_`, never a literal id.** Matching
+  `responseId == 1` only ever worked for the first server; after any restart nothing became
+  ready and completion/hover/formatting/rename/symbols silently did nothing while diagnostics
+  kept working, which hid it. `g_lspCommand`, not `LanguageId`, decides restarts (C and C++
+  share clangd). See `docs/lsp-client.md`.
 - **Only one server process is kept.** `syncLspToActiveTab()` stops the old server when the
   active tab's language changes and re-sends `didOpen`. `g_lspLanguage` is the authority for
   `didChange`; do not compare with `isCppPath` any more.
@@ -612,19 +807,32 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   Occurrences, Format Document / Selection, Cut/Copy/Paste, Command Palette). Items whose
   language server capability is missing are absent, not greyed. `Select All` is deliberately
   not in that menu (1.104 keeps it on the simple-widget menu).
-- LSP completion shows the server's `detail` through `SCI_AUTOCSETTYPESEPARATOR`; snippets,
-  documentation previews and kind icons are still not rendered. Diagnostics are tracked for
+- LSP completion is rendered by the VS Code suggest widget (`src/suggestlist.cpp`): kind
+  icon, label with the matched prefix highlighted, and the server's `detail` in the right
+  column. Snippets are inserted as plain text (no tab stops), documentation previews are not
+  shown, and the list's scrollbar is still the native Win32 one. Diagnostics are tracked for
   the reported file, not per tab. Servers are not bundled, and only one runs at a time (tab
   switches restart it). Ctrl+Shift+O uses `textDocument/documentSymbol`, but the picker is a
   flat list: no Outline view, no breadcrumbs, no kind icons/nesting.
 - Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
   not appear; a hover taller than 340 DIP scrolls rather than growing.
+- Smart editing added in the 2025-12 pass: `editor.emptySelectionClipboard` and
+  `editor.copyWithSyntaxHighlighting` (HTML clipboard flavour only, no RTF), `<!--` →
+  `<!--|-->` comment pairs, Markdown list/quote continuation (an empty item ends the list),
+  occurrence/selection highlighting (target search, 5 MB / 500-hit caps), the
+  `editor.suggest.preview` ghost preview (off by default, as in VS Code), an Emmet subset on
+  Tab (no CSS abbreviations, grouping, `^^`, `$` numbering or implied inline tags), and
+  linked editing for HTML/XML tag names (counterpart search bounded to a 512 KB window, no
+  multi-caret). Not implemented from the same family: smart select, inlay hints, code lens,
+  colour decorators, sticky scroll, bracket-pair colourisation, organize-imports on save.
 - Git: the Source Control view (**Ctrl+Shift+G**) is a 35 px "SOURCE CONTROL" part title, a
   22 px "CHANGES" pane header, a commit box (real multiline `EDIT`, placeholder
-  "Message (Ctrl+Enter to commit)"), a Commit button with a dropdown (Commit / Commit & Push),
-  "Staged Changes" / "Changes" groups with counts and hover actions (view changes, discard all,
-  stage/unstage all), and 22 px file rows with icon, name, dimmed folder and the git status
-  letter in its `gitDecoration.*` colour. Below it the read-only **GRAPH** view
+  "Message (Ctrl+Enter to commit)"), a single action button that switches between **Commit**,
+  **Publish Branch** and **Sync Changes 1↑/2↓** exactly like `actionButton.ts` (see the rule in
+  "Git / Source Control"), its dropdown (Commit / Commit (Amend) / Commit & Push / Commit &
+  Sync), "Staged Changes" / "Changes" groups with counts and hover actions (view changes,
+  discard all, stage/unstage all), and 22 px file rows with icon, name, dimmed folder and the
+  git status letter in its `gitDecoration.*` colour. Below it the read-only **GRAPH** view
   (scmHistoryViewPane swimlanes: 11 px lanes, 22 px rows, HEAD ring, merge rings, ref badges
   as pills) shows at most 300 commits. Missing: ref filtering (`scm.graph.badges = filter` only
   formalised as "current + upstream"), the graph's tree/list toggle and commit detail/file
@@ -688,15 +896,22 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   `D:\Tools\jdk-21.0.12.1+1`. Only one server process is
   kept, so switching a .py tab to a .cpp tab restarts it. HTML/XML completion covers
   elements, attributes, enumerated attribute values and `</`; quotes are paired inside
-  attributes, and `>` auto-closes non-void/non-self-closing tags.
+  attributes, typing the `=` of an attribute inserts `""` with the caret inside
+  (`html.autoClosingQuotes`, autotag.cpp `quoteAfterEquals`), path attributes
+  (`src`/`href`/...) list the real filesystem with directories ending in `/` (accepting one
+  re-opens the list inside it, `src/htmlpath.*` + `showPathCompletion`), and `>` auto-closes
+  non-void/non-self-closing tags.
 - AI/KanadeAI: **native backend, real model, persisted sessions.** `src/ai.cpp` streams
   DeepSeek / Claude / OpenAI / GLM / Kimi over Chat Completions, Responses or Anthropic
   Messages on a worker thread and runs a DSH-style tool loop (`read_file`, `list_dir`,
   `grep`, `edit_file`, `write_file`, `run_command`, `get_diagnostics`). Modes are **View
   Only / Workspace Edit (confirm each change) / Full Access (no confirm)**. Sessions are
-  written to `%APPDATA%\NightCode\sessions` (falling back to `build\sessions` when AppData is
-  not writable) and the newest is restored on launch. The composer supports `@` workspace
-  file attachments. The persona/system prompt lives in `prompts/kanade.md` and is loaded at
+  written to `%APPDATA%\NightCode\sessions` (falling back to `<exe>\sessions` when AppData is
+  not writable), the newest is restored on launch, and the history button lists every session
+  newest-first as `<title>  <age>` with Open / Delete per row (`src/chatsessions.*`, the
+  Copilot-style store: title from the first request line, 60-char cap with an ellipsis,
+  recency ordering, delete). The composer supports `@` workspace file attachments. The
+  persona/system prompt lives in `prompts/kanade.md` and is loaded at
   runtime (AppData override, exe-dir copy, then cwd); do not hardcode it in C++. `GhostText`
   is still a deterministic mock. There is **no ACP/DSH
   subprocess, no parallel tool calls, no diff preview, no image input and no retry**; the
@@ -726,7 +941,8 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 - Minimap: proportional width only (`minimap.size: 'proportional'`, no `fill`/`fit`), no
   section headers, no search/diagnostic/accent decorations on the strip, and it is hidden in
   split view because the model here has one minimap per window rather than per editor group.
-  The slider is drawn but cannot be dragged yet (clicking jumps).
+  The viewport slider is draggable (and clicking the strip centres it under the pointer); its
+  band is composited as a translucent overlay so the characters stay visible underneath.
 - Touch: the editor, the explorer list / graph and the whole chrome (taps replayed as clicks)
   respond to a finger: tap, 700 ms hold for the context menu, drag-to-scroll with release
   inertia, pinch-to-zoom, double tap for word selection. **Not** adapted: the KanadeAI chat
@@ -752,20 +968,18 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
 ## Where to look first
 
 - `docs/status.md` — current feature matrix, known bugs, next steps (start here).
-- `docs/ref-1.148-search.md`, `docs/ref-1.148-scm.md` — the 1.148.0 extraction the sidebar
-  search and Source Control/Graph layouts are built from: every metric with `file:line`, the
-  DOM/box model per row, the codicon ids and the wording. Read these before changing either
-  surface; they are the "真几何" the user asked for.
+- `docs/ref-1.148-search.md`, `docs/ref-1.148-scm.md` — the 1.148.0 extraction the search
+  and Source Control/Graph layouts are built from: every metric with `file:line`, the DOM/box
+  model per row, the codicon ids and the wording. Read these before changing either surface.
 - `docs/vscode-feature-gaps.md` — what VS Code 1.104 has that NightCode still lacks,
   grouped by area, with the implemented basics and a suggested order.
 - `docs/languages.md` — how to add a language (registry row, style-role switch, keywords, Ctrl+K M).
+- `docs/lsp-client.md` — the three silent LSP bugs, the probes, and per-language servers.
 - `docs/kanadeai.md` — KanadeAI backend: providers, tools, approvals, threading, sessions, @ files, verification, limits.
 - `docs/kanade-persona-prompt.md` — persona prompt rationale, relationships and load order; the editable text is `prompts/kanade.md`.
 - `docs/plugin-architecture.md` — plugin DLL / out-of-process AI helper plan (not implemented).
 - `docs/dsh-backend-assessment.md` — reusing DeepSeek Harness as the KanadeAI backend (ACP vs native helper).
 - `docs/prototype-report.md` — measured numbers and early gotchas.
-- `docs/vscode-design-tokens.md` — the token extraction, superseded by `themes/tokens.json`.
+- `docs/vscode-design-tokens.md` — superseded by `themes/tokens.json`.
 - `docs/notepad4-feature-spec.md` — behaviour to match for find/replace/undo.
 - `docs/highlight-autocomplete-and-vscode-look.md` — why the theme pipeline looks like this.
-- `docs/icons-hidpi.md` — current PNG icon pipeline and the HiDPI options (runtime glyph
-  rasterisation, raster ladder, SVG), with the recommended order.
