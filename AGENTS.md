@@ -443,9 +443,34 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   reports `drawMessages`/`drawSkipped`/`drawFailed`, and `draws` only increments after the
   `BitBlt` succeeded, so `--tag-check`'s `suggest_drawmsg … failed=0` and a non-zero `draws`
   are the honest signals.
-- **The completion popup's scrollbar is still the native Win32 one** (light `COLOR_BTNFACE`
-  strip on a dark theme). It is a `WS_VSCROLL` on Scintilla's owner-draw list child, so
-  theming it means replacing the scrollbar, not repainting the rows.
+- **The completion popup's scrollbar is drawn by the shell, not by Win32.** Scintilla's list
+  child owns a native `WS_VSCROLL`, which paints a light `COLOR_BTNFACE` track with arrow
+  buttons on a dark theme. `styleSuggestPopup()` clears `WS_VSCROLL` from the child, sets
+  `WS_CLIPCHILDREN` on the popup and shrinks the child by `listScrollbarWidth` so the popup
+  owns the strip; `paintScrollbar()` then draws monaco's slider
+  (`scrollbarSlider.background`, 10 px, blended over the widget background, minimum 20 px,
+  offset by the visible fraction of `LB_GETTOPINDEX`). Dragging the slider maps back through
+  `LB_SETTOPINDEX`; the wheel over the strip is forwarded to the list. Any list paint asks the
+  popup to repaint the strip (`listProc`), because a child cannot paint its parent's pixels.
+- **Do not force the popup to repaint synchronously after every keystroke — composite it.**
+  Scintilla re-sets the list and resizes the popup on each character, and repainting the frame
+  and the child separately after each one flashed the whole widget on every keystroke.
+  `WS_EX_COMPOSITED` renders the popup and its child into one off-screen buffer, and the
+  restyle invalidates with `RDW_NOERASE` (the rows paint their own background) instead of
+  `InvalidateRect(..., TRUE)`. `--tag-check` reports `suggest_chrome composited=1
+  clipchildren=1 scrollbar=10`.
+- **Backspace arrives as `WM_KEYDOWN`, and Scintilla's `WM_CHAR` ignores 0x08.** Sending
+  `WM_CHAR VK_BACK` in a probe deletes nothing (it looked like the suggestion fix worked when
+  it had not). The real key is handled by Scintilla's key handler, so the re-trigger hooks
+  `WM_KEYDOWN`/`VK_BACK`/`VK_DELETE` at the end of `editorSubclass` — after `DefSubclassProc`
+  so the character is already gone — and then rebuilds the list. VS Code re-filters after a
+  deletion; Scintilla cancels and never re-shows, which is why one typo plus a Backspace used
+  to leave the completion list gone for good. `--suggest-check` drives typing, Backspace,
+  Escape and the word list and writes `build\suggest-check.txt`.
+- **`SCI_AUTOCACTIVE` is not "the popup is on screen".** After a deletion it can still report
+  an active list whose window has already been hidden; bailing on it (`if active) return`)
+  kept the list invisible until two fresh characters were typed. Rebuild unconditionally
+  instead — `SCI_AUTOCSHOW` re-filters and re-shows.
 - **Do not encode completion detail through `SCI_AUTOCSETTYPESEPARATOR`.** The type field is
   parsed as a *numeric* image id (`ListBox.cxx AppendListItem`), so a signature or type string
   there only corrupted the icon lookup and never rendered. `SuggestItem` carries
@@ -835,8 +860,9 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   not in that menu (1.104 keeps it on the simple-widget menu).
 - LSP completion is rendered by the VS Code suggest widget (`src/suggestlist.cpp`): kind
   icon, label with the matched prefix highlighted, and the server's `detail` in the right
-  column. Snippets are inserted as plain text (no tab stops), documentation previews are not
-  shown, and the list's scrollbar is still the native Win32 one. Diagnostics are tracked for
+  column. The scrollbar is painted by the shell in monaco's style (see the Scintilla rules).
+  Snippets are inserted as plain text (no tab stops) and documentation previews are not
+  shown. Diagnostics are tracked for
   the reported file, not per tab. Servers are not bundled, and only one runs at a time (tab
   switches restart it). Ctrl+Shift+O uses `textDocument/documentSymbol`, but the picker is a
   flat list: no Outline view, no breadcrumbs, no kind icons/nesting.

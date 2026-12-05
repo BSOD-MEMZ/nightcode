@@ -1,6 +1,7 @@
 #include "suggestlist.hpp"
 
 #include <commctrl.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -145,6 +146,13 @@ struct State {
     HFONT detailFont = nullptr;
     int labelHeight = 0;
     HBRUSH backgroundBrush = nullptr;
+    // The themed scrollbar replaces the list child's native WS_VSCROLL. These
+    // track the one interaction it supports: dragging the slider.
+    bool draggingSlider = false;
+    bool hoverSlider = false;
+    int dragOffset = 0;
+    // WS_CLIPCHILDREN / WS_EX_COMPOSITED are set once per popup window.
+    bool composited = false;
 };
 
 State g_state;
@@ -157,6 +165,121 @@ void releaseState() {
     g_state.prefix.clear();
     g_state.hwnd = nullptr;
     g_state.editor = nullptr;
+    g_state.draggingSlider = false;
+    g_state.hoverSlider = false;
+    g_state.composited = false;
+}
+
+int scrollbarWidthPx() {
+    return scale(std::max(0, g_state.style.scrollbarWidth), g_state.style.dpi);
+}
+
+HWND listChild(HWND popup) {
+    return popup ? FindWindowExW(popup, nullptr, WC_LISTBOXW, nullptr) : nullptr;
+}
+
+// The vertical strip the themed scrollbar owns, in popup client coordinates.
+RECT scrollbarStrip(HWND popup) {
+    RECT cr{};
+    GetClientRect(popup, &cr);
+    const int sb = scrollbarWidthPx();
+    return RECT{std::max(0L, cr.right - sb), cr.top, cr.right, cr.bottom};
+}
+
+struct ScrollMetrics {
+    int count = 0;
+    int top = 0;
+    int visible = 0;
+    bool needed = false;
+    int track = 0;
+    int sliderSize = 0;
+    int sliderTop = 0;
+};
+
+// listScrollbarSize() mirrors monaco's scrollbar maths: the slider is the
+// visible fraction of the content, clamped to MINIMUM_SLIDER_SIZE, and its
+// offset is that fraction of the free track.
+ScrollMetrics scrollMetrics(HWND popup, HWND list) {
+    ScrollMetrics m;
+    if (!list) return m;
+    RECT cr{};
+    GetClientRect(popup, &cr);
+    m.track = cr.bottom - cr.top;
+    const int rowHeight = static_cast<int>(SendMessageW(list, LB_GETITEMHEIGHT, 0, 0));
+    m.count = static_cast<int>(SendMessageW(list, LB_GETCOUNT, 0, 0));
+    m.top = static_cast<int>(SendMessageW(list, LB_GETTOPINDEX, 0, 0));
+    m.visible = rowHeight > 0 ? m.track / rowHeight : 0;
+    m.needed = m.count > m.visible && m.count > 0;
+    if (!m.needed) return m;
+    const int minSize = scale(std::max(0, g_state.style.scrollbarMinSliderSize), g_state.style.dpi);
+    m.sliderSize = std::max(minSize, m.track * m.visible / m.count);
+    m.sliderSize = std::min(m.sliderSize, m.track);
+    const int span = std::max(1, m.count - m.visible);
+    m.sliderTop = (m.track - m.sliderSize) * m.top / span;
+    return m;
+}
+
+// Keeps the owner-draw list clear of the strip the popup paints itself.
+void layoutListChild(HWND popup) {
+    HWND list = listChild(popup);
+    if (!list) return;
+    RECT cr{};
+    GetClientRect(popup, &cr);
+    const int width = std::max(0L, cr.right - cr.left - scrollbarWidthPx());
+    const int height = std::max(0L, cr.bottom - cr.top);
+    RECT lr{};
+    GetWindowRect(list, &lr);
+    POINT at{lr.left, lr.top};
+    ScreenToClient(popup, &at);
+    if (at.x == 0 && at.y == 0 && lr.right - lr.left == width && lr.bottom - lr.top == height) {
+        return;
+    }
+    SetWindowPos(list, nullptr, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void paintScrollbar(HWND popup, HDC dc) {
+    if (scrollbarWidthPx() <= 0) return;
+    HWND list = listChild(popup);
+    const RECT strip = scrollbarStrip(popup);
+    HBRUSH bg = CreateSolidBrush(colourOf(g_state.style.background));
+    FillRect(dc, &strip, bg);
+    DeleteObject(bg);
+
+    const ScrollMetrics m = scrollMetrics(popup, list);
+    if (!m.needed) return;
+    Rgba slider = g_state.style.scrollbarSlider;
+    if (g_state.draggingSlider) {
+        slider = g_state.style.scrollbarSliderActive;
+    } else if (g_state.hoverSlider) {
+        slider = g_state.style.scrollbarSliderHover;
+    }
+    const Rgba blended = blend(slider, g_state.style.background, slider.a / 255.0);
+    HBRUSH brush = CreateSolidBrush(colourOf(blended));
+    RECT thumb{strip.left, m.sliderTop, strip.right, m.sliderTop + m.sliderSize};
+    FillRect(dc, &thumb, brush);
+    DeleteObject(brush);
+}
+
+// Wheel over the strip belongs to the list, which is where Scintilla keeps the
+// top index.
+void forwardWheel(HWND popup, WPARAM wParam, LPARAM lParam) {
+    if (HWND list = listChild(popup)) {
+        SendMessageW(list, WM_MOUSEWHEEL, wParam, lParam);
+        InvalidateRect(popup, nullptr, FALSE);
+    }
+}
+
+void scrollToThumbTop(HWND popup, int thumbTop) {
+    HWND list = listChild(popup);
+    if (!list) return;
+    const ScrollMetrics m = scrollMetrics(popup, list);
+    if (!m.needed) return;
+    const int free = std::max(1, m.track - m.sliderSize);
+    thumbTop = std::clamp(thumbTop, 0, free);
+    const int span = std::max(1, m.count - m.visible);
+    const int top = std::clamp(thumbTop * span / free, 0, span);
+    SendMessageW(list, LB_SETTOPINDEX, static_cast<WPARAM>(top), 0);
+    InvalidateRect(popup, nullptr, FALSE);
 }
 
 // Fills one rectangle of the frame, refusing anything that reaches the client.
@@ -214,12 +337,6 @@ void paintFrame(HWND hwnd) {
 
     // Record what the frame pass ran, for --tag-check.
     ++g_stats.framePaints;
-
-    // The frame pass sits next to the child; let the child repaint its own edge
-    // (its scrollbar) so a partially covered row can never stay stale.
-    if (HWND list = FindWindowExW(hwnd, nullptr, WC_LISTBOXW, nullptr)) {
-        InvalidateRect(list, nullptr, FALSE);
-    }
 }
 
 void drawItem(HDC target, const DRAWITEMSTRUCT *dis) {
@@ -377,6 +494,30 @@ void drawItem(HDC target, const DRAWITEMSTRUCT *dis) {
     DeleteDC(mem);
 }
 
+// The list child cannot repaint the strip the popup owns, so any scroll has to
+// ask the popup to redraw it.
+LRESULT CALLBACK listProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR,
+                          DWORD_PTR) {
+    const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+    switch (msg) {
+        case WM_PAINT:
+        case WM_VSCROLL:
+        case WM_MOUSEWHEEL:
+        case WM_KEYDOWN:
+        case WM_LBUTTONDOWN: {
+            HWND popup = GetParent(hwnd);
+            if (popup && scrollbarWidthPx() > 0) {
+                RECT strip = scrollbarStrip(popup);
+                InvalidateRect(popup, &strip, FALSE);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return result;
+}
+
 LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR,
                            DWORD_PTR) {
     switch (msg) {
@@ -398,6 +539,23 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UI
             break;
         case WM_ERASEBKGND:
             return 1;
+        case WM_SIZE:
+            // Scintilla's WM_SIZE gives the list the full client; hand it back the
+            // strip the themed scrollbar owns.
+            {
+                const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+                layoutListChild(hwnd);
+                return result;
+            }
+        case WM_PAINT: {
+            // With WS_CLIPCHILDREN the only client pixels the popup owns are the
+            // scrollbar strip, so this is all it has to paint.
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            paintScrollbar(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
         case WM_CTLCOLORLISTBOX: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetBkColor(dc, colourOf(g_state.style.background));
@@ -416,6 +574,70 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UI
             drawItem(item ? item->hDC : nullptr, item);
             return TRUE;
         }
+        case WM_LBUTTONDOWN: {
+            if (scrollbarWidthPx() <= 0) break;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const RECT strip = scrollbarStrip(hwnd);
+            if (pt.x < strip.left) break;
+            const ScrollMetrics m = scrollMetrics(hwnd, listChild(hwnd));
+            if (!m.needed) return 0;
+            if (pt.y >= m.sliderTop && pt.y < m.sliderTop + m.sliderSize) {
+                g_state.draggingSlider = true;
+                g_state.dragOffset = pt.y - m.sliderTop;
+                SetCapture(hwnd);
+            } else {
+                // Page by a viewport, like a scrollbar track click.
+                const int page = std::max(1, m.visible);
+                const int top = std::clamp(pt.y < m.sliderTop ? m.top - page : m.top + page, 0,
+                                           std::max(0, m.count - m.visible));
+                SendMessageW(listChild(hwnd), LB_SETTOPINDEX, static_cast<WPARAM>(top), 0);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (scrollbarWidthPx() <= 0) break;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (g_state.draggingSlider) {
+                scrollToThumbTop(hwnd, pt.y - g_state.dragOffset);
+                return 0;
+            }
+            const RECT strip = scrollbarStrip(hwnd);
+            const ScrollMetrics m = scrollMetrics(hwnd, listChild(hwnd));
+            const bool hover = m.needed && pt.x >= strip.left;
+            if (hover != g_state.hoverSlider) {
+                g_state.hoverSlider = hover;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (g_state.hoverSlider) {
+                g_state.hoverSlider = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (g_state.draggingSlider) {
+                g_state.draggingSlider = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
+        case WM_MOUSEWHEEL:
+            if (scrollbarWidthPx() > 0) {
+                POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ScreenToClient(hwnd, &pt);
+                const RECT strip = scrollbarStrip(hwnd);
+                if (pt.x >= strip.left) {
+                    forwardWheel(hwnd, wParam, lParam);
+                    return 0;
+                }
+            }
+            break;
         case WM_NCDESTROY: {
             const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
             if (g_state.hwnd == hwnd) releaseState();
@@ -535,7 +757,38 @@ void styleSuggestPopup(HWND editor, const std::vector<SuggestItem> &items,
     const LONG_PTR windowStyle = GetWindowLongPtrW(popup, GWL_STYLE);
     g_stats.thickFrame = (windowStyle & WS_THICKFRAME) != 0;
     SetWindowSubclass(popup, popupProc, 1, 0);
+
+    // WS_CLIPCHILDREN lets the popup own the scrollbar strip next to the list
+    // child; WS_EX_COMPOSITED renders the popup and its child off-screen, which
+    // is what removes the flash on every re-style (Scintilla re-sets the list and
+    // resizes the popup on each keystroke).
+    if (!g_state.composited) {
+        SetWindowLongPtrW(popup, GWL_STYLE,
+                          GetWindowLongPtrW(popup, GWL_STYLE) | WS_CLIPCHILDREN);
+        SetWindowLongPtrW(popup, GWL_EXSTYLE,
+                          GetWindowLongPtrW(popup, GWL_EXSTYLE) | WS_EX_COMPOSITED);
+        SetWindowPos(popup, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                         SWP_FRAMECHANGED);
+        g_state.composited = true;
+    }
+
+    // The themed scrollbar replaces the list child's native WS_VSCROLL (a light
+    // COLOR_BTNFACE strip on a dark theme).
+    if (HWND list = listChild(popup)) {
+        const LONG_PTR listStyle = GetWindowLongPtrW(list, GWL_STYLE);
+        if ((listStyle & WS_VSCROLL) != 0) {
+            SetWindowLongPtrW(list, GWL_STYLE, listStyle & ~WS_VSCROLL);
+            SetWindowPos(list, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                             SWP_FRAMECHANGED);
+        }
+        ShowScrollBar(list, SB_VERT, FALSE);
+        SetWindowSubclass(list, listProc, 2, 0);
+    }
+
     resizePopup(popup, editor, style);
+    layoutListChild(popup);
 
     g_stats.attached = true;
     g_stats.borderWidth = style.borderWidth;
@@ -543,17 +796,17 @@ void styleSuggestPopup(HWND editor, const std::vector<SuggestItem> &items,
     g_stats.draws = 0;
     g_stats.framePaints = 0;
     g_stats.clientCovered = false;
+    g_stats.composited = (GetWindowLongPtrW(popup, GWL_EXSTYLE) & WS_EX_COMPOSITED) != 0;
+    g_stats.clipChildren = (GetWindowLongPtrW(popup, GWL_STYLE) & WS_CLIPCHILDREN) != 0;
+    g_stats.scrollbarWidth = scrollbarWidthPx();
 
-    // The frame is painted on WM_NCPAINT, which Windows may skip when only the
-    // colour changed; force one pass so a themed frame is never the old colour.
-    // Painting the rows now (instead of waiting for the queue) also means the
-    // first frame is never the unstyled listbox.
-    RedrawWindow(popup, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+    // Invalidate, then paint once. The paint is synchronous so the first frame is
+    // never the unstyled listbox (and --tag-check can read the row counters), but
+    // it happens behind WS_EX_COMPOSITED, which is what keeps the re-style that
+    // Scintilla triggers on every keystroke from flashing.
+    RedrawWindow(popup, nullptr, nullptr,
+                 RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
     UpdateWindow(popup);
-    if (HWND list = FindWindowExW(popup, nullptr, WC_LISTBOXW, nullptr)) {
-        InvalidateRect(list, nullptr, TRUE);
-        UpdateWindow(list);
-    }
 }
 
 void forgetSuggestPopup(HWND editor) {
@@ -567,11 +820,9 @@ void forgetSuggestPopup(HWND editor) {
 
 void refreshSuggestPopup() {
     if (!g_state.hwnd || !IsWindow(g_state.hwnd)) return;
-    InvalidateRect(g_state.hwnd, nullptr, TRUE);
-    RedrawWindow(g_state.hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
-    if (HWND list = FindWindowExW(g_state.hwnd, nullptr, WC_LISTBOXW, nullptr)) {
-        InvalidateRect(list, nullptr, TRUE);
-    }
+    layoutListChild(g_state.hwnd);
+    RedrawWindow(g_state.hwnd, nullptr, nullptr,
+                 RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
 }
 
 SuggestPopupStats suggestPopupStats() { return g_stats; }

@@ -188,6 +188,10 @@ bool g_linkProbe = false;
 // --suggest-shot: opens the path list and writes build\suggest-shot.bmp of the
 // popup, so the widget's pixels can be checked without a desktop capture.
 bool g_suggestShot = false;
+// --suggest-check: drives the suggestion list through typing, Backspace and
+// Escape through the real WM_CHAR/WM_KEYDOWN path and writes
+// build\suggest-check.txt (whether the list is open and how many rows it has).
+bool g_suggestCheck = false;
 // --indent-check: types Enter through the real WM_KEYDOWN/SCN_CHARADDED path and
 // writes build\indent-check.txt with the resulting buffer, so the auto-indent
 // rules are proven end to end (the unit test covers only the pure decision).
@@ -2637,6 +2641,11 @@ nc::SuggestStyle suggestStyle() {
     style.symbolMethod = g_theme.symbolMethodForeground;
     style.symbolField = g_theme.symbolFieldForeground;
     style.symbolClass = g_theme.symbolClassForeground;
+    style.scrollbarSlider = g_theme.scrollbarSlider;
+    style.scrollbarSliderHover = g_theme.scrollbarSliderHover;
+    style.scrollbarSliderActive = g_theme.scrollbarSliderActive;
+    style.scrollbarWidth = g_theme.listScrollbarWidth;
+    style.scrollbarMinSliderSize = g_theme.scrollbarMinSliderSize;
     style.fontFamily = g_theme.editorFont;
     style.fontSizePx = g_theme.editorFontSizePx;
     style.dpi = g_dpi;
@@ -12018,6 +12027,59 @@ bool tryEmmetExpansion(HWND editor) {
     return true;
 }
 
+// ------------------------------------------------------- suggest re-trigger
+//
+// VS Code's suggest controller re-runs after a deletion: the widget re-filters
+// the word the caret now sits in. Scintilla only cancels the list on Backspace
+// and never re-shows it, so one typo followed by a Backspace used to kill the
+// completion list until the user typed two fresh characters.
+long long g_suggestDismissFrom = -1;
+long long g_suggestDismissTo = -1;
+// Diagnosed by --suggest-check: what the delete path decided (0 = dismissed,
+// 1 = HTML list, 2 = word list, 3 = nothing to offer).
+int g_suggestDeleteOutcome = -1;
+
+void autoSuggestAfterDelete(HWND editor) {
+    if (!editor) return;
+    const long long caret =
+        static_cast<long long>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    // Escape closes the widget, and VS Code keeps it closed until the caret
+    // leaves the word it was dismissed in — Backspace must not undo that.
+    if (g_suggestDismissFrom >= 0 && caret >= g_suggestDismissFrom &&
+        caret <= g_suggestDismissTo) {
+        g_suggestDeleteOutcome = 0;
+        return;
+    }
+    g_suggestDismissFrom = -1;
+    g_suggestDismissTo = -1;
+
+    // Re-run the list against the shortened prefix. Do not trust
+    // SCI_AUTOCACTIVE here: after a delete it can still report an open list while
+    // the popup has already been hidden, and bailing on that flag is what left
+    // the completion list gone until the user typed two fresh characters.
+    // SCI_AUTOCSHOW re-filters and re-shows, so rebuilding is always safe.
+    if (isHtmlLike(editor) && showHtmlAutocomplete(editor)) {
+        g_suggestDeleteOutcome = 1;
+        return;
+    }
+
+    if (caret <= 0) {
+        g_suggestDeleteOutcome = 3;
+        return;
+    }
+    const int previous = static_cast<int>(SendMessageW(
+        editor, SCI_GETCHARAT, static_cast<WPARAM>(caret - 1), 0));
+    if (!isWordChar(static_cast<char>(previous & 0x7F))) {
+        // Nothing to complete against: drop the stale list.
+        SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
+        g_suggestDeleteOutcome = 3;
+        return;
+    }
+    g_suggestDeleteOutcome = 2;
+    showAutocomplete();
+    requestLspCompletion();
+}
+
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
     // Touch is opt-in per window (RegisterTouchWindow in createTabEditor), so the
@@ -12079,6 +12141,16 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+        // Escape closes an open suggestion list; remember where, so the delete
+        // path below does not immediately re-open what the user just dismissed.
+        if (wParam == VK_ESCAPE && SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0)) {
+            const long long caret =
+                static_cast<long long>(SendMessageW(hwnd, SCI_GETCURRENTPOS, 0, 0));
+            g_suggestDismissFrom = static_cast<long long>(
+                SendMessageW(hwnd, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(caret), 1));
+            g_suggestDismissTo = caret;
+        }
 
         if (g_ghost.visible() && !g_suggestPreviewActive) {
             if (wParam == VK_TAB) {
@@ -12336,8 +12408,11 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // Language-defined bracket/quote pairing for every other language. HTML/XML
         // keep their own tag-aware path above (quotes inside a tag also drive the
         // attribute-value list). Backspace is checked first: it must see the marker
-        // before the fall-through below invalidates it.
+        // before the fall-through below invalidates it. This branch only covers the
+        // empty-pair delete, which the WM_CHAR handler performs itself; an ordinary
+        // Backspace arrives as WM_KEYDOWN and is handled at the end of this proc.
         if (!isHtmlLike(hwnd) && wParam == VK_BACK && handleAutoPairBackspace(hwnd)) {
+            autoSuggestAfterDelete(hwnd);
             return 0;
         }
         if (!isHtmlLike(hwnd) && handleAutoPairChar(hwnd, wParam)) {
@@ -12356,6 +12431,19 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 showAutocomplete();
                 requestLspCompletion();
             }
+            return result;
+        }
+    }
+    // A real Backspace / Delete arrives as WM_KEYDOWN, and Scintilla's own handler
+    // is what actually removes the character. Let it run, then rebuild the list
+    // against the shortened word — VS Code re-filters after a deletion, and
+    // Scintilla otherwise leaves the list cancelled for good.
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        const bool modified = (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000) ||
+                              (GetKeyState(VK_MENU) & 0x8000);
+        if (!modified && (wParam == VK_BACK || wParam == VK_DELETE)) {
+            const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+            autoSuggestAfterDelete(hwnd);
             return result;
         }
     }
@@ -16985,6 +17073,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_linkCheck = true;
                 } else if (arg == L"--suggest-shot") {
                     g_suggestShot = true;
+                } else if (arg == L"--suggest-check") {
+                    g_suggestCheck = true;
                 } else if (arg == L"--indent-check") {
                     g_indentCheck = true;
                 } else if (arg == L"--edit-check") {
@@ -17615,6 +17705,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                          "suggest attached=%d border=%d rows=%d draws=%d thickframe=%d\n"
                          "suggest_frame paints=%d client_covered=%d expected client_covered=0\n"
                          "suggest_drawmsg messages=%d skipped=%d failed=%d\n"
+                         "suggest_chrome composited=%d clipchildren=%d scrollbar=%d\n"
                          "closing=%s ok=%d\n",
                          autoClose.c_str(), autoClose == "<div></div>" ? 1 : 0,
                          tagSuggestions ? 1 : 0, attributeSuggestions ? 1 : 0,
@@ -17629,11 +17720,97 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                          suggestStats.clientCovered ? 1 : 0,
                          suggestStats.drawMessages, suggestStats.drawSkipped,
                          suggestStats.drawFailed,
+                         suggestStats.composited ? 1 : 0, suggestStats.clipChildren ? 1 : 0,
+                         suggestStats.scrollbarWidth,
                          closing.c_str(),
                          closing.compare(0, std::string("<div><span></span>").size(),
                                          "<div><span></span>") == 0
                              ? 1
                              : 0);
+            std::fclose(file);
+        }
+    }
+    if (g_suggestCheck) {
+        // Drives the list through the real input path: typing opens it, Backspace
+        // must re-open it (VS Code re-filters after a deletion), and Escape must
+        // keep it closed even after a Backspace. State, not pixels.
+        if (!g_editor) newDocument();
+        auto type = [](const char *text) {
+            for (const char *ch = text; *ch; ++ch) {
+                SendMessageW(g_editor, WM_CHAR, static_cast<WPARAM>(*ch), 0);
+            }
+        };
+        auto press = [](WPARAM key) {
+            SendMessageW(g_editor, WM_KEYDOWN, key, 0);
+            SendMessageW(g_editor, WM_KEYUP, key, 0);
+        };
+        auto reset = [](const char *text) {
+            SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text));
+            const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+            SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(length), 0);
+            SendMessageW(g_editor, SCI_AUTOCCANCEL, 0, 0);
+        };
+        auto rows = [] { return nc::suggestPopupStats().rows; };
+        auto active = [] {
+            return SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0) != 0;
+        };
+        auto popupVisible = [] {
+            HWND popup = nc::suggestPopupWindow();
+            return popup && IsWindowVisible(popup);
+        };
+
+        reset("<div ");
+        type("cla");
+        const bool typedActive = active();
+        const int typedRows = rows();
+
+        SendMessageW(g_editor, WM_KEYDOWN, VK_BACK, 0);
+        SendMessageW(g_editor, WM_KEYUP, VK_BACK, 0);
+        const bool backspaceActive = active();
+        const bool backspaceVisible = popupVisible();
+        const int backspaceRows = rows();
+        const int backspaceOutcome = g_suggestDeleteOutcome;
+        const std::string backspaceText = editorText(g_editor);
+
+        // Escape, then Backspace: the widget stays dismissed.
+        reset("<div ");
+        type("cla");
+        press(VK_ESCAPE);
+        const bool escapedActive = active();
+        SendMessageW(g_editor, WM_KEYDOWN, VK_BACK, 0);
+        SendMessageW(g_editor, WM_KEYUP, VK_BACK, 0);
+        const bool escapedThenBackspaceActive = active();
+
+        // Word list in plain text, then a Backspace back to a one-letter word.
+        const nc::LanguageId language = activeLanguage();
+        if (language == nc::LanguageId::Html) SendMessageW(g_editor, SCI_AUTOCCANCEL, 0, 0);
+        reset("alpha beta gamma\n");
+        type("be");
+        const bool wordActive = active();
+        SendMessageW(g_editor, WM_KEYDOWN, VK_BACK, 0);
+        SendMessageW(g_editor, WM_KEYUP, VK_BACK, 0);
+        const bool wordBackspaceActive = active();
+
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\suggest-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "typed open=%d rows=%d\n"
+                         "backspace open=%d rows=%d expected open=1\n"
+                         "backspace visible=%d outcome=%d text=[%s] html=%d lang=%s\n"
+                         "escape open=%d expected 0\n"
+                         "escape_then_backspace open=%d expected 0\n"
+                         "word open=%d\n"
+                         "word_backspace open=%d expected 1\n",
+                         typedActive ? 1 : 0, typedRows, backspaceActive ? 1 : 0,
+                         backspaceRows, backspaceVisible ? 1 : 0, backspaceOutcome,
+                         backspaceText.c_str(), isHtmlLike(g_editor) ? 1 : 0,
+                         nc::language(activeLanguage()).vscodeId, escapedActive ? 1 : 0,
+                         escapedThenBackspaceActive ? 1 : 0, wordActive ? 1 : 0,
+                         wordBackspaceActive ? 1 : 0);
             std::fclose(file);
         }
     }

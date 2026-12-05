@@ -50,6 +50,14 @@ struct SuggestStyle {
     Rgba symbolMethod{177, 128, 215, 255};     // #B180D7
     Rgba symbolField{117, 190, 255, 255};      // #75BEFF
     Rgba symbolClass{238, 157, 40, 255};       // #EE9D28
+    // The themed scrollbar that replaces the list's native WS_VSCROLL.
+    // scrollbarSlider.* is translucent in VS Code and is blended over the widget
+    // background before GDI sees it.
+    Rgba scrollbarSlider{121, 121, 121, 102};        // scrollbarSlider.background
+    Rgba scrollbarSliderHover{121, 121, 121, 170};   // scrollbarSlider.hoverBackground
+    Rgba scrollbarSliderActive{191, 191, 191, 102};  // scrollbarSlider.activeBackground
+    int scrollbarWidth = 10;      // workbench list scrollbar (listScrollbarWidth)
+    int scrollbarMinSliderSize = 20;  // scrollbar.ts MINIMUM_SLIDER_SIZE
     std::string fontFamily = "Consolas";
     int fontSizePx = 14;
     int dpi = 96;
@@ -101,6 +109,13 @@ struct SuggestPopupStats {
     // filled the client area. A true here is the bug that blanked every row.
     int framePaints = 0;
     bool clientCovered = false;
+    // The popup is composited (WS_EX_COMPOSITED) and clips its child
+    // (WS_CLIPCHILDREN) so the scrollbar strip is the popup's own pixels and the
+    // per-keystroke re-style does not flash.
+    bool composited = false;
+    bool clipChildren = false;
+    // Width of the themed scrollbar the popup paints (0 when it is disabled).
+    int scrollbarWidth = 0;
 };
 SuggestPopupStats suggestPopupStats();
 
