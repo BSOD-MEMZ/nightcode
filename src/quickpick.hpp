@@ -49,9 +49,11 @@ public:
     void setPrefix(const std::wstring &prefix);
     void setPlaceholder(const std::wstring &placeholder);
 
-    // Re-anchors the palette inside the editor area (client coordinates of the
-    // main window).
-    void reposition(const RECT &editorRect);
+    // Re-anchors the palette to the workbench client rectangle (client
+    // coordinates of the main window). The quick input is sized and positioned
+    // from that container, exactly like VS Code's quickInputController, so it
+    // hangs from the title bar rather than from the editor area.
+    void reposition(const RECT &containerRect);
 
 private:
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
@@ -91,7 +93,7 @@ private:
     HGDIOBJ memOld_ = nullptr;
     int memWidth_ = 0;
     int memHeight_ = 0;
-    RECT editorRect_{};
+    RECT containerRect_{};
 };
 
 }  // namespace nc

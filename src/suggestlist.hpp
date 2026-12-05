@@ -87,6 +87,13 @@ struct SuggestPopupStats {
     int borderWidth = 0;
     int rows = 0;
     int draws = 0;
+    // How many WM_DRAWITEM messages the subclass received, how many were rejected
+    // before painting (itemID == -1, or past `items`), and how many found no
+    // usable DC. The blank list shipped because `draws` incremented before the
+    // failure, so it read as "the rows painted" while nothing reached the screen.
+    int drawMessages = 0;
+    int drawSkipped = 0;
+    int drawFailed = 0;
     // True when the popup still has the default WS_THICKFRAME sizing frame (the
     // source of the light 3D band). SC_AUTOCOMPLETE_FIXED_SIZE must make this false.
     bool thickFrame = false;

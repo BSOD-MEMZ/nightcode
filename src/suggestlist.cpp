@@ -223,15 +223,25 @@ void paintFrame(HWND hwnd) {
 }
 
 void drawItem(HDC target, const DRAWITEMSTRUCT *dis) {
-    if (!dis || dis->itemID == static_cast<UINT>(-1)) return;
-    if (dis->itemID >= g_state.items.size()) return;
+    if (!dis) return;
+    ++g_stats.drawMessages;
+    if (dis->itemID == static_cast<UINT>(-1)) {
+        ++g_stats.drawSkipped;
+        return;
+    }
+    if (dis->itemID >= g_state.items.size()) {
+        ++g_stats.drawSkipped;
+        return;
+    }
 
     const SuggestItem &item = g_state.items[dis->itemID];
-    ++g_stats.draws;
     const RECT &rc = dis->rcItem;
     const int width = rc.right - rc.left;
     const int height = rc.bottom - rc.top;
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0) {
+        ++g_stats.drawFailed;
+        return;
+    }
 
     const SuggestStyle &st = g_state.style;
     const bool selected = (dis->itemState & ODS_SELECTED) != 0;
@@ -245,10 +255,14 @@ void drawItem(HDC target, const DRAWITEMSTRUCT *dis) {
     }
 
     HDC mem = CreateCompatibleDC(target);
-    if (!mem) return;
+    if (!mem) {
+        ++g_stats.drawFailed;
+        return;
+    }
     HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
     if (!bitmap) {
         DeleteDC(mem);
+        ++g_stats.drawFailed;
         return;
     }
     HGDIOBJ oldBitmap = SelectObject(mem, bitmap);
@@ -356,6 +370,7 @@ void drawItem(HDC target, const DRAWITEMSTRUCT *dis) {
 
     SetBkMode(mem, oldMode);
     BitBlt(target, rc.left, rc.top, width, height, mem, 0, 0, SRCCOPY);
+    ++g_stats.draws;
 
     SelectObject(mem, oldBitmap);
     DeleteObject(bitmap);
@@ -391,9 +406,16 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UI
             }
             return reinterpret_cast<LRESULT>(g_state.backgroundBrush);
         }
-        case WM_DRAWITEM:
-            drawItem(reinterpret_cast<HDC>(wParam), reinterpret_cast<DRAWITEMSTRUCT *>(lParam));
+        case WM_DRAWITEM: {
+            // WM_DRAWITEM's wParam is the control id, not a DC — the DC is inside
+            // the DRAWITEMSTRUCT. Passing wParam here gave drawItem an invalid HDC,
+            // CreateCompatibleDC then failed and every row returned before painting,
+            // which is what "补全列表完全是空白" looked like while `draws` still
+            // counted: the draws ran, they just had nowhere to paint.
+            auto *item = reinterpret_cast<DRAWITEMSTRUCT *>(lParam);
+            drawItem(item ? item->hDC : nullptr, item);
             return TRUE;
+        }
         case WM_NCDESTROY: {
             const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
             if (g_state.hwnd == hwnd) releaseState();

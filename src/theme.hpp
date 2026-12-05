@@ -493,10 +493,10 @@ struct Theme {
     int terminalFindButtonSize = 20;  // simpleFindWidget.css:71-102
     int terminalFindCountWidth = 73;  // simpleFindWidget.ts:53
     int quickInputWidth = 600;
-    int quickInputTop = 8;
-    int quickInputInputHeight = 26;
-    int quickInputMaxVisibleRows = 12;
-    int quickInputPadding = 8;
+    int quickInputTop = 6;              // layout.ts: quickPickTop with the command centre visible
+    int quickInputInputHeight = 24;
+    int quickInputMaxVisibleRows = 20;  // quickInput.css: 20 * 22px, then 40 % of the container
+    int quickInputPadding = 6;
     int menuBarPadding = 4;
     int menuBarTitleReserve = 120;
 

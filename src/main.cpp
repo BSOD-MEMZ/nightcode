@@ -7670,8 +7670,9 @@ void layoutChildren() {
     GetWindowRect(g_editor, &editorScreen);
     g_findBar.reposition(editorScreen);
     if (g_palette.visible()) {
-        RECT anchor{0, l.menuBar.bottom, l.menuBar.right, l.editor.bottom};
-        g_palette.reposition(anchor);
+        RECT container{};
+        GetClientRect(g_main, &container);
+        g_palette.reposition(container);
     }
     g_inlineChat.setEditor(g_editor);
     g_ghost.setEditor(g_editor);
@@ -12836,11 +12837,13 @@ bool ensurePalette() {
 }
 
 void showPalette() {
-    const Layout layout = computeLayout(g_main);
-    // The quick input hangs from the title bar, centred under the command
-    // centre, not from the editor tab strip.
-    RECT anchor{0, layout.menuBar.bottom, layout.menuBar.right, layout.editor.bottom};
-    g_palette.reposition(anchor);
+    // The quick input is laid out against the workbench container, and with the
+    // command centre visible `computeContainerOffset()` gives it a top of 6 px —
+    // it overlaps the title bar, so the palette reads as the search box growing
+    // downward instead of a separate frame below the chrome.
+    RECT container{};
+    GetClientRect(g_main, &container);
+    g_palette.reposition(container);
     g_palette.show();
 }
 
@@ -17611,6 +17614,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                          "path_suggestions=%d path_first=%s\n"
                          "suggest attached=%d border=%d rows=%d draws=%d thickframe=%d\n"
                          "suggest_frame paints=%d client_covered=%d expected client_covered=0\n"
+                         "suggest_drawmsg messages=%d skipped=%d failed=%d\n"
                          "closing=%s ok=%d\n",
                          autoClose.c_str(), autoClose == "<div></div>" ? 1 : 0,
                          tagSuggestions ? 1 : 0, attributeSuggestions ? 1 : 0,
@@ -17623,6 +17627,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                          suggestStats.thickFrame ? 1 : 0,
                          suggestStats.framePaints,
                          suggestStats.clientCovered ? 1 : 0,
+                         suggestStats.drawMessages, suggestStats.drawSkipped,
+                         suggestStats.drawFailed,
                          closing.c_str(),
                          closing.compare(0, std::string("<div><span></span>").size(),
                                          "<div><span></span>") == 0

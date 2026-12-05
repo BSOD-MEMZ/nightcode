@@ -16,12 +16,21 @@ namespace {
 constexpr wchar_t kClassName[] = L"NC_CommandPalette";
 constexpr int kEditId = 1;
 
-// VS Code quick input metrics (quickInputWidget CSS / quickInput.ts defaults).
-constexpr int kWidthDip = 600;
-constexpr int kTopDip = 8;
-constexpr int kInputHeightDip = 28;
-constexpr int kRowHeightDip = 22;
-constexpr int kMaxRows = 12;
+// VS Code quick input metrics (quickInputController.MAX_WIDTH / updateLayout,
+// quickInput.css .quick-input-widget and .quick-input-list).
+constexpr int kWidthDip = 600;          // quickInputController.MAX_WIDTH
+constexpr int kWidthGoldenCut = 62;     // updateLayout(): width = min(w * 0.62, 600)
+constexpr int kTopDip = 6;              // layout.ts computeContainerOffset quickPickTop
+constexpr int kMaxRows = 20;            // quickInput.css .quick-input-list max-height: 20 * 22px
+constexpr int kRowHeightDip = 22;       // .quick-input-list line-height: 22px
+constexpr int kHeaderPadDip = 6;        // .quick-input-header padding: 6px 6px 2px 6px
+constexpr int kHeaderPadBottomDip = 2;
+constexpr int kInputHeightDip = 24;     // inputBox.css: 4px + line + 4px
+constexpr int kRowInsetDip = 6;         // .quick-input-list .monaco-scrollable-element padding 0 6px
+constexpr int kInputListPadDip = 6;     // .quick-input-list-entry { padding: 0 6px }
+constexpr int kListPadBottomDip = 5;    // .quick-input-list .monaco-list padding-bottom: 5px
+constexpr int kRadiusDip = 6;           // .quick-input-widget border-radius: 6px
+constexpr int kRowRadiusDip = 3;        // .quick-input-list .monaco-list-row border-radius: 3px
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
@@ -185,49 +194,60 @@ void CommandPalette::setPlaceholder(const std::wstring &placeholder) {
     }
 }
 
-void CommandPalette::reposition(const RECT &editorRect) {
+void CommandPalette::reposition(const RECT &containerRect) {
     if (!window_ || !owner_) return;
-    // The caller passes client coordinates of the main window; this is a popup,
-    // so everything is positioned in screen coordinates.
-    editorRect_ = editorRect;
-    MapWindowPoints(owner_, HWND_DESKTOP, reinterpret_cast<POINT *>(&editorRect_), 2);
+    // The caller passes the workbench client rectangle (the quick input's
+    // positioning container, `layoutService.activeContainer`); this is a popup,
+    // so everything ends up in screen coordinates.
+    containerRect_ = containerRect;
     relayout();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
 int CommandPalette::visibleRows() const {
     const int count = static_cast<int>(model_.results().size());
-    return std::max(1, std::min(kMaxRows, count));
+    // quickInputController.updateLayout(): the list is laid out at 40 % of the
+    // container height, and quickInput.css caps it at 20 rows of 22 px.
+    const int containerHeight = static_cast<int>(containerRect_.bottom - containerRect_.top);
+    const int heightRows = std::max(1, (containerHeight * 40 / 100) / std::max(1, px(kRowHeightDip)));
+    return std::max(1, std::min(std::min(kMaxRows, heightRows), count));
 }
 
 void CommandPalette::relayout() {
     if (!window_) return;
-    const int editorWidth = static_cast<int>(editorRect_.right - editorRect_.left);
-    const int width = std::max(px(320), std::min(px(kWidthDip), editorWidth - px(24)));
-    const int height = px(2) + px(kInputHeightDip) + visibleRows() * px(kRowHeightDip);
-    RECT client{};
-    GetClientRect(owner_, &client);
-    POINT origin{0, 0};
+    const int containerWidth = static_cast<int>(containerRect_.right - containerRect_.left);
+    // updateLayout(): width = min(container width * 0.62, MAX_WIDTH 600).
+    const int width = std::max(px(320), std::min(px(kWidthDip), containerWidth * kWidthGoldenCut / 100));
+    // .quick-input-header padding 6px 6px 2px, a 24 px input box, the 22 px rows
+    // and .quick-input-list padding-bottom 5px, inside the 1 px widget border.
+    const int height = 2 * px(1) + px(kHeaderPadDip) + px(kInputHeightDip) +
+                       px(kHeaderPadBottomDip) + visibleRows() * px(kRowHeightDip) +
+                       px(kListPadBottomDip);
+    POINT origin{containerRect_.left, containerRect_.top};
     ClientToScreen(owner_, &origin);
-    int left = origin.x + client.right / 2 - width / 2;
-    // VS Code centres the quick input on the workbench, not on the editor area;
-    // keeping it inside the window also prevents it sliding under the chat panel.
-    left = std::max<int>(origin.x + px(8),
-                         std::min<int>(left, origin.x + client.right - width - px(8)));
-    const int top = editorRect_.top + px(kTopDip);
+    const int left = origin.x + (containerWidth - width) / 2;
+    // computeContainerOffset(): with the command centre visible the quick input
+    // starts 6 px below the top of the workbench — it overlaps the title bar, so
+    // it reads as the search box growing into the palette instead of a new frame
+    // appearing underneath the chrome.
+    const int top = origin.y + px(kTopDip);
     SetWindowPos(window_, HWND_TOP, left, top, width, height, SWP_NOACTIVATE);
 
     // Keep the selection inside the visible window.
     ensureSelectionVisible();
 
     if (edit_) {
-        const int inputLeft = prefix_.empty() ? px(8) : px(24);
-        SetWindowPos(edit_, nullptr, inputLeft, px(3), width - inputLeft - px(10),
-                     px(kInputHeightDip) - px(4), SWP_NOZORDER | SWP_NOACTIVATE);
+        // .quick-input-header padding 6px + the input box's own 6 px text padding.
+        const int inputLeft = px(kHeaderPadDip) + (prefix_.empty() ? px(6) : px(20));
+        const int inputTop = px(1) + px(kHeaderPadDip);
+        SetWindowPos(edit_, nullptr, inputLeft, inputTop + px(3),
+                     width - inputLeft - px(kHeaderPadDip) - px(4),
+                     px(kInputHeightDip) - px(6), SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    // Rounded 4 px corners, like the quick-input widget.
-    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(8), px(8));
+    // .quick-input-widget border-radius: 6px.
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(kRadiusDip * 2),
+                                     px(kRadiusDip * 2));
     SetWindowRgn(window_, region, TRUE);  // the window owns the region now
 }
 
@@ -296,8 +316,11 @@ void CommandPalette::paint(HDC dc) {
     FillRect(target, &client, background);
     DeleteObject(background);
 
+    // .quick-input-header { padding: 6px 6px 2px 6px } around a 24 px input box.
+    const int headerTop = px(1) + px(kHeaderPadDip);
     const int inputHeight = px(kInputHeightDip);
-    RECT input{px(1), px(1), width - px(1), px(1) + inputHeight - px(2)};
+    RECT input{px(1) + px(kHeaderPadDip), headerTop, width - px(1) - px(kHeaderPadDip),
+               headerTop + inputHeight};
     HBRUSH inputBrush = CreateSolidBrush(toColor(theme_.inputBackground));
     FillRect(target, &input, inputBrush);
     DeleteObject(inputBrush);
@@ -305,7 +328,7 @@ void CommandPalette::paint(HDC dc) {
     HPEN borderPen = CreatePen(PS_SOLID, 1, toColor(theme_.widgetBorder));
     HGDIOBJ oldPen = SelectObject(target, borderPen);
     HGDIOBJ oldBrush = SelectObject(target, GetStockObject(NULL_BRUSH));
-    RoundRect(target, 0, 0, width, height, px(8), px(8));
+    RoundRect(target, 0, 0, width, height, px(kRadiusDip * 2), px(kRadiusDip * 2));
     SelectObject(target, oldBrush);
     SelectObject(target, oldPen);
     DeleteObject(borderPen);
@@ -314,7 +337,8 @@ void CommandPalette::paint(HDC dc) {
     HGDIOBJ oldFont = SelectObject(target, uiFont_);
     SetTextColor(target, toColor(theme_.descriptionForeground));
     if (!prefix_.empty()) {
-        RECT prefix{px(10), px(1), px(22), px(1) + inputHeight};
+        RECT prefix{px(1) + px(kHeaderPadDip) + px(6), headerTop, px(1) + px(kHeaderPadDip) + px(18),
+                    headerTop + inputHeight};
         DrawTextW(target, prefix_.c_str(), -1, &prefix,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
@@ -322,27 +346,32 @@ void CommandPalette::paint(HDC dc) {
     const auto &results = model_.results();
     const int rows = visibleRows();
     const int rowHeight = px(kRowHeightDip);
-    const int listTop = px(1) + inputHeight;
+    // After the header (input + its 2 px bottom padding).
+    const int listTop = headerTop + inputHeight + px(kHeaderPadBottomDip);
 
     if (results.empty()) {
-        RECT row{px(12), listTop, width - px(12), listTop + rowHeight};
+        RECT row{px(1) + px(kRowInsetDip) + px(kInputListPadDip), listTop,
+                 width - px(1) - px(kRowInsetDip), listTop + rowHeight};
         SetTextColor(target, toColor(theme_.descriptionForeground));
         DrawTextW(target, T(Str::NoMatchingCommands), -1, &row,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     } else {
         const int first = std::min(scroll_, std::max(0, static_cast<int>(results.size()) - 1));
+        const int rowLeft = px(1) + px(kRowInsetDip);
+        const int rowRight = width - px(1) - px(kRowInsetDip);
         for (int i = 0; i < rows; ++i) {
             const int index = first + i;
             if (index >= static_cast<int>(results.size())) break;
             const PaletteItem &item = *results[static_cast<size_t>(index)];
-            RECT row{px(4), listTop + i * rowHeight, width - px(4),
+            RECT row{rowLeft, listTop + i * rowHeight, rowRight,
                      listTop + (i + 1) * rowHeight};
             const bool selected = index == model_.selection();
             if (selected) {
                 HBRUSH brush = CreateSolidBrush(toColor(theme_.listActiveSelectionBackground));
                 HGDIOBJ old = SelectObject(target, brush);
                 HGDIOBJ pen = SelectObject(target, GetStockObject(NULL_PEN));
-                RoundRect(target, row.left, row.top, row.right, row.bottom, px(8), px(8));
+                RoundRect(target, row.left, row.top, row.right, row.bottom,
+                          px(kRowRadiusDip * 2), px(kRowRadiusDip * 2));
                 SelectObject(target, pen);
                 SelectObject(target, old);
                 DeleteObject(brush);
@@ -350,7 +379,8 @@ void CommandPalette::paint(HDC dc) {
                 HBRUSH brush = CreateSolidBrush(toColor(theme_.listHoverBackground));
                 HGDIOBJ old = SelectObject(target, brush);
                 HGDIOBJ pen = SelectObject(target, GetStockObject(NULL_PEN));
-                RoundRect(target, row.left, row.top, row.right, row.bottom, px(8), px(8));
+                RoundRect(target, row.left, row.top, row.right, row.bottom,
+                          px(kRowRadiusDip * 2), px(kRowRadiusDip * 2));
                 SelectObject(target, pen);
                 SelectObject(target, old);
                 DeleteObject(brush);
@@ -359,12 +389,14 @@ void CommandPalette::paint(HDC dc) {
             const COLORREF foreground =
                 toColor(selected ? theme_.listActiveSelectionForeground : theme_.editorForeground);
             SetTextColor(target, foreground);
-            RECT label{row.left + px(10), row.top, row.right - px(110), row.bottom};
+            // .quick-input-list .quick-input-list-entry { padding: 0 6px }
+            RECT label{row.left + px(kInputListPadDip), row.top, row.right - px(110), row.bottom};
             if (!item.icon.empty()) {
                 // Asset icon (e.g. VS Code's eye / check buttons on a quick pick
                 // entry), then the label starts after it.
-                RECT glyph{row.left + px(10), row.top + (rowHeight - px(16)) / 2,
-                           row.left + px(10) + px(16), row.top + (rowHeight + px(16)) / 2};
+                RECT glyph{row.left + px(kInputListPadDip), row.top + (rowHeight - px(16)) / 2,
+                           row.left + px(kInputListPadDip) + px(16),
+                           row.top + (rowHeight + px(16)) / 2};
                 drawAssetIcon(target, assetDir_, item.icon.c_str(),
                               selected ? "active" : "normal", glyph, 16, dpi_);
                 label.left += px(16) + px(6);
@@ -374,7 +406,7 @@ void CommandPalette::paint(HDC dc) {
 
             if (item.shortcut && item.shortcut[0]) {
                 SetTextColor(target, toColor(theme_.descriptionForeground));
-                RECT shortcut{row.left, row.top, row.right - px(10), row.bottom};
+                RECT shortcut{row.left, row.top, row.right - px(kInputListPadDip), row.bottom};
                 DrawTextW(target, item.shortcut, -1, &shortcut,
                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
@@ -388,7 +420,7 @@ void CommandPalette::paint(HDC dc) {
 // ---------------------------------------------------------------- messages
 
 int CommandPalette::rowAt(int y) const {
-    const int listTop = px(1) + px(kInputHeightDip);
+    const int listTop = px(1) + px(kHeaderPadDip) + px(kInputHeightDip) + px(kHeaderPadBottomDip);
     if (y < listTop) return -1;
     const int index = (y - listTop) / std::max(1, px(kRowHeightDip));
     if (index < 0 || index >= visibleRows()) return -1;

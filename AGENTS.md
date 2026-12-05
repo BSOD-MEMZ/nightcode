@@ -433,6 +433,19 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   intersects the client. `--tag-check` prints `suggest_frame … client_covered=0` and
   `--suggest-shot` writes `build\suggest-shot.txt`, so this is checked as state, not pixels
   (desktop captures of the popup are unreliable here — they came back identical for every run).
+- **`WM_DRAWITEM`'s `wParam` is the control id, not an HDC — take `DRAWITEMSTRUCT::hDC`.**
+  The popup renderer was called as `drawItem(reinterpret_cast<HDC>(wParam), …)`, so every row
+  built a compatible DC from a bogus handle, `CreateCompatibleDC` returned null and the row
+  bailed before painting. `draws` still counted (the counter sat before the failure) and
+  `--suggest-shot` still looked right (it renders through its own real DC,
+  `renderSuggestToDc`), which is why the user saw "补全列表完全就是不可用的状态" on a black
+  widget with only the native scrollbar while every probe passed. `suggestPopupStats()` now
+  reports `drawMessages`/`drawSkipped`/`drawFailed`, and `draws` only increments after the
+  `BitBlt` succeeded, so `--tag-check`'s `suggest_drawmsg … failed=0` and a non-zero `draws`
+  are the honest signals.
+- **The completion popup's scrollbar is still the native Win32 one** (light `COLOR_BTNFACE`
+  strip on a dark theme). It is a `WS_VSCROLL` on Scintilla's owner-draw list child, so
+  theming it means replacing the scrollbar, not repainting the rows.
 - **Do not encode completion detail through `SCI_AUTOCSETTYPESEPARATOR`.** The type field is
   parsed as a *numeric* image id (`ListBox.cxx AppendListItem`), so a signature or type string
   there only corrupted the icon lookup and never rendered. `SuggestItem` carries
@@ -512,6 +525,19 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   (so their EDIT fields receive keys), and `hide()` re-activates the owner. A child overlay
   (the terminal panel) only works because it is a sibling of Scintilla in a region the shell
   never paints.
+- **The command palette is laid out by VS Code's quickInputController rules, not by the
+  editor rect.** `quickInputController.updateLayout()` gives it
+  `width = min(container width * 0.62, 600)` and centres it on the *workbench*; and because
+  `window.commandCenter` is on, `layout.ts computeContainerOffset()` sets
+  `quickPickTop = 6` — the widget's top edge is 6 px from the top of the window, so it
+  covers the title bar and reads as the command centre search box growing into the palette.
+  Anchoring it below the menu bar (`layout.menuBar.bottom + 8`) puts it in the editor instead
+  and makes it look like a second, unrelated box, which is the "命令面板弹出位置有问题"
+  report. The header is `.quick-input-header` padding `6px 6px 2px` + a 24 px input box, the
+  rows are 22 px with a 3 px selection radius inset 6 px, the list is capped at `20 * 22px`
+  and at 40 % of the container height, and the widget radius is 6 px. `reposition()` takes
+  the *workbench client rectangle*; the two call sites (`showPalette`, `layoutChildren`) pass
+  `GetClientRect(g_main)`.
 - **Ghost text must not be inserted into the document.** A preview inserted with
   `SCI_INSERTTEXT` pollutes undo, saves and LSP diagnostics. `GhostText` is a layered,
   click-through popup (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) positioned at
