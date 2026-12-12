@@ -63,7 +63,8 @@ int Minimap::widthFor(int contentWidth, int scrollbarWidth, int editorHalfCharWi
     // baseCharHeight = 2, minimapScale = pixelRatio >= 2 ? round(scale*2) : scale.
     const double ratio = dpi_ / 96.0;
     const int scale = ratio >= 2.0 ? 2 : 1;
-    const int charWidth = scale;  // device px per minimap column
+    // minimap.ts: MINIMAP_CHAR_WIDTH = BASE_CHAR_WIDTH * MINIMAP_SCALE, in device px.
+    const int charWidth = theme_.minimapCharWidth * scale;
     const double charWidthDip = charWidth / ratio;
     const double halfCharDip = std::max(1.0, editorHalfCharWidth / ratio);
     const double maxWidthDip = theme_.minimapMaxColumn * charWidthDip;
@@ -78,7 +79,7 @@ void Minimap::ensureAtlas() {
     if (atlas_.ready()) return;
     const double ratio = dpi_ / 96.0;
     const int scale = ratio >= 2.0 ? 2 : 1;
-    charWidth_ = scale;
+    charWidth_ = std::max(1, theme_.minimapCharWidth * scale);
     charHeight_ = theme_.minimapLineHeight * scale;
     if (charHeight_ < 1) charHeight_ = 1;
 

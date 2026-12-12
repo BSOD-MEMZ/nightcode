@@ -576,7 +576,6 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("uiFontSize", &uiFontSizePx);
     metric("editorFontSize", &editorFontSizePx);
     metric("sideBarWidth", &sideBarWidth);
-    metric("radiusControl", &radius);
     metric("spacingUnit", &spacingUnit);
     metric("scrollbarWidth", &scrollbarWidth);
     metric("scrollbarHorizontal", &scrollbarHorizontalSize);
@@ -659,7 +658,6 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("quickInputInputHeight", &quickInputInputHeight);
     metric("quickInputMaxVisibleRows", &quickInputMaxVisibleRows);
     metric("quickInputPadding", &quickInputPadding);
-    metric("menuBarTitleReserve", &menuBarTitleReserve);
     metric("chatWidth", &chatWidth);
     metric("chatHeaderHeight", &chatHeaderHeight);
     metric("chatMessagePaddingX", &chatMessagePaddingX);
@@ -752,16 +750,6 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("minimapMaxColumn", &minimapMaxColumn);
     metric("minimapGutter", &minimapGutter);
     metric("minimapLineHeight", &minimapLineHeight);
-    metric("minimapCharWidth", &minimapCharWidth);
-    metric("minimapGutterDecoration", &minimapGutterDecoration);
-
-    if (const Json *entry = metrics->find("lineHeightRatio");
-        entry && entry->isObject()) {
-        if (const Json *value = entry->find("value");
-            value && value->type == Json::Type::Number) {
-            lineHeightRatio = static_cast<float>(value->numberValue);
-        }
-    }
 
     const Json *colors = root.find("colors");
     if (colors && colors->isObject()) {

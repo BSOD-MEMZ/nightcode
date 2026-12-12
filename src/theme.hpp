@@ -259,7 +259,6 @@ struct Theme {
     int editorFontSizePx = 14;
     int uiFontSizePx = 13;
     int statusBarFontSizePx = 12;
-    float lineHeightRatio = 1.35f;  // Windows/Linux: GOLDEN_LINE_HEIGHT_RATIO
 
     // Layout metrics (logical px at 96 dpi)
     int activityBarWidth = 48;
@@ -267,7 +266,6 @@ struct Theme {
     int tabHeight = 35;
     int titleBarHeight = 35;
     int sideBarWidth = 300;
-    int radius = 4;
     int spacingUnit = 4;
     int chatWidth = 300;             // secondary sidebar default
     int chatHeaderHeight = 35;       // part.css .part > .title
@@ -496,7 +494,6 @@ struct Theme {
     int quickInputMaxVisibleRows = 20;  // quickInput.css: 20 * 22px, then 40 % of the container
     int quickInputPadding = 6;
     int menuBarPadding = 4;
-    int menuBarTitleReserve = 120;
 
     // Modal dialog (base/browser/ui/dialog/dialog.css, VS Code 1.104.0).
     int dialogMinWidth = 500;          // .monaco-dialog-box { min-width: 500px }
@@ -543,7 +540,6 @@ struct Theme {
     int minimapGutter = 8;             // MINIMAP_GUTTER_WIDTH
     int minimapLineHeight = 2;         // BASE_CHAR_HEIGHT (text) = 2 CSS px
     int minimapCharWidth = 1;          // BASE_CHAR_WIDTH
-    int minimapGutterDecoration = 2;   // GUTTER_DECORATION_WIDTH
 
     std::vector<TokenStyle> tokens;
 
