@@ -7352,6 +7352,66 @@ void paintScrollbar(const Layout &l) {
                                                     : g_theme.scrollbarSlider),
               static_cast<float>(g_theme.scrollbarSliderRadius));
 }
+// The gauge's hover card: DSH's context panel (docs/ref-dsh-context.md §7.1) as
+// the native hover widget. `detailLabel()` carries the provider's own count and the
+// three rows are the breakdown publishContext() priced, so the card and the ring
+// are always derived from the same ContextState.
+std::wstring contextHoverMarkdown(const nc::ContextState &context) {
+    wchar_t line[128]{};
+    swprintf_s(line, nc::T(nc::Str::ChatContextUsage), context.percent());
+    std::wstring card = L"**";
+    card += line;
+    card += L"**\n\n";
+    card += widen(context.detailLabel());
+    card += L"\n\n";
+    const struct {
+        nc::Str label;
+        int tokens;
+    } parts[] = {
+        {nc::Str::ChatContextSystemPrompt, context.systemTokens},
+        {nc::Str::ChatContextTools, context.toolsTokens},
+        {nc::Str::ChatContextMessages, context.messageTokens},
+    };
+    for (const auto &part : parts) {
+        card += L"- ";
+        card += nc::T(part.label);
+        card += L": ~";
+        card += widen(nc::formatTokenCount(part.tokens));
+        card += L"\n";
+    }
+    return card;
+}
+
+// True while the hover card belongs to the gauge: leaving the ring hides it, and an
+// editor hover is never claimed away from the tooltip's owner.
+bool g_contextCardVisible = false;
+
+void updateContextHoverCard(const POINT &pt) {
+    const bool overGauge = g_statusContextRect.right > g_statusContextRect.left &&
+                           PtInRect(&g_statusContextRect, pt);
+    if (!overGauge) {
+        if (g_contextCardVisible) {
+            g_contextCardVisible = false;
+            g_hover.hide();
+        }
+        return;
+    }
+    if (g_contextCardVisible) return;
+    const nc::ContextState context =
+        g_gaugeOverride.contextWindow > 0
+            ? g_gaugeOverride
+            : ((g_chatVisible && g_chat.hwnd()) ? g_chat.contextState() : nc::ContextState{});
+    if (context.contextWindow <= 0 || context.usedTokens <= 0) return;
+    RECT anchor = g_statusContextRingRect;
+    POINT origin{anchor.left, anchor.top};
+    POINT farPoint{anchor.right, anchor.bottom};
+    ClientToScreen(g_main, &origin);
+    ClientToScreen(g_main, &farPoint);
+    anchor = RECT{origin.x, origin.y, farPoint.x, farPoint.y};
+    g_hover.show(anchor, contextHoverMarkdown(context));
+    g_contextCardVisible = g_hover.visible();
+}
+
 void paintStatusBar(const Layout &l) {
     fillRect(l.statusBar, g_theme.statusBarBackground);
     g_statusEncodingRect = RECT{};
@@ -8286,6 +8346,38 @@ void writeUiCheck() {
                   fillEmpty == 0 && fillPartial > 0 && trackPartial > 0)
                      ? 1
                      : 0);
+    }
+
+    // --- context gauge hover card -------------------------------------------
+    // The card is DSH's breakdown panel in the native hover widget: the percent,
+    // the provider's own count and the three priced parts. The probe drives the
+    // real hover entry point, so "the card never appears" cannot pass silently.
+    {
+        g_gaugeOverride.contextWindow = 200000;
+        g_gaugeOverride.usedTokens = 24000;
+        g_gaugeOverride.systemTokens = 4100;
+        g_gaugeOverride.toolsTokens = 9800;
+        g_gaugeOverride.messageTokens = 10700;
+        InvalidateRect(g_main, nullptr, TRUE);
+        UpdateWindow(g_main);
+        const POINT ring{g_statusContextRingRect.left + S(3),
+                         g_statusContextRingRect.top + S(3)};
+        updateContextHoverCard(ring);
+        const std::wstring card = contextHoverMarkdown(g_gaugeOverride);
+        const bool visible = g_hover.visible();
+        const bool hasPercent = card.find(L"12%") != std::wstring::npos;
+        const bool hasDetail = card.find(L"~24.0k / 200k") != std::wstring::npos;
+        const bool hasRows =
+            card.find(nc::T(nc::Str::ChatContextSystemPrompt)) != std::wstring::npos &&
+            card.find(nc::T(nc::Str::ChatContextTools)) != std::wstring::npos &&
+            card.find(nc::T(nc::Str::ChatContextMessages)) != std::wstring::npos;
+        fwprintf(file, L"contextCard visible=%d chars=%d percent=%d detail=%d rows=%d ok=%d\n",
+                 visible ? 1 : 0, static_cast<int>(card.size()), hasPercent ? 1 : 0,
+                 hasDetail ? 1 : 0, hasRows ? 1 : 0,
+                 (visible && hasPercent && hasDetail && hasRows) ? 1 : 0);
+        updateContextHoverCard(POINT{0, 0});
+        fwprintf(file, L"contextCardLeave visible=%d\n", g_hover.visible() ? 1 : 0);
+        g_gaugeOverride = nc::ContextState{};
     }
 
     // --- editor tabs ---------------------------------------------------------
@@ -15768,6 +15860,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverWindowControl = -1;
             g_hoverTitleBarAction = -1;
             g_hoverNavAction = -1;
+            if (g_contextCardVisible) {
+                g_contextCardVisible = false;
+                g_hover.hide();
+            }
             g_hoverScrollbar = false;
             g_hoverTreeRow = -1;
             g_hoverGraphRow = -1;
@@ -15855,6 +15951,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Row hover in the explorer / results list, like VS Code's list.
             const Layout layout = computeLayout(hwnd);
+            // The context gauge's hover card (the status-bar ring's tooltip).
+            updateContextHoverCard(pt);
             // Menu bar hover (also covers the command centre area, which is not
             // a menu and simply clears the highlight).
             const int menuHover = PtInRect(&layout.menuBar, pt) ? hitMenuBar(pt.x) : -1;

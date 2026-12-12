@@ -479,14 +479,13 @@ std::string compactFailureMessage(const std::string &code) {
     return code;
 }
 
-ContextBreakdown contextBreakdown(const Measurement &measurement, int toolsTokens) {
+ContextBreakdown contextBreakdown(const Measurement &measurement, int toolsTokens,
+                                  int systemTokens) {
     // breakdown-projection.js:112-153: the system prompt is priced on its own and
     // the messages are whatever remains.
     ContextBreakdown out;
-    out.toolsTokens = toolsTokens;
-    // The first surface node is the system prompt when the surface starts with one.
-    out.systemTokens = 0;
-    (void)measurement;
+    out.toolsTokens = std::max(0, toolsTokens);
+    out.systemTokens = std::clamp(systemTokens, 0, std::max(0, measurement.surfaceTokens));
     out.messageTokens = std::max(0, measurement.surfaceTokens - out.systemTokens);
     return out;
 }

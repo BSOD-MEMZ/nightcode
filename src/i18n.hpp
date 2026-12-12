@@ -341,6 +341,11 @@ enum class Str {
     ChatCompactDone,
     ChatReasoningTitle,
     ChatReasoningDone,
+    // The context gauge's hover card (appended): the three parts of the window,
+    // named the way DSH's breakdown panel names them.
+    ChatContextSystemPrompt,
+    ChatContextTools,
+    ChatContextMessages,
     Count
 };
 

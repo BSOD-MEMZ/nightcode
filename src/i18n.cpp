@@ -396,6 +396,9 @@ constexpr Entry kStrings[] = {
     {L"Context compacted", L"上下文已压缩"},                                 // ChatCompactDone
     {L"Thinking...", L"思考中..."},                                         // ChatReasoningTitle
     {L"Thought for a few seconds...", L"思考了几秒..."},                     // ChatReasoningDone
+    {L"System prompt", L"系统提示词"},                                        // ChatContextSystemPrompt
+    {L"Tool definitions", L"工具定义"},                                        // ChatContextTools
+    {L"Messages", L"对话消息"},                                               // ChatContextMessages
 };
 
 bool g_chinese = false;

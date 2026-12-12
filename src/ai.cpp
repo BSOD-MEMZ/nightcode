@@ -3878,13 +3878,19 @@ struct AiSession::Impl {
         state.sampledSurfaceTokens = anchorSurfaceTokens;
         state.hasSample = anchorUsagePromptTokens > 0;
         // Composition: the system prompt is node 0 when the surface starts with one.
+        // One function prices the three parts, so the gauge's hover card, the
+        // compactor and the tests cannot disagree about where the tokens went.
         const Surface surface = buildSurface();
         const Json tools = currentTools();
-        state.toolsTokens = estimateToolsTokens(tools);
-        if (!surface.nodes.empty() && surface.nodes.front().message.system()) {
-            state.systemTokens = surface.nodes.front().tokens;
-        }
-        state.messageTokens = std::max(0, measurement.surfaceTokens - state.systemTokens);
+        const int systemTokens =
+            (!surface.nodes.empty() && surface.nodes.front().message.system())
+                ? surface.nodes.front().tokens
+                : 0;
+        const ContextBreakdown breakdown =
+            contextBreakdown(measurement, estimateToolsTokens(tools), systemTokens);
+        state.toolsTokens = breakdown.toolsTokens;
+        state.systemTokens = breakdown.systemTokens;
+        state.messageTokens = breakdown.messageTokens;
         state.compactions = compactionCount;
         state.lastCompactedItems = lastCompactedItems;
         state.lastCompactedTokens = lastCompactedTokens;

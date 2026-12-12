@@ -241,15 +241,18 @@ std::string compactCommandReport(size_t items, int tokens);
 std::string compactFailureMessage(const std::string &code);
 
 // Context-window composition, for the status bar's hover card
-// (breakdown-projection.js:112-153): the system prompt is priced separately and
-// messages are whatever remains of the surface.
+// (breakdown-projection.js:112-153): the system prompt is priced separately,
+// the tool definitions come from the request's schemas, and the messages are
+// whatever remains of the surface. `systemTokens` is node 0 when the surface
+// starts with a system message — only the caller can see that.
 struct ContextBreakdown {
     int systemTokens = 0;
     int toolsTokens = 0;
     int messageTokens = 0;
     int total() const { return systemTokens + toolsTokens + messageTokens; }
 };
-ContextBreakdown contextBreakdown(const Measurement &measurement, int toolsTokens);
+ContextBreakdown contextBreakdown(const Measurement &measurement, int toolsTokens,
+                                  int systemTokens);
 
 // DSH's number format for the gauge (client.js `formatTokens`): "<1k" as an
 // integer, "<1e6" as thousands (>=100 rounded, else one decimal), else millions.
