@@ -73,8 +73,6 @@ private:
     HDC memDc_ = nullptr;
     HBITMAP memBitmap_ = nullptr;
     HGDIOBJ memOld_ = nullptr;
-    int memWidth_ = 0;
-    int memHeight_ = 0;
 };
 
 }  // namespace nc

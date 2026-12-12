@@ -94,7 +94,6 @@ ChatMarkdownResult layoutChatMarkdown(HDC dc, const std::wstring &markdown, int 
 struct ChatMarkdownCache;
 ChatMarkdownCache *createChatMarkdownCache();
 void destroyChatMarkdownCache(ChatMarkdownCache *cache);
-void resetChatMarkdownCache(ChatMarkdownCache *cache);
 
 ChatMarkdownResult layoutChatMarkdownCached(HDC dc, ChatMarkdownCache *cache,
                                             const std::wstring &markdown, int width,

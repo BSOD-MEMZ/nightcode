@@ -254,10 +254,8 @@ private:
     std::wstring findQuery() const;
     void updateFindCountText();
     bool matchAt(int line, int start) const;
-    int currentMatchLine() const;
 
     // Sessions.
-    int sessionTitleWidth(HDC dc, const std::wstring &title) const;
     std::wstring processTitle() const;
 
     HWND window_ = nullptr;
