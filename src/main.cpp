@@ -5002,6 +5002,8 @@ void searchHideEdits() {
 
 
 void writeUiCheck();
+void showPalette();
+bool ensurePalette();
 int hitMenuBar(int x);
 int menuLabelWidth(int index);
 BOOL CALLBACK excludeChildFromClip(HWND child, LPARAM param);
@@ -8607,6 +8609,25 @@ void writeUiCheck() {
                  L"minimapSlider band=%d distinct=%d ink=%d height=%d ok=%d\n", bandPixels,
                  bandDistinct, bandInk, sliderHeight,
                  (bandPixels > 0 && bandDistinct > 8 && bandInk > 0) ? 1 : 0);
+    }
+
+    // --- quick input (command palette) geometry ------------------------------
+    // The palette's width, top offset, header padding, input height and row cap now
+    // come from the quickInput* tokens; report the real window box so a token edit
+    // that moves the widget shows up here instead of only on screen.
+    {
+        if (ensurePalette()) showPalette();
+        RECT box{};
+        const bool haveWindow = g_palette.hwnd() && GetWindowRect(g_palette.hwnd(), &box);
+        if (haveWindow) {
+            POINT origin{box.left, box.top};
+            ScreenToClient(g_main, &origin);
+            fwprintf(file, L"quickInput hwnd=1 w=%ld h=%ld top=%ld left=%ld\n",
+                     box.right - box.left, box.bottom - box.top, origin.y, origin.x);
+        } else {
+            fwprintf(file, L"quickInput hwnd=0 w=0 h=0 top=0 left=0\n");
+        }
+        g_palette.hide();
     }
 
     fclose(file);

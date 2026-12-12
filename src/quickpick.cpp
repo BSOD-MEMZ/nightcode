@@ -16,15 +16,13 @@ namespace {
 constexpr wchar_t kClassName[] = L"NC_CommandPalette";
 
 // VS Code quick input metrics (quickInputController.MAX_WIDTH / updateLayout,
-// quickInput.css .quick-input-widget and .quick-input-list).
-constexpr int kWidthDip = 600;          // quickInputController.MAX_WIDTH
+// quickInput.css .quick-input-widget and .quick-input-list). The width, top offset,
+// header padding, input box height and visible-row cap live in themes/tokens.json
+// (quickInput*), so those are read through `theme_`; the rest are the CSS values
+// that have no token.
 constexpr int kWidthGoldenCut = 62;     // updateLayout(): width = min(w * 0.62, 600)
-constexpr int kTopDip = 6;              // layout.ts computeContainerOffset quickPickTop
-constexpr int kMaxRows = 20;            // quickInput.css .quick-input-list max-height: 20 * 22px
 constexpr int kRowHeightDip = 22;       // .quick-input-list line-height: 22px
-constexpr int kHeaderPadDip = 6;        // .quick-input-header padding: 6px 6px 2px 6px
 constexpr int kHeaderPadBottomDip = 2;
-constexpr int kInputHeightDip = 24;     // inputBox.css: 4px + line + 4px
 constexpr int kRowInsetDip = 6;         // .quick-input-list .monaco-scrollable-element padding 0 6px
 constexpr int kInputListPadDip = 6;     // .quick-input-list-entry { padding: 0 6px }
 constexpr int kListPadBottomDip = 5;    // .quick-input-list .monaco-list padding-bottom: 5px
@@ -199,17 +197,19 @@ int CommandPalette::visibleRows() const {
     // container height, and quickInput.css caps it at 20 rows of 22 px.
     const int containerHeight = static_cast<int>(containerRect_.bottom - containerRect_.top);
     const int heightRows = std::max(1, (containerHeight * 40 / 100) / std::max(1, px(kRowHeightDip)));
-    return std::max(1, std::min(std::min(kMaxRows, heightRows), count));
+    return std::max(1, std::min(std::min(theme_.quickInputMaxVisibleRows, heightRows), count));
 }
 
 void CommandPalette::relayout() {
     if (!window_) return;
     const int containerWidth = static_cast<int>(containerRect_.right - containerRect_.left);
     // updateLayout(): width = min(container width * 0.62, MAX_WIDTH 600).
-    const int width = std::max(px(320), std::min(px(kWidthDip), containerWidth * kWidthGoldenCut / 100));
+    const int width =
+        std::max(px(320), std::min(px(theme_.quickInputWidth), containerWidth * kWidthGoldenCut / 100));
     // .quick-input-header padding 6px 6px 2px, a 24 px input box, the 22 px rows
     // and .quick-input-list padding-bottom 5px, inside the 1 px widget border.
-    const int height = 2 * px(1) + px(kHeaderPadDip) + px(kInputHeightDip) +
+    const int height = 2 * px(1) + px(theme_.quickInputPadding) +
+                       px(theme_.quickInputInputHeight) +
                        px(kHeaderPadBottomDip) + visibleRows() * px(kRowHeightDip) +
                        px(kListPadBottomDip);
     POINT origin{containerRect_.left, containerRect_.top};
@@ -219,7 +219,7 @@ void CommandPalette::relayout() {
     // starts 6 px below the top of the workbench — it overlaps the title bar, so
     // it reads as the search box growing into the palette instead of a new frame
     // appearing underneath the chrome.
-    const int top = origin.y + px(kTopDip);
+    const int top = origin.y + px(theme_.quickInputTop);
     SetWindowPos(window_, HWND_TOP, left, top, width, height, SWP_NOACTIVATE);
 
     // Keep the selection inside the visible window.
@@ -227,11 +227,12 @@ void CommandPalette::relayout() {
 
     if (edit_) {
         // .quick-input-header padding 6px + the input box's own 6 px text padding.
-        const int inputLeft = px(kHeaderPadDip) + (prefix_.empty() ? px(6) : px(20));
-        const int inputTop = px(1) + px(kHeaderPadDip);
+        const int inputLeft =
+            px(theme_.quickInputPadding) + (prefix_.empty() ? px(6) : px(20));
+        const int inputTop = px(1) + px(theme_.quickInputPadding);
         SetWindowPos(edit_, nullptr, inputLeft, inputTop + px(3),
-                     width - inputLeft - px(kHeaderPadDip) - px(4),
-                     px(kInputHeightDip) - px(6), SWP_NOZORDER | SWP_NOACTIVATE);
+                     width - inputLeft - px(theme_.quickInputPadding) - px(4),
+                     px(theme_.quickInputInputHeight) - px(6), SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     // .quick-input-widget border-radius: 6px.
@@ -246,7 +247,7 @@ void CommandPalette::ensureSelectionVisible() {
         scroll_ = 0;
         return;
     }
-    const int rows = kMaxRows;
+    const int rows = theme_.quickInputMaxVisibleRows;
     if (model_.selection() < scroll_) scroll_ = model_.selection();
     if (model_.selection() >= scroll_ + rows) scroll_ = model_.selection() - rows + 1;
     scroll_ = std::max(0, std::min(scroll_, std::max(0, count - 1)));
@@ -306,9 +307,10 @@ void CommandPalette::paint(HDC dc) {
     DeleteObject(background);
 
     // .quick-input-header { padding: 6px 6px 2px 6px } around a 24 px input box.
-    const int headerTop = px(1) + px(kHeaderPadDip);
-    const int inputHeight = px(kInputHeightDip);
-    RECT input{px(1) + px(kHeaderPadDip), headerTop, width - px(1) - px(kHeaderPadDip),
+    const int headerTop = px(1) + px(theme_.quickInputPadding);
+    const int inputHeight = px(theme_.quickInputInputHeight);
+    RECT input{px(1) + px(theme_.quickInputPadding), headerTop,
+               width - px(1) - px(theme_.quickInputPadding),
                headerTop + inputHeight};
     HBRUSH inputBrush = CreateSolidBrush(toColor(theme_.inputBackground));
     FillRect(target, &input, inputBrush);
@@ -326,7 +328,8 @@ void CommandPalette::paint(HDC dc) {
     HGDIOBJ oldFont = SelectObject(target, uiFont_);
     SetTextColor(target, toColor(theme_.descriptionForeground));
     if (!prefix_.empty()) {
-        RECT prefix{px(1) + px(kHeaderPadDip) + px(6), headerTop, px(1) + px(kHeaderPadDip) + px(18),
+        RECT prefix{px(1) + px(theme_.quickInputPadding) + px(6), headerTop,
+                    px(1) + px(theme_.quickInputPadding) + px(18),
                     headerTop + inputHeight};
         DrawTextW(target, prefix_.c_str(), -1, &prefix,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -409,7 +412,8 @@ void CommandPalette::paint(HDC dc) {
 // ---------------------------------------------------------------- messages
 
 int CommandPalette::rowAt(int y) const {
-    const int listTop = px(1) + px(kHeaderPadDip) + px(kInputHeightDip) + px(kHeaderPadBottomDip);
+    const int listTop = px(1) + px(theme_.quickInputPadding) +
+                        px(theme_.quickInputInputHeight) + px(kHeaderPadBottomDip);
     if (y < listTop) return -1;
     const int index = (y - listTop) / std::max(1, px(kRowHeightDip));
     if (index < 0 || index >= visibleRows()) return -1;
@@ -448,12 +452,12 @@ LRESULT CALLBACK CommandPalette::editProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 InvalidateRect(self->window_, nullptr, FALSE);
                 return 0;
             case VK_NEXT:
-                self->model_.moveSelection(kMaxRows);
+                self->model_.moveSelection(self->theme_.quickInputMaxVisibleRows);
                 self->ensureSelectionVisible();
                 InvalidateRect(self->window_, nullptr, FALSE);
                 return 0;
             case VK_PRIOR:
-                self->model_.moveSelection(-kMaxRows);
+                self->model_.moveSelection(-self->theme_.quickInputMaxVisibleRows);
                 self->ensureSelectionVisible();
                 InvalidateRect(self->window_, nullptr, FALSE);
                 return 0;
