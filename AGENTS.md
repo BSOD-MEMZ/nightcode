@@ -1120,6 +1120,11 @@ Direct2D/DirectWrite plus pages shared with system DLLs.
   model per row, the codicon ids and the wording. Read these before changing either surface.
 - `docs/vscode-feature-gaps.md` — what VS Code 1.104 has that NightCode still lacks,
   grouped by area, with the implemented basics and a suggested order.
+- `docs/wiring-audit.md` — the "code shipped without a caller" audit: what was wired
+  (the context gauge's fill arc and breakdown card, `tokens.json` actually loading, the
+  palette geometry, the panel menu label, the SCM/search EDIT fonts, the stale hover
+  answer), what was deleted, and the 13 tokens still unwired with the two ways to
+  finish them. Read it before adding a metric — a token nothing reads is the bug.
 - `docs/languages.md` — how to add a language (registry row, style-role switch, keywords, Ctrl+K M).
 - `docs/lsp-client.md` — the three silent LSP bugs, the probes, and per-language servers.
 - `docs/kanadeai.md` — KanadeAI backend: providers, tools, approvals, threading, sessions, @ files, verification, limits.
