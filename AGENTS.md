@@ -434,6 +434,16 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **`loadIconBitmap` must pick the asset by requested size, not DPI.** 24 px activity-bar
   icons were loading the 16 px PNG and stretching it (`pref` was DPI-only), which is why they
   looked soft and small. It now uses 32 px for `sizeDip >= 24` and caches by size.
+- **CJK text breaks between characters, not at spaces.** `wrapRuns` (chatmarkdown.cpp) used to
+  treat a whitespace-delimited run as one word, so a Chinese sentence was a single token: the
+  line ended early at the previous Latin word ("现在是 23") and the sentence could only be
+  broken character by character after a forced wrap, which also made one line 242 px wide in a
+  240 px panel. Every wide character is now its own break unit (`isWideChar`), Latin runs stay
+  whole, closing punctuation hangs on the line it closes and opening punctuation is glued to
+  what it opens. A word's gap is the source's whitespace and is advanced **before** the word
+  (`Word::gap`), so `line.width` is exactly the right edge. `tests/chatmarkdown_test.cpp`
+  asserts every non-final line fills the width, no line starts with ，。、, and a Latin word is
+  never split.
 
 **Scintilla**
 - **`SCI_SETTEXT` requires NUL termination.** A `MapViewOfFile` view is not terminated: use

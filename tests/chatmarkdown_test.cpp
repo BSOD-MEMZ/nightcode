@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <cwchar>
 #include <string>
 
 #include "chatmarkdown.hpp"
@@ -142,6 +143,44 @@ int main() {
         check(measured.codeBlocks[0].code.find(L"return 0") != std::wstring::npos,
               "code block text is copyable");
     }
+
+    // CJK wrapping. A whitespace-delimited token model made the whole Chinese
+    // sentence one "word", so the line only broke character by character after
+    // a forced wrap: the chat showed "现在是 23" / "点多……" / "看看 NightCode" /
+    // "的什么，". A browser breaks between any two wide characters instead, so
+    // every line but a block's last must be filled.
+    const std::wstring chatText =
+        L"晚上好。\n\n现在是 23 点多……还在写代码吗？我在这儿，要看看 "
+        L"NightCode 的什么，或者改点什么，说一声就好。";
+    const int chatWidth = 240;
+    const std::vector<ChatWrappedLine> wrapped =
+        chatMarkdownLines(dc, chatText, chatWidth, fonts, style);
+    for (const ChatWrappedLine &line : wrapped) {
+        wchar_t buffer[512];
+        swprintf(buffer, 512, L"  wrap [%3d] %ls\n", line.width, line.text.c_str());
+        char utf8[2048]{};
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, buffer, -1, utf8,
+                                              static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+        if (bytes > 0) std::fputs(utf8, stdout);
+    }
+    check(wrapped.size() >= 3, "cjk paragraph wraps into several lines");
+    const wchar_t *const closing = L"，。、；：！？）》」』”’";
+    const int slack = 15;  // one 13 px CJK advance plus rounding
+    size_t nightcodeLines = 0;
+    for (size_t i = 0; i < wrapped.size(); ++i) {
+        const ChatWrappedLine &line = wrapped[i];
+        check(line.width <= chatWidth, "cjk line fits the layout width");
+        if (!line.lastInBlock) {
+            check(line.width + slack >= chatWidth,
+                  "cjk line uses the available width (no premature break)");
+        }
+        if (!line.text.empty() && i > 0 && !wrapped[i - 1].lastInBlock) {
+            check(wcschr(closing, line.text[0]) == nullptr,
+                  "a line never starts with CJK closing punctuation");
+        }
+        if (line.text.find(L"NightCode") != std::wstring::npos) ++nightcodeLines;
+    }
+    check(nightcodeLines == 1, "a latin word is never split across lines");
 
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);

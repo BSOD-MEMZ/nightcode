@@ -135,4 +135,18 @@ struct ChatBlock {
 std::vector<ChatBlock> parseChatMarkdown(const std::wstring &markdown);
 std::vector<ChatInlineRun> parseChatInline(const std::wstring &text);
 
+// Exposed for tests: the wrapped lines of every text block, in layout order.
+// `width` is the line's measured advance, `indent` the block's left inset, and
+// the text is the words joined as they are painted (a space where the layout
+// inserted one). Code, rule and image blocks contribute no lines.
+struct ChatWrappedLine {
+    std::wstring text;
+    int width = 0;
+    int indent = 0;
+    bool lastInBlock = false;  // the block's final line may be short by design
+};
+std::vector<ChatWrappedLine> chatMarkdownLines(HDC dc, const std::wstring &markdown, int width,
+                                               const ChatFontSet &fonts,
+                                               const ChatMarkdownStyle &style);
+
 }  // namespace nc

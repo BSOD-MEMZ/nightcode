@@ -125,6 +125,49 @@ bool isClosingPunctuation(wchar_t c) {
     }
 }
 
+bool isOpeningPunctuation(wchar_t c) {
+    switch (c) {
+        case L'(':
+        case L'[':
+        case L'{':
+        case L'\u2018':  // ‘
+        case L'\u201C':  // “
+        case L'\u3008':  // 〈
+        case L'\u300A':  // 《
+        case L'\u300C':  // 「
+        case L'\u300E':  // 『
+        case L'\u3010':  // 【
+        case L'\u3014':  // 〔
+        case L'\uFF08':  // （
+        case L'\uFF3B':  // ［
+        case L'\uFF5B':  // ｛
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Wide (CJK) characters carry their own break opportunity: a browser may break
+// a line between any two of them, which is why a Chinese sentence is not one
+// giant "word".
+bool isWideChar(wchar_t c) {
+    const unsigned int u = static_cast<unsigned int>(c);
+    return (u >= 0x1100 && u <= 0x115F) ||  // Hangul Jamo
+           (u >= 0x2E80 && u <= 0x303E) ||  // CJK radicals, CJK punctuation
+           (u >= 0x3041 && u <= 0x33FF) ||  // kana, CJK compatibility
+           (u >= 0x3400 && u <= 0x4DBF) ||  // CJK ext A
+           (u >= 0x4E00 && u <= 0x9FFF) ||  // CJK unified ideographs
+           (u >= 0xA000 && u <= 0xA4CF) ||  // Yi
+           (u >= 0xAC00 && u <= 0xD7A3) ||  // Hangul syllables
+           (u >= 0xF900 && u <= 0xFAFF) ||  // CJK compatibility ideographs
+           (u >= 0xFE30 && u <= 0xFE4F) ||  // CJK compatibility forms
+           (u >= 0xFF00 && u <= 0xFF60) ||  // fullwidth forms
+           (u >= 0xFFE0 && u <= 0xFFE6);
+}
+
+bool isHighSurrogate(wchar_t c) { return c >= 0xD800 && c <= 0xDBFF; }
+bool isLowSurrogate(wchar_t c) { return c >= 0xDC00 && c <= 0xDFFF; }
+
 bool isCodeKeyword(const std::wstring &word) {
     static const wchar_t *const kKeywords[] = {
         L"alignas", L"alignof", L"and", L"asm", L"auto", L"bool", L"break", L"case",
@@ -262,6 +305,7 @@ struct Word {
     std::wstring text;
     ChatInlineRun::Kind kind = ChatInlineRun::Kind::Normal;
     int width = 0;
+    int gap = 0;  // space in front of this word (only where the source had one)
     std::wstring url;
 };
 
@@ -392,6 +436,109 @@ struct Document {
     std::vector<ChatLinkHit> links;
 };
 
+// One break opportunity: a Latin word kept whole, a single wide (CJK)
+// character, or a hard line break from the source.
+struct BreakUnit {
+    std::wstring text;
+    ChatInlineRun::Kind kind = ChatInlineRun::Kind::Normal;
+    std::wstring url;
+    bool spaceBefore = false;
+    bool hardBreak = false;
+};
+
+size_t unitLength(const std::wstring &text, size_t at) {
+    if (isHighSurrogate(text[at]) && at + 1 < text.size() && isLowSurrogate(text[at + 1])) {
+        return 2;
+    }
+    return 1;
+}
+
+// Whitespace-delimited tokenising turned a whole Chinese sentence into one
+// "word", so a mixed line ended early ("现在是 23") and the sentence was only
+// broken character by character after a forced wrap. A browser breaks between
+// any two wide characters instead, so every wide character becomes its own
+// unit here, Latin runs stay whole, and a space exists only where the source
+// actually had one.
+std::vector<BreakUnit> breakUnits(const std::vector<ChatInlineRun> &runs) {
+    std::vector<BreakUnit> units;
+    for (const ChatInlineRun &run : runs) {
+        std::wstring word;          // Latin run: identifiers, URLs, numbers
+        bool spacePending = false;  // whitespace seen since the last unit
+        auto push = [&](std::wstring text) {
+            if (text.empty()) return;
+            BreakUnit unit;
+            unit.text = std::move(text);
+            unit.kind = run.kind;
+            unit.url = run.url;
+            unit.spaceBefore = spacePending;
+            spacePending = false;
+            units.push_back(std::move(unit));
+        };
+        for (size_t at = 0; at < run.text.size();) {
+            const size_t step = unitLength(run.text, at);
+            const wchar_t c = run.text[at];
+            if (step == 1 && c == L'\n') {
+                push(word);
+                word.clear();
+                BreakUnit hard;
+                hard.kind = run.kind;
+                hard.hardBreak = true;
+                units.push_back(std::move(hard));
+                spacePending = false;
+                ++at;
+                continue;
+            }
+            if (step == 1 && (c == L' ' || c == L'\t')) {
+                push(word);
+                word.clear();
+                spacePending = true;
+                ++at;
+                continue;
+            }
+            if (step == 2 || isWideChar(c)) {
+                push(word);
+                word.clear();
+                push(run.text.substr(at, step));
+            } else {
+                word.append(run.text, at, step);
+            }
+            at += step;
+        }
+        push(word);
+    }
+
+    // Opening punctuation never ends a line: glue 「, （, “ to the character they
+    // open, so a line cannot start after the bracket.
+    std::vector<BreakUnit> merged;
+    BreakUnit pendingOpen;
+    bool havePendingOpen = false;
+    for (BreakUnit &unit : units) {
+        if (havePendingOpen) {
+            if (!unit.hardBreak && !unit.spaceBefore && unit.kind == pendingOpen.kind &&
+                unit.url == pendingOpen.url) {
+                unit.text = pendingOpen.text + unit.text;
+                unit.spaceBefore = pendingOpen.spaceBefore;
+                havePendingOpen = false;
+            } else {
+                merged.push_back(std::move(pendingOpen));
+                havePendingOpen = false;
+            }
+        }
+        const bool onlyOpening =
+            !unit.hardBreak && !unit.text.empty() &&
+            std::all_of(unit.text.begin(), unit.text.end(),
+                        [](wchar_t c) { return isOpeningPunctuation(c); });
+        if (onlyOpening) {
+            pendingOpen = std::move(unit);
+            havePendingOpen = true;
+            continue;
+        }
+        merged.push_back(std::move(unit));
+    }
+    if (havePendingOpen) merged.push_back(std::move(pendingOpen));
+    return merged;
+}
+
 std::vector<Line> wrapRuns(HDC dc, const std::vector<ChatInlineRun> &runs, int maxWidth,
                            const ChatFontSet &fonts, int lineHeight, HFONT heading = nullptr) {
     std::vector<Line> lines;
@@ -401,84 +548,60 @@ std::vector<Line> wrapRuns(HDC dc, const std::vector<ChatInlineRun> &runs, int m
         current = Line{};
     };
 
-    auto appendWord = [&](const std::wstring &text, ChatInlineRun::Kind kind,
-                          const std::wstring &url) {
-        if (text.empty()) return;
-        std::wstring word = text;
-        const bool headingRun =
-            heading && (kind == ChatInlineRun::Kind::Normal ||
-                        kind == ChatInlineRun::Kind::Bold ||
-                        kind == ChatInlineRun::Kind::Italic ||
-                        kind == ChatInlineRun::Kind::BoldItalic);
-        HFONT font = headingRun ? heading : fontFor(fonts, kind);
-        if (current.hasText && isClosingPunctuation(word[0])) {
-            // CJK line breaking must not start a line with 、。，etc. Peel the
-            // leading punctuation onto the previous (possibly inline-code) run.
-            size_t lead = 0;
-            while (lead < word.size() && isClosingPunctuation(word[lead])) ++lead;
-            std::wstring punctuation = word.substr(0, lead);
-            const int punctuationWidth = measureText(dc, font, punctuation);
-            current.words.push_back(Word{punctuation, kind, punctuationWidth, url});
-            current.width += punctuationWidth;
-            if (current.width > maxWidth) flush();
-            word = word.substr(lead);
-            if (word.empty()) return;
-        }
-        int width = measureText(dc, font, word);
-        const int space = current.hasText ? fonts.spaceWidth : 0;
-        if (current.hasText && current.width + space + width > maxWidth) {
+    for (const BreakUnit &unit : breakUnits(runs)) {
+        if (unit.hardBreak) {
             flush();
+            continue;
         }
-        if (!current.hasText && width > maxWidth && word.size() > 1) {
-            // Break an over-long token (URLs, identifiers) character by character.
+        const bool headingRun =
+            heading && (unit.kind == ChatInlineRun::Kind::Normal ||
+                        unit.kind == ChatInlineRun::Kind::Bold ||
+                        unit.kind == ChatInlineRun::Kind::Italic ||
+                        unit.kind == ChatInlineRun::Kind::BoldItalic);
+        HFONT font = headingRun ? heading : fontFor(fonts, unit.kind);
+        const int width = measureText(dc, font, unit.text);
+        // CJK closing punctuation must not start a line: let it hang on the
+        // line it closes, like the browser does.
+        const bool hanging = current.hasText && isClosingPunctuation(unit.text[0]);
+        if (current.hasText && !hanging) {
+            const int space = unit.spaceBefore ? fonts.spaceWidth : 0;
+            if (current.width + space + width > maxWidth) flush();
+        }
+        if (!current.hasText && width > maxWidth && unit.text.size() > 1) {
+            // Break an over-long unit (URL, identifier) character by character.
             std::wstring chunk;
             int chunkWidth = 0;
-            for (wchar_t c : word) {
+            for (size_t at = 0; at < unit.text.size();) {
+                const size_t step = unitLength(unit.text, at);
                 std::wstring candidate = chunk;
-                candidate.push_back(c);
-                int candidateWidth = measureText(dc, font, candidate);
-                if (!chunk.empty() && candidateWidth > maxWidth && !isClosingPunctuation(c)) {
-                    Word token{chunk, kind, chunkWidth, url};
-                    current.words.push_back(std::move(token));
+                candidate.append(unit.text, at, step);
+                const int candidateWidth = measureText(dc, font, candidate);
+                if (!chunk.empty() && candidateWidth > maxWidth &&
+                    !isClosingPunctuation(unit.text[at])) {
+                    current.words.push_back(Word{chunk, unit.kind, chunkWidth, 0, unit.url});
                     current.width = chunkWidth;
                     current.hasText = true;
                     flush();
-                    chunk.clear();
-                    chunk.push_back(c);
+                    chunk.assign(unit.text, at, step);
                     chunkWidth = measureText(dc, font, chunk);
                 } else {
                     chunk = std::move(candidate);
                     chunkWidth = candidateWidth;
                 }
+                at += step;
             }
             if (!chunk.empty()) {
-                current.words.push_back(Word{chunk, kind, chunkWidth, url});
-                current.width = current.hasText ? current.width + fonts.spaceWidth + chunkWidth
-                                                : chunkWidth;
+                current.words.push_back(Word{chunk, unit.kind, chunkWidth, 0, unit.url});
+                current.width += chunkWidth;
                 current.hasText = true;
             }
-            return;
+            continue;
         }
-        current.words.push_back(Word{word, kind, width, url});
+        const int space = (current.hasText && unit.spaceBefore && !hanging) ? fonts.spaceWidth : 0;
+        current.words.push_back(Word{unit.text, unit.kind, width, space, unit.url});
         current.width += space + width;
         current.hasText = true;
-    };
-
-    for (const ChatInlineRun &run : runs) {
-        std::wstring word;
-        for (wchar_t c : run.text) {
-            if (c == L'\n') {
-                appendWord(word, run.kind, run.url);
-                word.clear();
-                flush();
-            } else if (c == L' ' || c == L'\t') {
-                appendWord(word, run.kind, run.url);
-                word.clear();
-            } else {
-                word.push_back(c);
-            }
-        }
-        appendWord(word, run.kind, run.url);
+        if (hanging && current.width > maxWidth) flush();
     }
     if (current.hasText || lines.empty()) flush();
     (void)lineHeight;
@@ -624,13 +747,14 @@ Document buildDocument(HDC dc, const std::vector<ChatBlock> &blocks, int width,
             for (const Line &line : laid.lines) {
                 int cursor = indent;
                 for (const Word &word : line.words) {
+                    cursor += word.gap;
                     if (word.kind == ChatInlineRun::Kind::Link && !word.url.empty()) {
                         doc.links.push_back(ChatLinkHit{
                             RECT{cursor, linkTop, cursor + word.width,
                                  linkTop + laid.lineHeight},
                             word.url});
                     }
-                    cursor += word.width + fonts.spaceWidth;
+                    cursor += word.width;
                 }
                 linkTop += laid.lineHeight;
             }
@@ -685,6 +809,8 @@ void drawLine(HDC dc, const Line &line, int x, int top, int lineHeight,
               const ChatFontSet &fonts, const ChatMarkdownStyle &style, HFONT heading) {
     int cursor = x;
     for (const Word &word : line.words) {
+        // A word's gap belongs in front of it (the source's whitespace).
+        cursor += word.gap;
         const bool headingRun =
             heading && (word.kind == ChatInlineRun::Kind::Normal ||
                         word.kind == ChatInlineRun::Kind::Bold ||
@@ -698,7 +824,7 @@ void drawLine(HDC dc, const Line &line, int x, int top, int lineHeight,
         const int textY = top + (lineHeight - metrics.tmHeight) / 2;
         TextOutW(dc, cursor, textY, word.text.c_str(), static_cast<int>(word.text.size()));
         SelectObject(dc, old);
-        cursor += word.width + fonts.spaceWidth;
+        cursor += word.width;
     }
 }
 
@@ -1521,6 +1647,30 @@ ChatMarkdownResult layoutChatMarkdownCached(HDC dc, ChatMarkdownCache *cache,
         hit.copy.bottom += y;
     }
     return result;
+}
+
+std::vector<ChatWrappedLine> chatMarkdownLines(HDC dc, const std::wstring &markdown, int width,
+                                               const ChatFontSet &fonts,
+                                               const ChatMarkdownStyle &style) {
+    std::vector<ChatWrappedLine> out;
+    if (!dc || width <= 0) return out;
+    const std::vector<ChatBlock> blocks = parseChatMarkdown(markdown);
+    const Document doc = buildDocument(dc, blocks, width, fonts, style);
+    for (const LaidBlock &block : doc.blocks) {
+        for (size_t i = 0; i < block.lines.size(); ++i) {
+            const Line &line = block.lines[i];
+            ChatWrappedLine wrapped;
+            wrapped.width = line.width;
+            wrapped.indent = block.indent;
+            wrapped.lastInBlock = i + 1 == block.lines.size();
+            for (const Word &word : line.words) {
+                if (word.gap > 0 && !wrapped.text.empty()) wrapped.text.push_back(L' ');
+                wrapped.text += word.text;
+            }
+            out.push_back(std::move(wrapped));
+        }
+    }
+    return out;
 }
 
 }  // namespace nc
