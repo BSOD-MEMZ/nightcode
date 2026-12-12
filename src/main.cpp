@@ -898,6 +898,11 @@ RECT g_statusIndentRect{};
 // trigger): the ring/percentage hit box and the chat panel's report of what the
 // live session measured.
 RECT g_statusContextRect{};
+// The ring alone (no label), so --ui-check can sample the arc's own pixels.
+RECT g_statusContextRingRect{};
+// --ui-check paints the gauge with a synthetic measurement (a real turn needs
+// network I/O); non-zero contextWindow means "use this instead of the session".
+nc::ContextState g_gaugeOverride;
 // Workspace settings (editor + files). Loaded once at startup; re-read by
 // "Preferences: Open Settings (JSON)" when the file is saved from inside the app.
 nc::Settings g_settings;
@@ -7561,7 +7566,9 @@ void paintStatusBar(const Layout &l) {
     // pushed into `items`, because the ring is a geometry primitive the text
     // loop cannot render.
     const nc::ContextState context =
-        (g_chatVisible && g_chat.hwnd()) ? g_chat.contextState() : nc::ContextState{};
+        g_gaugeOverride.contextWindow > 0
+            ? g_gaugeOverride
+            : ((g_chatVisible && g_chat.hwnd()) ? g_chat.contextState() : nc::ContextState{});
 
     const float pad = D(S(g_theme.statusBarItemPadding));
     float x = static_cast<float>(l.statusBar.right) - pad;
@@ -7592,11 +7599,13 @@ void paintStatusBar(const Layout &l) {
     // percentage — drawn through Direct2D, which the shell already uses, so the
     // arc is a real geometry primitive rather than an approximation.
     g_statusContextRect = RECT{};
+    g_statusContextRingRect = RECT{};
     if (context.contextWindow > 0 && context.usedTokens > 0) {
         const float ringSize = D(S(14));
         const float gap = D(S(6));
-        const std::wstring label = widen(nc::formatTokenCount(context.usedTokens)) + L" / " +
-                                   widen(nc::formatTokenCount(context.contextWindow));
+        // DSH's trigger is the ring plus "{percent}%" (client.js ContextMeter);
+        // the token counts live in the tooltip / panel, not in the status bar.
+        const std::wstring label = widen(context.gaugeLabel());
         const float labelWidth = measureText(g_fmtUi, label);
         const float totalWidth = ringSize + gap + labelWidth + pad * 2.0f;
         const float left = x - totalWidth + pad;
@@ -7605,22 +7614,29 @@ void paintStatusBar(const Layout &l) {
 
         g_statusContextRect = RECT{static_cast<LONG>(left - pad), l.statusBar.top,
                                    static_cast<LONG>(x), l.statusBar.bottom};
+        g_statusContextRingRect = RECT{static_cast<LONG>(left),
+                                       static_cast<LONG>(centerY - ringSize / 2),
+                                       static_cast<LONG>(left + ringSize),
+                                       static_cast<LONG>(centerY + ringSize / 2)};
 
         // The track ring, then the fill arc from -90 degrees clockwise.
         const float radius = D(S(5)) + D(S(1)) / 2.0f;  // 5.5 logical px
         const D2D1_ELLIPSE circle{
             D2D1_POINT_2F{left + ringSize / 2.0f, centerY}, radius, radius};
         const float strokeWidth = D(S(2));
-        const nc::Rgba track = blendColor(nc::Rgba{204, 204, 204, 77}, g_theme.statusBarBackground);        g_brush->SetColor(toD2D(track));
+        const nc::Rgba track =
+            blendColor(nc::Rgba{204, 204, 204, 77}, g_theme.statusBarBackground);
+        g_brush->SetColor(toD2D(track));
         g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth);
 
         const float fraction =
             std::clamp(static_cast<float>(context.percent()) / 100.0f, 0.0f, 1.0f);
         if (fraction > 0.001f) {
+            // The fill is a second colour: drawing it with the track's brush is
+            // what made the gauge read as a plain grey circle with no progress.
+            g_brush->SetColor(toD2D(g_theme.statusBarForeground));
             // 2 pi r, starting at -90 degrees (12 o'clock), like the SVG's
             // rotate(-90 7 7) (client.js ContextMeter col 12959).
-            const float circumference = 6.2831853f * radius;
-            const float sweep = circumference * fraction;
             const float startAngle = -1.5707963f;  // -90 degrees
             const float endAngle = startAngle + 6.2831853f * fraction;
             const D2D1_POINT_2F center{circle.point.x, circle.point.y};
@@ -7630,15 +7646,7 @@ void paintStatusBar(const Layout &l) {
                               center.y + radius * std::sin(endAngle)};
             // A full circle needs two arcs, not one degenerate sweep.
             if (fraction >= 0.999f) {
-                const D2D1_POINT_2F mid{center.x + radius * std::cos(startAngle + 3.1415927f),
-                                        center.y + radius * std::sin(startAngle + 3.1415927f)};
-                D2D1_ARC_SEGMENT arcs[2] = {
-                    {mid, D2D1_SIZE_F{radius, radius}, 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                     D2D1_ARC_SIZE_SMALL},
-                    {start, D2D1_SIZE_F{radius, radius}, 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                     D2D1_ARC_SIZE_SMALL}};
-                g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth);
-                (void)arcs;
+                g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth, g_roundStroke);
             } else {
                 D2D1_ARC_SEGMENT arc{end,
                                      D2D1_SIZE_F{radius, radius},
@@ -7657,13 +7665,13 @@ void paintStatusBar(const Layout &l) {
                             sink->EndFigure(D2D1_FIGURE_END_OPEN);
                             sink->Close();
                             sink->Release();
-                            g_renderTarget->DrawGeometry(path, g_brush, strokeWidth);
+                            g_renderTarget->DrawGeometry(path, g_brush, strokeWidth,
+                                                         g_roundStroke);
                         }
                         path->Release();
                     }
                     factory->Release();
                 }
-                (void)sweep;
             }
         }
 
@@ -8311,6 +8319,91 @@ void writeUiCheck() {
              g_statusEolRect.right, g_statusEolRect.bottom, g_statusIndentRect.left,
              g_statusIndentRect.right);
     g_statusMessage = savedMessage;
+
+    // --- context gauge -------------------------------------------------------
+    // The gauge is a Direct2D arc; when the fill arc was drawn with the track's
+    // brush it rendered as a plain grey circle and every "is it visible?" check by
+    // state passed. Only pixels can catch that, so paint the status bar into a DIB
+    // at 0 % and at 12 % and count the bright (fill) pixels inside the ring box.
+    {
+        struct Probe {
+            nc::ContextState state;
+            std::vector<uint32_t> pixels;
+            RECT ring{};
+            bool ok = false;
+        };
+        const int probeWidth = 600;
+        const int probeHeight = std::max<int>(1, S(22));
+        auto render = [&](int used) {
+            Probe probe;
+            probe.state.contextWindow = 200000;
+            probe.state.usedTokens = used;
+            g_gaugeOverride = probe.state;
+            HDC screen = GetDC(g_main);
+            HDC mem = CreateCompatibleDC(screen);
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = probeWidth;
+            info.bmiHeader.biHeight = -probeHeight;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            void *bits = nullptr;
+            HBITMAP bitmap =
+                CreateDIBSection(mem, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bitmap && bits && ensureRenderTarget(g_main)) {
+                HGDIOBJ old = SelectObject(mem, bitmap);
+                RECT target{0, 0, probeWidth, probeHeight};
+                Layout probeLayout{};
+                probeLayout.statusBar = target;
+                if (SUCCEEDED(g_renderTarget->BindDC(mem, &target))) {
+                    g_renderTarget->BeginDraw();
+                    g_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+                    paintStatusBar(probeLayout);
+                    g_renderTarget->EndDraw();
+                    probe.ring = g_statusContextRingRect;
+                    probe.pixels.assign(static_cast<uint32_t *>(bits),
+                                        static_cast<uint32_t *>(bits) +
+                                            static_cast<size_t>(probeWidth) * probeHeight);
+                    probe.ok = true;
+                }
+                SelectObject(mem, old);
+            }
+            if (bitmap) DeleteObject(bitmap);
+            DeleteDC(mem);
+            ReleaseDC(g_main, screen);
+            g_gaugeOverride = nc::ContextState{};
+            return probe;
+        };
+        auto countInk = [&](const Probe &probe, int lowLuma, int highLuma) {
+            int count = 0;
+            for (LONG y = probe.ring.top; y < probe.ring.bottom; ++y) {
+                for (LONG x = probe.ring.left; x < probe.ring.right; ++x) {
+                    if (x < 0 || y < 0 || x >= probeWidth || y >= probeHeight) continue;
+                    const uint32_t pixel = probe.pixels[static_cast<size_t>(y) * probeWidth + x];
+                    const int r = static_cast<int>((pixel >> 16) & 0xFF);
+                    const int g = static_cast<int>((pixel >> 8) & 0xFF);
+                    const int b = static_cast<int>(pixel & 0xFF);
+                    const int luma = (r + g + b) / 3;
+                    if (luma >= lowLuma && luma < highLuma) ++count;
+                }
+            }
+            return count;
+        };
+        const Probe empty = render(1);        // 0 %: the track only
+        const Probe partial = render(24000);  // 12 %: track plus the fill arc
+        const int fillEmpty = countInk(empty, 150, 256);
+        const int fillPartial = countInk(partial, 150, 256);
+        const int trackPartial = countInk(partial, 40, 150);
+        fwprintf(file,
+                 L"contextGauge ring=%ld,%ld,%ld,%ld fill0=%d fill12=%d track12=%d ok=%d\n",
+                 partial.ring.left, partial.ring.top, partial.ring.right, partial.ring.bottom,
+                 fillEmpty, fillPartial, trackPartial,
+                 (empty.ok && partial.ok && partial.ring.right > partial.ring.left &&
+                  fillEmpty == 0 && fillPartial > 0 && trackPartial > 0)
+                     ? 1
+                     : 0);
+    }
 
     // --- editor tabs ---------------------------------------------------------
     // The tab rects are filled by the last paint; report them so the fit sizing,

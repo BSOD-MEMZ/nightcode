@@ -288,7 +288,10 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   (`pan=1 lines=5`, `tap=1 line=12`, `double_tap=1 word=beta`, `hold=1`, `pinch=1 zoom=2`,
   `inertia=1 frames=15`, `shell_tap=1`). There is no digitizer in the test environment, so
   this is the only proof that the gestures reach the editor and the shell hit tests.
-  `--ui-check` drives the chrome through its real entry points and writes `build\ui-check.txt`:
+  `--ui-check` drives the chrome through its real entry points and writes `build\ui-check.txt`
+  (`contextGauge ring=… fill0=0 fill12=15 track12=181 ok=1` is the proof that the status-bar
+  context ring paints a second, brighter arc at 12 % — the fill used to be drawn with the
+  track's brush, i.e. an invisible grey circle):
   the four title-bar layout toggles (icon, active state, box), the command centre and nav-arrow
   boxes, the primary-sidebar toggle's effect on the editor width, the panel and secondary
   sidebar toggles, a back/forward walk (`backAfterSwitch=… afterBack=… afterForward=…`), the
