@@ -27,7 +27,6 @@ constexpr wchar_t kClassName[] = L"NC_SettingsEditor";
 constexpr int kMaxWidth = 1200;            // settingsEditor2.css:13 max-width
 constexpr int kHeaderMarginTop = 11;       // :26
 constexpr int kHeaderPaddingTop = 3;       // :27
-constexpr int kHeaderPaddingX = 24;        // :28-29
 constexpr int kHeaderHeight = 72;          // settingsEditor2.ts:2040
 constexpr int kBodyMarginTop = 14;         // :171-173
 constexpr int kTocWidth = 200;             // settingsEditor2.ts:116
@@ -51,7 +50,6 @@ constexpr int kModifiedBarTop = 15;        // :410
 constexpr int kModifiedBarBottom = 18;     // :411
 constexpr int kCheckboxSize = 18;          // toggle.css:40-50
 constexpr int kCheckboxRadius = 3;         // toggle.css:40-50
-constexpr int kCheckboxMarginRight = 9;    // settingsEditor2.css:631-639
 constexpr int kTextInputWidth = 420;       // :654-656
 constexpr int kTextInputPaddingX = 6;      // inputBox.css:11-22
 constexpr int kTextInputHeight = 28;       // 4+4 pad + 1+1 border + 18 line
@@ -61,12 +59,9 @@ constexpr int kDropdownWidth = 320;        // :663-672
 constexpr int kDropdownPaddingX = 6;       // :663-672
 constexpr int kSearchHeight = 26;          // suggestEnabledInput.css:6-9
 constexpr int kSearchPaddingX = 6;         // :6-9
-constexpr int kLabelGap = 7;               // :462
 constexpr int kTitleBottomPadding = 2;     // :397
 
-// The search box is a real EDIT so typing works without a custom key handler;
-// its font matches suggestEnabledInput.ts:468-469 (13 px / 20 px).
-constexpr int kSearchFontSize = 13;
+// The search box is a real EDIT so typing works without a custom key handler.
 
 COLORREF toColor(const Rgba &colour) { return gdi::toColor(colour); }
 
@@ -76,8 +71,6 @@ COLORREF toColor(const Rgba &colour) { return gdi::toColor(colour); }
 // focused/hover row blends.
 constexpr COLORREF kSettingsHeaderForeground = RGB(0xE7, 0xE7, 0xE7);  // :14
 constexpr COLORREF kModifiedIndicator = RGB(0x0C, 0x7D, 0x9D);         // :14-19
-constexpr COLORREF kFocusedRowBackground = RGB(0x2A, 0x2D, 0x2E);      // #2A2D2E @60 %
-constexpr COLORREF kHoverRowBackground = RGB(0x2A, 0x2D, 0x2E);        // #2A2D2E @30 %
 
 std::wstring widenUtf8(const std::string &text) {
     if (text.empty()) return {};

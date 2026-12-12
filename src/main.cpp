@@ -851,7 +851,6 @@ nc::LanguageId activeLanguage() {
     if (!g_filePath.empty()) return nc::languageIdForPath(g_filePath);
     return nc::LanguageId::PlainText;
 }
-std::vector<std::wstring> g_treeEntries;
 int g_selectedTreeRow = 0;
 int g_hoverTreeRow = -1;
 int g_listScroll = 0;  // pixels scrolled in the explorer / results list
@@ -1766,17 +1765,6 @@ void rebuildTextFormats() {
 // Both are loaded as process-private fonts, so nothing is installed on the
 // machine and the glyphs are the upstream ones rather than lookalikes.
 
-constexpr wchar_t kCodiconFiles = 0xEAF0;
-constexpr wchar_t kCodiconSearch = 0xEA6D;
-constexpr wchar_t kCodiconSourceControl = 0xEA68;
-constexpr wchar_t kCodiconRun = 0xEB2C;
-constexpr wchar_t kCodiconSettings = 0xEB51;
-constexpr wchar_t kCodiconChevronRight = 0xEAB6;
-constexpr wchar_t kCodiconChevronDown = 0xEAB4;
-constexpr wchar_t kCodiconClose = 0xEA76;
-constexpr wchar_t kCodiconFolder = 0xEA83;
-constexpr wchar_t kCodiconFile = 0xEA7B;
-
 // The font memory must outlive every use of the font, so the buffers are kept
 // for the process lifetime on purpose.
 std::vector<std::vector<BYTE>> g_fontBuffers;
@@ -2138,74 +2126,6 @@ std::wstring elideText(const std::wstring &text, IDWriteTextFormat *fmt, float m
     return text.substr(0, low) + ellipsis;
 }
 
-void drawIcon(int which, const RECT &box, nc::Rgba color) {
-    g_brush->SetColor(toD2D(color));
-    const float cx = (box.left + box.right) * 0.5f;
-    const float cy = (box.top + box.bottom) * 0.5f;
-    const float s = D(9);
-
-    switch (which) {
-        case 0: {  // files: two stacked sheets
-            D2D1_ROUNDED_RECT sheet = D2D1::RoundedRect(
-                D2D1::RectF(cx - s, cy - s * 0.9f, cx + s * 0.5f, cy + s * 0.9f), D(1), D(1));
-            g_renderTarget->DrawRoundedRectangle(sheet, g_brush, D(1.2f));
-            D2D1_ROUNDED_RECT back = D2D1::RoundedRect(
-                D2D1::RectF(cx - s * 0.5f, cy - s * 0.5f, cx + s, cy + s * 1.0f), D(1), D(1));
-            g_renderTarget->DrawRoundedRectangle(back, g_brush, D(1.2f));
-            break;
-        }
-        case 1: {  // search
-            g_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - D(1), cy - D(1)), s * 0.8f, s * 0.8f),
-                                        g_brush, D(1.3f));
-            g_renderTarget->DrawLine(D2D1::Point2F(cx + s * 0.35f, cy + s * 0.35f),
-                                     D2D1::Point2F(cx + s * 0.95f, cy + s * 0.95f), g_brush, D(1.3f));
-            break;
-        }
-        case 2: {  // source control: two nodes + branch line
-            g_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - s * 0.55f, cy - s * 0.55f), D(2), D(2)),
-                                        g_brush, D(1.2f));
-            g_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx + s * 0.55f, cy - s * 0.55f), D(2), D(2)),
-                                        g_brush, D(1.2f));
-            g_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - s * 0.55f, cy + s * 0.55f), D(2), D(2)),
-                                        g_brush, D(1.2f));
-            g_renderTarget->DrawLine(D2D1::Point2F(cx - s * 0.55f, cy - s * 0.3f),
-                                     D2D1::Point2F(cx - s * 0.55f, cy + s * 0.3f), g_brush, D(1.2f));
-            g_renderTarget->DrawLine(D2D1::Point2F(cx - s * 0.55f, cy - s * 0.55f),
-                                     D2D1::Point2F(cx + s * 0.55f, cy - s * 0.55f), g_brush, D(1.2f));
-            break;
-        }
-        case 3: {  // run: triangle
-            D2D1_POINT_2F a = D2D1::Point2F(cx - s * 0.5f, cy - s * 0.7f);
-            D2D1_POINT_2F b = D2D1::Point2F(cx + s * 0.75f, cy);
-            D2D1_POINT_2F c = D2D1::Point2F(cx - s * 0.5f, cy + s * 0.7f);
-            ID2D1PathGeometry *path = nullptr;
-            if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&path)) && path) {
-                ID2D1GeometrySink *sink = nullptr;
-                if (SUCCEEDED(path->Open(&sink)) && sink) {
-                    sink->BeginFigure(a, D2D1_FIGURE_BEGIN_FILLED);
-                    sink->AddLine(b);
-                    sink->AddLine(c);
-                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sink->Close();
-                    g_renderTarget->FillGeometry(path, g_brush);
-                    sink->Release();
-                }
-                path->Release();
-            }
-            break;
-        }
-        default: {  // settings: ring + tick
-            g_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.7f, s * 0.7f),
-                                        g_brush, D(1.3f));
-            g_renderTarget->DrawLine(D2D1::Point2F(cx, cy - s * 0.7f),
-                                     D2D1::Point2F(cx, cy - s * 1.1f), g_brush, D(1.3f));
-            g_renderTarget->DrawLine(D2D1::Point2F(cx, cy + s * 0.7f),
-                                     D2D1::Point2F(cx, cy + s * 1.1f), g_brush, D(1.3f));
-            break;
-        }
-    }
-}
-
 // ---------------------------------------------------------------- editor setup
 
 void setStyleFontSize(int style, int pixelSize) {
@@ -2365,8 +2285,6 @@ void setEditorLanguage(HWND editor, nc::LanguageId language) {
 // Marker ids used by the folding margin. Scintilla's own SC_MARKNUM_* slots are
 // reused so the lexer's fold levels drive them, but the images are VS Code's
 // chevrons rather than Scintilla's boxed +/-.
-constexpr int kFoldMarkerOpen = 25;    // expanded: chevron-down
-constexpr int kFoldMarkerClosed = 26;  // collapsed: chevron-right
 
 void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
     if (!editor) return;
@@ -2548,7 +2466,6 @@ std::string editorText(HWND editor) {
 // needs the whole document (and a 50 MB buffer must not be copied per keystroke).
 std::string textBeforeCaret(HWND editor, size_t maxChars = 4096) {
     if (!editor) return {};
-    const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
     const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
     const long long start = std::max<long long>(0, caret - static_cast<long long>(maxChars));
     if (caret <= start) return {};
@@ -3738,7 +3655,6 @@ constexpr float kWelcomeRootFontSize = 13.0f;
 constexpr int kWelcomeMaxWidth = 1200;
 constexpr int kWelcomeSlidePaddingX = 24;
 constexpr int kWelcomeSlidePaddingY = 12;
-constexpr int kWelcomeColumnGap = 1;   // one 1fr gutter column between the halves
 constexpr int kWelcomeListLineHeight = 24;
 constexpr int kWelcomeIconSize = 20;
 constexpr int kWelcomeSectionGap = 32;
@@ -3778,19 +3694,6 @@ WelcomeGeometry computeWelcomeGeometry(const RECT &area) {
 }
 
 // The welcome page rows, in paint order. Shared with the hit test.
-std::vector<RECT> welcomeRowRects(const WelcomeGeometry &geometry) {
-    std::vector<RECT> rows;
-    const std::vector<nc::WelcomeEntry> entries =
-        nc::welcomeStartEntries(!g_rootDir.empty());
-    int y = geometry.rowTop;
-    const int height = S(kWelcomeListLineHeight);
-    for (size_t i = 0; i < entries.size(); ++i) {
-        rows.push_back(RECT{geometry.leftColumn.left, y, geometry.leftColumn.right, y + height});
-        y += height;
-    }
-    return rows;
-}
-
 void paintWelcome(const Layout &l) {
     // welcomePage.background is registered but no shipped theme sets it, so the
     // editor background shows through (gettingStarted.css:928 + :932).
@@ -5761,11 +5664,6 @@ int scmListTop(const Layout &l) {
            scmInputRowHeight() + scmButtonRowHeight();
 }
 
-RECT scmRowRect(const Layout &l, int rowIndex) {
-    const int y = scmListTop(l) + rowIndex * scmRowHeight();
-    return RECT{l.sidebar.left, y, l.sidebar.right - S(1), y + scmRowHeight()};
-}
-
 // Height of the Source Control pane. VS Code lays the two SCM views out as split
 // view panes, so the change list never pushes the graph out of the sidebar: it is
 // capped and scrolls instead (scmViewPaneContainer.ts registers both views).
@@ -6072,14 +5970,6 @@ void scmRunAndReload(const nc::GitResult &result, const wchar_t *successMessage)
     updateTitle();
 }
 
-std::vector<std::wstring> scmSelectedPaths(const nc::ScmRow &row) {
-    std::vector<std::wstring> paths;
-    if (row.change >= 0 && row.change < static_cast<int>(g_scm.changes().size())) {
-        paths.push_back(g_scm.changes()[static_cast<size_t>(row.change)].path);
-    }
-    return paths;
-}
-
 void scmStageAll() {
     const std::wstring root = g_scm.repository();
     if (root.empty()) return;
@@ -6270,10 +6160,6 @@ void paintViewPaneHeader(const RECT &header, const RECT &pane, const std::wstrin
 
 // The Source Control view's own rows (viewport + current scroll), so the hit test
 // and the scrollbar share one number.
-int scmBodyHeight(const Layout &l) {
-    return std::max<int>(0, scmSectionEnd(l) - scmListTop(l));
-}
-
 // Paints the input row, the Commit button row and the change groups; returns the
 // bottom of the pane (where the Graph view's header starts).
 int paintScmBody(const Layout &l) {
@@ -6840,12 +6726,6 @@ void paintSidebar(const Layout &l) {
 // icon through the icon theme (tabs.ts `resource` + DefaultIconTheme), so a tab
 // gets the same Seti glyph as the explorer row for the same file. Viewer tabs and
 // untitled buffers fall back to codicon `symbol-file` (the generic file icon).
-const std::string &tabIconName(const Tab &tab) {
-    static std::string cache;
-    cache = "seti-" + setiDefinitionFor(tab.title);
-    return cache;
-}
-
 // Draws the tabs of one editor group into `strip`. Rects are collected with the
 // global tab index so the click handler keeps working with two groups.
 // Geometry follows 1.104.0 media/multieditortabscontrol.css with the default
@@ -8864,8 +8744,6 @@ bool ensureLspFor(nc::LanguageId language) {
     return true;
 }
 
-void ensureLsp() { ensureLspFor(activeLanguage()); }
-
 // Restarts the server when the user switches to a tab of another language. Only
 // one server process is kept, so this is a stop/start, not a parallel fleet.
 void syncLspToActiveTab() {
@@ -10652,30 +10530,6 @@ void openFile(const std::wstring &path) {
     CloseHandle(mapping);
     CloseHandle(file);
 }
-void populateTree(const std::wstring &directory) {
-    g_treeEntries.clear();
-    WIN32_FIND_DATAW data{};
-    std::wstring pattern = directory + L"\\*";
-    HANDLE find = FindFirstFileW(pattern.c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE) return;
-
-    std::vector<std::wstring> dirs, files;
-    do {
-        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
-        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            dirs.push_back(data.cFileName);
-        } else {
-            files.push_back(data.cFileName);
-        }
-    } while (FindNextFileW(find, &data));
-    FindClose(find);
-
-    std::sort(dirs.begin(), dirs.end());
-    std::sort(files.begin(), files.end());
-    for (auto &d : dirs) g_treeEntries.push_back(L"\u25B8 " + d);
-    for (auto &f : files) g_treeEntries.push_back(L"  " + f);
-    if (g_treeEntries.size() > 200) g_treeEntries.resize(200);
-}
 
 // ---------------------------------------------------------------- find in files
 
@@ -12218,16 +12072,6 @@ std::string rangeText(HWND editor, long long start, long long end) {
     return text;
 }
 
-void clearOccurrenceHighlight() {
-    if (!g_editor) return;
-    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
-    for (const int indicator : {kSelectionHighlightIndicator, kWordHighlightIndicator}) {
-        SendMessageW(g_editor, SCI_SETINDICATORCURRENT, indicator, 0);
-        SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
-    }
-    g_occurrenceKey = OccurrenceKey{};
-}
-
 void updateOccurrenceHighlight() {
     if (!g_editor) return;
     const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
@@ -12902,12 +12746,6 @@ void showFind(nc::FindBar::Mode mode) {
 // Right-click in the editor. The handler lives on the editor subclass so a click
 // anywhere in the text opens the menu at that position, like VS Code (which binds
 // `editor.action.showContextMenu` to Shift+F10 and the mouse).
-void showEditorContextMenuAtCursor() {
-    POINT point{};
-    GetCursorPos(&point);
-    showEditorContextMenu(point);
-}
-
 // ------------------------------------------------------------- tab commands
 //
 // VS Code's editor tab context menu (editorCommands.ts / editorTabsControl.ts):

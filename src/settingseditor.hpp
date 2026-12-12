@@ -153,7 +153,6 @@ private:
     int memHeight_ = 0;
 
     RECT header_{};
-    RECT search_{};
     RECT tocPanel_{};
     RECT listPanel_{};
     RECT divider_{};
