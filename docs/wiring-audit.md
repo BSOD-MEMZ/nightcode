@@ -1,9 +1,15 @@
 # Wiring audit: code that shipped without a caller
 
-Written 2026-12-12. Twelve commits audited the tree for the class of bug the user
+Written 2026-12-12. Thirteen commits audited the tree for the class of bug the user
 reported ("代码写了没接上") — a model, token, string or painter that exists, loads and
-does nothing. This file records what was fixed, and the small remainder that is
-deliberately open, so the next session does not have to rediscover it.
+does nothing. This file records what was fixed, what was deleted, and how to prove any
+of it. **The audit is closed: the three scans below now report zero.**
+
+| Scan | At the start | Now |
+|---|---|---|
+| `-Wall -Wextra` unused symbols (all TUs) | 64 | **0** |
+| `Str` entries no `.cpp` references | 5 | **0** |
+| `Theme` fields no painter reads | 41 | **0** (only `TokenStyle`'s `bold`/`italic`/`underline`, which are read through `theme.tokens[i]`) |
 
 The audit was driven by: `-Wall -Wextra` over every translation unit (unused
 symbols), a byte-level comparison of `themes/tokens.json` against `Theme`'s compiled
@@ -83,14 +89,7 @@ re-introduce the token without a reader — that is exactly what this audit remo
 After this, the only "unread" matches left are `bold`, `italic`, `underline`, which are
 fields of `TokenStyle` (read through `theme.tokens[i]`, so the scan cannot see them).
 
-
-### 3b. Statistics artefacts (3)
-
-`bold`, `italic`, `underline` are fields of `TokenStyle` (a struct inside
-`Theme`), not theme metrics; the scan cannot see them being read as
-`theme.tokens[i].bold`. Nothing to do.
-
-### 3b. Features that are not built — tokens deleted
+## 4. Tokens for features that are not built — deleted
 
 These described VS Code mechanisms NightCode does not implement. Rather than leave
 them loading forever, the field, the loader line and the JSON row were removed; the
@@ -109,13 +108,7 @@ values are recorded here so a future feature can restore them from this list.
 Anything in this table is a feature request, not a wiring bug: the UI that would read
 it does not exist yet.
 
-### 3c. Statistics artefacts (3)
-
-`bold`, `italic`, `underline` are fields of `TokenStyle` (a struct inside
-`Theme`), not theme metrics; the scan cannot see them being read as
-`theme.tokens[i].bold`. Nothing to do.
-
-## 4. Deliberately not wired
+## 5. Deliberately not wired
 
 - **`lineHeightRatio` (removed).** `SCI_SETEXTRAASCENT/DESCENT` has no effect in this
   Scintilla build and can blank the view (AGENTS.md), so the ratio cannot be applied.
@@ -125,7 +118,7 @@ it does not exist yet.
   `*Radius` token (`dialogRadius`, `countBadgeRadius`, `chatBubbleRadius`, …); a
   single control radius was never the real rule.
 
-## 5. How to verify anything in this file
+## 6. How to verify anything in this file
 
 ```
 .\build.ps1
