@@ -3753,7 +3753,7 @@ void paintWelcome(const Layout &l) {
     const int h2Line = static_cast<int>(std::lround(h2Size * 1.35f));
     int leftY = geometry.rowTop;
     if (h2Format) {
-        drawText(L"Start", h2Format, (g_theme.foreground),
+        drawText(nc::T(nc::Str::WelcomeStart), h2Format, (g_theme.foreground),
                  static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
                  static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
                  static_cast<float>(h2Line));
@@ -3792,7 +3792,7 @@ void paintWelcome(const Layout &l) {
     IDWriteTextFormat *recentFormat = makeFormat(family(), static_cast<float>(h2Size),
                                                  DWRITE_FONT_WEIGHT_NORMAL);
     if (recentFormat) {
-        drawText(L"Recent", recentFormat, (g_theme.foreground),
+        drawText(nc::T(nc::Str::WelcomeRecent), recentFormat, (g_theme.foreground),
                  static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
                  static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
                  static_cast<float>(h2Line));

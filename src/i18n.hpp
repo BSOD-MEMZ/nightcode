@@ -344,6 +344,9 @@ enum class Str {
     ChatContextSystemPrompt,
     ChatContextTools,
     ChatContextMessages,
+    // The welcome page's "Recent" heading (appended); "Start" already existed as
+    // WelcomeStart but the painter drew both headings as literals.
+    WelcomeRecent,
     Count
 };
 

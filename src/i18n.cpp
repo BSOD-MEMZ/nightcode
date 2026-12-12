@@ -396,6 +396,7 @@ constexpr Entry kStrings[] = {
     {L"System prompt", L"系统提示词"},                                        // ChatContextSystemPrompt
     {L"Tool definitions", L"工具定义"},                                        // ChatContextTools
     {L"Messages", L"对话消息"},                                               // ChatContextMessages
+    {L"Recent", L"最近"},                                                     // WelcomeRecent
 };
 
 bool g_chinese = false;
