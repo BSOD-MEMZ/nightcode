@@ -1,6 +1,8 @@
 // KanadeAI backend model + tool tests. No network, no window: the SSE parser,
 // edit semantics and workspace tools are exercised directly.
+// deps: context.cpp applypatch.cpp glob.cpp todolist.cpp terminal.cpp
 #include "../src/ai.hpp"
+#include "../src/terminal.hpp"
 
 #include <windows.h>
 
@@ -223,6 +225,153 @@ int main() {
             aiExecuteToolForTest(workspace, "get_diagnostics", "{}");
         check(diagnostics.find("No diagnostics") != std::string::npos,
               "diagnostics without a host is empty");
+
+        // ---- glob -------------------------------------------------------
+        const std::string globAll =
+            aiExecuteToolForTest(workspace, "glob", "{\"pattern\":\"*.txt\"}");
+        check(globAll.find("a.txt") != std::string::npos, "glob: basename match");
+        check(globAll.find("b.txt") != std::string::npos, "glob: matches at depth");
+
+        const std::string globAnchored =
+            aiExecuteToolForTest(workspace, "glob", "{\"pattern\":\"sub/*.txt\"}");
+        check(globAnchored.find("sub/b.txt") != std::string::npos, "glob: anchored match");
+        check(globAnchored.find("a.txt") == std::string::npos, "glob: anchored excludes the root");
+
+        const std::string globNone =
+            aiExecuteToolForTest(workspace, "glob", "{\"pattern\":\"*.nomatch\"}");
+        check(globNone.find("No files matched") != std::string::npos, "glob: reports no match");
+
+        const std::string globEscape =
+            aiExecuteToolForTest(workspace, "glob", "{\"pattern\":\"../*\"}");
+        check(globEscape.rfind("Error:", 0) == 0, "glob: rejects a path escape");
+
+        // ---- apply_patch ------------------------------------------------
+        // a.txt currently holds "hi\r\nworld\r\n" (the edit_file probe above), so
+        // the hunk has to quote what is really there.
+        const std::string patched = aiExecuteToolForTest(
+            workspace, "apply_patch",
+            "{\"input\":\"*** Begin Patch\\n*** Add File: patched/one.txt\\n+hello\\n"
+            "*** Update File: a.txt\\n-hi\\n+HI\\n*** End Patch\\n\"}");
+        check(patched.rfind("Error:", 0) != 0, "apply_patch: applies");
+        check(readFile(root / "patched" / "one.txt") == "hello\n", "apply_patch: adds a file");
+        check(patched.find("add patched/one.txt") != std::string::npos,
+              "apply_patch: reports the add");
+        check(readFile(root / "a.txt") == "HI\r\nworld\r\n",
+              "apply_patch: keeps the CRLF endings");
+
+        // A stale hunk rejects the whole patch, including the file it could have
+        // added: that is the "checked first" promise.
+        const std::string stale = aiExecuteToolForTest(
+            workspace, "apply_patch",
+            "{\"input\":\"*** Begin Patch\\n*** Add File: patched/two.txt\\n+x\\n"
+            "*** Update File: a.txt\\n-not-there\\n+y\\n*** End Patch\\n\"}");
+        check(stale.rfind("Error:", 0) == 0, "apply_patch: a stale hunk is rejected");
+        check(!fs::exists(root / "patched" / "two.txt"),
+              "apply_patch: a rejected patch writes nothing");
+
+        const std::string patchEscape = aiExecuteToolForTest(
+            workspace, "apply_patch",
+            "{\"input\":\"*** Begin Patch\\n*** Add File: ../escaped.txt\\n+x\\n"
+            "*** End Patch\\n\"}");
+        check(patchEscape.rfind("Error:", 0) == 0, "apply_patch: rejects a path escape");
+        check(!fs::exists(root.parent_path() / "escaped.txt"),
+              "apply_patch: the escape writes nothing");
+
+        // ---- todo_write -------------------------------------------------
+        const std::string todos = aiExecuteToolForTest(
+            workspace, "todo_write",
+            "{\"todos\":[{\"content\":\"first\",\"status\":\"completed\"},"
+            "{\"content\":\"second\",\"status\":\"in_progress\"}]}");
+        check(todos.find("0 pending, 1 in progress, 1 completed") != std::string::npos,
+              "todo_write: counts the statuses");
+        check(nc::aiLatestTodoMarkdown().find("second") != std::string::npos,
+              "todo_write: keeps the latest list");
+        const std::string badTodos = aiExecuteToolForTest(
+            workspace, "todo_write",
+            "{\"todos\":[{\"content\":\"a\",\"status\":\"in_progress\"},"
+            "{\"content\":\"b\",\"status\":\"in_progress\"}]}");
+        check(badTodos.rfind("Error:", 0) == 0, "todo_write: rejects two in_progress items");
+
+        // ---- ask_user_question without a host ---------------------------
+        const std::string asked = aiExecuteToolForTest(
+            workspace, "ask_user_question", "{\"questions\":[{\"question\":\"which?\"}]}");
+        check(asked.find("No answer") != std::string::npos,
+              "ask_user_question: degrades without a host");
+
+        // ---- background jobs --------------------------------------------
+        const std::string started = aiExecuteToolForTest(
+            workspace, "run_command",
+            "{\"command\":\"echo background-ok\",\"run_in_background\":true}");
+        check(started.find("Started") != std::string::npos, "run_command: starts a background job");
+        const std::string jobList =
+            aiExecuteToolForTest(workspace, "job_list", "{}");
+        check(jobList.find("background-ok") != std::string::npos, "job_list: lists the job");
+        const std::string killed = aiExecuteToolForTest(workspace, "job_kill", "{}");
+        check(killed.find("Stopped") != std::string::npos, "job_kill: stops the jobs");
+
+        // ---- read_image -------------------------------------------------
+        // A 1x1 PNG is enough to prove the format sniffing and the base64 path.
+        const unsigned char kPng[] = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82};
+        {
+            std::ofstream file(root / "pixel.png", std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char *>(kPng), sizeof(kPng));
+        }
+        nc::AiImage image;
+        const std::string imageResult = nc::aiExecuteImageToolForTest(
+            workspace, "read_image", "{\"path\":\"pixel.png\"}", image);
+        check(imageResult.rfind("Error:", 0) != 0, "read_image: reads a PNG");
+        check(image.mediaType == "image/png", "read_image: sniffs the media type");
+        check(!image.base64.empty(), "read_image: returns base64 data");
+
+        nc::AiImage notImage;
+        const std::string notImageResult = nc::aiExecuteImageToolForTest(
+            workspace, "read_image", "{\"path\":\"a.txt\"}", notImage);
+        check(notImageResult.rfind("Error:", 0) == 0, "read_image: rejects a text file");
+        check(notImage.base64.empty(), "read_image: no image data for a text file");
+
+        // ---- persistent terminals ---------------------------------------
+        // These need ConPTY, which every supported Windows has; skip rather than
+        // fail on a host without it.
+        if (nc::Terminal::available()) {
+            const std::string opened =
+                aiExecuteToolForTest(workspace, "terminal_open", "{}");
+            check(opened.find("Opened term-") != std::string::npos,
+                  "terminal_open: creates a session");
+            // The id is assigned in creation order, so the first one is "term-1"
+            // only if nothing opened a terminal earlier in this process.
+            const std::string listed =
+                aiExecuteToolForTest(workspace, "terminal_list", "{}");
+            check(listed.find("term-") != std::string::npos, "terminal_list: lists it");
+
+            std::string id;
+            {
+                const size_t at = opened.find("Opened ");
+                if (at != std::string::npos) {
+                    const size_t end = opened.find('.', at);
+                    id = opened.substr(at + 7, end == std::string::npos ? std::string::npos
+                                                                       : end - at - 7);
+                }
+            }
+            check(!id.empty(), "terminal_open: reports an id");
+            if (!id.empty()) {
+                const std::string sent = aiExecuteToolForTest(
+                    workspace, "terminal_send",
+                    "{\"terminal_id\":\"" + id + "\",\"text\":\"echo terminal-ok\"}");
+                check(sent.rfind("Error:", 0) != 0, "terminal_send: types into the shell");
+                const std::string closed = aiExecuteToolForTest(
+                    workspace, "terminal_close", "{\"terminal_id\":\"" + id + "\"}");
+                check(closed.find("Closed") != std::string::npos, "terminal_close: closes it");
+                const std::string missing = aiExecuteToolForTest(
+                    workspace, "terminal_read", "{\"terminal_id\":\"term-999\"}");
+                check(missing.rfind("Error:", 0) == 0,
+                      "terminal_read: rejects an unknown terminal");
+            }
+        }
     }
 
     fs::remove_all(root, ec);

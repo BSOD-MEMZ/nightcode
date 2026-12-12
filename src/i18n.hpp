@@ -332,6 +332,15 @@ enum class Str {
     ChatSessionDelete,
     ChatAgeJustNow,
     LinkOpenFailed,
+    // Settings editor and KanadeAI context accounting (appended).
+    OpenSettings,
+    SettingsSearchPlaceholder,
+    SettingsNoResults,
+    ChatContextUsage,
+    ChatCompactAction,
+    ChatCompactDone,
+    ChatReasoningTitle,
+    ChatReasoningDone,
     Count
 };
 

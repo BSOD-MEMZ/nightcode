@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include "context.hpp"
+
 namespace nc {
 
 enum class AutoSaveMode { Off, AfterDelay, OnFocusChange, OnWindowChange };
@@ -31,6 +33,7 @@ enum class SaveConflictResolution { AskUser, OverwriteFileOnDisk };
 enum class RenderWhitespace { None, Boundary, Selection, Trailing, All };
 
 struct EditorSettings {
+    int fontSize = 14;                  // editor.fontSize
     int tabSize = 4;                    // editor.tabSize
     bool insertSpaces = true;           // editor.insertSpaces
     bool detectIndentation = true;       // editor.detectIndentation
@@ -58,6 +61,10 @@ struct Settings {
     // workbench.colorTheme. VS Code stores the theme's label here; NightCode
     // accepts either the label or the theme file's base name.
     std::string colorTheme = "Default Dark+";
+    // workbench.tree.indent / workbench.list.scrollbarSize / workbench.editor.tabSizing.
+    int treeIndent = 8;
+    int listScrollbarSize = 10;
+    std::string tabSizing = "fit";
     // `"[python]": { "editor.tabSize": 2 }` — only the keys present override.
     std::map<std::string, EditorSettings> languageOverrides;
     // Raw language-section keys, so an unknown key is kept and not lost on save.
@@ -84,5 +91,48 @@ struct Settings {
 // defaults apply).
 bool guessIndentation(const std::string &text, int defaultTabSize, bool defaultInsertSpaces,
                        int *tabSize, bool *insertSpaces);
+
+// ---------------------------------------------------------------- key access
+//
+// The Settings editor is driven by these two functions so the UI can only ever
+// show a setting NightCode actually honours: `settingKeys()` is the complete list
+// of what this editor understands, and `settingGet`/`settingSet` translate the
+// dotted key to the struct field. Adding a row to the editor means adding it
+// here, which is also what the settings.json writer already handles.
+
+// One editable setting, as the editor needs it.
+struct SettingDescriptor {
+    std::string key;                // "editor.tabSize", exactly VS Code's key
+    int type = 0;                   // SettingValueType
+    std::wstring label;             // "Tab Size"
+    std::wstring description;       // the row's help text
+    std::vector<std::wstring> choices;   // Enum only, the labels
+    std::vector<std::string> values;     // Enum only, the stored values
+    std::string category;           // TOC top level, e.g. "Text Editor"
+    std::string subcategory;        // TOC child, e.g. "Font"; empty for none
+};
+
+enum SettingValueType { SettingBoolean = 0, SettingText = 1, SettingNumber = 2, SettingEnum = 3 };
+
+// The settings this build exposes, in VS Code's own TOC order.
+const std::vector<SettingDescriptor> &settingDescriptors();
+
+// Reads the current value of `key` as the string the editor stores (a JSON
+// scalar). Returns false when the key is unknown.
+bool settingGet(const Settings &settings, const std::string &key, std::string *value);
+// Applies `value` to `settings`. Returns false when the key is unknown or the
+// value cannot be parsed for that key's type.
+bool settingSet(Settings *settings, const std::string &key, const std::string &value);
+// The default value of `key`, for the "modified" comparison.
+bool settingDefault(const std::string &key, std::string *value);
+// True when the current value differs from the default, i.e. the row shows the
+// 2 px modified rail (settingsEditorColorRegistry.ts modifiedItemIndicator).
+bool settingModified(const Settings &settings, const std::string &key);
+
+// The process-wide compaction policy the Settings editor edits and the KanadeAI
+// backend reads. Defaults are dsh-compaction-basic's (thresholdRatio 0.8,
+// headroomTokens 65536, retainRatio 0.16, auto true).
+CompactPolicy aiCompactPolicy();
+void setAiCompactPolicy(const CompactPolicy &policy);
 
 }  // namespace nc

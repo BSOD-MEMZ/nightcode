@@ -13,7 +13,12 @@
 |---|---|---|
 | 真模型、真流式（SSE） | `HttpStream` + `SseParser`；三种传输：Chat Completions / Responses / Anthropic | `--ai-check` |
 | 多步工具循环 | `AiSession::Impl::run`：模型 → tool_calls → 执行 → 结果回填 → 再请求 | `--ai-check-tools` |
-| 工作区工具 | `read_file` / `list_dir` / `grep` / `edit_file` / `write_file` / `run_command` / `get_diagnostics` | `tests/ai_test.cpp` |
+| 工作区工具 | `read_file` / `list_dir` / `grep` / `glob` / `read_image` / `edit_file` / `write_file` / `apply_patch` / `run_command` / `get_diagnostics` | `tests/ai_test.cpp` |
+| 会话状态与交互 | `todo_write`（清单，渲染为任务列表）、`ask_user_question`（选项变成对话框按钮） | `tests/ai_test.cpp` |
+| 后台作业 | `run_command` 的 `run_in_background` + `job_output` / `job_list` / `job_kill` | `tests/ai_test.cpp` |
+| 持久终端 | `terminal_open` / `terminal_send` / `terminal_read` / `terminal_signal` / `terminal_close` / `terminal_list`（复用 `Terminal` 的 ConPTY） | `tests/ai_test.cpp` |
+| 网络 | `web_search`（DeepSeek 的 Anthropic 兼容 `web_search_20250305`）与 `web_fetch`（WinHTTP GET，HTML 转文本） | 手工 + `--ai-check-tools` |
+
 | 编辑器内编辑 | `edit_file` 先写盘，再通过 `kAiWriteDocMessage` 替换已打开的 Scintilla 缓冲（保留 undo、恢复光标） | `--ai-edit` |
 | 侧栏聊天 | `ChatPanel` 订阅 `kAiEventMessage`，渲染流式文本、工具行、Stop | `--ai-chat` + `--diag` |
 | 内联聊天 | `InlineChat` 无工具模式；Accept 把回答（去围栏）插入/替换选区 | `--ai-inline` / `--ai-inline-apply` |
@@ -44,9 +49,15 @@
 |---|---|
 | `dsh-agent-loop` | `AiSession::Impl::run`：一步一个流式请求，工具结果追加后继续，直到无工具调用；可取消；保留已流出的文本 |
 | `dsh-agent-instructions` / `dsh-system-prompt` | `buildSystemPrompt()`：角色、环境、工具规则、语言、危险操作约束 |
-| `dsh-tool-fs` / `dsh-tool-fs-search` / `dsh-tool-str-replace-editor` | `read_file` / `list_dir` / `grep` / `edit_file` / `write_file` |
-| `dsh-tool-bash` / `dsh-tool-pwsh` | `run_command`（`cmd.exe /c`，job object 杀进程树，超时/取消） |
-| `dsh-tool-*` 的审批流水线 | `AiHost::confirm`：写文件、跑命令必须由用户批准 |
+| `dsh-tool-fs` / `dsh-tool-fs-search` / `dsh-tool-str-replace-editor` | `read_file` / `list_dir` / `grep` / `glob` / `read_image` / `edit_file` / `write_file` / `apply_patch` |
+| `dsh-tool-bash` / `dsh-tool-pwsh` | `run_command`（`cmd.exe /c`，job object 杀进程树，超时/取消），以及 `run_in_background` |
+| `dsh-tool-jobs` | `job_output` / `job_list` / `job_kill`（后台作业注册表，`TerminateJobObject` 杀整棵树） |
+| `dsh-tool-terminal` | `terminal_*` 六个工具，复用 `src/terminal.cpp` 的 ConPTY 与 `VtScreen` |
+| `dsh-tool-todo` | `todo_write`：`src/todolist.cpp` 的清单模型 + `AiEventKind::Todo` 渲染成任务列表 |
+| `dsh-tool-ask-user` | `ask_user_question`：`AiHost::askChoice` → `kAiAskMessage` → 选项作为对话框按钮 |
+| `dsh-tool-web` / `dsh-web-search-deepseek` / `dsh-web-fetch-http` | `web_search` / `web_fetch`（固定 DeepSeek 搜索端点，`DEEPSEEK_SEARCH_BASE_URL` 可覆盖） |
+| `dsh-tool-*` 的审批流水线 | `AiHost::confirm`：写文件、打补丁、跑命令、开/发/停终端必须由用户批准 |
+
 | `dsh-compaction-*` | `compactHistory()`：裁剪旧工具结果和超长消息（比 DSH 简化） |
 | `dsh-session-persistence` | `ChatPanel::saveSession()` / `loadSessionFile()`：每轮结束写 JSON，启动恢复最近会话（不含 DSH 的日志/projection） |
 
@@ -63,10 +74,10 @@ DeepSeek /chat/completions  ──►  AiEvent{Text,Reasoning,ToolStart,ToolEnd,
         │
         │  工具需要编辑器或用户时：
         ▼
-SendMessageW(g_main, kAiReadDocMessage / kAiWriteDocMessage / kAiDiagMessage / kAiConfirmMessage)
+SendMessageW(g_main, kAiReadDocMessage / kAiWriteDocMessage / kAiDiagMessage / kAiConfirmMessage / kAiAskMessage)
         │
         ▼
-main.cpp 的 UI 线程处理：Scintilla 读写、MessageBox、clangd 诊断
+main.cpp 的 UI 线程处理：Scintilla 读写、VS Code 对话框、clangd 诊断
 ```
 
 - 所有 Scintilla 访问都在 UI 线程。worker 只发同步 `SendMessage` 或往事件队列里
@@ -134,25 +145,58 @@ main.cpp 的 UI 线程处理：Scintilla 读写、MessageBox、clangd 诊断
 | `read_file` | `path`, `start_line?`, `end_line?` | 允许 | 允许 | 允许 |
 | `list_dir` | `path?` | 允许 | 允许 | 允许 |
 | `grep` | `pattern`, `path?`, `ignore_case?`, `max_results?` | 允许 | 允许 | 允许 |
+| `glob` | `pattern`, `path?` | 允许 | 允许 | 允许 |
+| `read_image` | `path` | 允许 | 允许 | 允许 |
 | `get_diagnostics` | `path?` | 允许 | 允许 | 允许 |
+| `todo_write` | `todos[]` | 允许 | 允许 | 允许 |
+| `ask_user_question` | `questions[]` | 允许 | 允许 | 允许 |
+| `job_output` / `job_list` | `job_id`, `wait_ms?` | 允许 | 允许 | 允许 |
+| `web_fetch` | `url` | 允许 | 允许 | 允许 |
+| `web_search` | `queries[]` | 允许 | 允许 | 允许 |
 | `edit_file` | `path`, `old_string`, `new_string`, `replace_all?` | 拒绝 | 每次确认 | 直接执行 |
 | `write_file` | `path`, `content` | 拒绝 | 每次确认 | 直接执行 |
-| `run_command` | `command`, `timeout_ms?` | 拒绝 | 每次确认 | 直接执行 |
+| `apply_patch` | `input` | 拒绝 | 每次确认 | 直接执行 |
+| `run_command` | `command`, `timeout_ms?`, `run_in_background?` | 拒绝 | 每次确认 | 直接执行 |
+| `job_kill` | `job_id?` | 拒绝 | 每次确认 | 直接执行 |
+| `terminal_open` / `terminal_send` / `terminal_signal` / `terminal_close` | 见 schema | 拒绝 | 每次确认 | 直接执行 |
+| `terminal_read` / `terminal_list` | 见 schema | 允许 | 允许 | 允许 |
 
 - 路径相对工作区根（打开文件夹优先，否则是当前文件目录）。`weakly_canonical` 之后必须
-  仍在根内，`..` 逃逸会被拒绝。
+  仍在根内，`..` 逃逸会被拒绝。`glob` 的 `pattern` 里的字面前缀（如 `src/app/**`）也走同一道
+  围栏，所以 `../*` 这种模式会被拒绝而不是走出工作区。
 - `edit_file` 要求 `old_string` 唯一；文件是 CRLF、模型写 LF 时会自动尝试 CRLF 形式。
-- `read_file`/`edit_file` 优先读已打开的编辑器缓冲，所以模型看到的是用户眼前的内容；
-  写回时同时写盘、更新缓冲并 `SCI_SAVEPOINT`（标签变干净，undo 仍可用）。
+- `apply_patch` 的方言是 `*** Begin Patch` / `*** Add File:` / `*** Update File:` /
+  `*** Move to:` / `*** Delete File:` / `*** End Patch`。**整个补丁先校验再执行**：语法、
+  每一处 hunk 唯一匹配、缺失文件都会在写盘前拒绝，被拒绝的补丁一个字节都不改；开始执行后
+  按顺序进行，遇到第一个失败就停，不回滚。解析器是纯模块 `src/applypatch.cpp`，
+  `tests/applypatch_test.cpp` 用内存文件系统覆盖这些承诺。
+- `read_file`/`edit_file`/`apply_patch` 优先读已打开的编辑器缓冲，所以模型看到的是用户眼前的
+  内容；写回时同时写盘、更新缓冲并 `SCI_SAVEPOINT`（标签变干净，undo 仍可用）。
 - `run_command` 的 `cwd` 是工作区根，先 `chcp 65001` 再执行，stdout/stderr 合并，
-  输出截断到 60 KB，默认 120 秒超时，超时/取消杀整棵进程树。
-- 工具输出统一截断到 60 KB，避免一次 `read_file` 撑爆上下文。
+  输出截断到 60 KB，默认 120 秒超时，超时/取消杀整棵进程树。`run_in_background` 走同一个
+  管道和 job object，但不等待；`job_output` 只返回上次读取之后的新输出，`job_kill` 用
+  `TerminateJobObject` 杀掉整棵树。
+- 持久终端复用 `src/terminal.cpp` 的 ConPTY：`terminal_send` 默认补 Enter 并等待输出静默
+  （DSH 的同样的判据），`terminal_read` 只读不写，`terminal_signal` 目前只支持 Ctrl+C
+  （Windows 控制台没有真正的信号通道），`terminal_close` 通过 kill-on-close job 收掉整棵树。
+- `todo_write` 是会话状态：最近一次的清单存在 `ai.cpp` 的 `g_latestTodoMarkdown`，并通过
+  `AiEventKind::Todo` 在聊天记录里渲染成任务列表。部署不允许并行，所以同时最多一个
+  `in_progress`（DSH 的 `allowParallelInProgress: false` 分支）。
+- `ask_user_question` 的 `options` 直接变成 VS Code 对话框的按钮（第一项为主按钮）；没有
+  `options` 时退化成确认框；没有宿主时返回“未回答”，不报错，让无界面运行继续。
+- `web_search` 用 DeepSeek 的 Anthropic 兼容端点 + 原生 `web_search_20250305` server tool
+  （`dsh-web-search-deepseek` 的做法），默认 `https://api.deepseek.com/anthropic/v1`，
+  可用 `DEEPSEEK_SEARCH_BASE_URL` 覆盖；`web_fetch` 是 WinHTTP GET，跟随重定向，HTML 会被
+  抽成纯文本。两者都和 DSH 一样被声明为**外部、不可信数据**，系统提示要求引用 Markdown 链接。
+- 工具输出统一截断到 60 KB，避免一次 `read_file` 撑爆上下文。`read_image` 的图片不进
+  transcript：它以 base64 挂在对应 tool result 上，按 Chat / Responses / Anthropic 各自的
+  图片块格式发送，超过 8 MB 或格式不认识时直接报错。
 
 ## 6. 模式与附件
 
-- **仅查看（View Only）**：只读工具；写/执行工具返回错误并提示切换模式。
-- **工作区修改（Workspace Edit）**：全部工具；`edit_file`/`write_file`/`run_command`
-  每次弹 `MessageBox` 确认。
+- **仅查看（View Only）**：只读工具；写/执行/命令行工具返回错误并提示切换模式。
+- **工作区修改（Workspace Edit）**：全部工具；`edit_file`/`write_file`/`apply_patch`/
+  `run_command`/`job_kill`/终端会话管理每次弹 VS Code 对话框确认。
 - **完全权限（Full Access）**：全部工具，不确认；只在信任任务时使用。
 - 模型选择器直接切换 provider/model；模型对话框可新增/删除供应商并设置 effort。
 - 在输入框输入 `@` 会打开工作区文件选择器：继续输入过滤，↑/↓ 选择，Enter/Tab 插入
@@ -163,7 +207,8 @@ main.cpp 的 UI 线程处理：Scintilla 读写、MessageBox、clangd 诊断
 
 ```powershell
 .\build.ps1
-.\tests\run.ps1                      # 单元测试（SSE、编辑语义、工具、路径逃逸）
+.\tests\run.ps1                      # 单元测试（SSE、编辑语义、工具、路径逃逸、
+                                     # apply_patch 方言、glob 规则、todo 清单、终端）
 
 .\build\NightCode.exe --ai-check     # 真 API，流式 "pong"，写 build\ai-check.txt
 .\build\NightCode.exe --ai-check-tools
@@ -209,6 +254,13 @@ Remove-Item Env:KANADEAI_WIRE, Env:KANADEAI_BASE_URL
 - **没有 ACP**，不会连接或启动 `dsh --profile acp`；DSH 升级与这里无关。
 - **没有并行工具调用**：模型给出的 tool_calls 串行执行。
 - **没有 diff 预览/检查点**：编辑直接写入，undo 依赖 Scintilla 的撤销栈。
+- **`web_search` 只实现了 DeepSeek 一家**：DSH 有 `ctx.web` 的 provider seam（可换
+  Tavily/Brave 等），这里固定为 DeepSeek 的 Anthropic 兼容端点；换供应商要改
+  `toolWebSearch()`。`web_fetch` 只做 GET，不支持 POST、认证头或自定义 UA。
+- **终端工具是 ConPTY，不是 POSIX PTY**：`terminal_signal` 只有 Ctrl+C，没有 SIGTERM/
+  SIGKILL 语义；`terminal_open` 只起 `cmd.exe`（或用 `command` 指定），没有 profile 概念。
+- **`ask_user_question` 没有 `multi_select` 和超时**：选项一次只能选一个，也没有 DSH 的
+  `timed` 模式（超时后仍可回答）。
 - **工作区修改模式是模态审批**，没有“本工作区始终允许”；完全权限模式不弹确认。
 - **非 DeepSeek 供应商没有真实 key 实测**：Claude / OpenAI / GLM / Kimi 的请求体、
   认证头和流事件按各自官方文档实现，并用 DeepSeek 的 Responses/Anthropic 兼容端点验证了

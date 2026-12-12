@@ -85,7 +85,14 @@ src/welcomepage.*     Welcome page + empty-editor-group content and recent folde
 src/findbar.*         Find / replace / goto overlay (owned popup window over the editor)
 src/quickpick.*       Command palette overlay (owned popup + real EDIT field)
 src/ai.*               KanadeAI native agent: provider store, WinHTTP SSE client (Chat /
-                      Responses / Anthropic), tool loop, workspace tools, host approvals
+                      Responses / Anthropic), tool loop, 23 model tools (workspace, session
+                      state, background jobs, persistent terminals, web), host approvals
+src/applypatch.*      apply_patch dialect: *** Begin Patch sections, validate-everything-first,
+                      unique-hunk matching, CRLF preservation (no Win32; unit tested)
+src/glob.*            glob tool matcher + walk: basename-at-any-depth vs anchored depth,
+                      **, ?, [], {a,b}, newest-first (std::filesystem only; unit tested)
+src/todolist.*        todo_write list model: statuses, single in_progress rule, Markdown
+                      checklist render (no Win32; unit tested)
 src/modeldialog.*     KanadeAI model/provider dialog (templates, base URL, key, effort)
 src/mentionpopup.*    @ workspace-file picker for the chat composer
 src/chatpanel.*       KanadeAI chat sidebar (child window, VS Code 1.104/1.148 layout, real
@@ -231,6 +238,13 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `--models-check` saves/reloads `models.json`; `--sash-check` simulates explorer/chat
   splitter drags; `--mention-check` / `--mention-insert-check` verify the @ file picker and
   attachment prompt. `--models-dialog` opens the provider dialog for screenshots.
+  `--menu-check` writes `build\menu-check.txt` with the menu bar's per-title box and
+  `hitMenuBar` answer, the popup's font (`font=17 truetype=1` — a substituted bitmap face
+  reports `truetype=0`), its measured size, and the row hit test from inside the menu and
+  past its left/right edge (`inside=0 leftOfMenu=-1 rightOfMenu=-1`, which is the proof that
+  a row no longer highlights from its y coordinate alone), plus the finger-sized target
+  height. The popup is a captured topmost window, so this is the only reliable signal: a
+  desktop capture of it comes back blank or identical between runs.
   `--pair-check` types `print(` through the real WM_CHAR path and writes
   `build\pair-check.txt` (five probes: pair, overtype, backspace, before-a-word, wrap).
   `--hover-check` waits for the language server, requests hover on the first identifier that
@@ -341,10 +355,25 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `MapWindowPoints`) and only moves the child when it changed, with `SWP_NOZORDER`; the
   margins and the font are applied once at creation (and on a theme/DPI change).
 - **The shell clip must subtract every visible child, not a hand-written list.**
-  `excludeChildFromClip()` enumerates the real children in `WM_PAINT` and cuts them out of
-  the D2D clip; the manual `layout.editor` / chat / viewer regions stay for the parts where the
-  computed rect is authoritative. Without this, any repaint erased the overlay children —
-  the second half of the same flicker bug.
+  `shellClipRegion()` (main.cpp) is the single place that builds the clip: it subtracts the
+  manual `layout.editor` / chat / viewer rects (where the computed layout is authoritative)
+  **and** runs `excludeChildFromClip()` over `EnumChildWindows` for every real child. Without
+  this, any repaint erased the overlay children — the second half of the flicker bug.
+  This was broken for a long time in a way that is easy to repeat: `excludeChildFromClip()`
+  existed but **nothing called it**, so the sidebar EDITs (search box, SCM commit message)
+  were painted over by every shell frame and then repainted themselves — the visible
+  "画面撕裂". `paint()` now goes through `shellClipRegion()`, and `--tear-check` proves it:
+  with the enumeration in place it reports `leaked=0`, and removing the one
+  `EnumChildWindows` line makes it report `leaked=2`. The probe must call the *same*
+  function the painter uses; an earlier version rebuilt its own region and reported
+  `leaked=0` even with the fix removed, i.e. it was measuring itself.
+- **A keybinding chord's second key must not require the modifier.** VS Code binds
+  `ctrl+k m` as a chord: press Ctrl+K, release everything, press M. `handleShortcut()`
+  used to test `!alt && !shift && key == 'M'` *and* was reached only while Ctrl was down,
+  so this app forced Ctrl to stay held for the whole chord. The second key is now matched
+  with no Ctrl requirement (`--chord-check` reports `ctrl_released_m_consumed=1 picker=1`),
+  and an unbound second key consumes the chord without leaking into the next shortcut
+  (`still_pending=0`).
 - **Scintilla markers take an opaque `COLORREF`.** The `diffEditor.*LineBackground`
   colours are translucent in VS Code, so `diffview.cpp` blends them over the editor
   background before handing them to `SCI_MARKERSETBACK`.
@@ -725,12 +754,27 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `g_editorTouch` hold the gesture and the inertia; `forgetTouchTarget()` runs from
   `closeTab()` so a gliding flick cannot post `SCI_LINESCROLL` to a destroyed (or reused)
   HWND.
-- **A modal menu takes the rest of the touch stream.** Menus are owned popups in another
-  window and are not registered for touch, so the finger's Move/Up become mouse messages there
-  and the recogniser keeps a phantom finger; the next tap is then read as a two-finger pinch
-  and silently does nothing. Two guards: the ContextMenu branch cancels the gesture after
-  opening the menu, and `TouchGesture::down` drops fingers that have been silent for
-  `holdDelayMs`.
+- **A modal menu takes the rest of the touch stream.** The menu popup is an owned
+  window, so a finger's Move/Up become mouse messages there and the recogniser keeps a
+  phantom finger; the next tap is then read as a two-finger pinch and silently does
+  nothing. Two guards: the ContextMenu branch cancels the gesture after opening the menu,
+  and `TouchGesture::down` drops fingers that have been silent for `holdDelayMs`.
+  `MenuPopup` now **does** call `RegisterTouchWindow` and handles `WM_TOUCH` itself
+  (tap down highlights a row, tap up commits), because promotion is off for a window that
+  holds mouse capture and a finger could otherwise not pick a menu item at all. The other
+  popups (find bar, palette) stay unregistered so their EDIT fields keep promoted input.
+- **A GDI popup must select its font before drawing text.** `menupopup.cpp` created the
+  menu font and used it for measuring, but never called `SelectObject` in `paint()`, so
+  every `DrawTextW` fell through to the DC's default bitmap System face — the whole menu
+  rendered in the Win3.x look while the DirectWrite title bar next to it did not. The
+  font is now selected once for the whole paint (and restored at the end), and created
+  from `theme.uiFontSizePx` rather than a literal 13. `--menu-check` reports
+  `font=<n> truetype=1`; a substituted bitmap face reports `truetype=0`.
+- **A captured popup's `WM_MOUSEMOVE` keeps coming after the cursor left it.** Hit
+  testing on y alone (which is what the menu did) highlights a row for a cursor that was
+  never horizontally over it — the "鼠标没 hover 上去也会高亮" report. `hitTest()` now
+  rejects points outside the client box on **both** axes, and `WM_MOUSELEAVE` clears the
+  row. `--menu-check`'s `inside=0 leftOfMenu=-1 rightOfMenu=-1` is the regression check.
 - **Release inertia needs its own timer** (id 45, 16 ms, `kTouchInertiaTimer`), armed from the
   End event and killed when the flick stops. It must not be a per-message loop: WM_TOUCH stops
   arriving the moment the finger lifts.
@@ -757,6 +801,33 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   "smoothness" — the backend already streams.
 - **Tool results are untrusted and big.** Truncate to 60 KB, keep tool calls serial, and keep
   every path inside `weakly_canonical(workspace)`; `..` must be rejected before any file I/O.
+  Two newer tools have their own trap: `glob`'s pattern carries a *literal prefix*
+  (`src/app/**`) that becomes the walk's start, so `../*` escapes unless that prefix goes
+  through `resolveWorkspacePath` (it does; `ai_test` checks it), and `apply_patch` resolves
+  every path up front because a patch touching one legal and one illegal file is worse than
+  no patch. `read_image` sniffs magic bytes, not extensions.
+- **`apply_patch` validates the whole patch before writing.** That promise is why the model can
+  retry safely, so it lives in the pure `src/applypatch.cpp` and is tested there against an
+  in-memory file system. An Update body may open its hunk without a `@@` (Codex allows it); a
+  `@@` after body lines starts the next hunk; `@@ anchor` must match exactly once.
+- **`todo_write` state is process-global** (`g_latestTodoMarkdown`, mutex-guarded, read by the
+  chat panel through `aiLatestTodoMarkdown`). There is no tool event log to rebuild it from;
+  do not pretend there is one when adding session restore.
+- **Background jobs poll, they do not block.** The reader thread fills `pending` under the
+  job's mutex and `job_output` swaps it out in 50 ms slices, because the agent thread must stay
+  cancellable; `job_kill` uses `TerminateJobObject` so a build's compiler dies with it.
+- **The persistent terminals are the panel's own `Terminal`.** `terminal_send` waits for output
+  silence, reads return only what is new (`readOffset` — a persistent shell would otherwise
+  replay its scrollback every call), `terminal_signal` is Ctrl+C only (a Windows console has no
+  signal channel), `terminal_close` uses `Terminal::stop()`'s kill-on-close job.
+- **`read_image`'s pixels never enter the transcript.** They ride as `AiImage` on the tool
+  message and serialise as each wire format's image block (Chat `image_url`, Responses
+  `input_image`, Anthropic `image`/`base64`). Base64 in the text result would be priced as
+  text and bury the answer; `ContentBlock` deliberately has no image arm.
+- **The web tools are the only ones talking to a third party.** `web_search` is DeepSeek's
+  Anthropic-compatible endpoint with the native `web_search_20250305` server tool; `web_fetch`
+  is a WinHTTP GET that converts HTML to text. Both are declared untrusted to the model, and
+  nothing in `ai.cpp` executes their output.
 - **The agent sandbox denies writes outside the workspace.** `models.json` and
   `sessions\` therefore probe AppData first and fall back to `<exe>\models.json` /
   `<exe>\sessions`. Do not "fix" persistence by hardcoding `%APPDATA%`; the fallback is what

@@ -388,6 +388,14 @@ constexpr Entry kStrings[] = {
     {L"Delete Chat", L"删除聊天"},                                           // ChatSessionDelete
     {L"just now", L"刚刚"},                                                  // ChatAgeJustNow
     {L"Cannot open link: %s", L"无法打开链接：%s"},                          // LinkOpenFailed
+    {L"Preferences: Open Settings", L"首选项：打开设置"},                    // OpenSettings
+    {L"Search settings", L"搜索设置"},                                      // SettingsSearchPlaceholder
+    {L"No Settings Found", L"未找到设置"},                                   // SettingsNoResults
+    {L"%d%% of context used", L"上下文已用 %d%%"},                           // ChatContextUsage
+    {L"Compact Conversation", L"压缩对话"},                                  // ChatCompactAction
+    {L"Context compacted", L"上下文已压缩"},                                 // ChatCompactDone
+    {L"Thinking...", L"思考中..."},                                         // ChatReasoningTitle
+    {L"Thought for a few seconds...", L"思考了几秒..."},                     // ChatReasoningDone
 };
 
 bool g_chinese = false;

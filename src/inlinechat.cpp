@@ -630,6 +630,12 @@ void InlineChat::drainAi() {
             case AiEventKind::ToolStart:
             case AiEventKind::ToolEnd:
             case AiEventKind::Status:
+            case AiEventKind::Todo:
+            // Inline chat has no tool loop and no context gauge: a condensation
+            // would silently rewrite the buffer mid-edit, so both events are
+            // ignored here by design.
+            case AiEventKind::ContextUsage:
+            case AiEventKind::Compacted:
                 break;
         }
     }

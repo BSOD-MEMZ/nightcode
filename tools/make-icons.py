@@ -86,6 +86,10 @@ CODICONS = {
     "copy": 0xEBCC,
     "attach": 0xEC34,
     "check": 0xEAB2,
+    # Chat tool-row states (chatToolInvocationSubPart.ts:37-50): loading~spin is
+    # the running icon, circle-slash the skipped one.
+    "loading": 0xEABE,
+    "circle-slash": 0xEAD0,
     "stop-circle": 0xEBA5,
     "refresh": 0xEB37,
     # Source Control Graph title actions and reference badges (scmHistory.ts /
@@ -153,6 +157,11 @@ CODICON_VARIANTS = {
     "red": (241, 76, 76),
     "yellow": (204, 167, 0),
     "blue": (55, 148, 255),
+    # Chat tool-row states: debugIcon.startForeground #89D185 is the success
+    # check, errorForeground #F48771 the denied error
+    # (chat.css:1957, baseColors.ts:21-23).
+    "green": (137, 209, 133),
+    "error": (244, 135, 113),
 }
 
 

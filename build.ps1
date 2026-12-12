@@ -60,6 +60,32 @@ $mode = if ($Debug) { @('-g', '-O0', '-D_DEBUG') } else { @('-O2', '-DNDEBUG', '
 
 $exe = Join-Path $outDir 'NightCode.exe'
 $res = Join-Path $outDir 'nightcode-res.o'
+
+# The link step writes straight over NightCode.exe, so any handle still open on the
+# old exe fails with ld.lld's "failed to write output ... Permission denied" and
+# leaves the previous build in place. That is nearly always the app itself still
+# running, or a real-time AV scan of the exe written a second ago. Wait out a
+# transient lock, then name the real problem instead of a linker error.
+for ($attempt = 0; ; $attempt++) {
+    try {
+        if (Test-Path $exe) {
+            $probe = [System.IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
+            $probe.Close()
+        }
+        break
+    } catch {
+        if ($attempt -lt 15) { Start-Sleep -Milliseconds 200; continue }
+        $holder = Get-Process -Name 'NightCode' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq $exe } | Select-Object -First 1
+        $reason = if ($holder) {
+            "NightCode.exe is still running (PID $($holder.Id))"
+        } else {
+            "another process holds it ($($_.Exception.Message))"
+        }
+        throw "$reason. Close the window (or the antivirus scan) and build again: '$exe' cannot be replaced."
+    }
+}
+
 Write-Host "Compiling resources..."
 & $resource -i "$root\NightCode.rc" -o $res -I "$root" -O coff
 if ($LASTEXITCODE -ne 0) { throw "Resource compile failed ($LASTEXITCODE)" }

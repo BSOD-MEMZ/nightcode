@@ -94,6 +94,46 @@ Json *mutableFind(Json &object, const std::string &key) {
     return it == object.objectValue.end() ? nullptr : &it->second;
 }
 
+// Resolves "editor.guides.indentation" inside the parsed file. VS Code stores
+// that key nested, so every prefix is tried as an object.
+const Json *findDottedKey(const Json &root, const std::string &key) {
+    const Json *current = &root;
+    size_t start = 0;
+    while (start <= key.size()) {
+        const size_t dot = key.find('.', start);
+        const std::string part =
+            dot == std::string::npos ? key.substr(start) : key.substr(start, dot - start);
+        if (!current->isObject()) return nullptr;
+        current = current->find(part);
+        if (!current) return nullptr;
+        if (dot == std::string::npos) return current;
+        start = dot + 1;
+    }
+    return current;
+}
+
+// Ensures the object path for a dotted key exists and returns the leaf's parent.
+Json *ensureDottedParent(Json &root, const std::string &key, std::string *leaf) {
+    Json *current = &root;
+    size_t start = 0;
+    while (true) {
+        const size_t dot = key.find('.', start);
+        if (dot == std::string::npos) {
+            if (leaf) *leaf = key.substr(start);
+            return current;
+        }
+        const std::string part = key.substr(start, dot - start);
+        Json *next = mutableFind(*current, part);
+        if (!next || !next->isObject()) {
+            current->set(part, Json::makeObject());
+            next = mutableFind(*current, part);
+        }
+        if (!next) return nullptr;
+        current = next;
+        start = dot + 1;
+    }
+}
+
 // Ensures `object[key]` exists as an object and returns it.
 Json *ensureObject(Json &object, const std::string &key) {
     Json *existing = mutableFind(object, key);
@@ -305,6 +345,15 @@ bool Settings::loadFrom(const std::wstring &path, std::string *error) {
         if (error) *error = parseError.empty() ? "settings.json is not an object" : parseError;
         return false;
     }
+    // Apply every key the Settings editor exposes, through the same accessor the
+    // editor uses, so a value the UI can write is a value the loader reads.
+    for (const SettingDescriptor &descriptor : settingDescriptors()) {
+        const Json *value = findDottedKey(root, descriptor.key);
+        if (!value) continue;
+        const std::string scalar =
+            value->type == Json::Type::String ? value->stringValue : value->dump();
+        settingSet(this, descriptor.key, scalar);
+    }
     Json editorSection = Json::makeObject();
     for (const auto &entry : root.objectValue) {
         if (entry.first == "editor" && entry.second.isObject()) {
@@ -378,51 +427,35 @@ std::wstring Settings::settingsPath() {
 bool Settings::save() const { return saveTo(settingsPath()); }
 
 bool Settings::saveTo(const std::wstring &path) const {
+    // Every key the Settings editor exposes is written through the same accessor
+    // the editor reads, so a row the UI can change is a key the file carries.
+    // Unknown/legacy values that no descriptor owns are preserved below.
     Json root = Json::makeObject();
-    Json editorObj = Json::makeObject();
-    editorObj.set("tabSize", Json::makeNumber(editor.tabSize));
-    editorObj.set("insertSpaces", Json::makeBool(editor.insertSpaces));
-    editorObj.set("detectIndentation", Json::makeBool(editor.detectIndentation));
-    editorObj.set("trimTrailingWhitespace", Json::makeBool(editor.trimTrailingWhitespace));
-    editorObj.set("insertFinalNewline", Json::makeBool(editor.insertFinalNewline));
-    editorObj.set("trimFinalNewlines", Json::makeBool(editor.trimFinalNewlines));
-    editorObj.set("formatOnSave", Json::makeBool(editor.formatOnSave));
-    editorObj.set("formatOnType", Json::makeBool(editor.formatOnType));
-    editorObj.set("renderWhitespace", Json::makeString(renderWhitespaceToString(editor.renderWhitespaceMode)));
-    editorObj.set("folding", Json::makeBool(editor.folding));
-    editorObj.set("foldingHighlight", Json::makeBool(editor.foldingHighlight));
-    Json guides = Json::makeObject();
-    guides.set("indentation", Json::makeBool(editor.guidesIndentation));
-    editorObj.set("guides", guides);
-    Json bpc = Json::makeObject();
-    bpc.set("enabled", Json::makeBool(editor.bracketPairColorization));
-    editorObj.set("bracketPairColorization", bpc);
-    editorObj.set("showFoldingControls", Json::makeString(editor.showFoldingControlsOnHover ? "mouseover" : "always"));
-    // editor.suggest.preview: the suggestion preview is the only suggest.* value
-    // NightCode honours, and it lives in a nested object like VS Code's.
-    if (editor.suggestPreview) {
-        Json suggest = Json::makeObject();
-        suggest.set("preview", Json::makeBool(true));
-        editorObj.set("suggest", suggest);
+    for (const SettingDescriptor &descriptor : settingDescriptors()) {
+        std::string value;
+        if (!settingGet(*this, descriptor.key, &value)) continue;
+        std::string leaf;
+        Json *parent = ensureDottedParent(root, descriptor.key, &leaf);
+        if (!parent || leaf.empty()) continue;
+        // The accessor stores every value as the scalar the editor shows: a bare
+        // "afterDelay" is not JSON, so the type decides how it is serialised.
+        switch (descriptor.type) {
+            case SettingNumber: parent->set(leaf, Json::makeNumber(std::atof(value.c_str()))); break;
+            case SettingBoolean: parent->set(leaf, Json::makeBool(value == "true")); break;
+            default: parent->set(leaf, Json::makeString(value)); break;
+        }
     }
-    root.set("editor", editorObj);
-    Json files = Json::makeObject();
-    files.set("autoSave", Json::makeString(autoSaveToString(autoSave)));
-    files.set("autoSaveDelay", Json::makeNumber(autoSaveDelay));
-    files.set("saveConflictResolution",
-              Json::makeString(saveConflictResolution == SaveConflictResolution::OverwriteFileOnDisk
-                                    ? "overwriteFileOnDisk"
-                                    : "askUser"));
-    root.set("files", files);
-    Json workbench = Json::makeObject();
-    workbench.set("colorTheme", Json::makeString(colorTheme));
-    root.set("workbench", workbench);
+    // files.* and the [language] sections keep the shape VS Code writes.
     for (const auto &entry : languageRaw) {
         if (entry.first.empty()) continue;
         // VS Code's per-language shape keeps the dotted key flat:
         //   "[python]": { "editor.tabSize": 8 }
         Json section = Json::makeObject();
-        for (const auto &kv : entry.second) section.set(kv.first, Json::parse(kv.second));
+        for (const auto &kv : entry.second) {
+            // Raw values were stored as dump() output, so a string arrives quoted
+            // and re-parses; numbers and booleans parse as themselves.
+            section.set(kv.first, Json::parse(kv.second));
+        }
         root.set("[" + entry.first + "]", section);
     }
     return writeFileUtf8(path, prettyPrintJson(root.dump()));
@@ -490,6 +523,425 @@ bool guessIndentation(const std::string &text, int defaultTabSize, bool defaultI
         *tabSize = best;
     }
     return true;
+}
+
+// ---------------------------------------------------------------- key access
+
+namespace {
+
+// The descriptor table. Labels and descriptions follow VS Code's own wording
+// (editorOptions.ts descriptions), trimmed to the sentence that matters for the
+// value NightCode honours. Categories match settingsLayout.ts:41-303 so the TOC
+// reads like the real Settings editor.
+std::vector<SettingDescriptor> buildDescriptors() {
+    std::vector<SettingDescriptor> out;
+    auto add = [&out](const char *key, int type, const wchar_t *label, const wchar_t *description,
+                      const char *category, const char *subcategory) {
+        SettingDescriptor d;
+        d.key = key;
+        d.type = type;
+        d.label = label;
+        d.description = description;
+        d.category = category;
+        d.subcategory = subcategory;
+        out.push_back(std::move(d));
+    };
+    auto addEnum = [&out](const char *key, const wchar_t *label, const wchar_t *description,
+                          const char *category, const char *subcategory,
+                          std::vector<std::wstring> labels, std::vector<std::string> values) {
+        SettingDescriptor d;
+        d.key = key;
+        d.type = SettingEnum;
+        d.label = label;
+        d.description = description;
+        d.category = category;
+        d.subcategory = subcategory;
+        d.choices = std::move(labels);
+        d.values = std::move(values);
+        out.push_back(std::move(d));
+    };
+
+    const char *const kEditor = "Text Editor";
+    const char *const kWorkbench = "Workbench";
+    const char *const kFiles = "Features";
+    const char *const kChat = "Features";
+
+    // Text Editor / Font
+    add("editor.fontSize", SettingNumber, L"Font Size",
+        L"Controls the font size in pixels.", kEditor, "Font");
+    add("editor.tabSize", SettingNumber, L"Tab Size",
+        L"The number of spaces a tab is equal to.", kEditor, "Font");
+    add("editor.insertSpaces", SettingBoolean, L"Insert Spaces",
+        L"Insert spaces when pressing Tab.", kEditor, "Font");
+    add("editor.detectIndentation", SettingBoolean, L"Detect Indentation",
+        L"Controls whether the editor should automatically detect indentation from the content.",
+        kEditor, "Font");
+    addEnum("editor.renderWhitespace", L"Render Whitespace",
+            L"Controls how the editor should render whitespace characters.", kEditor, "Font",
+            {L"None", L"Boundary", L"Selection", L"Trailing", L"All"},
+            {"none", "boundary", "selection", "trailing", "all"});
+    // Text Editor / Formatting
+    add("editor.formatOnSave", SettingBoolean, L"Format On Save",
+        L"Format a file on save.", kEditor, "Formatting");
+    add("editor.formatOnType", SettingBoolean, L"Format On Type",
+        L"Format the line after typing.", kEditor, "Formatting");
+    add("editor.trimTrailingWhitespace", SettingBoolean, L"Trim Trailing Whitespace",
+        L"Remove trailing whitespace at the end of a line on save.", kEditor, "Formatting");
+    add("editor.insertFinalNewline", SettingBoolean, L"Insert Final Newline",
+        L"Insert a new line at the end of the file on save.", kEditor, "Formatting");
+    add("editor.trimFinalNewlines", SettingBoolean, L"Trim Final Newlines",
+        L"Remove all new lines at the end of the file on save.", kEditor, "Formatting");
+    // Text Editor / Suggestions
+    add("editor.suggest.preview", SettingBoolean, L"Preview",
+        L"Render the suggestion preview in the editor.", kEditor, "Suggestions");
+    // Text Editor / Folding (VS Code files this under Text Editor, not a child)
+    add("editor.folding", SettingBoolean, L"Folding",
+        L"Controls whether the editor shows folding controls.", kEditor, "Folding");
+    add("editor.foldingHighlight", SettingBoolean, L"Folding Highlight",
+        L"Enable highlighting of folded regions.", kEditor, "Folding");
+    add("editor.showFoldingControls", SettingBoolean, L"Show Folding Controls On Hover",
+        L"Show the folding controls on mouse over rather than always.", kEditor, "Folding");
+    add("editor.guides.indentation", SettingBoolean, L"Indentation Guides",
+        L"Controls whether the editor should render indent guides.", kEditor, "Folding");
+    add("editor.bracketPairColorization", SettingBoolean, L"Bracket Pair Colorization",
+        L"Controls whether bracket pair colorization is enabled.", kEditor, "Folding");
+    // Workbench
+    add("workbench.colorTheme", SettingText, L"Color Theme",
+        L"Specifies the color theme used in the workbench.", kWorkbench, "Appearance");
+    add("workbench.tree.indent", SettingNumber, L"Tree Indent",
+        L"Controls tree indentation in pixels.", kWorkbench, "Appearance");
+    add("workbench.list.scrollbarSize", SettingNumber, L"List Scrollbar Size",
+        L"Controls the width of the list scrollbar in pixels.", kWorkbench, "Appearance");
+    add("workbench.editor.tabSizing", SettingEnum, L"Tab Sizing",
+        L"Controls the size of editor tabs.", kWorkbench, "Editor Management");
+    // Files (Features)
+    addEnum("files.autoSave", L"Auto Save",
+            L"Controls auto save of dirty editors.", kFiles, "Files",
+            {L"off", L"afterDelay", L"onFocusChange", L"onWindowChange"},
+            {"off", "afterDelay", "onFocusChange", "onWindowChange"});
+    add("files.autoSaveDelay", SettingNumber, L"Auto Save Delay",
+        L"Controls the delay in milliseconds after which a dirty editor is saved.", kFiles,
+        "Files");
+    addEnum("files.saveConflictResolution", L"Save Conflict Resolution",
+            L"Controls what to do when a file was changed on disk.", kFiles, "Files",
+            {L"Ask User", L"Overwrite File On Disk"}, {"askUser", "overwriteFileOnDisk"});
+    // KanadeAI (Features / Chat)
+    add("kanadeai.compact.thresholdRatio", SettingNumber, L"Context Compaction Threshold",
+        L"Condense the conversation once this fraction of the model's context window is used.",
+        kChat, "Chat");
+    add("kanadeai.compact.headroomTokens", SettingNumber, L"Context Compaction Headroom",
+        L"Tokens kept free beyond the request's output reservation.", kChat, "Chat");
+    add("kanadeai.compact.retainRatio", SettingNumber, L"Context Compaction Retention",
+        L"Fraction of the message budget kept verbatim after a condensation.", kChat, "Chat");
+    add("kanadeai.compact.enabled", SettingBoolean, L"Automatic Context Compaction",
+        L"Condense older history automatically as token pressure builds.", kChat, "Chat");
+    return out;
+}
+
+bool parseBoolValue(const std::string &value, bool *out) {    if (value == "true" || value == "1") {
+        *out = true;
+        return true;
+    }
+    if (value == "false" || value == "0") {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+bool parseIntValue(const std::string &value, int *out) {
+    if (value.empty()) return false;
+    try {
+        size_t used = 0;
+        const int parsed = std::stoi(value, &used);
+        if (used != value.size()) return false;
+        *out = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parseDoubleValue(const std::string &value, double *out) {
+    if (value.empty()) return false;
+    try {
+        size_t used = 0;
+        const double parsed = std::stod(value, &used);
+        if (used != value.size()) return false;
+        *out = parsed;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// The compact policy is not part of Settings yet; these three keys live on a
+// process-wide policy the AI backend reads. Kept here so the editor and the
+// backend agree on one value.
+CompactPolicy g_compactPolicy;
+
+std::string boolString(bool value) { return value ? "true" : "false"; }
+std::string intString(int value) { return std::to_string(value); }
+std::string doubleString(double value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%g", value);
+    return buffer;
+}
+
+}  // namespace
+
+const std::vector<SettingDescriptor> &settingDescriptors() {
+    static const std::vector<SettingDescriptor> descriptors = buildDescriptors();
+    return descriptors;
+}
+
+CompactPolicy aiCompactPolicy() { return g_compactPolicy; }
+void setAiCompactPolicy(const CompactPolicy &policy) { g_compactPolicy = policy; }
+
+bool settingGet(const Settings &settings, const std::string &key, std::string *value) {
+    if (!value) return false;
+    const EditorSettings &e = settings.editor;
+    if (key == "editor.fontSize") { *value = intString(e.fontSize); return true; }
+    if (key == "editor.tabSize") { *value = intString(e.tabSize); return true; }
+    if (key == "editor.insertSpaces") { *value = boolString(e.insertSpaces); return true; }
+    if (key == "editor.detectIndentation") { *value = boolString(e.detectIndentation); return true; }
+    if (key == "editor.renderWhitespace") {
+        *value = renderWhitespaceToString(e.renderWhitespaceMode);
+        return true;
+    }
+    if (key == "editor.formatOnSave") { *value = boolString(e.formatOnSave); return true; }
+    if (key == "editor.formatOnType") { *value = boolString(e.formatOnType); return true; }
+    if (key == "editor.trimTrailingWhitespace") {
+        *value = boolString(e.trimTrailingWhitespace);
+        return true;
+    }
+    if (key == "editor.insertFinalNewline") { *value = boolString(e.insertFinalNewline); return true; }
+    if (key == "editor.trimFinalNewlines") { *value = boolString(e.trimFinalNewlines); return true; }
+    if (key == "editor.suggest.preview") { *value = boolString(e.suggestPreview); return true; }
+    if (key == "editor.folding") { *value = boolString(e.folding); return true; }
+    if (key == "editor.foldingHighlight") { *value = boolString(e.foldingHighlight); return true; }
+    if (key == "editor.showFoldingControls") {
+        *value = boolString(e.showFoldingControlsOnHover);
+        return true;
+    }
+    if (key == "editor.guides.indentation") { *value = boolString(e.guidesIndentation); return true; }
+    if (key == "editor.bracketPairColorization") {
+        *value = boolString(e.bracketPairColorization);
+        return true;
+    }
+    if (key == "workbench.colorTheme") { *value = settings.colorTheme; return true; }
+    if (key == "workbench.tree.indent") { *value = intString(settings.treeIndent); return true; }
+    if (key == "workbench.list.scrollbarSize") {
+        *value = intString(settings.listScrollbarSize);
+        return true;
+    }
+    if (key == "workbench.editor.tabSizing") { *value = settings.tabSizing; return true; }
+    if (key == "files.autoSave") { *value = autoSaveToString(settings.autoSave); return true; }
+    if (key == "files.autoSaveDelay") { *value = intString(settings.autoSaveDelay); return true; }
+    if (key == "files.saveConflictResolution") {
+        *value = settings.saveConflictResolution == SaveConflictResolution::OverwriteFileOnDisk
+                     ? "overwriteFileOnDisk"
+                     : "askUser";
+        return true;
+    }
+    if (key == "kanadeai.compact.thresholdRatio") {
+        *value = doubleString(g_compactPolicy.thresholdRatio);
+        return true;
+    }
+    if (key == "kanadeai.compact.headroomTokens") {
+        *value = intString(g_compactPolicy.headroomTokens);
+        return true;
+    }
+    if (key == "kanadeai.compact.retainRatio") {
+        *value = doubleString(g_compactPolicy.retainRatio);
+        return true;
+    }
+    if (key == "kanadeai.compact.enabled") {
+        *value = boolString(g_compactPolicy.autoCompact);
+        return true;
+    }
+    return false;
+}
+
+bool settingSet(Settings *settings, const std::string &key, const std::string &value) {
+    if (!settings) return false;
+    EditorSettings &e = settings->editor;
+    bool flag = false;
+    int number = 0;
+    double ratio = 0;
+    if (key == "editor.fontSize") {
+        if (!parseIntValue(value, &number)) return false;
+        e.fontSize = std::clamp(number, 6, 100);
+        return true;
+    }
+    if (key == "editor.tabSize") {
+        if (!parseIntValue(value, &number)) return false;
+        e.tabSize = std::clamp(number, 1, 16);
+        return true;
+    }
+    if (key == "editor.insertSpaces") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.insertSpaces = flag;
+        return true;
+    }
+    if (key == "editor.detectIndentation") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.detectIndentation = flag;
+        return true;
+    }
+    if (key == "editor.renderWhitespace") {
+        if (value == "none") { e.renderWhitespace = false; e.renderWhitespaceMode = RenderWhitespace::None; }
+        else if (value == "boundary") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::Boundary; }
+        else if (value == "selection") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::Selection; }
+        else if (value == "trailing") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::Trailing; }
+        else if (value == "all") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::All; }
+        else return false;
+        return true;
+    }
+    if (key == "editor.formatOnSave") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.formatOnSave = flag;
+        return true;
+    }
+    if (key == "editor.formatOnType") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.formatOnType = flag;
+        return true;
+    }
+    if (key == "editor.trimTrailingWhitespace") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.trimTrailingWhitespace = flag;
+        return true;
+    }
+    if (key == "editor.insertFinalNewline") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.insertFinalNewline = flag;
+        return true;
+    }
+    if (key == "editor.trimFinalNewlines") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.trimFinalNewlines = flag;
+        return true;
+    }
+    if (key == "editor.suggest.preview") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.suggestPreview = flag;
+        return true;
+    }
+    if (key == "editor.folding") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.folding = flag;
+        return true;
+    }
+    if (key == "editor.foldingHighlight") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.foldingHighlight = flag;
+        return true;
+    }
+    if (key == "editor.showFoldingControls") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.showFoldingControlsOnHover = flag;
+        return true;
+    }
+    if (key == "editor.guides.indentation") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.guidesIndentation = flag;
+        return true;
+    }
+    if (key == "editor.bracketPairColorization") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.bracketPairColorization = flag;
+        return true;
+    }
+    if (key == "workbench.colorTheme") {
+        settings->colorTheme = value;
+        return true;
+    }
+    if (key == "workbench.tree.indent") {
+        if (!parseIntValue(value, &number)) return false;
+        settings->treeIndent = std::clamp(number, 4, 40);
+        return true;
+    }
+    if (key == "workbench.list.scrollbarSize") {
+        if (!parseIntValue(value, &number)) return false;
+        settings->listScrollbarSize = std::clamp(number, 6, 30);
+        return true;
+    }
+    if (key == "workbench.editor.tabSizing") {
+        if (value != "fit" && value != "shrink" && value != "fixed") return false;
+        settings->tabSizing = value;
+        return true;
+    }
+    if (key == "files.autoSave") {
+        if (value != "off" && value != "afterDelay" && value != "onFocusChange" &&
+            value != "onWindowChange") {
+            return false;
+        }
+        settings->autoSave = autoSaveFromString(value, settings->autoSave);
+        return true;
+    }
+    if (key == "files.autoSaveDelay") {
+        if (!parseIntValue(value, &number)) return false;
+        settings->autoSaveDelay = std::clamp(number, 0, 100000);
+        return true;
+    }
+    if (key == "files.saveConflictResolution") {
+        if (value == "askUser") {
+            settings->saveConflictResolution = SaveConflictResolution::AskUser;
+        } else if (value == "overwriteFileOnDisk") {
+            settings->saveConflictResolution = SaveConflictResolution::OverwriteFileOnDisk;
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if (key == "kanadeai.compact.thresholdRatio") {
+        if (!parseDoubleValue(value, &ratio)) return false;
+        if (ratio <= 0 || ratio >= 1) return false;
+        g_compactPolicy.thresholdRatio = ratio;
+        return true;
+    }
+    if (key == "kanadeai.compact.headroomTokens") {
+        if (!parseIntValue(value, &number)) return false;
+        g_compactPolicy.headroomTokens = std::clamp(number, 0, 1000000);
+        return true;
+    }
+    if (key == "kanadeai.compact.retainRatio") {
+        if (!parseDoubleValue(value, &ratio)) return false;
+        if (ratio < 0 || ratio >= g_compactPolicy.thresholdRatio) return false;
+        g_compactPolicy.retainRatio = ratio;
+        return true;
+    }
+    if (key == "kanadeai.compact.enabled") {
+        if (!parseBoolValue(value, &flag)) return false;
+        g_compactPolicy.autoCompact = flag;
+        return true;
+    }
+    return false;
+}
+
+bool settingDefault(const std::string &key, std::string *value) {
+    if (!value) return false;
+    static const Settings defaults;
+    static const CompactPolicy defaultPolicy;
+    const CompactPolicy saved = g_compactPolicy;
+    g_compactPolicy = defaultPolicy;
+    const bool ok = settingGet(defaults, key, value);
+    g_compactPolicy = saved;
+    return ok;
+}
+
+bool settingModified(const Settings &settings, const std::string &key) {
+    std::string current;
+    std::string fallback;
+    if (!settingGet(settings, key, &current) || !settingDefault(key, &fallback)) return false;
+    // Numbers compare numerically so "4" and "4.0" are not a modification.
+    double a = 0;
+    double b = 0;
+    if (parseDoubleValue(current, &a) && parseDoubleValue(fallback, &b)) {
+        return std::abs(a - b) > 1e-9;
+    }
+    return current != fallback;
 }
 
 }  // namespace nc

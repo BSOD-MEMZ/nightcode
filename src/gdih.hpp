@@ -1,0 +1,75 @@
+// NightCode - the small GDI helpers every custom child window needs.
+//
+// Each GDI-drawn module (chat, inline chat, preview, terminal panel, settings
+// editor) had its own copy of `toColor` / `blend` / `fillRounded` / `frameRounded`
+// / `offsetRect`. They are identical, and getting one wrong (a radius passed as a
+// diameter, an unblended translucent colour) is a bug in every module at once, so
+// they live here instead.
+#pragma once
+
+#include <windows.h>
+
+#include "theme.hpp"
+
+namespace nc {
+namespace gdi {
+
+inline COLORREF toColor(const Rgba &colour) { return RGB(colour.r, colour.g, colour.b); }
+
+// Composites a translucent theme colour over an opaque background. Scintilla and
+// GDI both want an opaque COLORREF, so a VS Code colour like `#264F78B8` has to be
+// flattened before it is drawn.
+inline COLORREF blend(const Rgba &foreground, const Rgba &background) {
+    if (foreground.a >= 255) return toColor(foreground);
+    if (foreground.a <= 0) return toColor(background);
+    const int a = foreground.a;
+    auto mix = [a](uint8_t f, uint8_t b) {
+        return static_cast<uint8_t>((f * a + b * (255 - a) + 127) / 255);
+    };
+    const Rgba out{mix(foreground.r, background.r), mix(foreground.g, background.g),
+                   mix(foreground.b, background.b), 255};
+    return toColor(out);
+}
+
+// GDI's RoundRect takes the corner ellipse DIAMETER, not the radius, so every
+// caller would otherwise multiply by two by hand (and forget to).
+inline void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    HBRUSH brush = CreateSolidBrush(colour);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+}
+
+inline void frameRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    HPEN pen = CreatePen(PS_SOLID, 1, colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+inline RECT offsetRect(const RECT &rect, int dx, int dy) {
+    return RECT{rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy};
+}
+
+inline bool contains(const RECT &rect, POINT point) {
+    return point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
+           point.y < rect.bottom;
+}
+
+inline void fillSolid(HDC dc, const RECT &rect, COLORREF colour) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    HBRUSH brush = CreateSolidBrush(colour);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
+}  // namespace gdi
+}  // namespace nc

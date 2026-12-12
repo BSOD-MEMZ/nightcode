@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>  // strtod in parseNumber
+#include <cstring>  // char_traits
 #include <map>
 #include <memory>
 #include <string>

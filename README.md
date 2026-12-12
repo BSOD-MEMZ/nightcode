@@ -110,6 +110,12 @@ primary development machine has 4 GB of RAM.
 | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+O` / `Ctrl+N` | Save / Save As / Open / New |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 
+Semantic features (completion, go-to-definition, hover, formatting, diagnostics) need a
+language server installed for that language; NightCode does not bundle or download them.
+Syntax highlighting always works. See **[docs/languages-setup.md](docs/languages-setup.md)**
+for per-language install steps, where NightCode looks for the server, and how to verify it
+is running.
+
 ## Touch
 
 NightCode registers for `WM_TOUCH` on the main window and on every editor, and recognises the

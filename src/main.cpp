@@ -9,7 +9,9 @@
 //   * Direct2D chrome: activity bar, sidebar, tab strip, status bar
 //
 // Build: see build.ps1
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -57,6 +59,7 @@
 #include "modeldialog.hpp"
 #include "fileassociation.hpp"
 #include "markdownpreview.hpp"
+#include "settingseditor.hpp"
 #include "ghosttext.hpp"
 #include "lsp.hpp"
 #include "i18n.hpp"
@@ -136,6 +139,10 @@ bool g_demoSearch = false;
 // --sidebar-check: dump the search view's computed geometry and quit, the same
 // "state over pixels" route the other --*-check flags take.
 bool g_sidebarCheck = false;
+// --tear-check: reports which child windows the shell's clip actually excludes, so
+// a child the painter would have covered (the visible "tearing") shows up as state
+// instead of needing a frame-rate capture.
+bool g_tearCheck = false;
 // --ui-check: drive the title bar / breadcrumbs / mode picker / status bar
 // through their real entry points and dump the result (build\ui-check.txt).
 bool g_uiCheck = false;
@@ -146,6 +153,10 @@ bool g_demoTerminalFind = false;
 bool g_demoSplit = false;
 bool g_demoNew = false;
 bool g_demoLanguage = false;
+// --chord-check: drives the Ctrl+K chord through handleShortcut() with the modifier
+// state synthesised, proving the second key works with Ctrl released. Synthetic
+// keys need a foreground window, so this is the only reliable coverage.
+bool g_chordCheck = false;
 // --git-check: opens the Source Control Graph view at startup and writes
 // build\git-check.txt.
 bool g_gitCheck = false;
@@ -155,6 +166,14 @@ bool g_foldCheck = false;
 // --settings-check: writes build\settings-check.txt with the loaded settings and
 // every open tab's resolved indentation.
 bool g_settingsCheck = false;
+// --settings-ui-check: opens the Settings editor tab, searches, writes a value and
+// dumps the geometry and the resolved compaction policy to
+// build\settings-ui-check.txt.
+bool g_settingsUiCheck = false;
+// --settings-ui-hold: keeps the window up after --settings-ui-check so the
+// rendered editor can be captured (the widget is GDI, so a capture is the only
+// visual check; the probe's text output is the behavioural one).
+bool g_settingsUiHold = false;
 // --tab-check: pins/unpins, closes others and copies a relative path through the
 // real code paths, then writes build\tab-check.txt.
 bool g_tabCheck = false;
@@ -249,6 +268,10 @@ bool g_sashCheck = false;
 // Without a digitizer in the test environment this is the only proof that the
 // gestures reach the editor and the shell hit tests.
 bool g_touchCheck = false;
+// --menu-check: reports the menu bar font/geometry and the popup's row hit test
+// (build\menu-check.txt). A popup is a captured topmost window, so it cannot be
+// screenshotted reliably; this is how the font and the hover band are asserted.
+bool g_menuCheck = false;
 // How often a long press asked for the editor context menu. The menu is modal, so
 // --touch-check counts the request instead of opening it.
 int g_touchContextMenus = 0;
@@ -265,6 +288,8 @@ nc::InlineChat g_inlineChat;
 nc::ModelDialog g_modelDialog;
 nc::MarkdownPreview g_markdownPreview;
 RECT g_markdownPreviewRect{};
+nc::SettingsEditor g_settingsEditor;
+RECT g_settingsEditorRect{};
 nc::HexViewer g_hexViewer;
 nc::ImageViewer g_imageViewer;
 nc::DiffViewer g_diffViewer;
@@ -531,6 +556,8 @@ void openLanguagePicker();
 void applyLanguageToActiveTab(nc::LanguageId language);
 void showThemePicker();
 void openSettingsFile();
+void openSettingsEditor();
+void applySettingsToEditors();
 void scmReload();
 void scmCommit();
 void scmStageAll();
@@ -554,6 +581,10 @@ enum EditorMode {
     EditorHex = 3,
     EditorImage = 4,
     EditorDiff = 5,
+    // The Settings editor (`workbench.action.openSettings`). VS Code opens it as
+    // an editor tab whose content is the settings tree; NightCode draws that tab
+    // with SettingsEditor instead of Scintilla, like the Markdown preview.
+    EditorSettings = 6,
 };
 
 std::wstring widen(const std::string &s);
@@ -614,7 +645,10 @@ bool looksBinary(const char *data, size_t length) {
 int activeEditorMode() {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return EditorText;
     const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
-    if (tab.mode == EditorHex || tab.mode == EditorImage || tab.mode == EditorDiff) return tab.mode;
+    if (tab.mode == EditorHex || tab.mode == EditorImage || tab.mode == EditorDiff ||
+        tab.mode == EditorSettings) {
+        return tab.mode;
+    }
     if (!isMarkdownPath(tab.path)) return EditorText;
     return std::clamp(tab.mode, static_cast<int>(EditorText),
                       static_cast<int>(EditorMarkdownEditor));
@@ -860,6 +894,10 @@ int g_statusColumn = 1;
 RECT g_statusEncodingRect{};
 RECT g_statusEolRect{};
 RECT g_statusIndentRect{};
+// KanadeAI context gauge (right of the language item, DSH's contextOccupancy
+// trigger): the ring/percentage hit box and the chat panel's report of what the
+// live session measured.
+RECT g_statusContextRect{};
 // Workspace settings (editor + files). Loaded once at startup; re-read by
 // "Preferences: Open Settings (JSON)" when the file is saved from inside the app.
 nc::Settings g_settings;
@@ -1325,6 +1363,7 @@ enum Command {
     CmdToggleBreadcrumbs = 128,   // view.toggleBreadcrumbs
     CmdScmPublish = 129,          // git.publish (SCM action button)
     CmdScmSync = 130,             // git.sync (SCM action button)
+    CmdOpenSettingsUI = 131,      // workbench.action.openSettings (the Settings editor)
 };
 
 struct MenuEntry {
@@ -1365,6 +1404,7 @@ const MenuEntry kSelectionMenu[] = {
 const MenuEntry kViewMenu[] = {
     {CmdToggleExplorer, nc::Str::Explorer, L"Ctrl+E"},
     {CmdColorTheme, nc::Str::ColorTheme, L""},
+    {CmdOpenSettingsUI, nc::Str::OpenSettings, L"Ctrl+,"},
     {CmdOpenSettings, nc::Str::OpenSettingsJson, L""},
     {CmdToggleChat, nc::Str::CopilotChat, L"Ctrl+Alt+I"},
     {CmdFindInFiles, nc::Str::SearchResults, L"Ctrl+Shift+F"},
@@ -3560,9 +3600,11 @@ int menuLabelWidth(int index) {
 void paintMenuBar(const Layout &l) {
     fillRect(l.menuBar, g_theme.titleBarBackground);
 
-    const float itemHeight = static_cast<float>(S(24));
-    const float itemTop = static_cast<float>(l.menuBar.top) +
-                          (static_cast<float>(l.menuBar.bottom - l.menuBar.top) - itemHeight) / 2.0f;
+    // The highlight box and the hit area must be the same rectangle: the hit test
+    // (hitMenuBar) claims the whole 35 px row, so painting a 24 px box left a band
+    // where the cursor highlighted nothing while a click still opened the menu.
+    const float itemTop = static_cast<float>(l.menuBar.top);
+    const float itemHeight = static_cast<float>(l.menuBar.bottom - l.menuBar.top);
     const nc::Rgba hover = blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground);
 
     float x = D(S(g_theme.menuBarPadding));
@@ -5049,12 +5091,138 @@ void searchHideEdits() {
 
 
 void writeUiCheck();
-// --ui-check drives the shell's new VS Code surfaces through their real entry
-// points (the same `executeCommand` / click handlers the user hits) and writes
-// build\ui-check.txt. Synthetic keyboard input needs a foreground window, which
-// the test environment rarely has, so this is the only way to prove that the
-// title-bar toggles, the navigation history, the editor-mode picker and the
-// status-bar encoding picker actually do something.
+int hitMenuBar(int x);
+int menuLabelWidth(int index);
+BOOL CALLBACK excludeChildFromClip(HWND child, LPARAM param);
+HRGN shellClipRegion(HWND hwnd, const Layout &layout, const RECT &client);
+
+// --menu-check: the menu bar and the menu popup have no pixel-verifiable surface
+// (the popup is a captured topmost window that screenshots return blank for), so
+// their font and their hover band are reported as state instead.
+void writeMenuCheck() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    PathRemoveFileSpecW(exe);
+    const std::wstring path = std::wstring(exe) + L"\\menu-check.txt";
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") != 0 || !file) return;
+
+    fwprintf(file, L"dpi=%d\n", g_dpi);
+
+    // --- menu bar: each title's painted box, and where the hit test claims it ---
+    const Layout l = computeLayout(g_main);
+    fwprintf(file, L"menubar=%ld,%ld,%ld,%ld height=%ld\n", l.menuBar.left, l.menuBar.top,
+             l.menuBar.right, l.menuBar.bottom, l.menuBar.bottom - l.menuBar.top);
+    int offset = S(g_theme.menuBarPadding);
+    for (int i = 0; i < static_cast<int>(std::size(kMenus)); ++i) {
+        const int width = menuLabelWidth(i);
+        // The hover band and the hit area must agree: probe the top and bottom
+        // edge of the painted box, plus one pixel outside each side.
+        const int hitLeft = hitMenuBar(offset);
+        const int hitRight = hitMenuBar(offset + width - 1);
+        const int hitBefore = hitMenuBar(offset - 1);
+        const int hitAfter = hitMenuBar(offset + width);
+        fwprintf(file,
+                 L"item[%d] x=%d..%d w=%d hitLeft=%d hitRight=%d before=%d after=%d\n", i,
+                 offset, offset + width, width, hitLeft, hitRight, hitBefore, hitAfter);
+        offset += width;
+    }
+    // A point on the menu titles' x range but outside the bar's y range is not a
+    // title. hitMenuBar() only answers the x question, so this reports the y band
+    // the caller must apply (PtInRect on l.menuBar) alongside it.
+    fwprintf(file, L"menubar yband=%ld..%ld (caller must clip x hits to this)\n",
+             l.menuBar.top, l.menuBar.bottom);
+
+    // --- menu popup: font, geometry, and the row hit test on both axes --------
+    std::vector<nc::MenuItem> items;
+    for (int k = 0; k < kMenus[0].count; ++k) {
+        const MenuEntry &entry = kMenus[0].entries[k];
+        items.push_back({entry.command, nc::T(entry.label), entry.shortcut});
+    }
+    const nc::MenuProbe probe =
+        nc::probeMenuPopup(items.data(), static_cast<int>(items.size()), g_theme);
+    fwprintf(file, L"popup font=%d truetype=%d width=%d height=%d rowHeight=%d\n",
+             probe.fontHeight, probe.fontIsTrueType ? 1 : 0, probe.width, probe.height,
+             probe.firstRowHeight);
+    fwprintf(file, L"popup rows: inside=%d leftOfMenu=%d rightOfMenu=%d\n",
+             probe.rowInsideMenu, probe.rowAboveMenu, probe.rowPastRight);
+    fwprintf(file, L"uiFontSizePx=%d expectedFontHeight>=%d\n", g_theme.uiFontSizePx,
+             S(g_theme.uiFontSizePx));
+
+    // --- touch: a tap on a menu title must reach the same hit test a click does.
+    // showMenuAt() is modal, so the title is found through hitMenuBar (the shared
+    // hit path) rather than by opening the menu. shellTouchTap() replays a tap as
+    // WM_LBUTTONDOWN, so agreement here is what makes "tap opens the menu" true.
+    const POINT titlePoint{l.menuBar.left + S(g_theme.menuBarPadding) + menuLabelWidth(0) / 2,
+                           (l.menuBar.top + l.menuBar.bottom) / 2};
+    fwprintf(file, L"touch title=hit%d at=%ld,%ld\n",
+             hitMenuBar(titlePoint.x), titlePoint.x, titlePoint.y);
+    // The page also needs a finger-sized target: report whether the bar is tall
+    // enough for one, since a 35 px strip is fine and a 24 px one is marginal.
+    fwprintf(file, L"touch targetHeight=%ld (>=32 is finger friendly)\n",
+             l.menuBar.bottom - l.menuBar.top);
+
+    std::fclose(file);
+}
+
+// --tear-check: prove the shell's clip really excludes every visible child, by
+// building the same region paint() builds and testing each child's rectangle
+// against it. A child that is NOT excluded is exactly the tearing case: the shell
+// frame paints over it and the child repaints later.
+void writeTearCheck() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    PathRemoveFileSpecW(exe);
+    const std::wstring path = std::wstring(exe) + L"\\tear-check.txt";
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") != 0 || !file) return;
+
+    RECT client{};
+    GetClientRect(g_main, &client);
+    fwprintf(file, L"client=%ld,%ld,%ld,%ld\n", client.left, client.top, client.right,
+             client.bottom);
+
+    // Build the clip exactly as paint() does, through the same function, so this
+    // probe cannot drift from the painter.
+    const Layout layout = computeLayout(g_main);
+    HRGN clip = shellClipRegion(g_main, layout, client);
+
+    struct Report {
+        FILE *file;
+        HRGN clip;
+        int visible;
+        int excluded;
+        int leaked;
+    } report{file, clip, 0, 0, 0};
+
+    EnumChildWindows(
+        g_main,
+        [](HWND child, LPARAM param) -> BOOL {
+            auto *report = reinterpret_cast<Report *>(param);
+            if (!IsWindowVisible(child)) return TRUE;
+            RECT rc{};
+            if (!GetWindowRect(child, &rc)) return TRUE;
+            MapWindowPoints(HWND_DESKTOP, g_main, reinterpret_cast<POINT *>(&rc), 2);
+            ++report->visible;
+            // Does the clip still contain this rectangle's centre? If it does, the
+            // shell would paint over the child there.
+            const POINT centre{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+            const bool covered = PtInRegion(report->clip, centre.x, centre.y) != 0;
+            wchar_t name[64]{};
+            GetClassNameW(child, name, 64);
+            if (covered) ++report->leaked; else ++report->excluded;
+            fwprintf(report->file, L"child class=%ls rect=%ld,%ld,%ld,%ld excluded=%d\n", name,
+                     rc.left, rc.top, rc.right, rc.bottom, covered ? 0 : 1);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&report));
+
+    DeleteObject(clip);
+    fwprintf(file, L"summary visible=%d excluded=%d leaked=%d\n", report.visible,
+             report.excluded, report.leaked);
+    std::fclose(file);
+}
+
 
 // --sidebar-check writes the search view's computed boxes so the layout can be
 // verified against the 1.148.0 rules without a screenshot. Coordinates are client
@@ -6705,13 +6873,16 @@ void paintTabStripGroup(const RECT &strip, int group) {
         const Tab &tab = g_tabs[i];
         if (tab.group != group) continue;
 
-        // Fit sizing: a tab is as wide as its label plus the icon and the action
-        // strip, but never narrower than 50 px (tabMinWidth) and never wider than
-        // the 120 px .sizing-fit width. Pinned tabs are icon-only.
+        // Fit sizing: `.tab.sizing-fit { width: 120px; min-width: fit-content }`
+        // (multieditortabscontrol.css:159). `min-width: fit-content` overrides the
+        // declared width, so the used width is max(120, fit-content) — a tab is
+        // never narrower than its label plus its icon and action strip. The sum
+        // mirrors exactly what the paint path spends: paddingLeft, icon, gap,
+        // label and the reserved action strip. Pinned tabs are icon-only.
         const float titleWidth = measureText(g_fmtUi, tab.title);
-        int width = std::max(minWidth, static_cast<int>(titleWidth) + iconSize + iconGap +
-                                             iconPaddingLeft + actionsWidth);
-        width = std::min(width, fitWidth);
+        const int fitContent = paddingLeft + iconSize + iconGap +
+                               static_cast<int>(titleWidth) + actionsWidth;
+        int width = std::max({minWidth, fitWidth, fitContent});
         if (tab.pinned) width = S(g_theme.tabPinnedWidth);
         // The strip now ends where the tabs end: the editor-actions button moved to
         // the breadcrumbs bar, so no trailing button space has to be reserved.
@@ -7384,6 +7555,14 @@ void paintStatusBar(const Layout &l) {
     }
     items.push_back({languageLabel, 0});
 
+    // The KanadeAI context gauge sits LEFT of the language item, like DSH's
+    // contextOccupancy trigger, which groups with the chat affordances at the
+    // right end (client.js ContextMeter). It is drawn by the loop below, not
+    // pushed into `items`, because the ring is a geometry primitive the text
+    // loop cannot render.
+    const nc::ContextState context =
+        (g_chatVisible && g_chat.hwnd()) ? g_chat.contextState() : nc::ContextState{};
+
     const float pad = D(S(g_theme.statusBarItemPadding));
     float x = static_cast<float>(l.statusBar.right) - pad;
     for (int i = static_cast<int>(items.size()) - 1; i >= 0; --i) {
@@ -7405,6 +7584,91 @@ void paintStatusBar(const Layout &l) {
         drawText(text, g_fmtUi, g_theme.statusBarForeground, x,
                  static_cast<float>(l.statusBar.top), width, height);
         x -= pad * 2.0f;
+    }
+
+    // The context gauge: hidden until the session reports both usage and a
+    // capacity (dsh-client-ui-conversation README:92). When visible it is a 14x14
+    // ring, radius 5.5, 2 px stroke starting at 12 o'clock, followed by the
+    // percentage — drawn through Direct2D, which the shell already uses, so the
+    // arc is a real geometry primitive rather than an approximation.
+    g_statusContextRect = RECT{};
+    if (context.contextWindow > 0 && context.usedTokens > 0) {
+        const float ringSize = D(S(14));
+        const float gap = D(S(6));
+        const std::wstring label = widen(nc::formatTokenCount(context.usedTokens)) + L" / " +
+                                   widen(nc::formatTokenCount(context.contextWindow));
+        const float labelWidth = measureText(g_fmtUi, label);
+        const float totalWidth = ringSize + gap + labelWidth + pad * 2.0f;
+        const float left = x - totalWidth + pad;
+        const float centerY =
+            (static_cast<float>(l.statusBar.top) + static_cast<float>(l.statusBar.bottom)) / 2.0f;
+
+        g_statusContextRect = RECT{static_cast<LONG>(left - pad), l.statusBar.top,
+                                   static_cast<LONG>(x), l.statusBar.bottom};
+
+        // The track ring, then the fill arc from -90 degrees clockwise.
+        const float radius = D(S(5)) + D(S(1)) / 2.0f;  // 5.5 logical px
+        const D2D1_ELLIPSE circle{
+            D2D1_POINT_2F{left + ringSize / 2.0f, centerY}, radius, radius};
+        const float strokeWidth = D(S(2));
+        const nc::Rgba track = blendColor(nc::Rgba{204, 204, 204, 77}, g_theme.statusBarBackground);        g_brush->SetColor(toD2D(track));
+        g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth);
+
+        const float fraction =
+            std::clamp(static_cast<float>(context.percent()) / 100.0f, 0.0f, 1.0f);
+        if (fraction > 0.001f) {
+            // 2 pi r, starting at -90 degrees (12 o'clock), like the SVG's
+            // rotate(-90 7 7) (client.js ContextMeter col 12959).
+            const float circumference = 6.2831853f * radius;
+            const float sweep = circumference * fraction;
+            const float startAngle = -1.5707963f;  // -90 degrees
+            const float endAngle = startAngle + 6.2831853f * fraction;
+            const D2D1_POINT_2F center{circle.point.x, circle.point.y};
+            D2D1_POINT_2F start{center.x + radius * std::cos(startAngle),
+                                center.y + radius * std::sin(startAngle)};
+            D2D1_POINT_2F end{center.x + radius * std::cos(endAngle),
+                              center.y + radius * std::sin(endAngle)};
+            // A full circle needs two arcs, not one degenerate sweep.
+            if (fraction >= 0.999f) {
+                const D2D1_POINT_2F mid{center.x + radius * std::cos(startAngle + 3.1415927f),
+                                        center.y + radius * std::sin(startAngle + 3.1415927f)};
+                D2D1_ARC_SEGMENT arcs[2] = {
+                    {mid, D2D1_SIZE_F{radius, radius}, 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                     D2D1_ARC_SIZE_SMALL},
+                    {start, D2D1_SIZE_F{radius, radius}, 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                     D2D1_ARC_SIZE_SMALL}};
+                g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth);
+                (void)arcs;
+            } else {
+                D2D1_ARC_SEGMENT arc{end,
+                                     D2D1_SIZE_F{radius, radius},
+                                     0.0f,
+                                     D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                     D2D1_ARC_SIZE_SMALL};
+                ID2D1Factory *factory = nullptr;
+                g_renderTarget->GetFactory(&factory);
+                if (factory) {
+                    ID2D1PathGeometry *path = nullptr;
+                    if (SUCCEEDED(factory->CreatePathGeometry(&path)) && path) {
+                        ID2D1GeometrySink *sink = nullptr;
+                        if (SUCCEEDED(path->Open(&sink)) && sink) {
+                            sink->BeginFigure(start, D2D1_FIGURE_BEGIN_FILLED);
+                            sink->AddArc(arc);
+                            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                            sink->Close();
+                            sink->Release();
+                            g_renderTarget->DrawGeometry(path, g_brush, strokeWidth);
+                        }
+                        path->Release();
+                    }
+                    factory->Release();
+                }
+                (void)sweep;
+            }
+        }
+
+        drawText(label, g_fmtUi, g_theme.statusBarForeground,
+                 left + ringSize + gap, static_cast<float>(l.statusBar.top), labelWidth, height);
     }
 }
 // Subtracts one visible child window from the shell clip. Direct2D's DC target
@@ -7428,6 +7692,44 @@ BOOL CALLBACK excludeChildFromClip(HWND child, LPARAM param) {
     return TRUE;
 }
 
+// The shell's clip region: the client rectangle minus every region the painter
+// must not touch. Shared by paint() and --tear-check so the probe measures the
+// real thing rather than a copy that could drift from it.
+//
+// Two kinds of exclusion, deliberately kept together:
+//   * the computed layout rects, where the layout is authoritative (the editor,
+//     the chat panel, the viewer windows — a child may be hidden while its
+//     region is already reserved);
+//   * every real child window, enumerated. Direct2D's DC render target writes
+//     through GDI but is not bounded by the update region, and BindDC resets the
+//     GDI clip, so without this a shell frame paints straight over the sidebar
+//     EDITs (search box, SCM commit message). They repaint right after, which is
+//     the visible tearing: chrome drawn, child erased, child redrawn.
+HRGN shellClipRegion(HWND hwnd, const Layout &layout, const RECT &client) {
+    HRGN clip = CreateRectRgnIndirect(&client);
+    if (!clip) return nullptr;
+
+    const bool editorOnScreen = g_editor != nullptr && !g_showWelcome;
+    auto subtract = [clip](const RECT &rect) {
+        if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+        HRGN region = CreateRectRgnIndirect(&rect);
+        if (region) {
+            CombineRgn(clip, clip, region, RGN_DIFF);
+            DeleteObject(region);
+        }
+    };
+    if (editorOnScreen) subtract(layout.editor);
+    if (g_chatVisible) subtract(layout.chat);
+    if (g_markdownPreview.visible()) subtract(g_markdownPreviewRect);
+    if (g_diffViewer.visible()) subtract(g_diffViewerRect);
+    if (g_hexViewer.visible()) subtract(g_hexViewerRect);
+    if (g_imageViewer.visible()) subtract(g_imageViewerRect);
+    if (g_settingsEditor.visible()) subtract(g_settingsEditorRect);
+    (void)hwnd;
+    EnumChildWindows(g_main, excludeChildFromClip, reinterpret_cast<LPARAM>(clip));
+    return clip;
+}
+
 void paint() {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(g_main, &ps);
@@ -7449,39 +7751,19 @@ void paint() {
     // render target writes through GDI but is not bounded by the update region,
     // so without this clip any shell repaint also paints over Scintilla and the
     // editor flashes white/grey on every scroll.
+    // Exclude every real child window from the shell's DC, not a hand-written
+    // list. Direct2D's DC render target writes through GDI but is not bounded by
+    // the update region, and BindDC resets the GDI clip, so a shell frame paints
+    // straight over the editor, the viewer windows and — critically — the sidebar
+    // EDITs (search box, SCM commit message). Those repaint themselves afterwards,
+    // which is the visible tearing: the chrome is drawn, the child is erased by it,
+    // and the child repaints a moment later. The manual rects below stay because
+    // for those the computed layout is authoritative (a child may be hidden while
+    // its region is already reserved), but the enumeration is what covers children
+    // added later without anyone remembering to extend this list.
     const Layout layout = computeLayout(g_main);
     const bool editorOnScreen = g_editor != nullptr && !g_showWelcome;
-    HRGN clip = CreateRectRgnIndirect(&client);
-    if (editorOnScreen) {
-        HRGN editorRegion = CreateRectRgnIndirect(&layout.editor);
-        CombineRgn(clip, clip, editorRegion, RGN_DIFF);
-        DeleteObject(editorRegion);
-    }
-    if (g_chatVisible) {
-        HRGN chatRegion = CreateRectRgnIndirect(&layout.chat);
-        CombineRgn(clip, clip, chatRegion, RGN_DIFF);
-        DeleteObject(chatRegion);
-    }
-    if (g_markdownPreview.visible() && g_markdownPreviewRect.right > g_markdownPreviewRect.left) {
-        HRGN previewRegion = CreateRectRgnIndirect(&g_markdownPreviewRect);
-        CombineRgn(clip, clip, previewRegion, RGN_DIFF);
-        DeleteObject(previewRegion);
-    }
-    if (g_diffViewer.visible() && g_diffViewerRect.right > g_diffViewerRect.left) {
-        HRGN diffRegion = CreateRectRgnIndirect(&g_diffViewerRect);
-        CombineRgn(clip, clip, diffRegion, RGN_DIFF);
-        DeleteObject(diffRegion);
-    }
-    if (g_hexViewer.visible() && g_hexViewerRect.right > g_hexViewerRect.left) {
-        HRGN viewerRegion = CreateRectRgnIndirect(&g_hexViewerRect);
-        CombineRgn(clip, clip, viewerRegion, RGN_DIFF);
-        DeleteObject(viewerRegion);
-    }
-    if (g_imageViewer.visible() && g_imageViewerRect.right > g_imageViewerRect.left) {
-        HRGN viewerRegion = CreateRectRgnIndirect(&g_imageViewerRect);
-        CombineRgn(clip, clip, viewerRegion, RGN_DIFF);
-        DeleteObject(viewerRegion);
-    }
+    HRGN clip = shellClipRegion(g_main, layout, client);
     SelectClipRgn(dc, clip);
     DeleteObject(clip);
 
@@ -7581,10 +7863,12 @@ void layoutChildren() {
         if (g_hexViewer.hwnd()) g_hexViewer.hide();
         if (g_imageViewer.hwnd()) g_imageViewer.hide();
         if (g_diffViewer.hwnd()) g_diffViewer.hide();
+        if (g_settingsEditor.hwnd()) g_settingsEditor.hide();
         g_markdownPreviewRect = RECT{};
         g_hexViewerRect = RECT{};
         g_imageViewerRect = RECT{};
         g_diffViewerRect = RECT{};
+        g_settingsEditorRect = RECT{};
         return;
     }
 
@@ -7663,6 +7947,14 @@ void layoutChildren() {
         g_diffViewer.show();
         g_diffViewerRect = activeEditorRect;
         ShowWindow(g_editor, SW_HIDE);
+    } else if (editorMode == EditorSettings && g_settingsEditor.hwnd()) {
+        // The Settings editor owns the whole editor band, scrollbar strip
+        // included: VS Code gives it the full editor group, and the shell's
+        // scrollbar would belong to a Scintilla document it does not have.
+        g_settingsEditor.reposition(activeEditorRect);
+        g_settingsEditorRect = activeEditorRect;
+        g_settingsEditor.show();
+        ShowWindow(g_editor, SW_HIDE);
     }
 
     if (editorMode != EditorMarkdownPreview && editorMode != EditorMarkdownEditor &&
@@ -7672,6 +7964,7 @@ void layoutChildren() {
     if (editorMode != EditorHex && g_hexViewer.hwnd()) g_hexViewer.hide();
     if (editorMode != EditorImage && g_imageViewer.hwnd()) g_imageViewer.hide();
     if (editorMode != EditorDiff && g_diffViewer.hwnd()) g_diffViewer.hide();
+    if (editorMode != EditorSettings && g_settingsEditor.hwnd()) g_settingsEditor.hide();
 
     // Keep the find widget anchored to the editor's top-right corner.
     g_findBar.setEditor(g_editor);
@@ -13626,6 +13919,7 @@ void executeCommand(int command) {
         case CmdQuickFix: openCodeActions(); break;
         case CmdColorTheme: showThemePicker(); break;
         case CmdOpenSettings: openSettingsFile(); break;
+    case CmdOpenSettingsUI: openSettingsEditor(); break;
         case CmdCloseOthers: closeTabsOtherThan(g_activeTab); break;
         case CmdCloseToRight: closeTabsToTheRight(g_activeTab); break;
         case CmdTogglePinTab: togglePinActiveTab(); break;
@@ -14074,6 +14368,22 @@ public:
         return request.ok;
     }
 
+    // ask_user_question: the options become the dialog's buttons, which is the
+    // closest VS Code-shaped surface this app already has. A question with no
+    // options is a yes/no confirmation, so it falls back to that.
+    bool askChoice(const std::wstring &title, const std::wstring &detail,
+                   const std::vector<std::wstring> &options, int &chosen) override {
+        if (!g_main) return false;
+        nc::AiAskRequest request;
+        request.title = title;
+        request.detail = detail;
+        request.options = options;
+        SendMessageW(g_main, nc::kAiAskMessage, 0, reinterpret_cast<LPARAM>(&request));
+        if (!request.ok) return false;
+        chosen = request.chosen;
+        return true;
+    }
+
     bool applySelectionEdit(const std::string &text) override {
         if (!g_editor) return false;
         SendMessageW(g_editor, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(text.c_str()));
@@ -14110,6 +14420,48 @@ void handleAiDiagnostics(nc::AiDiagRequest *request) {
                narrow(problem.message) + "\n";
     }
     request->text = std::move(out);
+}
+
+// ask_user_question. Each option becomes a dialog button; the user's pick is
+// reported back as an index. A question without options keeps the confirm shape
+// so "do you want me to continue?" still works.
+void handleAiAsk(nc::AiAskRequest *request) {
+    if (request->options.empty()) {
+        const std::vector<nc::DialogButton> buttons{
+            {nc::T(nc::Str::Ok), IDYES, true, false},
+            {nc::T(nc::Str::Cancel), IDCANCEL, false, true},
+        };
+        const int result = showDialog(request->title, request->detail, nc::DialogIcon::Info,
+                                      buttons, IDYES, IDCANCEL);
+        request->ok = result == IDYES;
+        request->chosen = request->ok ? 0 : -1;
+        return;
+    }
+    std::vector<nc::DialogButton> buttons;
+    for (size_t i = 0; i < request->options.size(); ++i) {
+        nc::DialogButton button;
+        button.label = request->options[i];
+        // Buttons report ids, and the ids have to survive the round trip; a
+        // question can offer more options than there are distinct dialog ids.
+        button.id = static_cast<int>(1000 + i);
+        button.primary = i == 0;
+        buttons.push_back(std::move(button));
+    }
+    nc::DialogButton cancel;
+    cancel.label = nc::T(nc::Str::Cancel);
+    cancel.id = IDCANCEL;
+    cancel.cancel = true;
+    buttons.push_back(std::move(cancel));
+
+    const int result = showDialog(request->title, request->detail, nc::DialogIcon::Info, buttons,
+                                  1000, IDCANCEL);
+    if (result >= 1000 && result < static_cast<int>(1000 + request->options.size())) {
+        request->ok = true;
+        request->chosen = result - 1000;
+    } else {
+        request->ok = false;
+        request->chosen = -1;
+    }
 }
 
 void handleAiConfirm(nc::AiConfirmRequest *request) {
@@ -14209,6 +14561,14 @@ int runAiCheck(const std::wstring &prompt, bool withTools) {
                      session.config().model.c_str(), withTools ? 1 : 0,
                      nc::narrowUtf8(effectivePrompt).c_str(), transcript.c_str(), error.c_str(),
                      session.messageCount());
+        // Context accounting: the resolved route and what the session measured,
+        // so a real key run proves the meter, the threshold and the gauge state
+        // end to end.
+        const nc::ContextState context = session.contextState();
+        std::fprintf(file,
+                     "window=%d used=%d percent=%d threshold=%d retain=%d compactions=%d\n",
+                     context.contextWindow, context.usedTokens, context.percent(),
+                     context.thresholdTokens, context.retainTokens, context.compactions);
         std::fclose(file);
     }
     if (!error.empty()) return 1;
@@ -14257,6 +14617,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case nc::kAiConfirmMessage:
             handleAiConfirm(reinterpret_cast<nc::AiConfirmRequest *>(lParam));
             return 0;
+        case nc::kAiAskMessage:
+            handleAiAsk(reinterpret_cast<nc::AiAskRequest *>(lParam));
+            return 0;
         case kTagSyncMessage:
             g_tagSyncPending = false;
             syncLinkedTagEdit();
@@ -14285,6 +14648,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_inlineChat.setDpi(g_dpi);
             g_modelDialog.setDpi(g_dpi);
             g_markdownPreview.setDpi(g_dpi);
+            g_settingsEditor.setDpi(g_dpi);
             g_hexViewer.setDpi(g_dpi);
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
@@ -15285,6 +15649,131 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 autoSaveTick();
                 if (++tick % 4 == 0) checkDiskChanges();
             }
+            if (wParam == 48) {
+                // --settings-ui-check: drive the Settings editor through its real
+                // entry points (open the tab, search, change a value) and write
+                // build\settings-ui-check.txt. The widget is a GDI child, so a
+                // desktop capture is not a reliable signal; this is.
+                KillTimer(hwnd, 48);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\settings-ui-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w, ccs=UTF-8") == 0 && file) {
+                    // 1. Open the tab through the command, exactly as Ctrl+, does.
+                    //    The Settings editor is an editor tab, so its width is the
+                    //    editor group's, and VS Code hides the TOC below 700 px
+                    //    (settingsEditor2.ts:118-119). The side bar and the chat
+                    //    sidebar are hidden first so the group is wide enough to
+                    //    show it: a probe that never shows the TOC cannot prove it.
+                    WINDOWPLACEMENT saved{};
+                    saved.length = sizeof(saved);
+                    GetWindowPlacement(g_main, &saved);
+                    const bool savedSidebar = g_sidebarVisible;
+                    const bool savedChat = g_chatVisible;
+                    ShowWindow(g_main, SW_MAXIMIZE);
+                    if (g_sidebarVisible) executeCommand(CmdToggleSidebar);
+                    if (g_chatVisible) toggleChat();
+                    UpdateWindow(g_main);
+                    const int tabsBefore = static_cast<int>(g_tabs.size());
+                    executeCommand(CmdOpenSettingsUI);
+                    UpdateWindow(g_main);
+                    const bool opened = activeEditorMode() == EditorSettings;
+                    fwprintf(file, L"open tabsBefore=%d tabsAfter=%d mode=%d title=[%ls]\n",
+                             tabsBefore, static_cast<int>(g_tabs.size()),
+                             activeEditorMode(), g_fileName.c_str());
+
+                    // 2. The initial state: category, row count, geometry.
+                    fwprintf(file, L"initial %ls\n", g_settingsEditor.diagnostics().c_str());
+
+                    // 3. Re-opening must reuse the same tab (VS Code does).
+                    executeCommand(CmdOpenSettingsUI);
+                    fwprintf(file, L"reopen tabs=%d reused=%d\n",
+                             static_cast<int>(g_tabs.size()),
+                             static_cast<int>(g_tabs.size()) == tabsBefore + 1 ? 1 : 0);
+
+                    // 4. A real write first, so @modified has something to find.
+                    const bool before = g_settings.editor.formatOnSave;
+                    std::string value;
+                    nc::settingGet(g_settings, "editor.formatOnSave", &value);
+                    nc::settingSet(&g_settings, "editor.formatOnSave", before ? "false" : "true");
+                    std::string after;
+                    nc::settingGet(g_settings, "editor.formatOnSave", &after);
+                    fwprintf(file,
+                             L"write key=editor.formatOnSave before=%hs toggled=%hs "
+                             L"modified=%d\n",
+                             value.c_str(), after.c_str(),
+                             nc::settingModified(g_settings, "editor.formatOnSave") ? 1 : 0);
+
+                    // 5. Search: a query narrows the list, @modified lists only
+                    //    settings whose value differs from the default.
+                    g_settingsEditor.setQueryForTest(L"font");
+                    fwprintf(file, L"searchFont %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.setQueryForTest(L"zzzznomatch");
+                    fwprintf(file, L"searchNone %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.setQueryForTest(L"@modified");
+                    fwprintf(file, L"searchModified %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.setQueryForTest(L"");
+                    fwprintf(file, L"searchCleared %ls\n", g_settingsEditor.diagnostics().c_str());
+                    // Restore the value so the probe is idempotent.
+                    nc::settingSet(&g_settings, "editor.formatOnSave", before ? "true" : "false");
+
+                    // 6. A rejected value must not be written (a number key with
+                    //    text, a ratio outside 0..1).
+                    fwprintf(file, L"reject tabSizeText=%d thresholdOverOne=%d\n",
+                             nc::settingSet(&g_settings, "editor.tabSize", "abc") ? 1 : 0,
+                             nc::settingSet(&g_settings, "kanadeai.compact.thresholdRatio", "1.5")
+                                 ? 1 : 0);
+
+                    // 7. The TOC must list every category that has rows, and the
+                    //    selection must move between them.
+                    g_settingsEditor.setQueryForTest(L"");
+                    fwprintf(file, L"toc %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.selectCategoryForTest("Features", "Chat");
+                    fwprintf(file, L"tocChat %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.selectCategoryForTest("Commonly Used", "");
+                    fwprintf(file, L"tocCommon %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.selectCategoryForTest("Text Editor", "");
+
+                    // 8. The compaction policy the editor exposes is the one the
+                    //    backend reads.
+                    const nc::CompactPolicy policy = nc::aiCompactPolicy();
+                    fwprintf(file,
+                             L"compactPolicy threshold=%.2f headroom=%d retain=%.2f auto=%d\n",
+                             policy.thresholdRatio, policy.headroomTokens, policy.retainRatio,
+                             policy.autoCompact ? 1 : 0);
+
+                    // 9. The resolved trigger for the active route, so the numbers
+                    //    the status bar shows are traceable.
+                    const nc::AiConfig config = nc::loadAiConfig();
+                    nc::CompactSpec spec;
+                    std::string error;
+                    if (nc::resolveCompactSpec(policy, config.contextWindow, config.maxTokens, spec,
+                                               error)) {
+                        fwprintf(file,
+                                 L"spec window=%d reserved=%d threshold=%d retain=%d\n",
+                                 config.contextWindow, config.maxTokens, spec.thresholdTokens,
+                                 spec.retainTokens);
+                    } else {
+                        fwprintf(file, L"spec error=[%hs]\n", error.c_str());
+                    }
+                    fwprintf(file, L"opened=%d\n", opened ? 1 : 0);
+                    std::fclose(file);
+                    if (g_settingsUiHold) {
+                        // Leave the editor open on the first category, maximised,
+                        // so a capture shows the real rendering.
+                        g_settingsEditor.selectCategoryForTest("Text Editor", "");
+                        InvalidateRect(g_main, nullptr, TRUE);
+                        UpdateWindow(g_main);
+                        return 0;
+                    }
+                    if (g_sidebarVisible != savedSidebar) executeCommand(CmdToggleSidebar);
+                    if (g_chatVisible != savedChat) toggleChat();
+                    SetWindowPlacement(g_main, &saved);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
             if (wParam == 12) { KillTimer(hwnd, 12); toggleSplit(); SetTimer(g_main, 13, 900, nullptr); }
             if (wParam == 13) { KillTimer(hwnd, 13); toggleSplit(); }
             if (wParam == 11) { KillTimer(hwnd, 11); { wchar_t dp[MAX_PATH]{}; GetModuleFileNameW(nullptr, dp, MAX_PATH); PathRemoveFileSpecW(dp); writeDiagnostics(std::wstring(dp) + L"\\nightcode-diag.txt"); } }
@@ -16125,6 +16614,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     showEolStatusPicker();
                     return 0;
                 }
+                // The context gauge opens the chat sidebar, where the compaction
+                // command lives — the same move VS Code makes: its gauge sits in
+                // the chat UI and the status entry opens the chat status.
+                if (g_statusContextRect.right > g_statusContextRect.left &&
+                    PtInRect(&g_statusContextRect, pt)) {
+                    if (!g_chatVisible) toggleChat();
+                    return 0;
+                }
             }
             return 0;
         }
@@ -16337,6 +16834,25 @@ void applyThemeEverywhere() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// Re-applies the settings the Settings editor can change to every open editor:
+// indentation, white space, guides, folding, the font size and the shell's own
+// list metrics. VS Code pushes a configuration change to every editor; this is
+// the native equivalent, called from the editor's `apply` callback.
+void applySettingsToEditors() {
+    // editor.fontSize drives the Scintilla font, which is per-language.
+    for (Tab &tab : g_tabs) {
+        if (!tab.editor) continue;
+        applyEditorOptions(tab.editor, tab.tabSize, tab.insertSpaces);
+        setEditorLanguage(tab.editor, tab.language);
+        applyFoldingToEditor(tab.editor, tab.language);
+    }
+    // The minimap caches its rendered strip, and the shell reads the rest live.
+    g_minimap.invalidate();
+    rebuildTextFormats();
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
 // "Preferences: Open Settings (JSON)". Writes the current values first when the
 // file does not exist yet, so the editor never opens an empty document.
 void openSettingsFile() {
@@ -16349,6 +16865,58 @@ void openSettingsFile() {
         }
     }
     openFile(path);
+}
+
+// "Preferences: Open Settings" (workbench.action.openSettings): the Settings
+// editor as an editor tab. VS Code reuses an existing Settings tab; so does this,
+// which also keeps the selected category and the scroll position.
+void openSettingsEditor() {
+    if (g_settingsEditor.hwnd()) {
+        for (size_t i = 0; i < g_tabs.size(); ++i) {
+            if (g_tabs[i].mode == EditorSettings) {
+                activateTab(static_cast<int>(i));
+                return;
+            }
+        }
+    }
+    HWND editor = createTabEditor();
+    if (!editor) return;
+    storeActiveTab();
+
+    Tab tab;
+    tab.editor = editor;
+    tab.title = nc::isChinese() ? L"设置" : L"Settings";
+    tab.group = g_activeGroup;
+    tab.mode = EditorSettings;
+    tab.language = nc::LanguageId::PlainText;
+    setEditorLanguage(editor, tab.language);
+    g_tabs.push_back(tab);
+
+    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+    g_groupActive[g_activeGroup] = g_activeTab;
+    g_editor = editor;
+    g_filePath.clear();
+    g_fileName = tab.title;
+    g_dirty = false;
+    g_showWelcome = false;
+
+    if (!g_settingsEditor.hwnd()) {
+        if (g_settingsEditor.create(g_main, g_assetDir)) {
+            g_settingsEditor.setTheme(g_theme);
+            // A change is written to settings.json by the editor itself; the shell
+            // re-applies it so the theme and the editor fonts follow immediately.
+            g_settingsEditor.bind(&g_settings, [] {
+                loadTheme();
+                applyThemeEverywhere();
+                applySettingsToEditors();
+                if (g_settingsEditor.hwnd()) g_settingsEditor.setTheme(g_theme);
+            });
+        }
+    }
+    g_settingsEditor.reload();
+    layoutChildren();
+    updateTitle();
+    InvalidateRect(g_main, nullptr, TRUE);
 }
 
 // "Preferences: Color Theme" (workbench.action.selectTheme). Lists the bundled
@@ -16414,47 +16982,56 @@ bool handleShortcut(WPARAM key) {
 
     // Chord prefix handling must come first: while Ctrl+K is pending, the next
     // key belongs to the chord and must not also run its own shortcut.
+    //
+    // The second key is matched WITHOUT requiring Ctrl to still be held. VS Code
+    // binds `workbench.action.editor.changeLanguageMode` as the chord `ctrl+k m`,
+    // and its keybinding resolver keeps the chord alive while the prefix key is
+    // down, then lets the next key land on its own — so Ctrl+K, release, M opens
+    // the language picker. Requiring Ctrl here is what forced this app to hold
+    // Ctrl across the whole chord, which is the reported difference.
     if (g_pendingChord) {
         const WPARAM pending = g_pendingChord;
         g_pendingChord = 0;
         KillTimer(g_main, 24);
-        if (pending == 'K' && !alt && !shift && key == 'M') {
-            openLanguagePicker();
-        } else if (pending == 'K' && !alt && !shift && key == 'I') {
-            // editor.action.showHover: Ctrl+K Ctrl+I.
-            requestLspHover();
-        } else if (pending == 'K' && !alt && !shift && key == 'F') {
-            // editor.action.formatSelection: Ctrl+K Ctrl+F.
-            executeCommand(CmdFormatSelection);
-        } else if (pending == 'K' && !alt && !shift && key == 'X') {
-            // editor.action.trimTrailingWhitespace: Ctrl+K Ctrl+X.
-            executeCommand(CmdTrimTrailingWhitespace);
-        } else if (pending == 'K' && !alt && !shift && key == 'U') {
-            // editor.action.removeCommentLine: Ctrl+K Ctrl+U. VS Code also binds this
-            // to closeUnmodifiedEditors at a higher weight, but this build has no such
-            // command, so the comment one wins (as the published shortcut table says).
-            toggleLineComment();
-        } else if (pending == 'K' && !alt && !shift && key == 'W') {
-            // workbench.action.closeAllEditors: Ctrl+K Ctrl+W.
-            executeCommand(CmdCloseAllTabs);
-        } else if (pending == 'K' && !alt && !shift && key == 'S') {
-            // workbench.action.files.saveAll: Ctrl+K S.
-            saveAllDocuments();
-        } else if (pending == 'K' && !alt && !shift && key == 'L') {
-            // editor.toggleFold: Ctrl+K Ctrl+L.
-            executeCommand(CmdFoldToggle);
-        } else if (pending == 'K' && !alt && !shift && key == '0') {
-            // editor.foldAll: Ctrl+K Ctrl+0.
-            executeCommand(CmdFoldAll);
-        } else if (pending == 'K' && !alt && !shift && key == 'J') {
-            // editor.unfoldAll: Ctrl+K Ctrl+J.
-            executeCommand(CmdUnfoldAll);
+        if (pending == 'K' && !alt) {
+            switch (key) {
+                case 'M': openLanguagePicker(); return true;
+                // editor.action.showHover: Ctrl+K Ctrl+I.
+                case 'I': requestLspHover(); return true;
+                // editor.action.formatSelection: Ctrl+K Ctrl+F.
+                case 'F': executeCommand(CmdFormatSelection); return true;
+                // editor.action.trimTrailingWhitespace: Ctrl+K Ctrl+X.
+                case 'X': executeCommand(CmdTrimTrailingWhitespace); return true;
+                // editor.action.removeCommentLine: Ctrl+K Ctrl+U. VS Code also binds
+                // this to closeUnmodifiedEditors at a higher weight, but this build has
+                // no such command, so the comment one wins.
+                case 'U': toggleLineComment(); return true;
+                // workbench.action.closeAllEditors: Ctrl+K Ctrl+W.
+                case 'W': executeCommand(CmdCloseAllTabs); return true;
+                // workbench.action.files.saveAll: Ctrl+K S.
+                case 'S': saveAllDocuments(); return true;
+                // editor.toggleFold: Ctrl+K Ctrl+L.
+                case 'L': executeCommand(CmdFoldToggle); return true;
+                // editor.foldAll: Ctrl+K Ctrl+0.
+                case '0': executeCommand(CmdFoldAll); return true;
+                // editor.unfoldAll: Ctrl+K Ctrl+J.
+                case 'J': executeCommand(CmdUnfoldAll); return true;
+                default: break;
+            }
         }
+        // An unbound second key consumes the chord and does nothing, like VS Code.
         return true;
     }
     if (ctrl && !shift && !alt && key == 'K') {
         g_pendingChord = 'K';
         SetTimer(g_main, 24, 2000, nullptr);
+        return true;
+    }
+
+    // Ctrl+, : workbench.action.openSettings (the Settings editor). VS Code binds
+    // it to the comma key, which arrives as VK_OEM_COMMA.
+    if (ctrl && !shift && !alt && (key == VK_OEM_COMMA || key == ',')) {
+        executeCommand(CmdOpenSettingsUI);
         return true;
     }
 
@@ -16983,6 +17560,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         });
     }
     if (g_markdownPreview.create(g_main, g_assetDir)) g_markdownPreview.setTheme(g_theme);
+    if (g_settingsEditor.create(g_main, g_assetDir)) {
+        g_settingsEditor.setTheme(g_theme);
+        g_settingsEditor.setDpi(g_dpi);
+        g_settingsEditor.bind(&g_settings, [] {
+            loadTheme();
+            applyThemeEverywhere();
+            applySettingsToEditors();
+            if (g_settingsEditor.hwnd()) g_settingsEditor.setTheme(g_theme);
+        });
+    }
     g_markdownPreview.setScrollHandler([](int scroll, int maximum) {
         if (g_syncingPreviewScroll || !g_editor || maximum <= 0 ||
             activeEditorMode() != EditorMarkdownEditor) {
@@ -17044,6 +17631,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoSearch = true;
                 } else if (arg == L"--sidebar-check") {
                     g_sidebarCheck = true;
+                } else if (arg == L"--tear-check") {
+                    g_tearCheck = true;
                 } else if (arg == L"--ui-check") {
                     g_uiCheck = true;
                 } else if (arg == L"--demo-new") {
@@ -17059,6 +17648,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoPalette = true;
                 } else if (arg == L"--demo-language") {
                     g_demoLanguage = true;
+                } else if (arg == L"--chord-check") {
+                    g_chordCheck = true;
                 } else if (arg == L"--demo-empty") {
                     g_demoEmpty = true;
                 } else if (arg == L"--demo-dialog") {
@@ -17131,6 +17722,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_foldCheck = true;
                 } else if (arg == L"--settings-check") {
                     g_settingsCheck = true;
+                } else if (arg == L"--settings-ui-check") {
+                    g_settingsUiCheck = true;
+                } else if (arg == L"--settings-ui-hold") {
+                    g_settingsUiHold = true;
                 } else if (arg == L"--tab-check") {
                     g_tabCheck = true;
                 } else if (arg == L"--codeaction-check") {
@@ -17147,6 +17742,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_sashCheck = true;
                 } else if (arg == L"--touch-check") {
                     g_touchCheck = true;
+                } else if (arg == L"--menu-check") {
+                    g_menuCheck = true;
                 } else if (arg == L"--mention-check") {
                     g_mentionCheck = true;
                 } else if (arg == L"--mention-insert-check") {
@@ -17306,9 +17903,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         if (FILE *file = nullptr;
             _wfopen_s(&file, (std::wstring(module) + L"\\sash-check.txt").c_str(), L"wb") == 0 &&
             file) {
-            std::fprintf(file, "chat=%d sidebar=%d chat_rect=%d sidebar_rect=%d\n", g_chatWidth,
-                         g_sideBarWidth, layout.chat.right - layout.chat.left,
-                         layout.sidebar.right - layout.sidebar.left);
+            std::fprintf(file, "chat=%d sidebar=%d chat_rect=%ld sidebar_rect=%ld\n", g_chatWidth,
+                         g_sideBarWidth,
+                         static_cast<long>(layout.chat.right - layout.chat.left),
+                         static_cast<long>(layout.sidebar.right - layout.sidebar.left));
             std::fprintf(file, "%s\n", splitEvidence.c_str());
             std::fclose(file);
         }
@@ -18238,6 +18836,44 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_demoLanguage) {
         SetTimer(g_main, 25, 700, nullptr);
     }
+    if (g_chordCheck) {
+        // --chord-check: drive the chord the way the real message loop does. The
+        // interesting case is Ctrl+K, then releasing Ctrl, then M. GetKeyState
+        // cannot be faked, so the probe sets the pending chord the prefix key would
+        // have set and then calls handleShortcut('M') with no modifier held — which
+        // is exactly the state the old code rejected.
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+
+        // 1. The prefix key arms the chord; 2. the second key is pressed with Ctrl
+        // released, which is exactly the state the old code rejected.
+        g_pendingChord = 'K';
+        const bool consumed = handleShortcut('M');
+        const bool pickerOpened = g_palette.visible() || g_paletteMode == PaletteLanguage;
+        const int chordCleared = g_pendingChord == 0 ? 1 : 0;
+
+        // 3. An unbound second key must consume the chord and do nothing.
+        g_pendingChord = 'K';
+        const bool unboundConsumed = handleShortcut('Z');
+        const int stillPending = g_pendingChord != 0 ? 1 : 0;
+
+        // Close whatever the picker opened so the probe can exit.
+        if (g_palette.visible()) g_palette.hide();
+
+        FILE *file = nullptr;
+        const std::wstring log = std::wstring(module) + L"\\chord-check.txt";
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "ctrl_released_m_consumed=%d picker=%d chord_cleared=%d\n"
+                         "unbound_consumed=%d still_pending=%d\n",
+                         consumed ? 1 : 0, pickerOpened ? 1 : 0, chordCleared,
+                         unboundConsumed ? 1 : 0, stillPending);
+            std::fclose(file);
+        }
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+        return 0;
+    }
     if (g_formatCheck) {
         SetTimer(g_main, 46, 1200, nullptr);  // poll readiness, then format
     }
@@ -18260,6 +18896,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_foldCheck) SetTimer(g_main, 34, 900, nullptr);
     if (g_settingsCheck) SetTimer(g_main, 35, 900, nullptr);
+    if (g_settingsUiCheck) SetTimer(g_main, 48, 900, nullptr);
     if (g_tabCheck) SetTimer(g_main, 36, 900, nullptr);
     if (g_codeActionCheck) SetTimer(g_main, 37, 1200, nullptr);
     if (g_findCheck) SetTimer(g_main, 38, 900, nullptr);
@@ -18460,6 +19097,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         InvalidateRect(g_main, nullptr, TRUE);
         UpdateWindow(g_main);
         writeSidebarCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+    if (g_tearCheck) {
+        // Create the sidebar EDITs and the SCM message box so the enumeration has
+        // the children that used to be painted over, then report the clip. The
+        // window must really be shown first: IsWindowVisible() is false before
+        // ShowWindow, and the probe would report an empty result.
+        ShowWindow(g_main, SW_SHOW);
+        searchEnsureEdits();
+        g_showingResults = true;
+        g_activityIndex = 1;
+        runFindInFilesWith("alpha");
+        scmEnsureMessageEdit();
+        layoutChildren();
+        UpdateWindow(g_main);
+        writeTearCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+    if (g_menuCheck) {
+        // No paint is needed: this reads the same font, layout and hit test the
+        // painter uses, so it is deterministic even on a window that never showed.
+        layoutChildren();
+        writeMenuCheck();
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
     if (g_uiCheck) {

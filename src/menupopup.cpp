@@ -34,6 +34,7 @@ struct State {
     int dpi = 96;
     int width = 0;
     int height = 0;
+    bool leaveTracking = false;
     std::vector<int> itemTop;
     std::vector<int> itemHeight;
 };
@@ -86,11 +87,17 @@ void computeLayout(State &state, HDC dc) {
     state.height = y + S(state, kPadY);
 }
 
-int hitTest(const State &state, int y) {
+// The popup holds mouse capture, so WM_MOUSEMOVE keeps arriving after the cursor
+// has left the menu entirely: coordinates can be negative or past the right edge.
+// Comparing only y highlighted a row for a cursor that was never over it, which
+// read as "the row lights up just because of the y coordinate". Both axes are
+// checked, and anything outside the client rectangle is not a row.
+int hitTest(const State &state, POINT pt) {
+    if (pt.x < 0 || pt.x >= state.width || pt.y < 0 || pt.y >= state.height) return -1;
     for (int k = 0; k < state.count; ++k) {
         const int top = state.itemTop[static_cast<size_t>(k)];
         const int bottom = top + state.itemHeight[static_cast<size_t>(k)];
-        if (y >= top && y < bottom) return k;
+        if (pt.y >= top && pt.y < bottom) return k;
     }
     return -1;
 }
@@ -131,6 +138,13 @@ void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
 void paint(State &state, HWND hwnd, HDC dc) {
     RECT client{};
     GetClientRect(hwnd, &client);
+
+    // The menu font must be selected *before* any text is drawn. CreateFontW in
+    // showMenuPopup only measures the labels; without this SelectObject every
+    // DrawTextW fell through to the DC's default System font, which is what made
+    // the whole menu render in the Win3.x bitmap face.
+    HGDIOBJ previousFont = nullptr;
+    if (state.font) previousFont = SelectObject(dc, state.font);
 
     HBRUSH background = CreateSolidBrush(RGB(state.theme.widgetBackground.r,
                                              state.theme.widgetBackground.g,
@@ -197,6 +211,8 @@ void paint(State &state, HWND hwnd, HDC dc) {
                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
     }
+
+    if (previousFont) SelectObject(dc, previousFont);
 }
 
 LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -215,13 +231,31 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_MOUSEMOVE: {
             if (!state) return 0;
-            const int index = hitTest(*state, GET_Y_LPARAM(lParam));
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const int index = hitTest(*state, pt);
             if (index != state->hover) {
                 state->hover = index;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            // Leaving the menu must also drop the highlight, which the capture
+            // prevents WM_MOUSELEAVE from doing on its own.
+            if (index < 0 && state->leaveTracking) {
+                state->leaveTracking = false;
+            }
+            if (!state->leaveTracking) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+                state->leaveTracking = TrackMouseEvent(&track) != 0;
+            }
             return 0;
         }
+        case WM_MOUSELEAVE:
+            if (!state) return 0;
+            state->leaveTracking = false;
+            if (state->hover != -1) {
+                state->hover = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_LBUTTONDOWN: {
             if (!state) return 0;
             RECT client{};
@@ -232,8 +266,45 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
-            state->hover = hitTest(*state, point.y);
+            state->hover = hitTest(*state, point);
             commit(*state, hwnd);
+            return 0;
+        }
+        case WM_TOUCH: {
+            // Menus are owned popups: without RegisterTouchWindow a finger arrives
+            // only as promoted mouse input, and promotion is off for a window that
+            // holds capture. Handling tap down (highlight) / tap up (commit) here
+            // makes "tap a menu item" work on a touch screen.
+            if (!state) return 0;
+            const UINT count = LOWORD(wParam);
+            std::vector<TOUCHINPUT> inputs(count);
+            if (!GetTouchInputInfo(reinterpret_cast<HTOUCHINPUT>(lParam), count,
+                                   inputs.data(), sizeof(TOUCHINPUT))) {
+                return DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            POINT at{static_cast<int>(TOUCH_COORD_TO_PIXEL(inputs[0].x)),
+                     static_cast<int>(TOUCH_COORD_TO_PIXEL(inputs[0].y))};
+            ScreenToClient(hwnd, &at);
+            const bool inside = PtInRect(&client, at) != 0;
+            const bool up = (inputs[0].dwFlags & TOUCHEVENTF_UP) != 0;
+            CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
+
+            if (!inside) {
+                // A finger outside the menu dismisses it, like a click elsewhere.
+                if (up) {
+                    state->running = false;
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                return 0;
+            }
+            const int index = hitTest(*state, at);
+            if (index != state->hover) {
+                state->hover = index;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (up) commit(*state, hwnd);
             return 0;
         }
         case WM_KEYDOWN: {
@@ -271,11 +342,21 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// The menu must use the same family and size as the rest of the chrome, or it
+// falls back to the DC's bitmap System font (the Win3.x look). Shared by the
+// popup and probeMenuPopup so the probe measures the font that is really used.
+HFONT createMenuFont(const Theme &theme, int dpi) {
+    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    return CreateFontW(-MulDiv(theme.uiFontSizePx, dpi > 0 ? dpi : 96, 96), 0, 0, 0,
+                       FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, family);
+}
+
 }  // namespace
 
 int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
-                  const Theme &theme) {
-    if (!items || count <= 0) return 0;
+                  const Theme &theme) {    if (!items || count <= 0) return 0;
 
     static bool registered = false;
     if (!registered) {
@@ -297,10 +378,7 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     state.count = count;
     state.theme = theme;
     state.dpi = dpi > 0 ? dpi : 96;
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
-    state.font = CreateFontW(-MulDiv(13, state.dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
-                             FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);
+    state.font = createMenuFont(theme, state.dpi);
     computeLayout(state, screen);
     ReleaseDC(nullptr, screen);
 
@@ -328,6 +406,9 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
                                      MulDiv(10, state.dpi, 96), MulDiv(10, state.dpi, 96));
     SetWindowRgn(hwnd, region, FALSE);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
+    // A menu on a touch screen must be usable by finger: opt in to WM_TOUCH and
+    // handle tap-down (highlight) / tap-up (commit) in popupProc.
+    RegisterTouchWindow(hwnd, 0);
 
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
@@ -374,6 +455,52 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
 
     DeleteObject(state.font);
     return state.chosen;
+}
+
+MenuProbe probeMenuPopup(const MenuItem *items, int count, const Theme &theme) {
+    MenuProbe probe;
+    if (!items || count <= 0) return probe;
+
+    HDC screen = GetDC(nullptr);
+    State state;
+    state.items = items;
+    state.count = count;
+    state.theme = theme;
+    const int dpi = GetDeviceCaps(screen, LOGPIXELSY);
+    state.dpi = dpi > 0 ? dpi : 96;
+    state.font = createMenuFont(theme, state.dpi);
+    computeLayout(state, screen);
+
+    // What the painter will actually select: the height and the TrueType flag are
+    // read back from GDI, not from the request, because a missing family silently
+    // substitutes a bitmap face and that substitution is the bug being guarded.
+    HGDIOBJ previous = SelectObject(screen, state.font);
+    if (previous && previous != HGDI_ERROR) {
+        TEXTMETRICW metrics{};
+        if (GetTextMetricsW(screen, &metrics)) {
+            probe.fontHeight = static_cast<int>(metrics.tmHeight);
+            probe.fontIsTrueType = metrics.tmPitchAndFamily & TMPF_TRUETYPE ? true : false;
+        }
+        SelectObject(screen, previous);
+    }
+
+    probe.width = state.width;
+    probe.height = state.height;
+    probe.firstRowHeight = state.itemHeight.empty() ? 0 : state.itemHeight[0];
+
+    // Hit test the first item from three places: over it, left of the menu, and
+    // right of it. The last two must report "no row" — the coordinate-only hit
+    // test highlighted a row for a cursor that was never horizontally over it.
+    if (!state.itemTop.empty()) {
+        const int rowY = state.itemTop[0] + state.itemHeight[0] / 2;
+        probe.rowInsideMenu = hitTest(state, POINT{state.width / 2, rowY});
+        probe.rowAboveMenu = hitTest(state, POINT{-10, rowY});
+        probe.rowPastRight = hitTest(state, POINT{state.width + 10, rowY});
+    }
+
+    ReleaseDC(nullptr, screen);
+    DeleteObject(state.font);
+    return probe;
 }
 
 }  // namespace nc

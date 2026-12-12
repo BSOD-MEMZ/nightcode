@@ -76,7 +76,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | KanadeAI sessions: JSON per turn, newest restored on launch, history menu | ✅ | `--ai-chat` → restart → `--diag` |
 | KanadeAI `@` workspace file picker + attachments | ✅ | `--mention-check`, `--mention-insert-check` |
 | Explorer↔editor and editor↔chat sashes (drag, hover line, double-click reset) | ✅ | `--sash-check` |
-| KanadeAI agent loop + tools (SSE, approvals, workspace edit) | ✅ | `--ai-check`, `--ai-check-tools`, `--ai-edit`, `tests/ai_test.cpp` |
+| KanadeAI agent loop + 23 tools (SSE, approvals, jobs, terminals, web) | ✅ | `--ai-check`, `--ai-check-tools`, `--ai-edit`, `tests/ai_test.cpp` |
 | Chat markdown parser/layout | ✅ unit tested | `tests/chatmarkdown_test.cpp` |
 | Markdown Preview / Markdown Editor (custom-editor modes, live split) | ✅ native | `--preview-md`, `--markdown-editor-md`, screenshots |
 | Markdown preview scroll cost: measured document cache + offscreen-block clipping (40 wheel steps over a 3 200-line document) | ✅ | `--preview-check` → cached `layouts=0 paints=40 ms=344`; `NIGHTCODE_NO_MD_CACHE=1` → `layouts=40 paints=40 ms=21906` (≈63×) |
@@ -388,10 +388,18 @@ Tab inserts, any other key dismisses.
 - **Agent loop**: model → `tool_calls` → execute → append `role: tool` results → next model
   step, up to `maxSteps` (24). This is a C++ rewrite of the DSH loop shape, not a port of its
   Cordis packages.
-- **Tools**: `read_file`, `list_dir`, `grep`, `edit_file`, `write_file`, `run_command`,
-  `get_diagnostics`. Paths are constrained to `weakly_canonical(workspace)`; `edit_file`
-  requires a unique match and tolerates CRLF-vs-LF; `run_command` uses a job object with
-  timeout/cancel kill; all output is truncated to 60 KB.
+- **Tools**: 23 model-facing tools in five families. Workspace: `read_file`, `list_dir`,
+  `grep`, `glob`, `read_image`, `edit_file`, `write_file`, `apply_patch`, `get_diagnostics`.
+  Session state: `todo_write` (rendered as a task list) and `ask_user_question` (its options
+  become dialog buttons). Background work: `run_command` with `run_in_background`, plus
+  `job_output` / `job_list` / `job_kill`. Persistent shells: `terminal_open` / `terminal_send` /
+  `terminal_read` / `terminal_signal` / `terminal_close` / `terminal_list` over the panel's own
+  ConPTY. Network: `web_search` (DeepSeek's Anthropic-compatible `web_search_20250305`) and
+  `web_fetch`. Paths are constrained to `weakly_canonical(workspace)` — including `glob`'s
+  pattern prefix; `edit_file` requires a unique match and tolerates CRLF-vs-LF; `apply_patch`
+  validates the whole patch before writing anything; `run_command` uses a job object with
+  timeout/cancel kill; all text output is truncated to 60 KB, and `read_image` travels as an
+  image block instead of base64 text.
 - **Editor integration**: reads prefer the open Scintilla buffer; edits write the file and
   replace the open buffer through `kAiWriteDocMessage` (undo preserved, caret/scroll restored,
   save point cleared). The agent thread never calls `SCI_*`.
@@ -410,11 +418,14 @@ Tab inserts, any other key dismisses.
   tool row per call. Stop aborts the request.
 - **Verification**: `--ai-check`, `--ai-check-tools`, `--ai-chat`, `--ai-inline`,
   `--ai-inline-apply`, `--ai-edit`, `--models-check`, `--sash-check`, `--mention-check`,
-  `--mention-insert-check`. `tests/ai_test.cpp` covers SSE, edit semantics, path escape and
-  every filesystem tool; `tests/chatmarkdown_test.cpp` covers table cells.
+  `--mention-insert-check`. `tests/ai_test.cpp` covers SSE, edit semantics, path escape, the
+  five tool families and the read_image path; `tests/applypatch_test.cpp`,
+  `tests/glob_test.cpp` and `tests/chatmarkdown_test.cpp` cover the patch dialect, the glob
+  rules and table cells.
 - **Not implemented**: ACP or any `dsh` subprocess, parallel tool calls, diff
-  preview/checkpoints, image input, request retry, UTF-8 → ACP
-  conversion for legacy source files.
+  preview/checkpoints, request retry, UTF-8 → ACP conversion for legacy source files, any web
+  search provider other than DeepSeek, `ask_user_question` multi-select and its timed mode, and
+  POSIX terminal signals (a Windows console only has Ctrl+C).
 
 
 **Markdown Preview / Markdown Editor**

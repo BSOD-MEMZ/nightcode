@@ -52,6 +52,12 @@ public:
     void reposition(const RECT &rect);
     void showDemoConversation();
     std::wstring diagnostics() const;
+    // Context accounting for the status bar: the live session's measurement, or a
+    // zeroed state when no turn has run yet.
+    nc::ContextState contextState() const { return ai_.contextState(); }
+    // "Compact Conversation" (dsh-command-compact): returns false and sets
+    // `error` when a turn is running or nothing is compactable.
+    bool compactNow(std::string *error = nullptr);
     void setCloseHandler(std::function<void()> handler) { closeHandler_ = std::move(handler); }
     HWND hwnd() const { return window_; }
 
@@ -72,6 +78,12 @@ private:
         bool complete = true;
         int thumbs = 0;  // 0 none, 1 up, -1 down
         std::vector<ToolNote> tools;
+        // The provider's reasoning stream for this response. Rendered as a
+        // collapsible part above the answer (VS Code's ChatThinkingContentPart):
+        // expanded while it streams, collapsed once the answer starts.
+        std::wstring reasoning;
+        bool reasoningExpanded = false;
+        bool reasoningDone = false;
     };
 
     struct MessageLayout {
@@ -85,6 +97,16 @@ private:
         RECT actions[4]{};  // copy, thumbs up, thumbs down, regenerate
         bool showFooter = false;
         std::vector<ChatCodeBlockHit> code;
+        // The collapsible reasoning part (VS Code `.chat-used-context`): a 22 px
+        // header row plus, when expanded, a 1 px-bordered body. `reasoningButton`
+        // is the fit-content header button, computed with a real DC during
+        // layout so paint and hit-test agree.
+        RECT reasoningHeader{};
+        RECT reasoningButton{};
+        RECT reasoningBody{};
+        int reasoningTop = 0;
+        int reasoningHeight = 0;
+        int reasoningTextHeight = 0;
     };
 
     struct Session {
@@ -115,6 +137,9 @@ private:
     void paintComposer(HDC dc);
     void paintMessage(HDC dc, int index, const MessageLayout &layout);
     void paintFooter(HDC dc, int index, const MessageLayout &layout);
+    void paintReasoning(HDC dc, int index, const MessageLayout &layout);
+    // Toggles the collapsible reasoning part of `index` and relayouts.
+    void toggleReasoning(int index);
 
     void addMessage(Role role, std::wstring text, bool complete = true);
     void send();
@@ -208,6 +233,7 @@ private:
     int hoverFooterAction_ = -1;
     int hoverCodeMessage_ = -1;
     int hoverCodeIndex_ = -1;
+    int hoverReasoning_ = -1;  // message index whose reasoning header is hovered
 
     HFONT uiFont_ = nullptr;
     HFONT boldFont_ = nullptr;

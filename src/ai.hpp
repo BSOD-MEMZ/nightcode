@@ -24,6 +24,8 @@
 #include <thread>
 #include <vector>
 
+#include "context.hpp"
+
 namespace nc {
 
 // ---------------------------------------------------------------- config
@@ -67,8 +69,21 @@ struct AiConfig {
     std::string effort = "high";
     int maxTokens = 8192;
     int maxSteps = 24;
+    // The model's context window, in tokens. DSH declares this per adapter
+    // (dsh-llm-deepseek/lib/index.js:68 = 1048576 for the official endpoint);
+    // a native editor has to be told, so it is a per-provider setting with a
+    // per-model default from `aiModelContextWindow()`.
+    int contextWindow = 0;
+    // Automatic condensation. The defaults are dsh-compaction-basic's, but the
+    // ratios are not exposed in the model dialog: they are deployment policy.
+    CompactPolicy compact;
     bool valid() const { return !apiKey.empty(); }
 };
+
+// The declared context window for a provider/model pair, or 0 when unknown.
+// DSH's DeepSeek adapter reports 1048576 for the official endpoint; the other
+// presets use the vendors' published windows.
+int aiModelContextWindow(const std::string &kind, const std::string &model);
 
 // The persisted provider list. Stored in %APPDATA%\NightCode\models.json.
 struct AiProviderStore {
@@ -128,6 +143,15 @@ struct AiToolCall {
     std::string arguments;
 };
 
+// One image the model asked to see (read_image) or that a user attached. The
+// bytes are kept base64-encoded because that is the form all three wire formats
+// take; `mediaType` is the IANA type ("image/png").
+struct AiImage {
+    std::string mediaType;
+    std::string base64;
+    std::string label;  // workspace-relative path, for the tool row / diagnostics
+};
+
 struct AiUsage {
     int promptTokens = 0;
     int completionTokens = 0;
@@ -141,6 +165,14 @@ enum class AiEventKind {
     ToolStart,  // text = tool name, detail = one-line summary
     ToolEnd,    // text = tool name, detail = short result, ok = success
     Status,     // text = transient status line
+    // Context accounting. `usage` carries the numbers; `ok` is true when the turn
+    // crossed the compaction threshold and a summary replaced older history.
+    ContextUsage,
+    Compacted,  // text = the DSH report ("Compacted N history items (~M tokens).")
+    // A todo_write result. `text` is the rendered checklist in Markdown (a task
+    // list), which the chat panel appends to the running answer as its own block
+    // the way DSH renders the session's latest todo/write event.
+    Todo,
     Done,       // turn finished; ok = success, usage filled
     Error,      // text = human-readable error
 };
@@ -175,6 +207,19 @@ public:
     virtual std::string diagnostics() const = 0;
     virtual bool confirm(const std::wstring &title, const std::wstring &detail) = 0;
     virtual bool applySelectionEdit(const std::string &text) = 0;
+
+    // ask_user_question: shows `options` as the dialog's buttons and reports the
+    // chosen index. Returns false when the host has no question widget (or the
+    // user dismissed it), which the tool turns into an "unanswered" result rather
+    // than a failure. The default keeps every existing host compiling.
+    virtual bool askChoice(const std::wstring &title, const std::wstring &detail,
+                           const std::vector<std::wstring> &options, int &chosen) {
+        (void)title;
+        (void)detail;
+        (void)options;
+        (void)chosen;
+        return false;
+    }
 };
 
 // Cross-thread requests. The agent thread fills one of these on its stack and
@@ -184,6 +229,7 @@ constexpr UINT kAiConfirmMessage = WM_APP + 0x312;
 constexpr UINT kAiReadDocMessage = WM_APP + 0x313;
 constexpr UINT kAiWriteDocMessage = WM_APP + 0x314;
 constexpr UINT kAiDiagMessage = WM_APP + 0x315;
+constexpr UINT kAiAskMessage = WM_APP + 0x316;
 
 struct AiDocRequest {
     std::wstring path;
@@ -199,6 +245,16 @@ struct AiConfirmRequest {
 
 struct AiDiagRequest {
     std::string text;
+};
+
+// ask_user_question. The worker fills the prompt and the labels the host shows;
+// the host answers with `chosen` (an index into `options`) and `ok`.
+struct AiAskRequest {
+    std::wstring title;
+    std::wstring detail;
+    std::vector<std::wstring> options;
+    int chosen = -1;
+    bool ok = false;
 };
 
 // ---------------------------------------------------------------- session
@@ -233,6 +289,14 @@ public:
     size_t messageCount() const;
     std::string lastError() const;
 
+    // Context accounting for the status bar and the chat header. Safe to call
+    // from the UI thread while a turn runs: it reads a snapshot the worker
+    // publishes after every request.
+    ContextState contextState() const;
+    // "Compact older conversation history" (dsh-command-compact). Returns false
+    // and sets `error` when there is nothing to compact or a turn is running.
+    bool compactNow(std::string *error = nullptr);
+
     // Persist/restore the model conversation (system prompt excluded; it is
     // rebuilt from the workspace on the next turn).
     std::string exportHistoryJson() const;
@@ -265,5 +329,13 @@ std::string toolArgSummary(const std::string &name, const std::string &arguments
 // A null host means "no editor integration and no approvals".
 std::string aiExecuteToolForTest(const std::wstring &workspace, const std::string &name,
                                  const std::string &arguments, AiHost *host = nullptr);
+
+// Test seam for the tools whose result is an image rather than text.
+std::string aiExecuteImageToolForTest(const std::wstring &workspace, const std::string &name,
+                                      const std::string &arguments, AiImage &image);
+
+// The todo list of the most recent todo_write in this session, as Markdown; empty
+// when the model never called it. The chat panel renders it as its own block.
+std::string aiLatestTodoMarkdown();
 
 }  // namespace nc

@@ -117,6 +117,7 @@ constexpr int kMenuSessionOpen = 501;
 constexpr int kMenuSessionDelete = 502;
 constexpr int kMenuHideChat = 900;
 constexpr int kMenuNoHistory = 901;
+constexpr int kMenuCompact = 902;  // dsh-command-compact's /compact trigger
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
@@ -210,8 +211,17 @@ const char *fileIconFor(const std::wstring &name) {
     return "seti-_default";
 }
 
-const wchar_t *modeLabel(int mode) {
-    switch (mode) {
+// Measures one line of text with `font`. The shell's drawText path caches a
+// DirectWrite layout; the chat panel is GDI, so this is GetTextExtentPoint32 on
+// the paint DC with the font selected for the duration of the call.
+int measureTextWidth(HDC dc, const std::wstring &text) {
+    if (text.empty()) return 0;
+    SIZE size{};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
+    return size.cx;
+}
+
+const wchar_t *modeLabel(int mode) {    switch (mode) {
         case 1: return T(Str::ChatModeEdit);
         case 2: return T(Str::ChatModeAgent);
         default: return T(Str::ChatModeAsk);
@@ -716,7 +726,49 @@ void ChatPanel::relayoutMessages() {
             const int toolLine =
                 message.tools.empty() ? 0 : S(theme_.chatSmallFontSize + kToolLineGap);
             const int toolsHeight = static_cast<int>(message.tools.size()) * toolLine;
-            layout.toolsTop = y + S(theme_.spacingUnit * 2) + detail;
+            // The collapsible reasoning part comes first, above the tool rows and
+            // the answer: chatListRenderer renders content parts in arrival order
+            // and the thinking part is the first one.
+            int reasoningHeight = 0;
+            if (!message.reasoning.empty()) {
+                // chat.css:1906 — 2 px vertical padding around an 18 px line.
+                const int headerHeight = S(22);
+                int textHeight = 0;
+                if (message.reasoningExpanded) {
+                    ChatMarkdownResult body = layoutChatMarkdown(
+                        dc, message.reasoning, contentWidth - 2 * S(3) - 2 * S(12), fonts(),
+                        markdownStyle(), dpi_, false, 0, 0);
+                    // chat.css:1831 body padding 4px 3px, chat.css:2675 run padding 6px 12px.
+                    textHeight = body.height + 2 * S(6) + 2 * S(4);
+                }
+                layout.reasoningTextHeight = textHeight;
+                reasoningHeight = headerHeight + (textHeight > 0 ? textHeight + S(2) : 0);
+                layout.reasoningHeader = {padding, y + S(theme_.spacingUnit * 2),
+                                          width - padding,
+                                          y + S(theme_.spacingUnit * 2) + headerHeight};
+                // The fit-content header button: chevron 12 px, 4 px gap, label,
+                // 2/6 px padding (chat.css:1886-1899).
+                {
+                    HGDIOBJ oldFont = SelectObject(dc, smallFont_);
+                    const std::wstring label = message.reasoningDone
+                                                   ? T(Str::ChatReasoningDone)
+                                                   : T(Str::ChatReasoningTitle);
+                    layout.reasoningButton = {
+                        layout.reasoningHeader.left, layout.reasoningHeader.top + S(2),
+                        layout.reasoningHeader.left + S(2) + S(12) + S(4) +
+                            measureTextWidth(dc, label) + S(6),
+                        layout.reasoningHeader.bottom - S(2)};
+                    SelectObject(dc, oldFont);
+                }
+                if (textHeight > 0) {
+                    layout.reasoningBody = {padding, layout.reasoningHeader.bottom + S(2),
+                                            width - padding,
+                                            layout.reasoningHeader.bottom + S(2) + textHeight};
+                }
+            }
+            layout.reasoningTop = y + S(theme_.spacingUnit * 2);
+            layout.reasoningHeight = reasoningHeight;
+            layout.toolsTop = y + S(theme_.spacingUnit * 2) + reasoningHeight + detail;
             layout.toolsHeight = toolsHeight;
             const int contentTop = layout.toolsTop + toolsHeight;
             layout.content = {padding, contentTop, width - padding, contentTop};
@@ -740,12 +792,12 @@ void ChatPanel::relayoutMessages() {
                                                    layout.footer.top + action};
                     x += action + gap;
                 }
-                y += S(theme_.spacingUnit * 2) + detail + toolsHeight + markdownHeight +
-                     S(theme_.chatFooterPaddingTop) + S(theme_.chatFooterHeight) +
-                     S(theme_.chatMessagePaddingY);
+                y += S(theme_.spacingUnit * 2) + reasoningHeight + detail + toolsHeight +
+                     markdownHeight + S(theme_.chatFooterPaddingTop) +
+                     S(theme_.chatFooterHeight) + S(theme_.chatMessagePaddingY);
             } else {
-                y += S(theme_.spacingUnit * 2) + detail + toolsHeight + markdownHeight +
-                     S(theme_.chatMessagePaddingY);
+                y += S(theme_.spacingUnit * 2) + reasoningHeight + detail + toolsHeight +
+                     markdownHeight + S(theme_.chatMessagePaddingY);
             }
         }
         layout.height = y - layout.top;
@@ -992,15 +1044,58 @@ void ChatPanel::handleAiEvent(const AiEvent &event) {
                 messages_.back().complete) {
                 addMessage(Role::Assistant, L"", false);
             }
-            messages_.back().text += widenUtf8(event.text);
-            messages_.back().complete = false;
+            // `chat.agent.thinkingStyle: 'collapsedPreview'` — the thinking part is
+            // expanded while it streams and collapses the instant the first
+            // non-thinking content part arrives (chatListRenderer.ts:1191-1199).
+            Message &message = messages_.back();
+            if (!message.reasoning.empty() && !message.reasoningDone) {
+                message.reasoningDone = true;
+                message.reasoningExpanded = false;
+            }
+            message.text += widenUtf8(event.text);
+            message.complete = false;
             activity_.clear();
             streaming_ = true;
             break;
         }
         case AiEventKind::Reasoning:
+            // The reasoning stream is rendered as a collapsible "Thinking..." part
+            // (VS Code 1.104 chatThinkingContentPart.ts): the text accumulates into
+            // the message's own `reasoning`, and the part is expanded while it
+            // streams and collapses at the first non-reasoning content
+            // (`chat.agent.thinkingStyle: collapsedPreview`, chatListRenderer.ts:1191-1199).
+            if (messages_.empty() || messages_.back().role != Role::Assistant) {
+                addMessage(Role::Assistant, L"", false);
+            }
+            messages_.back().reasoning += widenUtf8(event.text);
+            messages_.back().complete = false;
+            // Expanded while streaming (chat.agent.thinkingStyle collapsedPreview).
+            messages_.back().reasoningExpanded = true;
             activity_ = T(Str::ChatThinking);
             break;
+        case AiEventKind::ContextUsage:
+            // The worker republished the measurement; the status bar reads it on
+            // its next paint, so only the shell needs waking.
+            if (owner_) InvalidateRect(owner_, nullptr, FALSE);
+            break;
+        case AiEventKind::Compacted: {
+            // A condensation replaced older history. DSH appends one collapsed
+            // notice row (CompactionItem); this is that row's text.
+            if (messages_.empty() || messages_.back().role != Role::Assistant ||
+                messages_.back().complete) {
+                addMessage(Role::Assistant, L"", true);
+            }
+            Message &message = messages_.back();
+            std::wstring notice = T(Str::ChatCompactDone);
+            if (!event.text.empty()) {
+                notice += L" \u00B7 ";
+                notice += widenUtf8(event.text);
+            }
+            if (!message.text.empty()) message.text += L"\n\n";
+            message.text += notice;
+            message.complete = true;
+            break;
+        }
         case AiEventKind::ToolStart: {
             if (messages_.empty() || messages_.back().role != Role::Assistant) {
                 addMessage(Role::Assistant, L"", false);
@@ -1028,6 +1123,22 @@ void ChatPanel::handleAiEvent(const AiEvent &event) {
                 }
             }
             activity_.clear();
+            break;
+        }
+        case AiEventKind::Todo: {
+            // DSH renders the session's latest todo/write as a checklist block in
+            // the transcript; the same Markdown task list goes into the running
+            // answer so the user sees the plan next to the work.
+            if (messages_.empty() || messages_.back().role != Role::Assistant ||
+                messages_.back().complete) {
+                addMessage(Role::Assistant, L"", false);
+            }
+            Message &message = messages_.back();
+            if (!message.text.empty()) message.text += L"\n\n";
+            message.text += widenUtf8(event.text);
+            message.complete = false;
+            activity_.clear();
+            streaming_ = true;
             break;
         }
         case AiEventKind::Status:
@@ -1256,6 +1367,36 @@ void ChatPanel::loadSessionFile(const std::wstring &path) {
 void ChatPanel::restoreLastSession() {
     refreshSessionList();
     if (!history_.empty()) loadSessionFile(history_.front().path);
+}
+
+bool ChatPanel::compactNow(std::string *error) {    if (streaming_) {
+        if (error) *error = nc::compactFailureMessage("busy");
+        return false;
+    }
+    std::string failure;
+    if (!ai_.compactNow(&failure)) {
+        if (error) *error = failure;
+        return false;
+    }
+    // The condense() replaced older history, so the visible conversation no longer
+    // matches the model's. Append the durable notice DSH shows, with the numbers
+    // the operation reported (dsh-client-ui-chat CompactionItem).
+    const nc::ContextState state = ai_.contextState();
+    if (messages_.empty() || messages_.back().role != Role::Assistant) {
+        addMessage(Role::Assistant, L"", true);
+    }
+    std::wstring notice = nc::T(nc::Str::ChatCompactDone);
+    if (state.lastCompactedItems > 0) {
+        notice += L" \u00B7 ";
+        notice += widenUtf8(nc::compactCommandReport(
+            static_cast<size_t>(state.lastCompactedItems), state.lastCompactedTokens));
+    }
+    addMessage(Role::Assistant, notice, true);
+    relayoutMessages();
+    scrollToBottom();
+    InvalidateRect(window_, nullptr, FALSE);
+    saveSession();
+    return true;
 }
 
 void ChatPanel::showDemoConversation() {
@@ -1591,22 +1732,36 @@ void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
         SelectObject(dc, old);
     }
 
+    // The collapsible reasoning part sits above the tool rows and the answer.
+    paintReasoning(dc, index, layout);
+
     if (!message.tools.empty()) {
+        // VS Code's default tool row is `.progress-container`: flex, 7 px gap,
+        // margin `0 0 6px 4px`, padding-top 2 px, a 12 px codicon and a 12 px
+        // markdown label (chat.css:1934-1977). States: loading~spin while running,
+        // check in debugIcon.startForeground #89D185 when done, error when denied
+        // (chatToolInvocationSubPart.ts:37-50). No rail, no expand chevron.
         HGDIOBJ old = SelectObject(dc, smallFont_);
+        const int iconSize = S(12);
         const int lineHeight = S(theme_.chatSmallFontSize + kToolLineGap);
+        const int left = S(theme_.chatMessagePaddingX) + S(4);  // 4 px margin-left
         int y = list_.top + layout.toolsTop - scroll_;
         for (const ToolNote &tool : message.tools) {
             if (y + lineHeight > list_.top && y < list_.bottom) {
+                // The icon column, vertically centred in the line.
+                RECT icon{left, y + (lineHeight - iconSize) / 2, left + iconSize,
+                          y + (lineHeight - iconSize) / 2 + iconSize};
+                // States from chatToolInvocationSubPart.ts:37-50: running spins,
+                // done shows the check in #89D185 (the generator's "green"
+                // variant), denied/skipped shows error/circle-slash.
+                const char *stateIcon = tool.running ? "loading" : (tool.ok ? "check" : "error");
+                const char *variant = tool.running ? "muted" : (tool.ok ? "green" : "error");
+                drawAssetIcon(dc, assetDir_, stateIcon, variant, icon, 12, dpi_);
+                // The label: 12 px at descriptionForeground, 7 px after the icon,
+                // one line like VS Code's `.rendered-markdown.progress-step > p`.
                 std::wstring label = tool.detail.empty() ? tool.name : tool.detail;
-                if (tool.running) {
-                    label += L" ...";
-                } else if (!tool.ok) {
-                    label += L" (failed)";
-                }
-                SetTextColor(dc, toColor(tool.running || tool.ok ? theme_.descriptionForeground
-                                                                 : theme_.editorErrorForeground));
-                RECT row{S(theme_.chatMessagePaddingX), y,
-                         list_.right - S(theme_.chatMessagePaddingX) - S(2),
+                SetTextColor(dc, toColor(theme_.descriptionForeground));
+                RECT row{icon.right + S(7), y, list_.right - S(theme_.chatMessagePaddingX) - S(2),
                          y + lineHeight};
                 DrawTextW(dc, label.c_str(), -1, &row,
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -1630,6 +1785,65 @@ void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
     if (message.complete && (last || hoverMessage_ == index)) {
         paintFooter(dc, index, layout);
     }
+}
+
+void ChatPanel::paintReasoning(HDC dc, int index, const MessageLayout &layout) {
+    const Message &message = messages_[index];
+    if (message.reasoning.empty() || layout.reasoningHeight <= 0) return;
+    const int dy = list_.top - scroll_;
+    const RECT header = offsetRect(layout.reasoningHeader, 0, dy);
+    if (header.bottom < list_.top || header.top > list_.bottom) return;
+
+    // Header: `.chat-used-context-label .monaco-button` — inline flex, 4 px gap,
+    // 2 px 6 px 2 px 2 px padding, radius 4, 12 px descriptionForeground
+    // (chat.css:1886-1899, 1870-1879). The chevron is 12 px and sits LEFT of the
+    // label, because ButtonWithIcon appends the icon element first (button.ts:632).
+    const bool expanded = message.reasoningExpanded;
+    const RECT button = offsetRect(layout.reasoningButton, 0, dy);
+    const std::wstring label = message.reasoningDone ? T(Str::ChatReasoningDone)
+                                                     : T(Str::ChatReasoningTitle);
+
+    if (hoverReasoning_ == index) {
+        fillRounded(dc, button, blend(theme_.listHoverBackground, theme_.sideBarBackground),
+                    S(4));
+    }
+    RECT chevron{button.left + S(2), button.top, button.left + S(2) + S(12), button.bottom};
+    drawAssetIcon(dc, assetDir_, expanded ? "chevron-down" : "chevron-right", "muted", chevron,
+                  12, dpi_);
+    HGDIOBJ old = SelectObject(dc, smallFont_);
+    SetTextColor(dc, toColor(hoverReasoning_ == index ? theme_.foreground
+                                                     : theme_.descriptionForeground));
+    RECT text{button.left + S(2) + S(12) + S(4), header.top, button.right - S(6),
+              header.bottom};
+    DrawTextW(dc, label.c_str(), -1, &text,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, old);
+
+    if (!expanded || layout.reasoningBody.right <= layout.reasoningBody.left) return;
+    // Body: `.chat-used-context-list` — 1 px chat.requestBorder box, radius 4,
+    // padding 4px 3px, no header/body separator (chat.css:1818-1836).
+    const RECT body = offsetRect(layout.reasoningBody, 0, dy);
+    if (body.bottom < list_.top || body.top > list_.bottom) return;
+    fillRounded(dc, body, toColor(theme_.sideBarBackground), S(4));
+    frameRounded(dc, body, blend(theme_.chatRequestBorder, theme_.sideBarBackground), S(4));
+    // Each run is `padding: 6px 12px` with the text at descriptionForeground
+    // (chat.css:2660-2675).
+    const RECT inner{body.left + S(3) + S(12), body.top + S(4) + S(6),
+                     body.right - S(3) - S(12), body.bottom};
+    ChatMarkdownStyle style = markdownStyle();
+    style.text = toColor(theme_.descriptionForeground);
+    layoutChatMarkdown(dc, message.reasoning, inner.right - inner.left, fonts(), style, dpi_,
+                       true, inner.left, inner.top, -1);
+}
+
+void ChatPanel::toggleReasoning(int index) {
+    if (index < 0 || index >= static_cast<int>(messages_.size())) return;
+    Message &message = messages_[index];
+    if (message.reasoning.empty()) return;
+    message.reasoningExpanded = !message.reasoningExpanded;
+    relayoutMessages();
+    clampScroll();
+    InvalidateRect(window_, nullptr, FALSE);
 }
 
 void ChatPanel::paintFooter(HDC dc, int index, const MessageLayout &layout) {
@@ -1817,12 +2031,22 @@ void ChatPanel::showModelMenu() {
 }
 
 void ChatPanel::showMoreMenu() {
-    MenuItem item{kMenuHideChat, T(Str::ChatHide), nullptr};
+    // "Compact Conversation" mirrors dsh-command-compact: the on-demand trigger
+    // for the condensation backend. It runs only when the agent is idle.
+    MenuItem items[2]{{kMenuHideChat, T(Str::ChatHide), nullptr},
+                      {kMenuCompact, T(Str::ChatCompactAction), nullptr}};
     POINT point{moreRect_.left, moreRect_.bottom};
     ClientToScreen(window_, &point);
-    const int command = showMenuPopup(window_, point.x, point.y, &item, 1, theme_);
+    const int command = showMenuPopup(window_, point.x, point.y, items, 2, theme_);
     if (command == kMenuHideChat) {
         hideAndNotify();
+    } else if (command == kMenuCompact) {
+        std::string error;
+        if (!compactNow(&error)) {
+            activity_ = widenUtf8(error);
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+        if (input_) SetFocus(input_);
         return;
     }
     if (input_) SetFocus(input_);
@@ -1946,11 +2170,13 @@ void ChatPanel::hitTest(POINT point) {
     const int oldAction = hoverFooterAction_;
     const int oldCodeMessage = hoverCodeMessage_;
     const int oldCodeIndex = hoverCodeIndex_;
+    const int oldReasoning = hoverReasoning_;
     hover_ = 0;
     hoverMessage_ = -1;
     hoverFooterAction_ = -1;
     hoverCodeMessage_ = -1;
     hoverCodeIndex_ = -1;
+    hoverReasoning_ = -1;
 
     auto hit = [&point](const RECT &rect) {
         return point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
@@ -1977,6 +2203,15 @@ void ChatPanel::hitTest(POINT point) {
             if (point.y < top || point.y >= bottom) continue;
             hoverMessage_ = index;
             if (messages_[index].role == Role::Assistant) {
+                // The reasoning header is a button: hovering it highlights, and a
+                // click toggles the part. The rect was measured with a real DC
+                // during layout, so paint and hit-test agree.
+                const MessageLayout &current = layouts_[index];
+                if (!messages_[index].reasoning.empty() && current.reasoningHeight > 0) {
+                    const RECT button =
+                        offsetRect(current.reasoningButton, 0, list_.top - scroll_);
+                    if (hit(button)) hoverReasoning_ = index;
+                }
                 for (int c = 0; c < static_cast<int>(layout.code.size()); ++c) {
                     const RECT &block = layout.code[c].block;
                     RECT check{list_.left + layout.content.left + block.left,
@@ -2006,7 +2241,8 @@ void ChatPanel::hitTest(POINT point) {
     }
 
     if (oldHover != hover_ || oldMessage != hoverMessage_ || oldAction != hoverFooterAction_ ||
-        oldCodeMessage != hoverCodeMessage_ || oldCodeIndex != hoverCodeIndex_) {
+        oldCodeMessage != hoverCodeMessage_ || oldCodeIndex != hoverCodeIndex_ ||
+        oldReasoning != hoverReasoning_) {
         InvalidateRect(window_, nullptr, FALSE);
     }
 }
@@ -2244,6 +2480,10 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 }
                 InvalidateRect(window_, nullptr, FALSE);
+                return 0;
+            }
+            if (hoverReasoning_ >= 0) {
+                toggleReasoning(hoverReasoning_);
                 return 0;
             }
             if (hoverCodeMessage_ >= 0 && hoverCodeIndex_ >= 0) {
