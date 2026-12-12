@@ -305,6 +305,11 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 ## Rules that have already caused bugs
 
 **Tooling**
+- **Commit every change, immediately.** The user asked for this outright ("改了啥就commit").
+  One logical change per commit, message in the log's style (`area: what changed`, lowercase
+  prefix, imperative body when the reason is not obvious). Do not leave a finished fix or an
+  audit finding sitting in the working tree waiting for permission; a dirty tree that spans
+  several rounds is what makes the next "what did we change?" unanswerable.
 - **Never edit C++ or Markdown with PowerShell `.Replace()`.** It fails silently on CRLF
   mismatches and returns the original text. This burned four separate debugging sessions and
   once truncated `README.md` to 0 bytes (because the read returned empty and the write
