@@ -146,8 +146,14 @@ Two seams matter more than anything else:
    tokens did not exist. Sources are `file:line`; inferred values are marked `inferred` —
    keep that honesty. Read them through `Theme`; never add a layout constant to
    C++. The only allowed literals are inside `paintWelcome`, which is NightCode's own screen,
-   not a VS Code one. (`Theme` still carries the values as defaults: `loadTokens()` exists but
-   nothing calls it, so editing `tokens.json` alone does not change the binary.) The chat
+   not a VS Code one. (`Theme` carries the same numbers as compiled defaults **and**
+   `loadTheme()` now loads `themes/tokens.json` from beside the exe, so the file is the
+   source it claims to be: every value it names matches a compiled default, which is why
+   `--ui-check` reports identical geometry whether or not it loads. Proved live once by
+   setting `statusBarHeight` to 30 in the copy under `build\themes`: the encoding/EOL hit
+   boxes moved from y 626 to 618. Three values had drifted — `chatFirstItemPaddingTop`,
+   `actionLabelRadius`, `listIconGap` — and were pinned to the shipped values instead of
+   silently changing the UI when the loader switched on.) The chat
    modules read the `chat.*` metrics; a few remaining internals (code-fence padding, composer
    growth) are documented as inferred.
 

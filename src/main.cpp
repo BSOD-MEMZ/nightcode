@@ -16879,6 +16879,22 @@ void loadTheme() {
     OutputDebugStringA(narrow(candidate).c_str());
     OutputDebugStringA("\n");
     g_loadedThemeFile = candidate;
+
+    // The geometry + colour tokens live beside the themes. `Theme` carries the same
+    // numbers as compiled defaults, so a missing or malformed tokens.json is not an
+    // error — but loading it is what makes themes/tokens.json the single source its
+    // documentation claims (AGENTS.md: "Every geometry value comes from
+    // themes/tokens.json"). Verified neutral: every value the file names matches the
+    // compiled default, so --ui-check reports identical geometry with it loaded.
+    const std::wstring tokensPath = g_themesDir + L"\\tokens.json";
+    if (GetFileAttributesW(tokensPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::string tokenError;
+        if (!g_theme.loadTokensFromFile(narrow(tokensPath), &tokenError)) {
+            OutputDebugStringA("[nightcode] tokens: ");
+            OutputDebugStringA(tokenError.c_str());
+            OutputDebugStringA("\n");
+        }
+    }
 }
 
 // Re-applies the theme to every surface: Scintilla styles per tab, the shell's
