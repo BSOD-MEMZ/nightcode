@@ -320,10 +320,12 @@ nc::Minimap g_minimap;
 bool g_hoverMinimap = false;
 // Breadcrumbs editor-type dropdown hover (`.breadcrumbs-editor-type`).
 bool g_hoverEditorType = false;
-// Hover state: the caret position and word the pending request was made for, so a
-// late answer for a previous word is not painted over the current one.
-bool g_hoverPending = false;
+// Hover state: the position the pending request was made for, so a late answer for
+// a word the caret has since left is not painted over the current one. Only the
+// keyboard request (Ctrl+K Ctrl+I) anchors on the caret; the mouse dwell anchors
+// where the pointer rested, and the caret may legitimately be elsewhere.
 long long g_hoverAnchorPos = -1;
+bool g_hoverAnchorIsCaret = false;
 int g_hoverAnchorX = 0;
 int g_hoverAnchorY = 0;
 int g_hoverAnchorHeight = 0;
@@ -6035,6 +6037,21 @@ void scmApplyThemeToEdit() {
     InvalidateRect(g_scmMessageEdit, nullptr, TRUE);
 }
 
+// Every EDIT the shell owns (the search view's four fields and the SCM commit
+// message) gets its font once, at creation, and nothing re-sent WM_SETFONT: a DPI
+// change or a theme change left them drawing in the old face at the old pixel size
+// while the rows around them rescaled. Called from WM_DPICHANGED and
+// applyThemeEverywhere, never from a paint.
+void reapplyChildEditFonts() {
+    scmApplyThemeToEdit();
+    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
+                      g_searchExcludeEdit}) {
+        if (!edit) continue;
+        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+        InvalidateRect(edit, nullptr, TRUE);
+    }
+}
+
 // Reloads the repository and the change list. Cheap enough to call on every view
 // activation (git status is a single process spawn). The branch state (upstream,
 // ahead/behind) is re-read here too, because the action button depends on it.
@@ -9296,9 +9313,15 @@ void lspPump() {
         }
     }
     if (events.hoverAnswered) {
-        g_hoverPending = false;
         ++g_hoverAnswers;
-        if (events.hover) {
+        // A late answer for a word the caret has moved off is dropped instead of
+        // painted at the old anchor; the mouse dwell anchors on the pointer, so it
+        // is exempt.
+        const bool stale =
+            g_hoverAnchorIsCaret && g_editor &&
+            static_cast<long long>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0)) !=
+                g_hoverAnchorPos;
+        if (events.hover && !stale) {
             // The anchor is whatever the request captured (Ctrl+K Ctrl+I puts it on
             // the word; the mouse path passes the hovered position), so it is used
             // as-is rather than recomputed from a caret that may have moved.
@@ -10368,8 +10391,10 @@ bool requestLspHoverAt(long long documentPosition) {
         SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
     if (line < 0 || lineStart < 0) return false;
     const std::string lineText = lineUtf8(static_cast<int>(line));
-    g_hoverPending = true;
     g_hoverAnchorPos = position;
+    g_hoverAnchorIsCaret =
+        static_cast<long long>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0)) ==
+        static_cast<long long>(position);
     // The word rectangle, so the tooltip sits under the identifier rather than
     // wherever the caret happens to be.
     g_hoverAnchorX = static_cast<int>(
@@ -14737,6 +14762,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                          SWP_NOZORDER | SWP_NOACTIVATE);
             rebuildTextFormats();
             discardRenderTarget();
+            reapplyChildEditFonts();
             g_chat.setDpi(g_dpi);
             g_inlineChat.setDpi(g_dpi);
             g_modelDialog.setDpi(g_dpi);
@@ -14947,7 +14973,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 } else if (nm->code == SCN_DWELLEND) {
                     g_hover.hide();
-                    g_hoverPending = false;
+                    g_hoverAnchorIsCaret = false;
                 } else if (nm->code == SCN_MODIFIED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
@@ -14970,7 +14996,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_lastEditTick = GetTickCount64();
                         // Typing invalidates a hover: VS Code hides it on any edit.
                         g_hover.hide();
-                        g_hoverPending = false;
+                        g_hoverAnchorIsCaret = false;
                         scheduleGhost();
                         if (isMarkdownPath(g_filePath) && activeEditorMode() != EditorText) {
                             scheduleMarkdownPreview();
@@ -16911,6 +16937,7 @@ void loadTheme() {
 // cached brushes, and the child panels that keep their own theme copy.
 void applyThemeEverywhere() {
     rebuildTextFormats();
+    reapplyChildEditFonts();
     for (Tab &tab : g_tabs) {
         if (!tab.editor) continue;
         setEditorLanguage(tab.editor, tab.language);
