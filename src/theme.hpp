@@ -290,12 +290,9 @@ struct Theme {
     int chatInputRadius = 8;         // 1.148 cornerRadius.large
     int chatInputPadding = 6;        // chat.css:733
     int chatInputEditorPadY = 12;    // 1.148 chatInputPart.ts:215
-    int chatInputFontSize = 13;      // chatInputPart.ts:1125
     int chatInputLineHeight = 20;    // chatInputPart.ts:1126
     int chatAttachmentHeight = 18;   // chat.css:1362
-    int chatAttachmentFontSize = 11; // chat.css:1358
     int chatActionSize = 22;         // actionbar.css:48-53
-    int chatActionIconSize = 16;     // actionbar.css:41-46
     int chatFooterHeight = 22;       // chat.css:208
     int chatFooterPaddingTop = 6;    // chat.css:207
     int chatCodeBlockRadius = 6;     // 1.148 codeBlockPart.css:81
@@ -344,7 +341,6 @@ struct Theme {
     int listTwistySize = 16;         // tree.css:50 .monaco-tl-twistie width
     int listTwistyPadRight = 6;      // tree.css:48 .monaco-tl-twistie padding-right
     int listTwistyInset = 3;         // tree.css:54 transform: translateX(3px)
-    int listTwistyGlyphSize = 10;    // tree.css:46 .monaco-tl-twistie font-size: 10px
     int listIconSize = 16;           // iconlabel.css:21-22 ::before 16x16
     int listIconGap = 6;             // iconlabel.css:20 ::before padding-right: 6px
     // Suggest widget (suggest.css + suggestWidget.ts getLayoutInfo). The row
@@ -361,13 +357,10 @@ struct Theme {
     int suggestBorderWidth = 1;      // suggest.css:24-28 border-width: 1px
     int suggestBorderWidthHighContrast = 2;  // suggest.css:33-38
     int listDescriptionGap = 6;      // iconlabel.css:85 margin-left: .5em (5.85 px)
-    int listDescriptionFontSize = 12;// iconlabel.css:86 font-size: .9em (11.7 px)
     // Count badges (search results): countBadge.css:7-12.
     int countBadgeRadius = 11;       // countBadge.css:8 border-radius: 11px
     int countBadgePaddingX = 5;      // countBadge.css:7 padding: 3px 5px
-    int countBadgePaddingY = 3;
     int countBadgeMinSize = 18;      // countBadge.css:10-11 min-width/min-height
-    int countBadgeFontSize = 11;     // countBadge.css:9 font-size: 11px
     // Search view (1.148.0 src/vs/workbench/contrib/search/browser/media/
     // searchview.css:19-170, searchWidget.ts:50).
     int searchWidgetMarginLeft = 2;  // searchview.css:19 margin: 0 12px 0 2px
@@ -376,7 +369,6 @@ struct Theme {
     int searchToggleReplaceWidth = 16;  // searchview.css:28 width: 16px
     int searchInputHeight = 26;      // searchview.css:67 + searchWidget.ts:50
     int searchInputPaddingX = 6;     // searchview.css:59 padding: 3px 0 3px 6px
-    int searchInputPaddingY = 3;
     int searchReplaceMarginTop = 6;  // searchview.css:91 .replace-container
     int searchTextIndent = 18;       // searchview.css:50-53 margin-left: 18px
     int searchDetailsMoreWidth = 25;// searchview.css:126-129 .more
@@ -389,7 +381,6 @@ struct Theme {
     int searchMessagePadBottom = 8;
     int searchMessagesOffsetY = 5;   // searchview.css:163 margin-top: -5px (negative)
     int searchBadgeMarginRight = 12; // searchview.css:333 .monaco-count-badge
-    int searchActionBarPadLeft = 5;  // searchview.css:311 padding-left: .4em (5.2)
     int searchActionBarPadRight = 10;// searchview.css:311 padding-right: .8em (10.4)
     int rowActionPadding = 2;        // searchview.css:328 .action-label padding: 2px
     // In-input option toggles (Aa / ab / .* / preserve case / exclude):
@@ -418,7 +409,6 @@ struct Theme {
     int graphCurveRadius = 5;        // scmHistory.ts:16 SWIMLANE_CURVE_RADIUS
     int graphBadgeRadius = 10;       // scm.css:173 border-radius: 10px
     int graphBadgeHeight = 18;       // scm.css:174 line-height: 18px
-    int graphBadgeFontSize = 12;     // scm.css:194 font-size: 12px
     int graphBadgeIconSize = 14;     // scm.css:184 .codicon font-size: 14px
     int graphBadgeIconPadding = 2;   // scm.css:186 padding: 2px
     int graphBadgeDescriptionMaxWidth = 100;  // scm.css:199 max-width: 100px
@@ -444,7 +434,6 @@ struct Theme {
     int tabPinnedWidth = 38;         // multieditortabscontrol.css:216 (.sticky-compact)
     // Breadcrumbs (1.104.0 breadcrumbscontrol.css).
     int breadcrumbsHeight = 22;      // breadcrumbscontrol.css:20 .breadcrumbs-control
-    int breadcrumbsFontSize = 12;    // breadcrumbscontrol.css:34 font-size
     int breadcrumbsPaddingX = 12;    // breadcrumbscontrol.css:28 padding
     int breadcrumbsIconSize = 16;
     int breadcrumbsSlasherWidth = 16;  // breadcrumbscontrol.css:99 .codicon-split-horizontal
@@ -452,7 +441,6 @@ struct Theme {
     // breadcrumbs bar carries a right-aligned "Text Editor v / Markdown Preview v"
     // control that switches between the editors that can open the file
     // (breadcrumbs.ts BreadcrumbsConfig.ShowEditorType, default true).
-    int breadcrumbsEditorTypeFontSize = 11;    // breadcrumbscontrol.css font-size
     int breadcrumbsEditorTypeIconSize = 13;    // breadcrumbscontrol.css .codicon
     int breadcrumbsEditorTypePaddingLeft = 8;  // breadcrumbscontrol.css padding: 0 4px 0 8px
     int breadcrumbsEditorTypePaddingRight = 4;
@@ -480,7 +468,6 @@ struct Theme {
     int terminalTabHeight = 22;       // terminalTabsList.ts:62 TabHeight
     int terminalLeftPadding = 20;     // terminal.css ".xterm { padding-left: 20px }"
     int terminalFindWidth = 419;      // terminalFindWidget.ts:26
-    int terminalFindInputHeight = 25;  // inputBox.css padding + 13px font
     int terminalFindButtonSize = 20;  // simpleFindWidget.css:71-102
     int terminalFindCountWidth = 73;  // simpleFindWidget.ts:53
     int quickInputWidth = 600;

@@ -611,7 +611,6 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("graphCurveRadius", &graphCurveRadius);
     metric("graphBadgeRadius", &graphBadgeRadius);
     metric("graphBadgeHeight", &graphBadgeHeight);
-    metric("graphBadgeFontSize", &graphBadgeFontSize);
     metric("graphBadgeIconSize", &graphBadgeIconSize);
     metric("graphBadgeIconPadding", &graphBadgeIconPadding);
     metric("graphBadgeDescriptionMaxWidth", &graphBadgeDescriptionMaxWidth);
@@ -630,11 +629,9 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("tabActionsWidth", &tabActionsWidth);
     metric("tabPinnedWidth", &tabPinnedWidth);
     metric("breadcrumbsHeight", &breadcrumbsHeight);
-    metric("breadcrumbsFontSize", &breadcrumbsFontSize);
     metric("breadcrumbsPaddingX", &breadcrumbsPaddingX);
     metric("breadcrumbsIconSize", &breadcrumbsIconSize);
     metric("breadcrumbsSlasherWidth", &breadcrumbsSlasherWidth);
-    metric("breadcrumbsEditorTypeFontSize", &breadcrumbsEditorTypeFontSize);
     metric("breadcrumbsEditorTypeIconSize", &breadcrumbsEditorTypeIconSize);
     metric("breadcrumbsEditorTypePaddingLeft", &breadcrumbsEditorTypePaddingLeft);
     metric("breadcrumbsEditorTypePaddingRight", &breadcrumbsEditorTypePaddingRight);
@@ -675,12 +672,9 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("chatInputRadius", &chatInputRadius);
     metric("chatInputPadding", &chatInputPadding);
     metric("chatInputEditorPadY", &chatInputEditorPadY);
-    metric("chatInputFontSize", &chatInputFontSize);
     metric("chatInputLineHeight", &chatInputLineHeight);
     metric("chatAttachmentHeight", &chatAttachmentHeight);
-    metric("chatAttachmentFontSize", &chatAttachmentFontSize);
     metric("chatActionSize", &chatActionSize);
-    metric("chatActionIconSize", &chatActionIconSize);
     metric("chatFooterHeight", &chatFooterHeight);
     metric("chatFooterPaddingTop", &chatFooterPaddingTop);
     metric("chatCodeBlockRadius", &chatCodeBlockRadius);

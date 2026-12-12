@@ -50,43 +50,39 @@ measures `DrawTextW(DT_CALCRECT)` and has `dialogMessageMinHeight`);
 (the product title is measured from its text); `radius` (every surface now names its
 own `*Radius`); `lineHeightRatio` (see below).
 
-## 3. Open: 13 tokens still have no reader
+## 3. Closed: the 13 decorative font/geometry tokens are gone
 
-The count is what a scan for `(g_theme|theme_|theme).<field>` in `src/*.cpp` finds
-zero of. All thirteen are the same shape: **font sizes and paddings for surfaces that
-borrow a shared DirectWrite format**, so the token is decorative while the geometry
-comes from `g_fmtUiSmall` (`uiFontSizePx - 1` = 12) or `g_fmtUiTiny` (`- 2` = 11).
+The last class of unread token was a set of **sizes for surfaces that borrow a shared
+DirectWrite format**, so the token was decorative while the geometry came from
+`g_fmtUiSmall` (`uiFontSizePx - 1` = 12) or `g_fmtUiTiny` (`- 2` = 11). They were
+deleted with option 1 from the previous revision of this file: the numbers already
+matched, so removing the token changes nothing on screen (`--ui-check` diff: 0) and
+the code stops implying a knob.
 
-| Token | Value | Surface | What it currently draws with |
-|---|---|---|---|
-| `breadcrumbsFontSize` | 12 | breadcrumbs labels | `g_fmtUiSmall` (12) — same number, different owner |
-| `breadcrumbsEditorTypeFontSize` | 11 | `.breadcrumbs-editor-type` | `g_fmtUiTiny` (11) |
-| `countBadgeFontSize` | 11 | search result badges | `g_fmtUiTiny` (11) |
-| `listDescriptionFontSize` | 12 | list label descriptions | `g_fmtUiDescription` (13 × 0.9 = 11.7) |
-| `graphBadgeFontSize` | 12 | SCM graph ref badges | `g_fmtUiSmall` (12) |
-| `chatInputFontSize` | 13 | composer input | chat panel's own `uiFont_` (13) |
-| `chatAttachmentFontSize` | 11 | attachment chip label | `smallFont_` |
-| `terminalFindInputHeight` | 25 | terminal find field | `EDIT` placed from a literal height |
-| `listTwistyGlyphSize` | 10 | explorer twisty | drawn as a codicon at listIconSize |
-| `chatActionIconSize` | 16 | composer action glyphs | literal 16 |
-| `countBadgePaddingY` | 3 | badge vertical padding | badge is `countBadgeMinSize` tall |
-| `searchInputPaddingY` | 3 | search view inputs | literal |
-| `searchActionBarPadLeft` | 5 | row action bar | literal |
+| Removed token | Was | What actually draws that surface |
+|---|---|---|
+| `breadcrumbsFontSize` | 12 | `g_fmtUiSmall` (12) |
+| `breadcrumbsEditorTypeFontSize` | 11 | `g_fmtUiTiny` (11) |
+| `countBadgeFontSize` | 11 | `g_fmtUiTiny` (11) |
+| `countBadgePaddingY` | 3 | the badge is `countBadgeMinSize` tall |
+| `listDescriptionFontSize` | 12 | `g_fmtUiDescription` (13 × 0.9 = 11.7) |
+| `listTwistyGlyphSize` | 10 | codicon drawn at `listTwistySize` |
+| `graphBadgeFontSize` | 12 | `g_fmtUiSmall` (12) |
+| `chatInputFontSize` | 13 | the chat panel's own `uiFont_` (13) |
+| `chatAttachmentFontSize` | 11 | `smallFont_` |
+| `chatActionIconSize` | 16 | literal 16 in the composer |
+| `terminalFindInputHeight` | 25 | the panel's find `EDIT` height |
+| `searchInputPaddingY` | 3 | the view's input rows |
+| `searchActionBarPadLeft` | 5 | the row action bar's left inset |
 
-**Why it is left open:** the numbers happen to agree today, so "wiring" them means
-introducing a per-surface `IDWriteTextFormat` (or a per-surface metric read) for each
-one. That is a mechanical but broad change across every list painter, and it must be
-accepted or rejected as one design decision — do not make text formats
-per-surface by half. Two defensible directions:
+**If one of these ever needs to differ from the shared format**, the correct change is
+option 2: give that surface its own `IDWriteTextFormat` in `rebuildTextFormats()` and
+prove neutrality with `--sidebar-check` / `--ui-check` before and after. Do not
+re-introduce the token without a reader — that is exactly what this audit removed.
 
-1. **Fold into the derived formats** (recommended): delete these tokens and record
-   that the sizes are `uiFontSizePx - n`. They already are, so nothing changes on
-   screen and the code stops implying a knob that does not exist.
-2. **Give each surface its own format** built in `rebuildTextFormats()`, then prove
-   neutrality with `--sidebar-check` / `--ui-check` box comparisons.
+After this, the only "unread" matches left are `bold`, `italic`, `underline`, which are
+fields of `TokenStyle` (read through `theme.tokens[i]`, so the scan cannot see them).
 
-Either way, do it with the probe output in hand: the badge, twisty and breadcrumb
-boxes are all reported by `--ui-check` / `--sidebar-check`.
 
 ### 3b. Statistics artefacts (3)
 
