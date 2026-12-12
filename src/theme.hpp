@@ -425,11 +425,8 @@ struct Theme {
     int graphBadgeGap = 4;           // scm.css:167 gap: 4px
     int graphBadgeMarginLeft = 4;    // scm.css:166 margin-left: 4px
     int graphContentPaddingRight = 12;       // scm.css:22 padding-right: 12px
-    int graphHeaderActionSize = 20;  // paneviewlet.css:67 + 16 px icon + 2 px padding
-    int graphHeaderActionGap = 4;    // paneviewlet.css:63-64
     int graphHeaderActionsMarginRight = 8;   // paneview.css:60 margin-right: 8px
     int graphHeaderTitleInset = 20;  // paneview.css:48-50 (16 px twisty + 2 px margins)
-    int graphFocusOutlineWidth = 1;  // list focus outline (listWidget.ts)
     int actionLabelRadius = 6;       // actionbar.css:53 cornerRadius-medium
     // Part-title / pane-header action buttons: 16 px glyph inside 3 px padding
     // (actionbar.css:41-53), 4 px between items (sidebarpart.css:15-17).
@@ -437,10 +434,8 @@ struct Theme {
     int partTitleActionPadding = 3;
     int tabCloseIconSize = 16;       // VS Code: tab action codicon size
     int scrollbarSliderRadius = 0;   // VS Code: editor slider is a rectangle
-    int tabHeightCompact = 22;       // VS Code: EDITOR_TAB_HEIGHT.compact
     int tabActiveBorderTopWidth = 1; // VS Code: active tab border-top
     int tabMinWidth = 50;            // VS Code: tabSizingFixedMinWidth
-    int tabMaxWidth = 160;           // VS Code: tabSizingFixedMaxWidth
     // Default tab sizing is 'fit' (editor.ts:39): a tab is 120 px wide but shrinks
     // to fit its content (.tab.sizing-fit, multieditortabscontrol.css:159).
     int tabFitWidth = 120;           // multieditortabscontrol.css:159
@@ -529,11 +524,6 @@ struct Theme {
     int toastIconFontSize = 18;        // .notification-list-item-icon { font-size: 18px }
     int toastMessageFontSize = 13;
     int toastMessageLineHeight = 22;   // .notification-list-item-message { line-height: 22px }
-    int toastSourceFontSize = 12;      // .notification-list-item-source { font-size: 12px }
-    int toastActionFontSize = 12;      // .notification-list-item-buttons-container .monaco-text-button
-    int toastActionPaddingX = 10;      // ... { padding: 4px 10px }
-    int toastActionPaddingY = 4;
-    int toastMaxVisible = 3;           // notificationsToasts.ts MAX_NOTIFICATIONS
 
     // Editor minimap (editorOptions.ts / minimap.ts, scale 1, renderCharacters true).
     int minimapMaxColumn = 120;        // editor.minimap.maxColumn default

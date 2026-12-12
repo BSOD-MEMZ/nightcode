@@ -50,37 +50,68 @@ measures `DrawTextW(DT_CALCRECT)` and has `dialogMessageMinHeight`);
 (the product title is measured from its text); `radius` (every surface now names its
 own `*Radius`); `lineHeightRatio` (see below).
 
-## 3. Open: 26 tokens still have no reader
+## 3. Open: 13 tokens still have no reader
 
-These fall into three groups. The count is what
-`grep -o 'g_theme\.\(field\)' src/*.cpp` finds zero of.
+The count is what a scan for `(g_theme|theme_|theme).<field>` in `src/*.cpp` finds
+zero of. All thirteen are the same shape: **font sizes and paddings for surfaces that
+borrow a shared DirectWrite format**, so the token is decorative while the geometry
+comes from `g_fmtUiSmall` (`uiFontSizePx - 1` = 12) or `g_fmtUiTiny` (`- 2` = 11).
 
-### 3a. Font sizes for surfaces that borrow a shared format (14)
+| Token | Value | Surface | What it currently draws with |
+|---|---|---|---|
+| `breadcrumbsFontSize` | 12 | breadcrumbs labels | `g_fmtUiSmall` (12) — same number, different owner |
+| `breadcrumbsEditorTypeFontSize` | 11 | `.breadcrumbs-editor-type` | `g_fmtUiTiny` (11) |
+| `countBadgeFontSize` | 11 | search result badges | `g_fmtUiTiny` (11) |
+| `listDescriptionFontSize` | 12 | list label descriptions | `g_fmtUiDescription` (13 × 0.9 = 11.7) |
+| `graphBadgeFontSize` | 12 | SCM graph ref badges | `g_fmtUiSmall` (12) |
+| `chatInputFontSize` | 13 | composer input | chat panel's own `uiFont_` (13) |
+| `chatAttachmentFontSize` | 11 | attachment chip label | `smallFont_` |
+| `terminalFindInputHeight` | 25 | terminal find field | `EDIT` placed from a literal height |
+| `listTwistyGlyphSize` | 10 | explorer twisty | drawn as a codicon at listIconSize |
+| `chatActionIconSize` | 16 | composer action glyphs | literal 16 |
+| `countBadgePaddingY` | 3 | badge vertical padding | badge is `countBadgeMinSize` tall |
+| `searchInputPaddingY` | 3 | search view inputs | literal |
+| `searchActionBarPadLeft` | 5 | row action bar | literal |
 
-`breadcrumbsFontSize` 12, `breadcrumbsEditorTypeFontSize` 11, `countBadgeFontSize` 11,
-`listDescriptionFontSize` 12, `listTwistyGlyphSize` 10, `graphBadgeFontSize` 12,
-`chatInputFontSize` 13, `chatActionIconSize` 16, `chatAttachmentFontSize` 11,
-`toastSourceFontSize` 12, `toastActionFontSize` 12, `terminalFindInputHeight` 25,
-`searchInputPaddingY` 3, `searchActionBarPadLeft` 5, `countBadgePaddingY` 3.
+**Why it is left open:** the numbers happen to agree today, so "wiring" them means
+introducing a per-surface `IDWriteTextFormat` (or a per-surface metric read) for each
+one. That is a mechanical but broad change across every list painter, and it must be
+accepted or rejected as one design decision — do not make text formats
+per-surface by half. Two defensible directions:
 
-Cause: those surfaces draw through the shared `g_fmtUiSmall` (12 px) / `g_fmtUiTiny`
-(11 px) formats, whose sizes are computed as `uiFontSizePx - 1` and `- 2`, so the
-tokens are decorative. **Wiring them needs a per-surface `IDWriteTextFormat`** (a new
-`g_fmtBreadcrumb`, `g_fmtCountBadge`, …) rebuilt in `rebuildTextFormats()`, then a
-`--sidebar-check` / `--ui-check` box comparison to prove nothing moved. This is
-mechanical but touches every list painter, so it is left as one deliberate change
-rather than a half-done one.
+1. **Fold into the derived formats** (recommended): delete these tokens and record
+   that the sizes are `uiFontSizePx - n`. They already are, so nothing changes on
+   screen and the code stops implying a knob that does not exist.
+2. **Give each surface its own format** built in `rebuildTextFormats()`, then prove
+   neutrality with `--sidebar-check` / `--ui-check` box comparisons.
 
-### 3b. Features that are not built (7)
+Either way, do it with the probe output in hand: the badge, twisty and breadcrumb
+boxes are all reported by `--ui-check` / `--sidebar-check`.
 
-- `toastMaxVisible` 3, `toastActionPaddingX/Y` 10/4 — VS Code stacks up to three
-  notifications with action buttons; NightCode shows one action-less toast
-  (`src/infobar.cpp`). Either implement the stack or delete the four tokens.
-- `tabMaxWidth` 160, `tabHeightCompact` 22 — the `fixed` tab-sizing mode and the
-  compact density. NightCode implements only `tabSizing: 'fit'` (AGENTS.md documents
-  that choice); these describe modes that do not exist. Delete or implement.
-- `graphHeaderActionSize` 20, `graphHeaderActionGap` 4, `graphFocusOutlineWidth` 1 —
-  the SCM Graph's header action buttons and keyboard focus outline are not painted.
+### 3b. Statistics artefacts (3)
+
+`bold`, `italic`, `underline` are fields of `TokenStyle` (a struct inside
+`Theme`), not theme metrics; the scan cannot see them being read as
+`theme.tokens[i].bold`. Nothing to do.
+
+### 3b. Features that are not built — tokens deleted
+
+These described VS Code mechanisms NightCode does not implement. Rather than leave
+them loading forever, the field, the loader line and the JSON row were removed; the
+values are recorded here so a future feature can restore them from this list.
+
+| Token | Value | What it belongs to |
+|---|---|---|
+| `toastMaxVisible` | 3 | `notificationsToasts.ts MAX_NOTIFICATIONS` — a stack of up to 3 toasts. NightCode shows one action-less toast (`src/infobar.cpp`) |
+| `toastActionFontSize` / `toastActionPaddingX` / `toastActionPaddingY` | 12 / 10 / 4 | notification action buttons; the toast has none |
+| `toastSourceFontSize` | 12 | `.notification-list-item-source`; the toast has no source line |
+| `tabMaxWidth` | 160 | `tabSizing: 'fixed'`; NightCode implements only `'fit'` (`tabFitWidth` 120) |
+| `tabHeightCompact` | 22 | `EDITOR_TAB_HEIGHT.compact`; no compact density |
+| `graphHeaderActionSize` / `graphHeaderActionGap` | 20 / 4 | SCM Graph header action buttons; the graph header paints no buttons |
+| `graphFocusOutlineWidth` | 1 | list focus outline; the graph rows take no keyboard focus |
+
+Anything in this table is a feature request, not a wiring bug: the UI that would read
+it does not exist yet.
 
 ### 3c. Statistics artefacts (3)
 
