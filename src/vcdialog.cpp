@@ -237,8 +237,11 @@ void VcDialog::layout() {
     detailRect_ = RECT{textLeft, messageRect_.bottom + detailGap, width_ - pad,
                        messageRect_.bottom + detailGap + detailTextHeight};
 
-    // Buttons are right-aligned inside a row inset by 67 DIP, matching
-    // .dialog-buttons { margin-left: 67px } and the 10 px row padding.
+    // Buttons are right-aligned inside the row's 10 px padding
+    // (.dialog-buttons-row { padding: 20px 10px 10px }). The rows are right-aligned,
+    // so CSS's `.dialog-buttons { margin-left: 67px }` cannot move them: it only
+    // bounds how far left they can run, and a GDI row that never wraps has no use
+    // for that bound — the token that carried it was removed rather than faked.
     const int rowRight = width_ - pad - MulDiv(theme_.dialogButtonRowX, dpi_, 96);
     int x = rowRight;
     const int buttonTop = pad + contentHeight + MulDiv(theme_.dialogFooterMarginTop, dpi_, 96) +

@@ -718,13 +718,11 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("dialogRadius", &dialogRadius);
     metric("dialogIconSize", &dialogIconSize);
     metric("dialogMessageFontSize", &dialogMessageFontSize);
-    metric("dialogMessageLineHeight", &dialogMessageLineHeight);
     metric("dialogMessageMinHeight", &dialogMessageMinHeight);
     metric("dialogMessageGap", &dialogMessageGap);
     metric("dialogMessageRowPaddingX", &dialogMessageRowPaddingX);
     metric("dialogTextInset", &dialogTextInset);
     metric("dialogDetailFontSize", &dialogDetailFontSize);
-    metric("dialogDetailLineHeight", &dialogDetailLineHeight);
     metric("dialogFooterMarginTop", &dialogFooterMarginTop);
     metric("dialogButtonRowTop", &dialogButtonRowTop);
     metric("dialogButtonRowX", &dialogButtonRowX);
@@ -734,7 +732,6 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("dialogButtonPaddingY", &dialogButtonPaddingY);
     metric("dialogButtonMarginX", &dialogButtonMarginX);
     metric("dialogButtonMarginY", &dialogButtonMarginY);
-    metric("dialogButtonInset", &dialogButtonInset);
     metric("toastMaxWidth", &toastMaxWidth);
     metric("toastRight", &toastRight);
     metric("toastBottom", &toastBottom);

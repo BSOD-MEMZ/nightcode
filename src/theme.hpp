@@ -271,8 +271,6 @@ struct Theme {
     int spacingUnit = 4;
     int chatWidth = 300;             // secondary sidebar default
     int chatHeaderHeight = 35;       // part.css .part > .title
-    int chatInputHeight = 110;       // legacy fallback; the composer is dynamic now
-    int chatPadding = 12;            // legacy fallback
     // Chat metrics, all read from VS Code 1.104.0's chat CSS / TS.
     int chatMessagePaddingX = 16;    // chat.css:4497
     int chatMessagePaddingY = 6;     // chat.css:4497 (spacing.size60)
@@ -506,14 +504,12 @@ struct Theme {
     int dialogRadius = 3;              // .monaco-dialog-box { border-radius: 3px }
     int dialogIconSize = 48;           // .dialog-icon { fontSize: 48px }
     int dialogMessageFontSize = 18;    // .dialog-message { font-size: 18px }
-    int dialogMessageLineHeight = 22;  // .dialog-message { line-height: 22px }
-    int dialogMessageMinHeight = 48;   // .dialog-message { min-height: 48px }
+        int dialogMessageMinHeight = 48;   // .dialog-message { min-height: 48px }
     int dialogMessageGap = 8;          // .dialog-message { margin-bottom: 8px }
     int dialogMessageRowPaddingX = 10; // .dialog-message-row { padding: 0 10px }
     int dialogTextInset = 24;          // .dialog-message-container { padding-left: 24px }
     int dialogDetailFontSize = 13;     // dialog-message-detail inherits the UI font
-    int dialogDetailLineHeight = 22;   // .dialog-message-detail { line-height: 22px }
-    int dialogFooterMarginTop = 20;    // .dialog-footer-row { margin-top: 20px }
+        int dialogFooterMarginTop = 20;    // .dialog-footer-row { margin-top: 20px }
     int dialogButtonRowTop = 20;       // .dialog-buttons-row { padding: 20px 10px 10px }
     int dialogButtonRowX = 10;
     int dialogButtonRowBottom = 10;
@@ -522,8 +518,7 @@ struct Theme {
     int dialogButtonPaddingY = 4;
     int dialogButtonMarginX = 5;
     int dialogButtonMarginY = 4;
-    int dialogButtonInset = 67;        // buttons row margin-left for the text alignment
-
+    
     // Notification toast (workbench/browser/parts/notifications).
     int toastMaxWidth = 450;           // notificationsToasts.ts MAX_WIDTH
     int toastRight = 3;                // notificationsToasts.css right: 3px
