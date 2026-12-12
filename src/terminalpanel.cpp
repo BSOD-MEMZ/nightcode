@@ -31,7 +31,6 @@ constexpr wchar_t kClassName[] = L"NightCodeTerminalPanel";
 
 // Commands returned by the "+" chevron menu.
 constexpr int kMenuNewTerminal = 1;
-constexpr int kMenuSplitTerminal = 2;
 constexpr int kMenuProfileBase = 100;
 
 // The 16 ANSI colours, VS Code's terminal.ansi* dark defaults.

@@ -55,16 +55,6 @@ bool extensionAllowed(const fs::path &path, const std::vector<std::string> &allo
     return false;
 }
 
-std::string toUtf8(const std::wstring &w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0,
-                                nullptr, nullptr);
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), n, nullptr,
-                        nullptr);
-    return out;
-}
-
 // Maps a file into memory; the view is released by MappedFile's destructor.
 class MappedFile {
 public:
@@ -267,8 +257,6 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
     std::atomic<int> scanned{0};
     std::atomic<int> matched{0};
     std::atomic<bool> truncated{false};
-
-    const bool regexMode = request.useRegex;
 
     auto worker = [&](unsigned workerId) {
         MappedFile mapped;

@@ -75,12 +75,6 @@ int jsonIntValue(const Json &value, const char *key, int fallback) {
     return static_cast<int>(found->numberValue);
 }
 
-long long jsonLongValue(const Json &value, const char *key, long long fallback) {
-    const Json *found = value.find(key);
-    if (!found || found->type != Json::Type::Number) return fallback;
-    return static_cast<long long>(found->numberValue);
-}
-
 bool jsonBoolValue(const Json &value, const char *key, bool fallback) {
     const Json *found = value.find(key);
     if (!found || found->type != Json::Type::Bool) return fallback;

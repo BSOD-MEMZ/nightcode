@@ -11,7 +11,6 @@
 namespace nc {
 namespace {
 
-COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 bool startsWith(const std::wstring &s, const wchar_t *prefix) {
     const size_t n = wcslen(prefix);
     return s.size() >= n && s.compare(0, n, prefix) == 0;

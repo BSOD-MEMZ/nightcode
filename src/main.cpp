@@ -124,7 +124,6 @@ IDWriteTextFormat *g_fmtSection = nullptr;
 IDWriteTextFormat *g_fmtIcons = nullptr;
 IDWriteTextFormat *g_fmtCodicon = nullptr;
 IDWriteTextFormat *g_fmtSeti = nullptr;
-IDWriteTextFormat *g_fmtTitle = nullptr;
 std::wstring g_assetDir;
 IWICImagingFactory *g_wic = nullptr;
 std::map<std::wstring, ID2D1Bitmap *> g_iconCache;
@@ -281,7 +280,6 @@ bool g_aiAutoApproveForTest = false;
 std::wstring g_aiCheckPrompt;
 std::wstring g_aiChatPrompt;
 std::wstring g_aiInlinePrompt;
-bool g_largeDocument = false;
 nc::FindBar g_findBar;
 nc::ChatPanel g_chat;
 nc::InlineChat g_inlineChat;
@@ -881,13 +879,12 @@ std::vector<SearchRow> g_searchRows;
 std::vector<std::string> g_searchRowActions;
 std::vector<int> g_searchRowActionRows;
 // True when the replace row is hidden, which makes the file rows show the badge
-// instead of the action bar (searchview.css:336-343 hides the badge on hover).
-bool g_searchReplaceAllHiddenForHover = false;
+// instead of the action bar (searchview.css:336-343 hides the badge on hover) —
+// the rule is applied inline from the hovered/selected row, so no flag is kept.
 bool g_searchTreeLayout = false;  // search.defaultViewMode list|tree
 // Tree layout: folders the user collapsed, keyed by workspace-relative path.
 std::set<std::wstring> g_collapsedSearchFolders;
 std::wstring g_searchSummary;
-bool g_searchTruncated = false;
 std::wstring g_statusMessage;
 bool g_statusMessageTimerArmed = false;
 int g_statusLine = 1;
@@ -912,8 +909,6 @@ bool g_settingsLoaded = false;
 // Auto-save bookkeeping: when the active buffer last changed, and whether it has
 // been left alone long enough to save under files.autoSave = afterDelay.
 unsigned long long g_lastEditTick = 0;
-// Tab whose disk file changed under us; handled once per activation.
-int g_pendingDiskCheck = -1;
 // Tab waiting for its format-on-save reply before the bytes are written.
 int g_saveAfterFormat = -1;
 
@@ -1763,7 +1758,6 @@ void rebuildTextFormats() {
         g_fmtSeti->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         g_fmtSeti->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
-    g_fmtTitle = makeFormat(L"Segoe UI", 34.0f, DWRITE_FONT_WEIGHT_LIGHT);
 }
 
 // ---------------------------------------------------------------- icon fonts
@@ -3765,7 +3759,6 @@ WelcomeGeometry computeWelcomeGeometry(const RECT &area) {
     const int available = std::max<int>(1, area.right - area.left - 2 * paddingX);
     const int contentWidth = std::min<int>(S(kWelcomeMaxWidth), available);
     const int left = area.left + paddingX + (available - contentWidth) / 2;
-    const int right = left + contentWidth;
     const int height = std::max<int>(1, area.bottom - area.top - 2 * paddingY);
     const int top = area.top + paddingY;
 
@@ -4004,9 +3997,6 @@ bool g_searchPreserveCase = false;    // replace input's preserve-case toggle
 bool g_searchUseExcludes = true;      // "Use Exclude Settings and Ignore Files" defaults on
 // Typing debounces the search; timer 40 fires when the user pauses.
 bool g_searchDebounceArmed = false;
-// Where the result tree starts, cached by paintSidebar so the click hit-test can
-// use the same value the painter used.
-int g_searchTreeTop = 0;
 
 // Every rect the search view draws, so its hit tests cannot drift from its paint.
 // The geometry comes from searchview.css / searchwidget.ts (see Theme tokens),
@@ -5756,9 +5746,6 @@ RECT g_scmInputEditRect{};
 RECT g_scmCommitButtonRect{};
 RECT g_scmCommitDropdownRect{};
 RECT g_scmListRect{};
-bool g_scmCheck = false;
-int g_hoverScmAction = -1;      // index into the hovered row's action list
-int g_hoverScmActionRow = -1;
 
 int scmRowHeight() { return S(g_theme.listRowHeight); }
 // One line of the commit box is 20 px tall with 2 px padding top and bottom, and the
@@ -6838,7 +6825,6 @@ void paintSidebar(const Layout &l) {
         paintSidebarTitle(l, nc::T(nc::Str::SearchViewTitle),
                           {"refresh", "clear-all", "list-flat", "collapse-all"});
         paintSearchInputs(l, contentTop);
-        g_searchTreeTop = g_searchFrame.rowsTop;
         paintSearchRows(l);
     } else {
         paintSidebarTitle(l, nc::T(nc::Str::Explorer), {"refresh", "collapse-all"});
@@ -10781,7 +10767,6 @@ void runFindInFilesWith(const std::string &query) {
     // depth 1; the tree layout inserts folder rows (buildSearchRows).
     g_searchFiles = nc::groupSearchResults(g_searchResults);
     buildSearchRows();
-    g_searchTruncated = result.truncated;
     g_searchSummary = nc::searchSummary(g_searchFiles, result.truncated);
 
     wchar_t status[200];
@@ -12325,7 +12310,6 @@ void updateOccurrenceHighlight() {
 constexpr int kLinkedTagIndicator = 13;
 nc::TagNameRange g_linkedCurrent;
 nc::TagNameRange g_linkedTwin;
-bool g_linkedValid = false;
 bool g_tagSync = false;
 // Scintilla must not be edited from inside SCN_MODIFIED; the rename is posted and
 // applied once the edit has completed.
@@ -12367,14 +12351,12 @@ void updateLinkedTag() {
     const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
     SendMessageW(g_editor, SCI_SETINDICATORCURRENT, kLinkedTagIndicator, 0);
     SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
-    g_linkedValid = false;
     if (!isHtmlLike(g_editor)) return;
     nc::TagNameRange current;
     nc::TagNameRange twin;
     if (!computeLinkedTag(g_editor, &current, &twin)) return;
     g_linkedCurrent = current;
     g_linkedTwin = twin;
-    g_linkedValid = true;
     for (const nc::TagNameRange *range : {&current, &twin}) {
         SendMessageW(g_editor, SCI_INDICATORFILLRANGE, static_cast<WPARAM>(range->start),
                      static_cast<LPARAM>(range->end - range->start));
@@ -15220,7 +15202,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const std::wstring log = std::wstring(directory) + L"\\fold-check.txt";
                 FILE *file = nullptr;
                 if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
-                    long long headerLines = 0, contracted = 0, levels = 0;
+                    long long headerLines = 0, contracted = 0;
                     if (g_editor) {
                         const long long count =
                             SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
@@ -15229,7 +15211,6 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 g_editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
                             if (level & SC_FOLDLEVELHEADERFLAG) {
                                 ++headerLines;
-                                ++levels;
                                 if (SendMessageW(g_editor, SCI_GETFOLDEXPANDED,
                                                  static_cast<WPARAM>(line), 0) == 0) {
                                     ++contracted;

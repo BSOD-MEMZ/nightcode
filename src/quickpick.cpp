@@ -14,7 +14,6 @@ namespace nc {
 namespace {
 
 constexpr wchar_t kClassName[] = L"NC_CommandPalette";
-constexpr int kEditId = 1;
 
 // VS Code quick input metrics (quickInputController.MAX_WIDTH / updateLayout,
 // quickInput.css .quick-input-widget and .quick-input-list).
@@ -33,16 +32,6 @@ constexpr int kRadiusDip = 6;           // .quick-input-widget border-radius: 6p
 constexpr int kRowRadiusDip = 3;        // .quick-input-list .monaco-list-row border-radius: 3px
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
-
-Rgba blendOver(Rgba foreground, Rgba background) {
-    const int alpha = foreground.a;
-    if (alpha >= 255) return foreground;
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
-    };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
-}
 
 }  // namespace
 

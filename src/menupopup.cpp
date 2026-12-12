@@ -50,16 +50,6 @@ int textWidth(HDC dc, HFONT font, const wchar_t *text) {
     return size.cx;
 }
 
-Rgba blendOver(Rgba foreground, Rgba background) {
-    const int alpha = foreground.a;
-    if (alpha >= 255) return foreground;
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
-    };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
-}
-
 void computeLayout(State &state, HDC dc) {
     int widest = S(state, kMinWidth);
     for (int k = 0; k < state.count; ++k) {

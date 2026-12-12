@@ -29,15 +29,6 @@ std::string getEnvUtf8(const wchar_t *name) {
     return out;
 }
 
-std::string widenToUtf8(const std::wstring &wide) {
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), needed,
-                        nullptr, nullptr);
-    return out;
-}
-
 std::wstring utf8ToWide(const std::string &utf8) {
     const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
                                            nullptr, 0);

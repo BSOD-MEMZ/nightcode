@@ -29,16 +29,6 @@ Rgba blendOver(const Rgba &colour, const Rgba &background) {
                 mix(colour.b, background.b), 255};
 }
 
-std::wstring widenUtf8(const std::string &text) {
-    if (text.empty()) return {};
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
-                        needed);
-    return out;
-}
-
 }  // namespace
 
 DiffViewer::~DiffViewer() {

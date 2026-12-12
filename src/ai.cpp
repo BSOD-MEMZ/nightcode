@@ -38,7 +38,6 @@ namespace fs = std::filesystem;
 
 constexpr size_t kMaxToolOutput = 60 * 1024;
 constexpr size_t kMaxReadBytes = 2 * 1024 * 1024;
-constexpr size_t kContextSoftLimit = 400 * 1024;  // characters, not tokens
 
 // The latest todo_write result, as Markdown. DSH keeps it in the session log; a
 // native editor has no tool event log, so the last list is held here for the chat
@@ -102,10 +101,6 @@ bool looksBinary(const std::string &text) {
         if (text[i] == '\0') return true;
     }
     return false;
-}
-
-bool samePath(const std::wstring &a, const std::wstring &b) {
-    return _wcsicmp(a.c_str(), b.c_str()) == 0;
 }
 
 std::string truncate(const std::string &text, size_t limit) {
@@ -184,8 +179,6 @@ bool jsonBool(const Json &value, const char *key, bool fallback) {
     if (!found || found->type != Json::Type::Bool) return fallback;
     return found->boolValue;
 }
-
-std::string shellQuote(const std::string &command) { return command; }
 
 // Replaces every LF with CRLF (used for the CRLF tolerance in edits).
 std::string toCrlf(const std::string &text) {

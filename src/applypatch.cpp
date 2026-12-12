@@ -141,8 +141,6 @@ PatchOutcome applyPatchText(const std::string &patch, const PatchFileSystem &fs,
     std::vector<Operation> operations;
     Operation *current = nullptr;
 
-    auto closeSection = [&]() { current = nullptr; };
-
     while (cursor < lines.size()) {
         const std::string raw = lines[cursor];
         const std::string line = trimTrailingSpace(raw);

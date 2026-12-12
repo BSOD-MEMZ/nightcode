@@ -218,7 +218,7 @@ void VcDialog::layout() {
     const int buttonMarginX = MulDiv(theme_.dialogButtonMarginX, dpi_, 96);
     const int buttonMarginY = MulDiv(theme_.dialogButtonMarginY, dpi_, 96);
     int buttonHeight = 0;
-    for (const DialogButton &button : buttons_) {
+    for (size_t buttonIndex = 0; buttonIndex < buttons_.size(); ++buttonIndex) {
         TEXTMETRICW metrics{};
         HGDIOBJ old = SelectObject(dc, buttonFont);
         GetTextMetricsW(dc, &metrics);

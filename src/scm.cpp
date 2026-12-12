@@ -20,15 +20,6 @@ std::wstring toUtf8Narrow(const std::string &text) {
     return out;
 }
 
-std::string fromUtf8Wide(const std::wstring &text) {
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
-                        needed, nullptr, nullptr);
-    return out;
-}
-
 // Quotes one argument the way CommandLineToArgvW splits them, which is what git's
 // own main() does: wrap in double quotes when the argument is empty or contains
 // white space/a quote, and backslash-escape the run of backslashes before a quote.
