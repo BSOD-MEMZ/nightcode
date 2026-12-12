@@ -1444,6 +1444,17 @@ const MenuEntry kHelpMenu[] = {
     {CmdAbout, nc::Str::About, L""},
 };
 
+// A menu label that depends on state: while the panel is maximised the toggle
+// reads "Restore Panel Size", which is what VS Code's panel title action does
+// (panelActions.ts swaps maximize/restore). Without this the entry claimed
+// "Maximize" even when the panel already filled the workbench.
+nc::Str menuEntryLabel(const MenuEntry &entry) {
+    if (entry.command == CmdToggleMaximizedPanel && g_terminalMaximized) {
+        return nc::Str::RestorePanel;
+    }
+    return entry.label;
+}
+
 struct MenuDef {
     nc::Str label;
     const MenuEntry *entries;
@@ -8380,6 +8391,26 @@ void writeUiCheck() {
         g_gaugeOverride = nc::ContextState{};
     }
 
+    // --- panel size toggle label ---------------------------------------------
+    // The terminal menu's panel entry has to follow the panel state (VS Code swaps
+    // maximize/restore in panelActions.ts); a static label claimed "Maximize" while
+    // the panel already filled the workbench.
+    {
+        const MenuEntry probeEntry{CmdToggleMaximizedPanel, nc::Str::MaximizePanel, L""};
+        const bool savedMaximized = g_terminalMaximized;
+        g_terminalMaximized = false;
+        const std::wstring normalLabel = nc::T(menuEntryLabel(probeEntry));
+        g_terminalMaximized = true;
+        const std::wstring maximizedLabel = nc::T(menuEntryLabel(probeEntry));
+        g_terminalMaximized = savedMaximized;
+        fwprintf(file, L"panelLabel normal=%ls maximized=%ls ok=%d\n", normalLabel.c_str(),
+                 maximizedLabel.c_str(),
+                 (!normalLabel.empty() && !maximizedLabel.empty() &&
+                  normalLabel != maximizedLabel)
+                     ? 1
+                     : 0);
+    }
+
     // --- editor tabs ---------------------------------------------------------
     // The tab rects are filled by the last paint; report them so the fit sizing,
     // the icon inset and the close-button reserve can be checked numerically.
@@ -13136,7 +13167,7 @@ void buildPalette() {
             if (entry.command == 0) continue;  // separator
             nc::PaletteItem item;
             item.command = entry.command;
-            item.label = entry.label;
+            item.label = menuEntryLabel(entry);
             item.category = menu.label;
             item.shortcut = entry.shortcut;
             items.push_back(item);
@@ -14193,7 +14224,7 @@ void showMenuAt(int menuIndex, POINT screenPoint) {
     items.reserve(static_cast<size_t>(menu.count));
     for (int k = 0; k < menu.count; ++k) {
         const MenuEntry &entry = menu.entries[k];
-        items.push_back({entry.command, nc::T(entry.label), entry.shortcut});
+        items.push_back({entry.command, nc::T(menuEntryLabel(entry)), entry.shortcut});
     }
 
     // Paint the open menu title highlighted before the modal popup loop starts;

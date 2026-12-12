@@ -48,7 +48,6 @@ constexpr Entry kStrings[] = {
     {L"Go to Line...", L"转到行..."},                                  // GotoLine
     {L"Search in Files", L"在文件中查找"},                             // SearchInFiles
     {L"About NightCode", L"关于 NightCode"},                           // About
-    {L"25\u6642\u3001Nightcode\u3067\u3002", L"25時、Nightcodeで。"},   // Slogan
     {L"Start", L"开始"},                                               // WelcomeStart
     {L"Open Folder", L"打开文件夹"},                                   // WelcomeOpenFolder
     {L"untitled", L"未命名"},                                          // Untitled
@@ -65,7 +64,6 @@ constexpr Entry kStrings[] = {
      L"Pure Win32 + Scintilla + Direct2D. No Electron, no Qt.",
      L"NightCode\n\n25時、Nightcodeで。\n\n"
      L"纯 Win32 + Scintilla + Direct2D，没有 Electron，没有 Qt。"},     // AboutBody
-    {L"Search in files", L"在文件中搜索"},                             // SearchPlaceholder
     {L"Switch Language", L"切换语言"},                                  // SwitchLanguage
     {L"Problems", L"问题"},                                             // Problems
     {L"Output", L"输出"},                                               // Output
@@ -78,7 +76,6 @@ constexpr Entry kStrings[] = {
     {L"Clear Terminal", L"清除终端"},                                   // ClearTerminal
     {L"Maximize Panel Size", L"最大化面板大小"},                        // MaximizePanel
     {L"Restore Panel Size", L"还原面板大小"},                           // RestorePanel
-    {L"Hide Panel", L"隐藏面板"},                                       // ClosePanel
     {L"Find", L"查找"},                                                 // TerminalFind
     {L"%d of %d", L"%d / %d"},                                          // TerminalMatchCount
     {L"No results", L"无结果"},                                         // TerminalNoResults

@@ -21,13 +21,12 @@ enum class Str {
     // Help
     About,
     // Welcome
-    Slogan, WelcomeStart, WelcomeOpenFolder,
+    WelcomeStart, WelcomeOpenFolder,
     // Explorer / status
     Untitled, NoFolder, EmptyFolder, LnCol, NoResults, Matches, Replaced,
     NoMatchingCommands,
     Wrapped, OutOfRange, AboutBody,
     // Search panel
-    SearchPlaceholder,
     SwitchLanguage,
     // Bottom panel / terminal (appended: keeps every earlier index stable)
     Problems,
@@ -41,7 +40,6 @@ enum class Str {
     ClearTerminal,
     MaximizePanel,
     RestorePanel,
-    ClosePanel,
     TerminalFind,
     TerminalMatchCount,
     TerminalNoResults,
