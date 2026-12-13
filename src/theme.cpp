@@ -309,6 +309,8 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "scrollbarSlider.activeBackground", &scrollbarSliderActive);
         applyColor(*colors, "badge.background", &badgeBackground);
         applyColor(*colors, "badge.foreground", &badgeForeground);
+        // Indeterminate progress bar (view-container loading), progressbar.ts:79.
+        applyColor(*colors, "progressBar.background", &progressBarBackground);
         // Bottom panel + terminal (VS Code 1.104.0 colour registry defaults).
         applyColor(*colors, "panel.background", &panelBackground);
         applyColor(*colors, "panel.border", &panelBorder);

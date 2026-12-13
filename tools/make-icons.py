@@ -236,6 +236,15 @@ def main():
                 image.save(os.path.join(OUT, f"{name}-{variant}-{size}.png"))
                 written += 1
 
+    # The Extensions view draws each row's icon at 42 px (extensionsWidgets.css:7-9)
+    # and the generic fallback for an extension without an icon is
+    # Codicon.extensionsLarge (extensionsIcons.ts:10, 0xEC48). 42 px is not in
+    # SIZES, so render that one codicon at the size the row actually uses.
+    for variant, rgb in CODICON_VARIANTS.items():
+        image = render(codicon_font, 0xEC48, 42, rgb)
+        image.save(os.path.join(OUT, f"extensions-large-{variant}-42.png"))
+        written += 1
+
     # File types: take the mapping straight out of VS Code's theme file.
     theme_path = os.path.join(FONTS, "vs-seti-icon-theme.json")
     with open(theme_path, encoding="utf-8") as handle:

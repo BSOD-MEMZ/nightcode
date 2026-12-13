@@ -286,12 +286,48 @@ void testDisk() {
     fs::remove_all(root, ec);
 }
 
+// Manifests are UTF-8. "示" is U+793A, whose UTF-8 encoding is the three bytes
+// E7 A4 BA. The old widenAscii cast each byte to a wchar_t, turning one character
+// into three (the mojibake); widenUtf8 must collapse them back to one.
+void testUtf8Names() {
+    std::vector<nc::Extension> installed;
+    nc::Extension ext;
+    ext.id = "test.utf8";
+    ext.displayName = "\xE7\xA4\xBA";  // U+793A in UTF-8
+    ext.description = "\xE7\xA4\xBA";
+    ext.installed = true;
+    ext.enabled = true;
+    installed.push_back(ext);
+
+    std::vector<nc::ExtensionRow> rows =
+        nc::buildExtensionRows(installed, {}, L"", true, true);
+    bool found = false;
+    for (const nc::ExtensionRow &row : rows) {
+        if (row.kind != nc::ExtensionRow::Kind::Extension) continue;
+        found = true;
+        CHECK(row.name == L"\u793A");
+        CHECK(row.name.size() == 1);  // one wchar, not three
+        CHECK(row.description == L"\u793A");
+    }
+    CHECK(found);
+
+    // A query must match the decoded name, not the raw bytes.
+    std::vector<nc::ExtensionRow> matched =
+        nc::buildExtensionRows(installed, {}, L"\u793A", true, true);
+    bool matchedFound = false;
+    for (const nc::ExtensionRow &row : matched) {
+        if (row.kind == nc::ExtensionRow::Kind::Extension) matchedFound = true;
+    }
+    CHECK(matchedFound);
+}
+
 }  // namespace
 
 int main() {
     testManifest();
     testIndex();
     testRows();
+    testUtf8Names();
     testDisk();
     if (g_failures == 0) std::printf("extensions_test: all checks passed\n");
     return g_failures == 0 ? 0 : 1;

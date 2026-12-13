@@ -127,6 +127,9 @@ struct Theme {
     Rgba scrollbarSliderActive{191, 191, 191, 102};
     Rgba badgeBackground{77, 77, 77, 255};          // badge.background #4D4D4D (miscColors.ts:25)
     Rgba badgeForeground{255, 255, 255, 255};
+    // Indeterminate progress bar bit (view-container loading). progressbar.ts:79
+    // falls back to #0E70C0 when no themed progressBarBackground is supplied.
+    Rgba progressBarBackground{14, 112, 192, 255};   // progressbar.ts:79 #0E70C0
 
     // Bottom panel and integrated terminal (VS Code 1.104.0 defaults).
     Rgba panelBackground{30, 30, 30, 255};              // panel.background = editor.background

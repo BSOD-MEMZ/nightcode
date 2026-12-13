@@ -1984,7 +1984,7 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
 // `sizeDip` is the rendered box; VS Code uses 24 px for activity bar actions
 // and 16 px for file icons, both straight from its CSS.
 void drawIconVariant(const std::string &name, const RECT &box, const std::string &variant,
-                     int sizeDip = 16) {
+                     int sizeDip = 16, float opacity = 1.0f) {
     ID2D1Bitmap *bitmap =
         loadIconBitmapVariant(name, variant, sizeDip);
     if (!bitmap) return;
@@ -1996,7 +1996,7 @@ void drawIconVariant(const std::string &name, const RECT &box, const std::string
     const float h = size.height * scale;
     g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f,
                                                    cx + w * 0.5f, cy + h * 0.5f),
-                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                               opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
 void drawIconBitmap(const std::string &name, const RECT &box, bool active, int sizeDip = 16) {
@@ -6753,9 +6753,25 @@ std::mutex g_extensionJobMutex;
 std::wstring g_extensionJobResult;
 bool g_extensionJobOk = false;
 nc::ExtensionIndex g_pendingMarket;  // moved out on the UI thread
+// VS Code's indeterminate progress bar (the view-container loading indicator): a
+// 2 px bit sweeping the sidebar bottom while the market is fetched or an extension
+// is installed. progressbar.css / progressbar.ts.
+bool g_extensionBusy = false;
+ULONGLONG g_extensionBusyStart = 0;
+constexpr UINT kExtensionProgressTimer = 50;
 
 std::wstring widenAsciiText(const std::string &text) {
     return widen(text);
+}
+
+void setExtensionBusy(bool busy) {
+    g_extensionBusy = busy;
+    if (busy) {
+        g_extensionBusyStart = GetTickCount64();
+        SetTimer(g_main, kExtensionProgressTimer, 40, nullptr);
+    } else {
+        KillTimer(g_main, kExtensionProgressTimer);
+    }
 }
 
 // Defined below; the click handler above needs both.
@@ -6965,6 +6981,7 @@ void extensionRefreshMarket() {
     g_marketLoading = true;
     g_marketError.clear();
     g_extensionStatus = nc::T(nc::Str::ExtensionsRefreshing);
+    setExtensionBusy(true);
     std::thread([]() {
         nc::HttpGetResult result = nc::httpGet(extensionIndexUrl());
         nc::ExtensionIndex parsed;
@@ -6991,6 +7008,7 @@ void extensionInstallFromMarket(int marketIndex) {
     const nc::Extension entry = g_marketExtensions[static_cast<size_t>(marketIndex)];
     if (entry.sourcePath.empty()) return;
     g_extensionStatus = L"正在安装 " + widenAsciiText(entry.displayName) + L"...";
+    setExtensionBusy(true);
     const std::string rawRoot = g_marketRawRoot;
     const std::wstring root = nc::extensionRoot();
     std::thread([entry, rawRoot, root]() {
@@ -7065,11 +7083,12 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
     const int iconLeft = box.left + S(g_theme.extensionsRowPadLeft);
     const int iconTop = box.top + ((box.bottom - box.top) - iconSize) / 2;
     RECT iconBox{iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize};
-    // No per-extension icon yet (v1 ships colour themes, languages and skills).
-    // The container's own codicon stands in, dimmed when the extension is disabled
-    // (extensionsViewlet.css:187-192 draws a disabled icon at 0.5 opacity).
-    drawIconBitmap("extensions", iconBox, false, iconSize);
-    if (disabled) fillRect(iconBox, nc::Rgba{0, 0, 0, 128});
+    // VS Code's generic extension icon (an extension without an icon of its own) is
+    // Codicon.extensionsLarge, extensionsIcons.ts:10, drawn at 42 px in the row's
+    // foreground colour; a disabled row dims it to 0.5 opacity
+    // (extensionsViewlet.css:187-192).
+    drawIconVariant("extensions-large", iconBox, "muted", g_theme.extensionsIconSize,
+                    disabled ? 0.5f : 1.0f);
 
     const int textLeft = iconLeft + iconSize + S(g_theme.extensionsIconGap);
     const int textRight = box.right - S(g_theme.extensionsTextPadRight);
@@ -7155,6 +7174,43 @@ RECT extensionSearchBoxRect(const Layout &l) {
                     S(g_theme.extensionsSearchHeight)};
 }
 
+// VS Code's indeterminate progress bar: a 2 px container holding a 2 %-wide bit that
+// sweeps left to right over 4 s, stretching to 3x at the midpoint. Geometry and
+// keyframes are progressbar.css:2-52; the bit colour is progressbar.ts:79 (#0E70C0).
+// The translateX percentages are relative to the bit's own width and scaleX scales
+// about the bit's centre, so the centre runs from 1 % to 99 % of the container and the
+// bit never leaves it. The phase comes from the clock, so the timer only triggers
+// repaints.
+void paintExtensionProgressBar(const Layout &l) {
+    const int barTop = l.sidebar.bottom - S(2);
+    const int barBottom = l.sidebar.bottom;
+    const float width = static_cast<float>(l.sidebar.right - l.sidebar.left);
+    const float bitWidth = width * 0.02f;
+
+    const ULONGLONG elapsed = GetTickCount64() - g_extensionBusyStart;
+    const float phase = static_cast<float>(elapsed % 4000) / 4000.0f;  // 0..1 over 4 s
+    float txPercent;
+    float scaleX;
+    if (phase < 0.5f) {
+        const float t = phase * 2.0f;          // first half: 0 % -> 2500 %, scale 1 -> 3
+        txPercent = 2500.0f * t;
+        scaleX = 1.0f + 2.0f * t;
+    } else {
+        const float t = (phase - 0.5f) * 2.0f;  // second half: 2500 % -> 4900 %, 3 -> 1
+        txPercent = 2500.0f + 2400.0f * t;
+        scaleX = 3.0f - 2.0f * t;
+    }
+    const float centreX = static_cast<float>(l.sidebar.left) + width * 0.01f +
+                          (txPercent / 100.0f) * bitWidth;
+    const float drawnWidth = bitWidth * scaleX;
+    float left = centreX - drawnWidth * 0.5f;
+    if (left < static_cast<float>(l.sidebar.left)) left = static_cast<float>(l.sidebar.left);
+    float right = left + drawnWidth;
+    if (right > static_cast<float>(l.sidebar.right)) right = static_cast<float>(l.sidebar.right);
+    const RECT bit{static_cast<int>(left), barTop, static_cast<int>(right), barBottom};
+    fillRect(bit, g_theme.progressBarBackground);
+}
+
 void paintExtensionsSidebar(const Layout &l) {
     paintSidebarTitle(l, nc::T(nc::Str::ExtensionsViewTitle), {"refresh"});
 
@@ -7189,7 +7245,11 @@ void paintExtensionsSidebar(const Layout &l) {
     extensionEnsureSearchEdit();
 
     // .extensions-viewlet > .extensions { height: calc(100% - 41px) }
-    g_extensionListRect = RECT{l.sidebar.left, header.bottom, l.sidebar.right, l.sidebar.bottom};
+    // While the indeterminate bar shows, reserve its 2 px at the bottom so rows are
+    // not covered: VS Code's composite is a flex column (content, then the bar).
+    const int barReserve = g_extensionBusy ? S(2) : 0;
+    g_extensionListRect = RECT{l.sidebar.left, header.bottom, l.sidebar.right,
+                               l.sidebar.bottom - barReserve};
     g_extensionRowBoxes.assign(g_extensionRows.size(), RECT{});
     g_extensionActionBoxes.assign(g_extensionRows.size(), RECT{});
     g_extensionActionKind.assign(g_extensionRows.size(), 0);
@@ -7261,6 +7321,10 @@ void paintExtensionsSidebar(const Layout &l) {
 
     RECT sep{l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
     fillRect(sep, g_theme.border);
+
+    // The indeterminate bar sits in the 2 px reserved above, drawn after the clip so
+    // it is not cut off by the list rectangle.
+    if (g_extensionBusy) paintExtensionProgressBar(l);
 }
 
 // --ext-check: the extension system has almost no pixel-verifiable surface, so the
@@ -7285,9 +7349,9 @@ void writeExtensionCheck() {
     for (size_t i = 0; i < g_installedExtensions.size(); ++i) {
         const nc::Extension &extension = g_installedExtensions[i];
         fwprintf(file,
-                 L"ext[%zu] id=%hs name=%hs version=%hs api=%hs enabled=%d themes=%zu lang=%zu "
+                 L"ext[%zu] id=%hs name=%ls version=%hs api=%hs enabled=%d themes=%zu lang=%zu "
                  L"skills=%zu error=%ls\n",
-                 i, extension.id.c_str(), extension.displayName.c_str(),
+                 i, extension.id.c_str(), widen(extension.displayName).c_str(),
                  extension.version.c_str(), extension.apiVersion.c_str(),
                  extension.enabled ? 1 : 0, extension.themes.size(), extension.languages.size(),
                  extension.skills.size(),
@@ -7296,8 +7360,8 @@ void writeExtensionCheck() {
             fwprintf(file, L"  note=%ls\n", note.c_str());
         }
         for (const nc::ThemeContribution &theme : extension.themes) {
-            fwprintf(file, L"  theme=%hs uiTheme=%hs file=%hs resolved=%ls\n", theme.label.c_str(),
-                     theme.uiTheme.c_str(), theme.file.c_str(),
+            fwprintf(file, L"  theme=%ls uiTheme=%hs file=%hs resolved=%ls\n",
+                     widen(theme.label).c_str(), theme.uiTheme.c_str(), theme.file.c_str(),
                      nc::contributionPath(extension.folder, theme.file).c_str());
         }
         for (const nc::LanguageContribution &language : extension.languages) {
@@ -7308,7 +7372,8 @@ void writeExtensionCheck() {
                      language.node.empty() ? "-" : language.node.c_str());
         }
         for (const nc::SkillContribution &skill : extension.skills) {
-            fwprintf(file, L"  skill=%hs file=%hs\n", skill.name.c_str(), skill.file.c_str());
+            fwprintf(file, L"  skill=%ls file=%hs\n", widen(skill.name).c_str(),
+                     skill.file.c_str());
         }
     }
 
@@ -15480,6 +15545,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 swprintf_s(buffer, nc::T(nc::Str::ExtensionsIndexFailed), error.c_str());
                 g_extensionStatus = buffer;
             }
+            setExtensionBusy(false);
             extensionRebuildRows();
             layoutChildren();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -15493,6 +15559,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 ok = g_extensionJobOk;
                 error = g_extensionJobResult;
             }
+            setExtensionBusy(false);
             g_extensionStatus = ok ? std::wstring() : error;
             extensionReloadInstalled();
             if (ok) g_extensionRestartPending = true;
@@ -15805,6 +15872,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER:
+            if (wParam == kExtensionProgressTimer) {
+                // Advance the indeterminate progress bar. The sweep phase is derived
+                // from the clock at paint time, so the timer only has to trigger
+                // repaints; skip them when the Extensions view is not on screen.
+                if (g_sidebarVisible && g_activityIndex == 4) {
+                    const Layout progressLayout = computeLayout(hwnd);
+                    InvalidateRect(hwnd, &progressLayout.sidebar, FALSE);
+                }
+            }
             if (wParam == kTouchInertiaTimer) {
                 // The flick after a touch drag, ~60 Hz; it kills itself.
                 if (!touchInertiaStep(static_cast<long long>(GetTickCount64()))) {

@@ -1,5 +1,7 @@
 #include "extensionsview.hpp"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <cwchar>
 #include <cwctype>
@@ -9,18 +11,24 @@
 namespace nc {
 namespace {
 
+// Manifests are UTF-8 ("示例插件" is a real display name), so a byte-to-wchar cast
+// turned every non-ASCII name into mojibake. Convert properly.
+std::wstring widenUtf8(const std::string &text) {
+    if (text.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                         static_cast<int>(text.size()), nullptr, 0);
+    if (size <= 0) return {};
+    std::wstring out(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
+    return out;
+}
+
 std::wstring lowerCase(std::wstring text) {
     std::transform(text.begin(), text.end(), text.begin(),
                    [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
     return text;
 }
 
-std::wstring widenAscii(const std::string &text) {
-    std::wstring out;
-    out.reserve(text.size());
-    for (char c : text) out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
-    return out;
-}
 
 bool contains(const std::wstring &haystack, const std::wstring &needle) {
     return haystack.find(needle) != std::wstring::npos;
@@ -31,9 +39,9 @@ bool contains(const std::wstring &haystack, const std::wstring &needle) {
 bool extensionMatchesQuery(const Extension &extension, const std::wstring &query) {
     if (query.empty()) return true;
     const std::wstring needle = lowerCase(query);
-    const std::wstring id = lowerCase(widenAscii(extension.id));
-    const std::wstring name = lowerCase(widenAscii(extension.displayName));
-    const std::wstring description = lowerCase(widenAscii(extension.description));
+    const std::wstring id = lowerCase(widenUtf8(extension.id));
+    const std::wstring name = lowerCase(widenUtf8(extension.displayName));
+    const std::wstring description = lowerCase(widenUtf8(extension.description));
     return contains(id, needle) || contains(name, needle) || contains(description, needle);
 }
 
@@ -55,10 +63,10 @@ std::vector<ExtensionRow> buildExtensionRows(const std::vector<Extension> &insta
         row.kind = ExtensionRow::Kind::Extension;
         row.source = source;
         row.sourceIndex = sourceIndex;
-        row.name = widenAscii(extension.displayName);
+        row.name = widenUtf8(extension.displayName);
         row.label = row.name;
-        row.description = widenAscii(extension.description);
-        row.version = widenAscii(extension.version);
+        row.description = widenUtf8(extension.description);
+        row.version = widenUtf8(extension.version);
         row.error = extension.error;
         row.note = extension.notes.empty() ? std::wstring() : extension.notes.front();
         row.installed = isInstalled;

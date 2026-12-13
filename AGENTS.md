@@ -432,9 +432,9 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **A refused extension must say why, in the UI.** `parseExtension` returns a reason for a
   missing `apiVersion`, an unsupported one, an unknown contribution key and a path that
   escapes the folder, and `buildExtensionRows` keeps a market entry that failed as a visible
-  row. The market's own failure is a red message row (`HTTP 404` today, because the index
-  repository is empty). ClassIsland's index dropped `apiVersion`-less plugins with **no
-  error at all**; do not repeat that.
+  row. The market's own failure (a fetch error or a malformed `index.json`) is a red message
+  row, never a silently empty list. ClassIsland's index dropped `apiVersion`-less plugins
+  with **no error at all**; do not repeat that.
 - **The lexer and the role map are the hard boundary of a language extension.** Lexilla is
   static, so `lexer` must name one the binary already links, and `role` must name a built-in
   style-id map (`roleForName`, languages.cpp) because that map is a function pointer. A new
@@ -449,6 +449,22 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   never rewrites a running folder. Both are asserted in `tests/extensions_test.cpp`.
 - **Windows 7 tops out at Node 13.14.** A language contributing `node: "18"` gets a warning
   on its row when the OS is Win7, instead of a bare "language server not found" at launch.
+- **Manifest text is UTF-8, decode it as UTF-8.** `displayName` / `description` / theme
+  labels carry real CJK ("示例插件"). `buildExtensionRows` must run them through
+  `widenUtf8` (MultiByteToWideChar), never a per-byte `wchar_t` cast — the cast turns one
+  CJK character into three mojibake codepoints. `tests/extensions_test.cpp::testUtf8Names`
+  pins it. The `--ext-check` dump widens too (`%ls`, not `%hs`, which double-encodes under
+  the C locale).
+- **The generic row icon is VS Code's, not an invention.** An extension without an image
+  gets `Codicon.extensionsLarge` (0xEC48, `extensionsIcons.ts:10`) rasterised at 42 px
+  (`extensionsWidgets.css:7-10`); a disabled row draws it at 0.5 opacity. Regenerate with
+  `python tools/make-icons.py` (the 42 px `extensions-large-*` set is emitted separately
+  because 42 is not in `SIZES`).
+- **The market shows VS Code's indeterminate bar while it loads.** Fetching `index.json`
+  or installing sets `setExtensionBusy(true)`; `paintExtensionProgressBar` reproduces
+  `progressbar.css` (2 px container, 2 % bit, `#0E70C0` from `progressbar.ts:79`, 4 s
+  sweep with `scaleX` 1→3→1) in the 2 px reserved at the sidebar bottom. An empty list
+  with no bar is what made users think the market was dead.
 
 **Search / replace**
 - **One matcher, used by both directions.** `findMatchesInBuffer()` is what

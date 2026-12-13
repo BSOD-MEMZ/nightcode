@@ -90,11 +90,40 @@ colours (`viewPane.ts:837-842`). Hover/selection therefore come from the workben
 list defaults, which is what NightCode's existing `list.hoverBackground` /
 `list.activeSelectionBackground` tokens already are.
 
+## Generic icon and indeterminate loading bar
+
+Two pieces of chrome the view needs that are not in `extension.css`:
+
+| What | Value | Source |
+|---|---|---|
+| Generic row icon (extension without an image) | `Codicon.extensionsLarge`, codepoint **0xEC48** | `services/extensionManagement/common/extensionsIcons.ts:10` (`registerIcon('extension-default-icon', Codicon.extensionsLarge, …)`) |
+| Icon box | 42 x 42, 14 px right gap | `extensionsWidgets.css:7-10` |
+| Icon colour | inherits the row foreground (`currentColor`); disabled row at `opacity: .5` | `extensionsViewlet.css:187-192` |
+| Loading bar container | 2 px tall, full width, `overflow: hidden` | `base/browser/ui/progressbar/progressbar.css:2-6` |
+| Loading bar bit | 2 % wide, 2 px | `progressbar.css:8-13` |
+| Bit colour | `#0E70C0` (the no-theme fallback) | `progressbar.ts:79` (`options?.progressBarBackground \|\| '#0E70C0'`) |
+| Sweep | 4 s linear infinite; keyframes `0% {translateX(0) scaleX(1)}` → `50% {translateX(2500%) scaleX(3)}` → `100% {translateX(4900%) scaleX(1)}` | `progressbar.css:31-49` |
+
+The `translateX` percentages are relative to the **bit's own width** (2 % of the
+container) and `scaleX` scales about the bit's centre, so the bit's centre runs from
+1 % to 99 % of the container and the bit never leaves it — which is why the keyframes
+end at 4900 % rather than 5000 %. NightCode reproduces this in
+`paintExtensionProgressBar`: the phase comes from `GetTickCount64()`, a 40 ms timer
+only triggers repaints, and the bar sits in the 2 px reserved at the sidebar bottom
+(`l.sidebar.bottom - 2`), drawn after the list clip so it is not cut off. It shows
+while the market index is being fetched or an extension is being installed
+(`setExtensionBusy`). VS Code shows the same bar for `ProgressLocation.Extensions`
+via `withPaneCompositeProgress` (`progressService.ts`); it also puts a clock badge on
+the activity-bar icon after a 300 ms delay, which NightCode does not (the bar is the
+part the user asked for).
+
 ## Deviations in NightCode
 
-- **No per-extension icon.** v1 ships colour themes, languages and skills, none of
-  which carry an image, so every row draws the container's `extensions` codicon in
-  the 42 px box. The geometry is the real one; only the artwork is a placeholder.
+- **Generic row icon, not a placeholder.** v1 extensions (themes / languages /
+  skills) carry no image, so each row draws VS Code's own fallback for an icon-less
+  extension — `Codicon.extensionsLarge` (0xEC48) — rasterised at 42 px. This is the
+  same glyph VS Code shows, not an invented one. An extension that ships an icon
+  would replace it; the 42 px box and 14 px gap are VS Code's either way.
 - **The count badge sits in the pane header**, next to the title, rather than in
   VS Code's separate `.extension-view-header` element inside the body. The CSS
   rule it follows (`margin-right: 12px`, `extensionsViewlet.css:104`) is the same.
