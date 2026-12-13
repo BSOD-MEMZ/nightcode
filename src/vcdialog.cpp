@@ -15,6 +15,15 @@ constexpr wchar_t kScrimClass[] = L"NC_VcDialogScrim";
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
+// A COLORREF is 0x00BBGGRR; a 32 bpp BI_RGB DIB pixel is 0x00RRGGBB. Comparing
+// the two directly made the ink diagnostic count every pixel in the box (it
+// reported exactly w*h), i.e. it proved nothing.
+uint32_t dibPixel(COLORREF colour) {
+    return (static_cast<uint32_t>(GetRValue(colour)) << 16) |
+           (static_cast<uint32_t>(GetGValue(colour)) << 8) |
+           static_cast<uint32_t>(GetBValue(colour));
+}
+
 Rgba blend(const Rgba &foreground, const Rgba &background) {
     if (foreground.a >= 255) return foreground;
     if (foreground.a <= 0) return background;
@@ -75,6 +84,14 @@ int measureWidth(HDC dc, HFONT font, const std::wstring &text) {
 
 }  // namespace
 
+void VcDialog::setChoices(std::vector<DialogChoice> choices, bool multiSelect) {
+    choices_ = std::move(choices);
+    multiSelect_ = multiSelect;
+    choicesPending_ = true;
+    choiceRects_.assign(choices_.size(), RECT{});
+    focusedChoice_ = choices_.empty() ? -1 : 0;
+}
+
 int VcDialog::showModal(HWND owner, const std::wstring &message, const std::wstring &detail,
                         DialogIcon icon, const std::vector<DialogButton> &buttons, int defaultId,
                         int cancelId) {
@@ -90,6 +107,16 @@ int VcDialog::showModal(HWND owner, const std::wstring &message, const std::wstr
     result_ = cancelId;
     hover_ = pressed_ = -1;
     buttonRects_.assign(buttons_.size(), RECT{});
+    // setChoices() applies to exactly one showModal(); a later plain dialog must
+    // not inherit the previous question's rows.
+    if (!choicesPending_) {
+        choices_.clear();
+        multiSelect_ = false;
+        focusedChoice_ = -1;
+    }
+    choicesPending_ = false;
+    choiceRects_.assign(choices_.size(), RECT{});
+    if (focusedChoice_ < 0 && !choices_.empty()) focusedChoice_ = 0;
 
     static bool registered = false;
     if (!registered) {
@@ -200,6 +227,14 @@ void VcDialog::layout() {
     int natural = MulDiv(theme_.dialogMinWidth, dpi_, 96);
     natural = std::max(natural, measureWidth(dc, messageFont, message_) + textLeft + pad);
     natural = std::max(natural, measureWidth(dc, detailFont, detail_) + textLeft + pad);
+    const int choiceCheck = MulDiv(16, dpi_, 96);
+    for (const DialogChoice &choice : choices_) {
+        const int labelWidth = measureWidth(dc, messageFont, choice.label);
+        const int descriptionWidth =
+            choice.description.empty() ? 0 : measureWidth(dc, detailFont, choice.description) + 12;
+        natural = std::max(natural, textLeft + choiceCheck + 8 + labelWidth + descriptionWidth +
+                                     pad);
+    }
     width_ = std::min(maxWidth, natural);
 
     const int textWidth = std::max(1, width_ - textLeft - pad);
@@ -212,6 +247,15 @@ void VcDialog::layout() {
         detail_.empty() ? 0 : measureHeight(dc, detailFont, detail_, textWidth);
     const int contentHeight =
         std::max(iconSize, messageHeight + detailGap + detailTextHeight);
+
+    // Choice rows sit between the text block and the button row. Each row is one
+    // line: a 16 px checkbox, the label, then the description in the dim colour.
+    const int choiceRowHeight = std::max(MulDiv(theme_.listRowHeight, dpi_, 96),
+                                         MulDiv(theme_.dialogButtonFontSize + 8, dpi_, 96));
+    const int choiceBlockHeight =
+        choices_.empty() ? 0
+                         : static_cast<int>(choices_.size()) * choiceRowHeight +
+                               MulDiv(theme_.dialogMessageGap, dpi_, 96);
 
     const int buttonPadX = MulDiv(theme_.dialogButtonPaddingX, dpi_, 96);
     const int buttonPadY = MulDiv(theme_.dialogButtonPaddingY, dpi_, 96);
@@ -228,7 +272,8 @@ void VcDialog::layout() {
     }
     buttonHeight = std::max(buttonHeight, MulDiv(22, dpi_, 96));
 
-    height_ = pad + contentHeight + MulDiv(theme_.dialogFooterMarginTop, dpi_, 96) +
+    height_ = pad + contentHeight + choiceBlockHeight +
+              MulDiv(theme_.dialogFooterMarginTop, dpi_, 96) +
               MulDiv(theme_.dialogButtonRowTop, dpi_, 96) + buttonHeight + buttonMarginY * 2 +
               MulDiv(theme_.dialogButtonRowBottom, dpi_, 96) + pad;
 
@@ -236,6 +281,12 @@ void VcDialog::layout() {
     messageRect_ = RECT{textLeft, pad, width_ - pad, pad + messageHeight};
     detailRect_ = RECT{textLeft, messageRect_.bottom + detailGap, width_ - pad,
                        messageRect_.bottom + detailGap + detailTextHeight};
+    choiceRects_.assign(choices_.size(), RECT{});
+    int choiceTop = pad + contentHeight + MulDiv(theme_.dialogMessageGap, dpi_, 96);
+    for (size_t i = 0; i < choices_.size(); ++i) {
+        choiceRects_[i] = RECT{textLeft, choiceTop, width_ - pad, choiceTop + choiceRowHeight};
+        choiceTop += choiceRowHeight;
+    }
 
     // Buttons are right-aligned inside the row's 10 px padding
     // (.dialog-buttons-row { padding: 20px 10px 10px }). The rows are right-aligned,
@@ -244,7 +295,8 @@ void VcDialog::layout() {
     // for that bound — the token that carried it was removed rather than faked.
     const int rowRight = width_ - pad - MulDiv(theme_.dialogButtonRowX, dpi_, 96);
     int x = rowRight;
-    const int buttonTop = pad + contentHeight + MulDiv(theme_.dialogFooterMarginTop, dpi_, 96) +
+    const int buttonTop = pad + contentHeight + choiceBlockHeight +
+                          MulDiv(theme_.dialogFooterMarginTop, dpi_, 96) +
                           MulDiv(theme_.dialogButtonRowTop, dpi_, 96) + buttonMarginY;
     for (int i = static_cast<int>(buttons_.size()) - 1; i >= 0; --i) {
         const int w = measureWidth(dc, buttonFont, buttons_[static_cast<size_t>(i)].label) +
@@ -307,6 +359,49 @@ void VcDialog::paint(HDC dc) {
                   DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
     }
 
+    // Choice rows: a 16 px checkbox, the label, then the description dimmed.
+    // `buttonBackground` marks a checked box; the row highlight is VS Code's
+    // list.hoverBackground so a focused row reads the same as a hovered list row.
+    const int choiceCheck = MulDiv(16, dpi_, 96);
+    for (size_t i = 0; i < choices_.size(); ++i) {
+        const DialogChoice &choice = choices_[i];
+        const RECT &rect = choiceRects_[i];
+        if (static_cast<int>(i) == focusedChoice_) {
+            RECT row = rect;
+            row.left -= MulDiv(6, dpi_, 96);
+            row.right += MulDiv(6, dpi_, 96);
+            fillRound(mem, row, toColor(theme_.listHoverBackground), MulDiv(3, dpi_, 96));
+        }
+        RECT box{rect.left, rect.top + (rect.bottom - rect.top - choiceCheck) / 2,
+                 rect.left + choiceCheck, rect.top + (rect.bottom - rect.top + choiceCheck) / 2};
+        fillRound(mem, box, toColor(choice.checked ? theme_.buttonBackground
+                                                   : theme_.inputBackground),
+                  MulDiv(3, dpi_, 96));
+        frameRect(mem, box, toColor(choice.checked ? theme_.buttonBackground : theme_.inputBorder));
+        if (choice.checked) {
+            drawCodiconGlyph(mem, assetDir_, 0xEAB2 /* codicon check */,
+                             MulDiv(12, dpi_, 96), dpi_, theme_.buttonForeground, box);
+        }
+        SelectObject(mem, dlgFont(theme_.dialogMessageFontSize, dpi_));
+        SetTextColor(mem, toColor(theme_.dialogForeground));
+        RECT label{box.right + MulDiv(8, dpi_, 96), rect.top, rect.right, rect.bottom};
+        if (!choice.description.empty()) {
+            const int labelWidth = measureWidth(mem, dlgFont(theme_.dialogMessageFontSize, dpi_),
+                                                choice.label) +
+                                   MulDiv(12, dpi_, 96);
+            label.right = std::min(label.right, label.left + labelWidth);
+        }
+        DrawTextW(mem, choice.label.c_str(), -1, &label,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        if (!choice.description.empty()) {
+            SelectObject(mem, dlgFont(theme_.dialogDetailFontSize, dpi_));
+            SetTextColor(mem, toColor(blend(theme_.descriptionForeground, theme_.dialogBackground)));
+            RECT description{label.right, rect.top, rect.right, rect.bottom};
+            DrawTextW(mem, choice.description.c_str(), -1, &description,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+    }
+
     SelectObject(mem, dlgFont(theme_.dialogButtonFontSize, dpi_));
     for (size_t i = 0; i < buttons_.size(); ++i) {
         const DialogButton &button = buttons_[i];
@@ -338,8 +433,7 @@ void VcDialog::paint(HDC dc) {
 
     // Diagnostics: count pixels that are not the flat dialog background.
     inkPixels_ = 0;
-    const uint32_t backgroundPixel =
-        static_cast<uint32_t>(toColor(theme_.dialogBackground)) & 0x00FFFFFFu;
+    const uint32_t backgroundPixel = dibPixel(toColor(theme_.dialogBackground));
     auto *pixels = static_cast<uint32_t *>(bits);
     if (pixels) {
         for (int i = 0; i < width_ * height_; ++i) {
@@ -358,6 +452,29 @@ int VcDialog::buttonAt(POINT point) const {
         if (PtInRect(&buttonRects_[i], point)) return static_cast<int>(i);
     }
     return -1;
+}
+
+int VcDialog::choiceAt(POINT point) const {
+    for (size_t i = 0; i < choiceRects_.size(); ++i) {
+        if (PtInRect(&choiceRects_[i], point)) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// A single-select list accepts on click (VS Code's quick pick does the same); a
+// multi-select list only flips the box and waits for the primary button.
+void VcDialog::toggleChoice(int index) {
+    if (index < 0 || index >= static_cast<int>(choices_.size())) return;
+    DialogChoice &choice = choices_[static_cast<size_t>(index)];
+    if (multiSelect_) {
+        choice.checked = !choice.checked;
+        focusedChoice_ = index;
+        InvalidateRect(box_, nullptr, FALSE);
+        return;
+    }
+    for (DialogChoice &other : choices_) other.checked = false;
+    choice.checked = true;
+    finish(1000 + index);
 }
 
 void VcDialog::finish(int id) {
@@ -414,13 +531,16 @@ LRESULT VcDialog::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEMOVE: {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const int hover = buttonAt(point);
-            if (hover != hover_) {
+            const int choiceHover = choiceAt(point);
+            const bool clickable = hover >= 0 || choiceHover >= 0;
+            if (hover != hover_ || (choiceHover >= 0 && choiceHover != focusedChoice_)) {
                 hover_ = hover;
+                if (choiceHover >= 0) focusedChoice_ = choiceHover;
                 InvalidateRect(box_, nullptr, FALSE);
             }
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, box_, 0};
             TrackMouseEvent(&track);
-            SetCursor(LoadCursorW(nullptr, hover >= 0 ? IDC_HAND : IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr, clickable ? IDC_HAND : IDC_ARROW));
             return 0;
         }
         case WM_SETCURSOR:
@@ -428,7 +548,9 @@ LRESULT VcDialog::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 POINT point{};
                 GetCursorPos(&point);
                 ScreenToClient(box_, &point);
-                SetCursor(LoadCursorW(nullptr, buttonAt(point) >= 0 ? IDC_HAND : IDC_ARROW));
+                SetCursor(LoadCursorW(nullptr, (buttonAt(point) >= 0 || choiceAt(point) >= 0)
+                                                  ? IDC_HAND
+                                                  : IDC_ARROW));
                 return TRUE;
             }
             break;
@@ -440,6 +562,16 @@ LRESULT VcDialog::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_LBUTTONDOWN: {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const int choice = choiceAt(point);
+            if (choice >= 0) {
+                // Choices act on release, like the buttons, so a drag off the row
+                // cancels the edit.
+                pressed_ = -1;
+                SetFocus(box_);
+                toggleChoice(choice);
+                SetCapture(box_);
+                return 0;
+            }
             pressed_ = buttonAt(point);
             if (pressed_ >= 0) SetCapture(box_);
             InvalidateRect(box_, nullptr, FALSE);
@@ -463,6 +595,17 @@ LRESULT VcDialog::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == VK_RETURN) {
                 finish(defaultId_);
+                return 0;
+            }
+            if (!choices_.empty() && (wParam == VK_UP || wParam == VK_DOWN)) {
+                const int count = static_cast<int>(choices_.size());
+                focusedChoice_ = (focusedChoice_ + (wParam == VK_UP ? count - 1 : 1)) % count;
+                InvalidateRect(box_, nullptr, FALSE);
+                return 0;
+            }
+            if (!choices_.empty() && (wParam == VK_SPACE || wParam == VK_LEFT ||
+                                       wParam == VK_RIGHT)) {
+                toggleChoice(focusedChoice_);
                 return 0;
             }
             break;

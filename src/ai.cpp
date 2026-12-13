@@ -2477,27 +2477,40 @@ std::string toolAskUser(ToolContext &context, const Json &args, std::string &err
         std::string question = jsonString(entry, "question");
         if (question.empty()) continue;
         const std::string header = jsonString(entry, "header");
+        const bool multiSelect = jsonBool(entry, "multi_select", false);
         std::vector<std::wstring> labels;
+        std::vector<std::wstring> descriptions;
         if (const Json *options = entry.find("options"); options && options->isArray()) {
             for (const Json &option : options->arrayValue) {
                 labels.push_back(widenUtf8(jsonString(option, "label")));
+                descriptions.push_back(widenUtf8(jsonString(option, "description")));
             }
         }
         std::wstring detail = widenUtf8(question);
-        int chosen = -1;
         const std::wstring title = header.empty() ? L"KanadeAI" : widenUtf8(header);
-        const bool answered = context.host->askChoice(title, detail, labels, chosen);
-        if (!answered || chosen < 0) {
+        std::vector<int> picks;
+        const bool answered =
+            context.host->askChoices(title, detail, labels, descriptions, multiSelect, picks);
+        if (!answered) {
             out += "No answer (the user dismissed the question).\n";
             continue;
         }
-        if (!labels.empty()) {
-            if (chosen < static_cast<int>(labels.size())) {
-                out += "Answer: " + narrowUtf8(labels[static_cast<size_t>(chosen)]) + "\n";
-            }
-        } else {
+        if (labels.empty()) {
             out += "Answer: yes\n";
+            continue;
         }
+        if (picks.empty()) {
+            out += "Answer: (nothing selected)\n";
+            continue;
+        }
+        out += multiSelect ? "Answers: " : "Answer: ";
+        for (size_t i = 0; i < picks.size(); ++i) {
+            const int index = picks[i];
+            if (index < 0 || index >= static_cast<int>(labels.size())) continue;
+            if (i > 0) out += ", ";
+            out += narrowUtf8(labels[static_cast<size_t>(index)]);
+        }
+        out += "\n";
     }
     return out.empty() ? "No answer.\n" : out;
 }
@@ -4427,13 +4440,17 @@ bool AiSession::compactNow(std::string *error) {
 std::string aiExecuteToolForTest(const std::wstring &workspace, const std::string &name,
                                  const std::string &arguments, AiHost *host) {
     AiImage unused;
-    return aiExecuteImageToolForTest(workspace, name, arguments, unused);
+    return aiExecuteImageToolForTest(workspace, name, arguments, unused, host);
 }
 
 std::string aiExecuteImageToolForTest(const std::wstring &workspace, const std::string &name,
-                                      const std::string &arguments, AiImage &image) {
+                                      const std::string &arguments, AiImage &image,
+                                      AiHost *host) {
     ToolContext context;
-    context.host = nullptr;
+    // A host passed in by a test must actually reach the tool: dropping it here
+    // made every host-dependent path (ask_user_question) untestable and made
+    // "degrades without a host" pass even when a host was supplied.
+    context.host = host;
     std::error_code ec;
     context.root = fs::weakly_canonical(fs::path(workspace), ec);
     if (ec || context.root.empty()) context.root = fs::path(workspace);

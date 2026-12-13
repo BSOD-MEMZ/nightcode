@@ -14,6 +14,14 @@ constexpr UINT_PTR kDismissTimer = 1;
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
+// COLORREF is 0x00BBGGRR, a 32 bpp BI_RGB DIB pixel is 0x00RRGGBB; comparing them
+// directly made the ink diagnostic report the whole box (exactly w*h).
+uint32_t dibPixel(COLORREF colour) {
+    return (static_cast<uint32_t>(GetRValue(colour)) << 16) |
+           (static_cast<uint32_t>(GetGValue(colour)) << 8) |
+           static_cast<uint32_t>(GetBValue(colour));
+}
+
 Rgba blend(const Rgba &foreground, const Rgba &background) {
     if (foreground.a >= 255) return foreground;
     if (foreground.a <= 0) return background;
@@ -166,8 +174,7 @@ void Infobar::paint(HDC dc) {
     DeleteObject(border);
 
     inkPixels_ = 0;
-    const uint32_t backgroundPixel =
-        static_cast<uint32_t>(toColor(theme_.notificationBackground)) & 0x00FFFFFFu;
+    const uint32_t backgroundPixel = dibPixel(toColor(theme_.notificationBackground));
     auto *pixels = static_cast<uint32_t *>(bits);
     if (pixels) {
         for (int i = 0; i < width_ * height_; ++i) {

@@ -14491,6 +14491,24 @@ public:
         return true;
     }
 
+    bool askChoices(const std::wstring &title, const std::wstring &detail,
+                    const std::vector<std::wstring> &options,
+                    const std::vector<std::wstring> &descriptions, bool multiSelect,
+                    std::vector<int> &chosen) override {
+        if (!g_main) return false;
+        nc::AiAskRequest request;
+        request.title = title;
+        request.detail = detail;
+        request.options = options;
+        request.descriptions = descriptions;
+        request.multiSelect = multiSelect;
+        SendMessageW(g_main, nc::kAiAskMessage, 0, reinterpret_cast<LPARAM>(&request));
+        if (!request.ok) return false;
+        chosen = request.chosenMany;
+        if (chosen.empty() && request.chosen >= 0) chosen.push_back(request.chosen);
+        return true;
+    }
+
     bool applySelectionEdit(const std::string &text) override {
         if (!g_editor) return false;
         SendMessageW(g_editor, SCI_REPLACESEL, 0, reinterpret_cast<LPARAM>(text.c_str()));
@@ -14544,15 +14562,21 @@ void handleAiAsk(nc::AiAskRequest *request) {
         request->chosen = request->ok ? 0 : -1;
         return;
     }
-    std::vector<nc::DialogButton> buttons;
+    // Options become rows of the dialog's choice list, so `description` can be
+    // shown and `multi_select` can be honoured. A single-select question accepts
+    // on the row that was clicked (VS Code's quick pick behaves the same); a
+    // multi-select one toggles boxes and waits for the primary button.
+    std::vector<nc::DialogChoice> choices;
     for (size_t i = 0; i < request->options.size(); ++i) {
-        nc::DialogButton button;
-        button.label = request->options[i];
-        // Buttons report ids, and the ids have to survive the round trip; a
-        // question can offer more options than there are distinct dialog ids.
-        button.id = static_cast<int>(1000 + i);
-        button.primary = i == 0;
-        buttons.push_back(std::move(button));
+        nc::DialogChoice choice;
+        choice.label = request->options[i];
+        if (i < request->descriptions.size()) choice.description = request->descriptions[i];
+        choices.push_back(std::move(choice));
+    }
+
+    std::vector<nc::DialogButton> buttons;
+    if (request->multiSelect) {
+        buttons.push_back({nc::T(nc::Str::Ok), IDYES, true, false});
     }
     nc::DialogButton cancel;
     cancel.label = nc::T(nc::Str::Cancel);
@@ -14560,14 +14584,34 @@ void handleAiAsk(nc::AiAskRequest *request) {
     cancel.cancel = true;
     buttons.push_back(std::move(cancel));
 
-    const int result = showDialog(request->title, request->detail, nc::DialogIcon::Info, buttons,
-                                  1000, IDCANCEL);
-    if (result >= 1000 && result < static_cast<int>(1000 + request->options.size())) {
+    request->chosenMany.clear();
+    request->chosen = -1;
+    g_dialog.setTheme(g_theme);
+    g_dialog.setDpi(g_dpi);
+    g_dialog.setAssetDir(g_assetDir);
+    g_dialog.setChoices(std::move(choices), request->multiSelect);
+    const int result = g_dialog.showModal(g_main, request->title, request->detail,
+                                          nc::DialogIcon::Info, buttons,
+                                          request->multiSelect ? IDYES : IDCANCEL, IDCANCEL);
+    const std::vector<nc::DialogChoice> &rows = g_dialog.choices();
+    if (request->multiSelect) {
+        if (result == IDYES) {
+            request->ok = true;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (rows[i].checked) request->chosenMany.push_back(static_cast<int>(i));
+            }
+            if (!request->chosenMany.empty()) request->chosen = request->chosenMany.front();
+        } else {
+            request->ok = false;
+        }
+        return;
+    }
+    if (result >= 1000 && result < static_cast<int>(1000 + rows.size())) {
         request->ok = true;
         request->chosen = result - 1000;
+        request->chosenMany.push_back(request->chosen);
     } else {
         request->ok = false;
-        request->chosen = -1;
     }
 }
 
@@ -15128,6 +15172,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 showDialog(demoMessage, nc::T(nc::Str::ChangesLostDetail),
                            nc::DialogIcon::Warning, buttons, IDYES, IDCANCEL);
                 g_dialog.setAutoCloseMs(0);
+                // Second pass: the ask_user_question choice list (multi_select),
+                // which is the widget's only other layout. One row starts checked
+                // so the checkmark is part of what gets painted.
+                std::vector<nc::DialogChoice> choices{
+                    {L"Rebuild everything", L"Slower, but every target is fresh", true},
+                    {L"Rebuild one file", L"Fast, may leave stale objects", false},
+                    {L"Only syntax-check", L"Never writes build output", false},
+                };
+                g_dialog.setChoices(std::move(choices), /*multiSelect=*/true);
+                g_dialog.setAutoCloseMs(2500);
+                showDialog(L"Which checks should run?",
+                           L"Pick any number, then press OK.", nc::DialogIcon::Info,
+                           {{nc::T(nc::Str::Ok), IDYES, true, false},
+                            {nc::T(nc::Str::Cancel), IDCANCEL, false, true}},
+                           IDYES, IDCANCEL);
+                g_dialog.setAutoCloseMs(0);
                 wchar_t directory[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, directory, MAX_PATH);
                 PathRemoveFileSpecW(directory);
@@ -15136,6 +15196,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
                     std::fprintf(file, "w=%d h=%d ink=%d\n", g_dialog.boxWidth(),
                                  g_dialog.boxHeight(), g_dialog.inkPixels());
+                    int checked = 0;
+                    for (int i = 0; i < g_dialog.choiceCount(); ++i) {
+                        if (g_dialog.choiceChecked(i)) ++checked;
+                    }
+                    std::fprintf(file, "choices=%d checked=%d\n", g_dialog.choiceCount(),
+                                 checked);
                     std::fclose(file);
                 }
             }

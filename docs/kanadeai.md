@@ -149,7 +149,7 @@ main.cpp 的 UI 线程处理：Scintilla 读写、VS Code 对话框、clangd 诊
 | `read_image` | `path` | 允许 | 允许 | 允许 |
 | `get_diagnostics` | `path?` | 允许 | 允许 | 允许 |
 | `todo_write` | `todos[]` | 允许 | 允许 | 允许 |
-| `ask_user_question` | `questions[]` | 允许 | 允许 | 允许 |
+| `ask_user_question` | `questions[]`（每项可带 `options[].label` / `options[].description`、`multi_select`） | 允许 | 允许 | 允许 |
 | `job_output` / `job_list` | `job_id`, `wait_ms?` | 允许 | 允许 | 允许 |
 | `web_fetch` | `url` | 允许 | 允许 | 允许 |
 | `web_search` | `queries[]` | 允许 | 允许 | 允许 |
@@ -182,8 +182,13 @@ main.cpp 的 UI 线程处理：Scintilla 读写、VS Code 对话框、clangd 诊
 - `todo_write` 是会话状态：最近一次的清单存在 `ai.cpp` 的 `g_latestTodoMarkdown`，并通过
   `AiEventKind::Todo` 在聊天记录里渲染成任务列表。部署不允许并行，所以同时最多一个
   `in_progress`（DSH 的 `allowParallelInProgress: false` 分支）。
-- `ask_user_question` 的 `options` 直接变成 VS Code 对话框的按钮（第一项为主按钮）；没有
-  `options` 时退化成确认框；没有宿主时返回“未回答”，不报错，让无界面运行继续。
+- `ask_user_question` 的 `options` 变成对话框里的复选/单选行（复选框、label、灰色
+  `description`）；`multi_select: true` 时可以勾多项，点 OK 提交，工具结果里每项用逗号
+  连成 `Answers: a, c`。单选时点一行就直接选中（和 VS Code 的 quick pick 一样）。
+  没有 `options` 时退化成确认框；没有宿主时返回“未回答”，不报错，让无界面运行继续。
+- **DSH 的 `timed` 模式没有实现**：它的语义是“超时后问题仍然可以回答”，需要把未答的
+  问题留在会话事件流里、下一轮再收答案。NightCode 的工具调用是同步的、没有会话事件
+  重放，硬做一个“超时自动选第一项”会改变语义，所以这里不假装支持。
 - `web_search` 用 DeepSeek 的 Anthropic 兼容端点 + 原生 `web_search_20250305` server tool
   （`dsh-web-search-deepseek` 的做法），默认 `https://api.deepseek.com/anthropic/v1`，
   可用 `DEEPSEEK_SEARCH_BASE_URL` 覆盖；`web_fetch` 是 WinHTTP GET，跟随重定向，HTML 会被
@@ -259,8 +264,9 @@ Remove-Item Env:KANADEAI_WIRE, Env:KANADEAI_BASE_URL
   `toolWebSearch()`。`web_fetch` 只做 GET，不支持 POST、认证头或自定义 UA。
 - **终端工具是 ConPTY，不是 POSIX PTY**：`terminal_signal` 只有 Ctrl+C，没有 SIGTERM/
   SIGKILL 语义；`terminal_open` 只起 `cmd.exe`（或用 `command` 指定），没有 profile 概念。
-- **`ask_user_question` 没有 `multi_select` 和超时**：选项一次只能选一个，也没有 DSH 的
-  `timed` 模式（超时后仍可回答）。
+- **`ask_user_question` 没有 DSH 的 `timed` 模式**：`multi_select` 和每个选项的
+  `description` 已经实现（对话框里是可勾选的行，见 §5），但“超时后仍可回答”需要非阻塞的
+  问题队列和会话事件重放，NightCode 的工具循环是同步的，所以不做半套。
 - **工作区修改模式是模态审批**，没有“本工作区始终允许”；完全权限模式不弹确认。
 - **非 DeepSeek 供应商没有真实 key 实测**：Claude / OpenAI / GLM / Kimi 的请求体、
   认证头和流事件按各自官方文档实现，并用 DeepSeek 的 Responses/Anthropic 兼容端点验证了

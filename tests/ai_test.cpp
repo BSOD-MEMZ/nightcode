@@ -42,6 +42,37 @@ std::vector<std::string> collect(nc::SseParser &parser) {
     return events;
 }
 
+// A host that answers ask_user_question without a window, so the tool's
+// multi_select/description plumbing is testable: it records what the worker
+// asked for and returns a fixed pick set.
+class ScriptedAskHost : public nc::AiHost {
+public:
+    std::vector<std::wstring> options;
+    std::vector<std::wstring> descriptions;
+    bool multiSelect = false;
+    std::vector<int> answer;
+
+    std::wstring workspaceRoot() const override { return L"."; }
+    std::wstring activeFile() const override { return L""; }
+    std::string activeSelection() const override { return {}; }
+    bool readOpenDocument(const std::wstring &, std::string &) const override { return false; }
+    bool replaceOpenDocument(const std::wstring &, const std::string &) override { return false; }
+    std::string diagnostics() const override { return {}; }
+    bool confirm(const std::wstring &, const std::wstring &) override { return true; }
+    bool applySelectionEdit(const std::string &) override { return false; }
+
+    bool askChoices(const std::wstring &, const std::wstring &,
+                    const std::vector<std::wstring> &labels,
+                    const std::vector<std::wstring> &optionDescriptions, bool multi,
+                    std::vector<int> &chosen) override {
+        options = labels;
+        descriptions = optionDescriptions;
+        multiSelect = multi;
+        chosen = answer;
+        return true;
+    }
+};
+
 }  // namespace
 
 int main() {
@@ -297,6 +328,30 @@ int main() {
             workspace, "ask_user_question", "{\"questions\":[{\"question\":\"which?\"}]}");
         check(asked.find("No answer") != std::string::npos,
               "ask_user_question: degrades without a host");
+
+        // ---- ask_user_question with multi_select + descriptions ----------
+        {
+            ScriptedAskHost host;
+            host.answer = {0, 2};
+            const std::string result = nc::aiExecuteToolForTest(
+                workspace, "ask_user_question",
+                "{\"questions\":[{\"question\":\"which checks?\",\"multi_select\":true,"
+                "\"options\":[{\"label\":\"rebuild\",\"description\":\"slow\"},"
+                "{\"label\":\"lint\",\"description\":\"fast\"},"
+                "{\"label\":\"test\",\"description\":\"slower\"}]}]}",
+                &host);
+            check(host.multiSelect, "ask_user_question: multi_select reaches the host");
+            check(host.options.size() == 3, "ask_user_question: every option is sent");
+            check(host.descriptions.size() == 3 && host.descriptions[0] == L"slow",
+                  "ask_user_question: option descriptions reach the host");
+            check(result.find("rebuild") != std::string::npos &&
+                      result.find("test") != std::string::npos,
+                  "ask_user_question: every selected label is reported");
+            check(result.find("lint") == std::string::npos,
+                  "ask_user_question: an unselected label is not reported");
+            check(result.rfind("Answers:", 0) == 0,
+                  "ask_user_question: a multi-select answer is labelled plural");
+        }
 
         // ---- background jobs --------------------------------------------
         const std::string started = aiExecuteToolForTest(

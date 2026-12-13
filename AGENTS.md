@@ -262,10 +262,13 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `build\git-check.txt` (commit count, current/selected row, and the first rows'
   swimlane lanes).
   `--demo-empty` closes every tab so the empty editor group can be captured.
-  `--demo-dialog` shows the VS Code dialog widget (timer 42, auto-closes after 4 s) and writes
-  `build\dialog-check.txt` (`w= h= ink=`); `--demo-infobar` shows the notification toast and
-  writes `build\infobar-check.txt` (`visible= w= h= ink=`). Both prove the widgets painted
-  without needing a screenshot. `--preview-check` wheel-scrolls the open Markdown preview 40
+  `--demo-dialog` shows the VS Code dialog widget twice — once with text buttons, then with
+  `ask_user_question`'s choice list (three rows, `multi_select`, one pre-checked) — auto-closes,
+  and writes `build\dialog-check.txt` (`w= h= ink=` plus `choices=N checked=M`); `--demo-infobar`
+  shows the notification toast and writes `build\infobar-check.txt` (`visible= w= h= ink=`).
+  Both prove the widgets painted without needing a screenshot. The `ink` number is pixels that
+  differ from the widget background; it used to report exactly `w*h` because it compared a
+  `COLORREF` (0x00BBGGRR) against a DIB pixel (0x00RRGGBB), i.e. it proved nothing. `--preview-check` wheel-scrolls the open Markdown preview 40
   steps and writes `build\preview-check.txt` (`preview= layouts= paints= ms=`), which is how
   the preview cache is measured (`NIGHTCODE_NO_MD_CACHE=1` restores the old per-paint
   re-layout, ≈63× slower in the 3 200-line test document). `NIGHTCODE_NO_MINIMAP=1` disables
@@ -1114,10 +1117,11 @@ so the cheap path stays an opt-in env var rather than a silent flip.
   (those child windows are not registered for touch, so a finger there still becomes a mouse:
   taps work, dragging does nothing), text selection by dragging (use the context menu's
   Select All), two-finger tap for right-click, and the scrollbar slider is not touch-draggable.
-- Dialogs: the widget covers message + detail + up to N text buttons; there is no checkbox
-  row, no input field, no "do not ask again" and no dropdown button (VS Code's dialog.ts has
-  all four). Toast buttons/hover actions are not implemented; the toast shows the message and
-  a close affordance only.
+- Dialogs: the widget covers message + detail, an optional choice list (checkbox for
+  `multi_select`, radio behaviour for single select, with a dimmed per-option description) and
+  up to N text buttons. There is still no free-text input field, no "do not ask again" and no
+  dropdown button (VS Code's dialog.ts has all three). Toast buttons/hover actions are not
+  implemented; the toast shows the message and a close affordance only.
 
 ## Conventions
 

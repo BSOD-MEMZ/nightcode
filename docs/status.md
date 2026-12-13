@@ -424,8 +424,11 @@ Tab inserts, any other key dismisses.
   rules and table cells.
 - **Not implemented**: ACP or any `dsh` subprocess, parallel tool calls, diff
   preview/checkpoints, request retry, UTF-8 → ACP conversion for legacy source files, any web
-  search provider other than DeepSeek, `ask_user_question` multi-select and its timed mode, and
-  POSIX terminal signals (a Windows console only has Ctrl+C).
+  search provider other than DeepSeek, `ask_user_question`'s DSH `timed` mode (a question that
+  stays answerable after a timeout — the tool loop is synchronous and there is no session event
+  replay), and POSIX terminal signals (a Windows console only has Ctrl+C).
+  `ask_user_question`'s `multi_select` and per-option `description` *are* implemented: the
+  options render as checkable rows, and `tests/ai_test.cpp` drives them through a scripted host.
 
 
 **Markdown Preview / Markdown Editor**

@@ -25,6 +25,18 @@ struct DialogButton {
     bool cancel = false;
 };
 
+// One row of the dialog's optional choice list. VS Code's dialog.ts has a
+// checkbox row; `ask_user_question` needs the same thing for `description` and
+// `multi_select`, which the tool schema has always declared and the host used to
+// drop on the floor. A single-select list behaves like a radio group: clicking a
+// row accepts that row (the button ids are unchanged). A multi-select list stays
+// open until a button is pressed; the caller reads `choices()` afterwards.
+struct DialogChoice {
+    std::wstring label;
+    std::wstring description;
+    bool checked = false;
+};
+
 class VcDialog {
 public:
     void setTheme(const Theme &theme) { theme_ = theme; }
@@ -37,13 +49,27 @@ public:
                   DialogIcon icon, const std::vector<DialogButton> &buttons, int defaultId,
                   int cancelId);
 
+    // Applies to the next showModal() only; the rows and their checked state stay
+    // readable through choices() after it returns.
+    void setChoices(std::vector<DialogChoice> choices, bool multiSelect);
+    const std::vector<DialogChoice> &choices() const { return choices_; }
+    bool multiSelect() const { return multiSelect_; }
+
     bool visible() const { return box_ && IsWindowVisible(box_); }
 
-    // Diagnostics: size of the last painted box and how many pixels differ from
-    // its background (0 means the widget painted nothing).
+    // Diagnostics for --demo-dialog: size of the last painted box and how many
+    // pixels differ from its background (0 means the widget painted nothing).
     int boxWidth() const { return width_; }
     int boxHeight() const { return height_; }
     int inkPixels() const { return inkPixels_; }
+    // Diagnostics for the choice list: how many rows were laid out and which of
+    // them are checked (the rows are painted, so ink alone cannot tell a checkbox
+    // from a label).
+    int choiceCount() const { return static_cast<int>(choiceRects_.size()); }
+    bool choiceChecked(int index) const {
+        return index >= 0 && index < static_cast<int>(choices_.size()) &&
+               choices_[static_cast<size_t>(index)].checked;
+    }
     // --demo-dialog: close itself after `ms`, so an automated run cannot hang on
     // a modal widget.
     void setAutoCloseMs(int ms) { autoCloseMs_ = ms; }
@@ -57,6 +83,8 @@ private:
     void layout();
     void finish(int id);
     int buttonAt(POINT point) const;
+    int choiceAt(POINT point) const;
+    void toggleChoice(int index);
 
     HWND owner_ = nullptr;
     HWND box_ = nullptr;
@@ -69,6 +97,11 @@ private:
     DialogIcon icon_ = DialogIcon::None;
     std::vector<DialogButton> buttons_;
     std::vector<RECT> buttonRects_;
+    std::vector<DialogChoice> choices_;
+    std::vector<RECT> choiceRects_;
+    bool choicesPending_ = false;
+    bool multiSelect_ = false;
+    int focusedChoice_ = -1;
     int defaultId_ = 0;
     int cancelId_ = 0;
     int hover_ = -1;

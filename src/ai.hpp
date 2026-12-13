@@ -220,6 +220,22 @@ public:
         (void)chosen;
         return false;
     }
+
+    // The same question with DSH's `multi_select` and per-option `description`.
+    // `chosen` receives every accepted index (0 or more). The default degrades a
+    // multi-select question to a single choice so an old host still answers.
+    virtual bool askChoices(const std::wstring &title, const std::wstring &detail,
+                            const std::vector<std::wstring> &options,
+                            const std::vector<std::wstring> &descriptions, bool multiSelect,
+                            std::vector<int> &chosen) {
+        (void)descriptions;
+        (void)multiSelect;
+        int single = -1;
+        if (!askChoice(title, detail, options, single)) return false;
+        chosen.clear();
+        if (single >= 0) chosen.push_back(single);
+        return true;
+    }
 };
 
 // Cross-thread requests. The agent thread fills one of these on its stack and
@@ -248,12 +264,16 @@ struct AiDiagRequest {
 };
 
 // ask_user_question. The worker fills the prompt and the labels the host shows;
-// the host answers with `chosen` (an index into `options`) and `ok`.
+// the host answers with `chosen` (an index into `options`) and `ok`, or with
+// `chosenMany` when the question is multi-select.
 struct AiAskRequest {
     std::wstring title;
     std::wstring detail;
     std::vector<std::wstring> options;
+    std::vector<std::wstring> descriptions;  // parallel to `options`; may be shorter
+    bool multiSelect = false;
     int chosen = -1;
+    std::vector<int> chosenMany;
     bool ok = false;
 };
 
@@ -332,7 +352,8 @@ std::string aiExecuteToolForTest(const std::wstring &workspace, const std::strin
 
 // Test seam for the tools whose result is an image rather than text.
 std::string aiExecuteImageToolForTest(const std::wstring &workspace, const std::string &name,
-                                      const std::string &arguments, AiImage &image);
+                                      const std::string &arguments, AiImage &image,
+                                      AiHost *host = nullptr);
 
 // The todo list of the most recent todo_write in this session, as Markdown; empty
 // when the model never called it. The chat panel renders it as its own block.
