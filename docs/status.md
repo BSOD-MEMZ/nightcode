@@ -500,6 +500,28 @@ Three independent bugs, each enough on its own:
 Every session also owns a kill-on-close job object, because the interactive shell is now a
 grandchild (`cmd -> cmd`): killing a session drops two `cmd.exe` processes, not one.
 
+## Startup: where the milliseconds are
+
+Measured 2026-12-13 (warm cache, `NIGHTCODE_TRACE=1` → `build\trace.txt`, which now stamps
+every marker with `process=` ms from process creation to the first statement of `wWinMain`
+and `t=` ms since then):
+
+```
+windows-visible (5 runs)     welcome 66 ms median   one file 84 ms median   notepad.exe 27 ms
+process -> the loader + static CRT finished      8 ms
+our init before ShowWindow                      42 ms   (12 eagerly created child windows ~20,
+                                                        fonts/theme/settings/D2D ~5, file+LSP ~22)
+first paint after ShowWindow                    71 ms   (of which Scintilla's D3D11 device ~23)
+```
+
+So the loader is ~6 % of startup; the cost is our own initialisation and the first paint. That
+is why splitting the single exe into several DLLs cannot make it faster: Windows demand-pages
+one image (untouched pages are never read), while every extra module adds a `LoadLibrary`, a
+relocation pass, `DllMain` and its own import fixups — and this build links the UCRT/libc++
+statically, so a multi-module layout would either duplicate that code or add a runtime DLL.
+`NIGHTCODE_GDI=1` removes the 23 ms D3D device (see the memory section for what it costs in
+rendering quality).
+
 ## Memory: what the 26 MB means
 
 Task Manager's "Memory" column is the **private working set**. Measured 2026-12-13 with

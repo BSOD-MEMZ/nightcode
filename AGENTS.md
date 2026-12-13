@@ -201,6 +201,10 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   per-style colours, tab list (group/len/title/path), LSP state, terminal byte count, and the
   first three terminal rows. Query Scintilla directly with `SendMessage` for anything else
   (e.g. `SCI_INDICATORALLONFOR` to prove an indicator is set).
+- **`NIGHTCODE_TRACE=1` stamps a startup timeline into `build\trace.txt`**: every marker
+  carries `process=<ms from process creation to the first statement of wWinMain>` (i.e. the
+  loader + static CRT) and `t=<ms since then>`. Measured numbers and the reason a multi-DLL
+  layout would not help are in `docs/status.md` ("Startup: where the milliseconds are").
 - **`--demo-*` flags drive deterministic states**: `--demo`, `--demo-find`, `--demo-search`,
   `--demo-wrap`, `--demo-terminal`, `--demo-terminal-find`, `--demo-palette`, `--demo-split`,
   `--demo-new`, `--demo-chat`, `--demo-chat-welcome`, `--demo-inline`, `--demo-ghost`,

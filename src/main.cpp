@@ -17622,17 +17622,59 @@ void writeDiagnostics(const std::wstring &path) {
 // Diagnostics helper for the automated --*-check flags: appends a marker to
 // build/trace.txt when NIGHTCODE_TRACE is set, so a crash during startup can be
 // narrowed to the step that did not run.
+//
+// Each line also carries two timings, because "startup is slow" is a question
+// about where the milliseconds are and a marker list alone cannot answer it:
+//   process=<n>  ms from process creation to the first statement of wWinMain —
+//                i.e. the loader + static CRT, work that splitting the exe into
+//                DLLs would *add* to, not remove
+//   t=<n>        ms since wWinMain started — our own initialisation
+double startupMs() {
+    static const double frequency = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart ? static_cast<double>(f.QuadPart) : 1.0;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) * 1000.0 / frequency;
+}
+
+double g_startupBase = 0.0;
+double g_processStartToMain = -1.0;
+
 void startupTrace(const char *what) {
     static const bool enabled = std::getenv("NIGHTCODE_TRACE") != nullptr;
     if (!enabled) return;
+    if (g_startupBase == 0.0) g_startupBase = startupMs();
     FILE *file = nullptr;
     if (fopen_s(&file, "D:\\Dev\\nightcode\\build\\trace.txt", "a") == 0 && file) {
-        std::fprintf(file, "%s\n", what);
+        std::fprintf(file, "process=%.1f t=%.1f %s\n", g_processStartToMain,
+                     startupMs() - g_startupBase, what);
         std::fclose(file);
     }
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {    g_instance = instance;
+    // How long the loader and the static CRT took before our first statement.
+    // This is the part a multi-DLL layout would make *worse* (one LoadLibrary,
+    // relocation pass and DllMain per module), so it is worth knowing.
+    {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+            ULARGE_INTEGER start{};
+            start.LowPart = created.dwLowDateTime;
+            start.HighPart = created.dwHighDateTime;
+            FILETIME nowFile{};
+            GetSystemTimeAsFileTime(&nowFile);
+            ULARGE_INTEGER now{};
+            now.LowPart = nowFile.dwLowDateTime;
+            now.HighPart = nowFile.dwHighDateTime;
+            // FILETIME ticks are 100 ns.
+            g_processStartToMain = static_cast<double>(now.QuadPart - start.QuadPart) / 10000.0;
+        }
+        g_startupBase = startupMs();
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     HDC screen = GetDC(nullptr);
@@ -17668,11 +17710,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     loadPrivateFont(g_assetDir + L"\\fonts\\codicon.ttf");
     loadPrivateFont(g_assetDir + L"\\fonts\\seti.ttf");
     loadSetiTheme(g_assetDir + L"\\fonts\\vs-seti-icon-theme.json");
+    startupTrace("fonts");
 
     // Follow the Windows UI language: Chinese UI gets Chinese menus.
     nc::setLanguage((GetUserDefaultUILanguage() & 0x3FF) == 0x04);
 
     loadTheme();
+    startupTrace("theme");
 
     // User settings (editor.* and files.*). Missing file keeps the VS Code
     // defaults; a broken one reports and keeps the defaults.
@@ -17685,6 +17729,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         }
         g_settingsLoaded = true;
     }
+    startupTrace("settings");
 
     // Deliberately leaked: the editor host must outlive the chat/inline workers,
     // which may still be unwinding when static destruction starts.
@@ -17696,9 +17741,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         return 1;
     }
     rebuildTextFormats();
+    startupTrace("d2d-dwrite");
 
     startupTrace("scintilla-registered");
     if (!Scintilla_RegisterClasses(instance)) return 1;
+    startupTrace("scintilla-classes");
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -18036,6 +18083,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
 
     UpdateWindow(g_main);
+    startupTrace("first-paint");
     SetFocus(g_editor);
 
     if (g_modelsDialog) g_modelDialog.show();
