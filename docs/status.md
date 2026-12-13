@@ -557,6 +557,7 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
 | Session restore | Not implemented |
+| Files over 20 MB | Opened with the null lexer and a `SC_DOCUMENTOPTION_STYLES_NONE` document (no per-character style array, so no colours). Changing the language with Ctrl+K M cannot colour such a tab — the styles are a no-op in that document — and the same trade VS Code makes for large files. |
 | Quick Open | Workspace file scan (max 5 000 files, skips `.git`, `node_modules`, `build`, `out`, `third_party`, `refs`, …); no file watcher/index, so a huge tree costs a scan on each Ctrl+P. |
 | Encoding | Per-tab detection and Reopen/Save with Encoding are implemented. No auto-guess setting, no UTF-32, no per-language default; characters the target code page cannot represent become `?` without a warning. UTF-16 without a BOM is still classified as binary. |
 | Source Control Graph | Read-only history in the left sidebar (the change list, staging, commit, diff and branch actions live in the SCM view above it): no tree/list toggle, no ref filter, no commit detail/file list, no hover actions, at most 300 commits from the open folder. |

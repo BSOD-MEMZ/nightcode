@@ -700,7 +700,9 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   own reference and drops the editor's reference to the old document, so release only the
   creation reference (`SCI_RELEASEDOCUMENT`), never the previous pointer too — that double
   free is what crashed. `--diag` now prints `document styles=none|allocated large=0|1` so the
-  path is checkable.
+  path is checkable. A styleless document cannot be styled at all, so a language change on a
+  >20 MB tab (`Ctrl+K M`) is a no-op by design — do not "fix" that by giving the document its
+  own style array or the memory goes straight back.
 - **`syncEditorVisibility()` enumerates real child windows**, and in split mode keeps *both*
   groups' active editors. A bookkeeping list leaves orphaned editors on top.
 - **`newDocument()` must create a tab, never clear the current editor.** It used to
