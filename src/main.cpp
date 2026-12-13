@@ -141,6 +141,7 @@ bool g_diag = false;
 bool g_dirty = false;
 bool g_demoFind = false;
 bool g_demoSearch = false;
+bool g_demoExtensions = false;
 // --sidebar-check: dump the search view's computed geometry and quit, the same
 // "state over pixels" route the other --*-check flags take.
 bool g_sidebarCheck = false;
@@ -4095,8 +4096,7 @@ LRESULT CALLBACK searchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         case WM_KILLFOCUS:
             searchRunFromEdits();
-            break;
-        case WM_PAINT: {
+            break;        case WM_PAINT: {
             // Paint the control itself, then the placeholder over it, in one pass so
             // the field never flickers between the two.
             PAINTSTRUCT ps{};
@@ -6754,26 +6754,6 @@ std::wstring g_extensionJobResult;
 bool g_extensionJobOk = false;
 nc::ExtensionIndex g_pendingMarket;  // moved out on the UI thread
 
-LRESULT CALLBACK extensionSearchProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-        case WM_CHAR:
-            // A single-line EDIT beeps on Return.
-            if (wParam == VK_RETURN) return 0;
-            break;
-        case WM_PAINT: {
-            PAINTSTRUCT ps{};
-            HDC dc = BeginPaint(hwnd, &ps);
-            SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
-            paintEditCue(dc, hwnd);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        default:
-            break;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
 std::wstring widenAsciiText(const std::string &text) {
     return widen(text);
 }
@@ -6838,6 +6818,26 @@ void extensionReloadInstalled() {
     extensionRebuildRows();
 }
 
+// The search field is created here, not in the paint path: creating a window from
+// inside WM_PAINT made it paint once at its default 10x10 size and again after
+// placeChild() moved it, which showed up as a doubled placeholder glyph.
+void extensionEnsureSearchEdit() {
+    if (g_extensionSearchEdit) return;
+    g_extensionSearchEdit = CreateWindowExW(
+        0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10, g_main,
+        nullptr, g_instance, nullptr);
+    if (!g_extensionSearchEdit) return;
+    SendMessageW(g_extensionSearchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+    // 4 px padding inside a 1 px border (extensionsViewlet.css:37-41). Set once:
+    // re-setting the margins from the paint path makes the control flicker.
+    SendMessageW(g_extensionSearchEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELPARAM(S(g_theme.extensionsSearchPadding) + S(1), S(2)));
+    // No subclass and no painted cue: the EDIT is hidden while it is empty and
+    // unfocused, and the shell draws the prompt with Direct2D. Drawing a cue over a
+    // live EDIT painted the string twice, two pixels apart.
+    ShowWindow(g_extensionSearchEdit, SW_HIDE);
+}
+
 // Applies every installed extension's language contributions and records the
 // reason on the extension when one is refused, so the row can show it.
 void applyExtensionLanguages() {
@@ -6900,6 +6900,13 @@ void extensionClampScroll(const Layout &l) {
 bool extensionsHandleClick(const POINT &pt) {
     if (rectContains(g_extensionRefreshBox, pt)) {
         extensionRefreshMarket();
+        return true;
+    }
+    if (rectContains(g_extensionSearchBox, pt)) {
+        extensionEnsureSearchEdit();
+        layoutChildren();
+        if (g_extensionSearchEdit) SetFocus(g_extensionSearchEdit);
+        InvalidateRect(g_main, nullptr, FALSE);
         return true;
     }
     if (pt.y < g_extensionListRect.top) return true;  // the header owns the rest
@@ -7135,6 +7142,19 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
     }
 }
 
+// The search box inside the 41 px header. Shared by the painter and the layout, so
+// the EDIT can be placed outside the paint path.
+RECT extensionSearchBoxRect(const Layout &l) {
+    const int headerTop = l.sidebar.top + S(g_theme.titleBarHeight);
+    const int actionSize = S(g_theme.extensionsSearchActionSize);
+    const int boxLeft = l.sidebar.left + S(g_theme.extensionsHeaderPadLeft);
+    const int boxRight = l.sidebar.right - S(g_theme.extensionsHeaderPadRight);
+    return RECT{boxLeft, headerTop + S(g_theme.extensionsSearchPadding),
+                boxRight - actionSize - S(g_theme.extensionsSearchPadding),
+                headerTop + S(g_theme.extensionsSearchPadding) +
+                    S(g_theme.extensionsSearchHeight)};
+}
+
 void paintExtensionsSidebar(const Layout &l) {
     paintSidebarTitle(l, nc::T(nc::Str::ExtensionsViewTitle), {"refresh"});
 
@@ -7142,7 +7162,6 @@ void paintExtensionsSidebar(const Layout &l) {
     const RECT header{l.sidebar.left, headerTop, l.sidebar.right,
                       headerTop + S(g_theme.extensionsHeaderHeight)};
     const int actionSize = S(g_theme.extensionsSearchActionSize);
-    const int boxLeft = header.left + S(g_theme.extensionsHeaderPadLeft);
     const int boxRight = header.right - S(g_theme.extensionsHeaderPadRight);
 
     // .extensions-search-actions-container: absolute, top 0, right 0, height 100%.
@@ -7150,36 +7169,24 @@ void paintExtensionsSidebar(const Layout &l) {
                                     boxRight, header.top + S(g_theme.extensionsHeaderHeight) -
                                                   S(g_theme.extensionsSearchPadding)};
     g_extensionRefreshBox = g_extensionSearchActions;
-    g_extensionSearchBox = RECT{boxLeft, header.top + S(g_theme.extensionsSearchPadding),
-                                g_extensionSearchActions.left - S(g_theme.extensionsSearchPadding),
-                                header.top + S(g_theme.extensionsSearchPadding) +
-                                    S(g_theme.extensionsSearchHeight)};
-    paintInputBox(g_extensionSearchBox, g_extensionSearchEdit && GetFocus() == g_extensionSearchEdit);
+    g_extensionSearchBox = extensionSearchBoxRect(l);
+    const bool searchFocused =
+        g_extensionSearchEdit && GetFocus() == g_extensionSearchEdit;
+    paintInputBox(g_extensionSearchBox, searchFocused);
+    if (g_extensionQuery.empty() && !searchFocused) {
+        // .search-box padding 4 px, so the prompt starts where the text would.
+        const int left = g_extensionSearchBox.left + S(g_theme.extensionsSearchPadding) + S(1);
+        drawText(nc::T(nc::Str::ExtensionsSearchPlaceholder), g_fmtUi,
+                 blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground),
+                 static_cast<float>(left), static_cast<float>(g_extensionSearchBox.top),
+                 static_cast<float>(g_extensionSearchBox.right - left),
+                 static_cast<float>(g_extensionSearchBox.bottom - g_extensionSearchBox.top));
+    }
     paintIconAction(g_extensionRefreshBox, "refresh",
                     rectContains(g_extensionRefreshBox, g_mousePoint));
 
-    // The real EDIT sits inside the 1 px border; margins are set once at creation
-    // because re-setting them from the paint path makes the control flicker.
-    if (!g_extensionSearchEdit) {
-        g_extensionSearchEdit = CreateWindowExW(
-            0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10,
-            g_main, nullptr, g_instance, nullptr);
-        if (g_extensionSearchEdit) {
-            SendMessageW(g_extensionSearchEdit, WM_SETFONT,
-                         reinterpret_cast<WPARAM>(editFont()), TRUE);
-            SendMessageW(g_extensionSearchEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                         MAKELPARAM(S(g_theme.extensionsSearchPadding), S(2)));
-            SetWindowLongPtrW(g_extensionSearchEdit, GWLP_WNDPROC,
-                              reinterpret_cast<LONG_PTR>(extensionSearchProc));
-            g_editCues[4] = EditCue{g_extensionSearchEdit,
-                                    nc::T(nc::Str::ExtensionsSearchPlaceholder)};
-        }
-    }
-    if (g_extensionSearchEdit) {
-        placeChild(g_extensionSearchEdit,
-                   RECT{g_extensionSearchBox.left + S(1), g_extensionSearchBox.top + S(1),
-                        g_extensionSearchBox.right - S(1), g_extensionSearchBox.bottom - S(1)});
-    }
+    // The EDIT itself is positioned by layoutChildren(), not here.
+    extensionEnsureSearchEdit();
 
     // .extensions-viewlet > .extensions { height: calc(100% - 41px) }
     g_extensionListRect = RECT{l.sidebar.left, header.bottom, l.sidebar.right, l.sidebar.bottom};
@@ -7232,7 +7239,12 @@ void paintExtensionsSidebar(const Layout &l) {
                     const int padding = row.installed ? S(6) : S(5);
                     const int width = textWidth + 2 * padding;
                     const int height16 = S(g_theme.uiFontSizePx + 5);
-                    const int top = box.top + (box.bottom - box.top - height16) / 2;
+                    // The action lives in the 24 px footer band, not centred on the
+                    // whole row: VS Code puts it in `.footer`, and centring it on the
+                    // row drew the Install button across the description line.
+                    const int footerBand = static_cast<int>(box.bottom) -
+                                           S(g_theme.extensionsFooterHeight);
+                    const int top = footerBand + (S(g_theme.extensionsFooterHeight) - height16) / 2;
                     action = RECT{box.right - S(g_theme.extensionsFooterPadRight) - width, top,
                                   box.right - S(g_theme.extensionsFooterPadRight), top + height16};
                     g_extensionActionBoxes[i] = action;
@@ -8461,6 +8473,23 @@ void paint() {
 
 void layoutChildren() {
     Layout l = computeLayout(g_main);
+
+    // The Extensions view's search field is placed here, never from the paint path.
+    // Moving a child EDIT while the shell paints makes it repaint itself over the
+    // pixels it just left, which showed up as a doubled placeholder.
+    if (g_extensionSearchEdit) {
+        // The field is only shown when it is focused or has text; otherwise the
+        // shell's Direct2D prompt is what the box shows.
+        const bool show = g_sidebarVisible && g_activityIndex == 4 &&
+                          (GetFocus() == g_extensionSearchEdit || !g_extensionQuery.empty());
+        if (show) {
+            const RECT box = extensionSearchBoxRect(l);
+            placeChild(g_extensionSearchEdit,
+                       RECT{box.left + S(1), box.top + S(1), box.right - S(1), box.bottom - S(1)});
+        } else {
+            ShowWindow(g_extensionSearchEdit, SW_HIDE);
+        }
+    }
     g_graphScroll =
         std::clamp(g_graphScroll, 0, std::max(0, graphContentHeight() - graphBodyHeight(l)));
 
@@ -15617,6 +15646,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // An edit control's EN_CHANGE arrives as a notification, not a menu
             // command: LOWORD is the control id (0 here) and the high word is the
             // code, so the two cases must be told apart before dispatching.
+            if (HIWORD(wParam) == EN_KILLFOCUS &&
+                reinterpret_cast<HWND>(lParam) == g_extensionSearchEdit) {
+                // Hide the empty, unfocused field again so the shell's prompt shows.
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (HIWORD(wParam) == EN_CHANGE) {
                 const HWND source = reinterpret_cast<HWND>(lParam);
                 if (source == g_extensionSearchEdit) {
@@ -15627,6 +15663,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_extensionQuery = text;
                     extensionRebuildRows();
                     g_extensionScroll = 0;
+                    // The field is hidden again once it is both empty and unfocused.
+                    layoutChildren();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (HIWORD(wParam) == EN_KILLFOCUS && source == g_extensionSearchEdit) {
+                    layoutChildren();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -18630,6 +18673,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoFind = true;
                 } else if (arg == L"--demo-search") {
                     g_demoSearch = true;
+                } else if (arg == L"--demo-extensions") {
+                    g_demoExtensions = true;
                 } else if (arg == L"--sidebar-check") {
                     g_sidebarCheck = true;
                 } else if (arg == L"--tear-check") {
@@ -19892,6 +19937,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_demoGhost) SetTimer(g_main, 21, 1200, nullptr);
     if (g_demoSearch) {
         SetTimer(g_main, 3, 400, nullptr);
+    }
+    if (g_demoExtensions) {
+        // The Extensions view: the installed list is already loaded, and the market
+        // fetch is kicked off here so the demo does not need a click.
+        g_activityIndex = 4;
+        extensionRefreshMarket();
+        InvalidateRect(g_main, nullptr, FALSE);
     }
     if (g_gitCheck) {
         // The graph shells out to git, so it cannot run before the window exists:

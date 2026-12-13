@@ -101,6 +101,15 @@ list defaults, which is what NightCode's existing `list.hoverBackground` /
 - **Two sections instead of VS Code's five**: "Installed" and the market. The
   search-result views (`@installed`, `@enabled`, `@disabled`, …) are not
   implemented, and a query collapses the sections into one flat list.
+- **The search prompt is painted by the shell, not by the EDIT.** The Search view
+  draws its placeholder over a subclassed `EDIT` (`paintEditCue`). Doing that on
+  this field rendered the string twice, two pixels apart, so the Extensions field
+  hides its `EDIT` while it is empty and unfocused and the shell draws the prompt
+  with Direct2D in `inputPlaceholderForeground`. Clicking the box shows and
+  focuses the real control; `EN_KILLFOCUS` hides it again when it is empty.
+  The geometry (`padding: 4px`, 28 px tall, 1 px border) is unchanged.
 - **No split Install button.** VS Code's split button (install + "install another
   version") is a plain `Install` label here; the radii and paddings in
   `extension.css:253-281` are still the ones the painter uses for the single form.
+- **The footer shows the version**, not the publisher name: with no publisher
+  profile there is nothing to show, and the version is what the row can prove.
