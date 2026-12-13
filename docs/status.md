@@ -497,21 +497,37 @@ Three independent bugs, each enough on its own:
 Every session also owns a kill-on-close job object, because the interactive shell is now a
 grandchild (`cmd -> cmd`): killing a session drops two `cmd.exe` processes, not one.
 
-## Memory: what the 30-something MB means
+## Memory: what the 26 MB means
 
-Task Manager's "Memory" column is the **private working set**. Measured with
-`Get-Counter "\Process(NightCode)\Working Set - Private"`:
+Task Manager's "Memory" column is the **private working set**. Measured 2026-12-13 with
+`Get-Counter "\Process(NightCode)\Working Set - Private"` and `Get-Process`:
 
 ```
-idle, no panel:                 31.5 MB private / 56.5 MB total working set
-panel + 2 sessions + clangd:    56.9 MB private / 82.3 MB total working set
+welcome page, no file:        26 MB private / 54 MB total working set
+one small file, DirectWrite:  51 MB private / 81 MB total working set
+one small file, GDI text:     28 MB private / 56 MB total working set
+50 MB file (many lines):     135 MB total working set / 123 MB commit
+50 MB file (one line):       ~430 MB working set — see below
 ```
 
-The private number is flat over time (measured at 1 s and 10 s: no leak). The extra ~25 MB in
-the total is pages shared with system DLLs, plus Scintilla/Lexilla code pages; it is not
-duplicated heap. The project target is 50–90 MB idle, so the current build is at the low end.
-The remaining floor is Scintilla + Lexilla + Direct2D/DirectWrite; `NIGHTCODE_GDI=1` trims
-roughly another 20 MB by dropping DirectWrite from the editor.
+The private number is flat over time (no leak). The project target is 50–90 MB idle, so the
+build sits inside it — but **opening any file costs ~25 MB**, even a 300-byte one: that is
+Scintilla's `SC_TECHNOLOGY_DIRECTWRITE` surface creating a D3D11 device + DXGI swap chain.
+`SC_TECHNOLOGY_DIRECTWRITEDC` (DirectWrite text into a GDI DC, no swap chain) measured 45 MB;
+`NIGHTCODE_GDI=1` measures 28 MB. DirectWrite stays the default because it renders crisper
+glyphs with ligatures; the cheap path is the documented opt-in.
+
+The 50 MB file used to cost 182 MB because Scintilla keeps one style byte per character and
+the large-file path that installs a `SC_DOCUMENTOPTION_STYLES_NONE` document was lost in the
+one-window-per-tab rewrite while this file kept claiming it worked. Restored in
+`createTabEditor(styleless)`: 182 → 135 MB, and `--diag` prints
+`document styles=none|allocated large=0|1` so the path is checkable.
+
+**One pathological case remains**: a 50 MB file that is a *single line* costs ~430 MB, because
+Scintilla's `LineLayout` allocates a text buffer, a style buffer and a position array per
+character of the line being laid out. Nothing in NightCode can bound that (there is no
+max-line-length message), and the file is still editable; splitting such a file or opening it
+in the hex viewer avoids it. VS Code has the same shape of problem for minified files.
 
 ## Known bugs / limitations
 

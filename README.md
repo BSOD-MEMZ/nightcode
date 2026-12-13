@@ -1,8 +1,10 @@
 # NightCode
 
 A Windows-native code editor: **pure Win32 + Scintilla + Direct2D**. No Electron, no
-Chromium, no Qt, no .NET. 4.7 MB single executable, **~31 MB private working set idle**
-(52 MB total working set; Task Manager's "内存" column shows the former).
+Chromium, no Qt, no .NET. 7.1 MB single executable, **~26 MB private working set on the
+welcome page** (54 MB total working set; Task Manager's "内存" column shows the former).
+Opening any file costs ~25 MB more, because Scintilla's DirectWrite text path creates a
+D3D11 device; `NIGHTCODE_GDI=1` opens the same file at 28 MB private.
 
 The target is a VS Code-like editing experience at Notepad4-class memory, because the
 primary development machine has 4 GB of RAM.
@@ -190,10 +192,13 @@ Win10 x64, same machine, same files (see `docs/prototype-report.md`):
 | find in files, 3 hits | 1 ms | 1 ms | — |
 | welcome page, idle | 65 MB | 85 MB | — |
 
-Current build with the bottom panel (measured with `Get-Counter`): idle **31.5 MB private /
-56.5 MB total working set**; two terminal sessions + clangd **56.9 MB / 82.3 MB**. The
-private number is what Task Manager shows, and it is flat over time — the rest is pages
-shared with system DLLs plus Scintilla/Lexilla/DirectWrite.
+Current build (measured with `Get-Counter` and `Get-Process`): welcome page **26 MB private /
+54 MB total working set**; one file open with DirectWrite text **51 MB / 81 MB**; the same file
+with `NIGHTCODE_GDI=1` **28 MB / 56 MB**. A 50 MB file opens at **135 MB working set**
+(123 MB commit) since the styleless-document path was restored — before that it was 182 MB,
+because Scintilla was storing the text twice (one style byte per character). The private
+number is what Task Manager shows, and it is flat over time — the rest is pages shared with
+system DLLs plus Scintilla/Lexilla/DirectWrite.
 
 ## Layout
 

@@ -177,7 +177,8 @@ winget install MartinStorsjo.LLVM-MinGW.UCRT   # clang + UCRT, no MSVC required
 ```
 
 `.\build.ps1 -Debug` for an unoptimised build, `-Clean` to drop app outputs.
-`NIGHTCODE_GDI=1` switches editor text from DirectWrite to GDI (−21 MB).
+`NIGHTCODE_GDI=1` switches editor text from DirectWrite to GDI (−23 MB of private working set
+once a file is open).
 `NIGHTCODE_FRAME_BENCH=1` measures one chrome paint (currently ~7 ms, see below).
 
 Tests are plain `main()` programs returning non-zero on failure; the runner also links
@@ -687,8 +688,16 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   rendered strip is cached and keyed on first-visible-line + line count.
 
 **Tab and editor model**
-- **One Scintilla window per tab.** Never re-point a document with `SCI_SETDOCPOINTER`
-  (that crashed).
+- **One Scintilla window per tab.** Never re-point a *live* document with
+  `SCI_SETDOCPOINTER` (that crashed — it was the "New wiped my file" class of bug, and the
+  editor's reference counting is easy to get wrong). The one allowed use is
+  `createTabEditor(styleless)`: it replaces the document of a **brand-new, empty** window
+  before any text exists, because Scintilla offers no other way to choose document options
+  (`SC_DOCUMENTOPTION_STYLES_NONE`). Reference counting there: `SCI_SETDOCPOINTER` takes its
+  own reference and drops the editor's reference to the old document, so release only the
+  creation reference (`SCI_RELEASEDOCUMENT`), never the previous pointer too — that double
+  free is what crashed. `--diag` now prints `document styles=none|allocated large=0|1` so the
+  path is checkable.
 - **`syncEditorVisibility()` enumerates real child windows**, and in split mode keeps *both*
   groups' active editors. A bookkeeping list leaves orphaned editors on top.
 - **`newDocument()` must create a tab, never clear the current editor.** It used to
@@ -921,19 +930,27 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 
 | What | Value |
 |---|---|
-| Idle, Task Manager "Memory" (private working set) | **~31 MB** |
-| Idle, total working set (includes shared DLL pages) | ~52–57 MB |
+| Idle, welcome page, no file (private working set) | **26 MB** |
+| Idle, welcome page (total working set) | 54 MB |
+| Any file open, DirectWrite text (private WS) | **51 MB / 81 MB total** |
+| Any file open, `NIGHTCODE_GDI=1` (private WS) | 28 MB / 56 MB total |
 | Panel open with two `cmd` sessions + clangd | 57 MB private / 82 MB total WS |
 | Chrome repaint, whole surface | **7.0–7.1 ms** (GDI text 6.99, DirectWrite 7.12) |
 | 60 fps budget | 16.67 ms — chrome alone is 42% |
-| Large file (50 MB) | ~115 MB working set, ~230 ms open |
+| Large file (50 MB, many lines), styleless document | **135 MB WS / 123 MB commit**, ~230 ms open |
+| Large file (50 MB, *one* line) | ~430 MB — see the layout rule below |
 | Markdown preview scroll, 40 wheel steps on a 3 200-line file | **344 ms cached** (`layouts=0 paints=40`) vs 21 906 ms with `NIGHTCODE_NO_MD_CACHE=1` |
-| `NIGHTCODE_GDI=1` | −21 MB |
+| `NIGHTCODE_GDI=1` | −23 MB private WS when a file is open |
 
-The 30-something MB the user sees in Task Manager is the *private* working set, not the
-total: `Get-Counter '\Process(NightCode)\Working Set - Private'` reports 30.1 MB while
-`WorkingSet64` is 51.9 MB. It is flat over time (no leak); the rest is Scintilla + Lexilla +
-Direct2D/DirectWrite plus pages shared with system DLLs.
+The private working set Task Manager shows is 26 MB on the welcome page, not the total: the
+file's pages are shared with system DLLs. It is flat over time (no leak).
+
+**The big single cost is turning on DirectWrite text**: opening *any* file — even 300 bytes —
+adds ~25 MB private working set, because Scintilla creates a D3D11 device + DXGI swap chain
+for its `SC_TECHNOLOGY_DIRECTWRITE` surface. `SC_TECHNOLOGY_DIRECTWRITEDC` (DirectWrite text
+into a GDI DC, no swap chain) measured 45 MB instead of 51 MB; `NIGHTCODE_GDI=1` measures
+28 MB. The DirectWrite default is a deliberate quality choice (crisper glyphs, ligatures),
+so the cheap path stays an opt-in env var rather than a silent flip.
 
 ## Known limitations (do not pretend these work)
 

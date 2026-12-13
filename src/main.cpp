@@ -695,7 +695,7 @@ void scheduleMarkdownPreview() {
 
 // Defined further down; declared here because the diff tab is opened from the
 // Source Control view, which is wired up before the tab helpers.
-HWND createTabEditor();
+HWND createTabEditor(bool styleless = false);
 void setEditorLanguage(HWND editor, nc::LanguageId language);
 void activateTab(int index);
 // Navigation history (defined with the tab model further down).
@@ -8018,13 +8018,34 @@ void storeActiveTab() {
 
 // Creates a Scintilla child, configures it exactly like the first one and
 // leaves g_editor pointing at it.
-HWND createTabEditor() {
+//
+// `styleless` installs a document created with SC_DOCUMENTOPTION_STYLES_NONE,
+// so no style array is allocated at all. Scintilla keeps one style byte per
+// character, so a 50 MB document otherwise costs its text *twice*: 50 MB of
+// text plus 50 MB of styles. Large files are not tokenised anyway (they run
+// with the null lexer), so the array would hold one repeated value. This is the
+// "large-file memory fix" from aabdfac that the one-window-per-tab rewrite
+// (b7e6d08) dropped on the floor while the docs kept claiming it.
+HWND createTabEditor(bool styleless) {
     HWND editor = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                   0, 0, 100, 100, g_main, nullptr, g_instance, nullptr);
     if (!editor) return nullptr;
 
     g_editor = editor;
     configureEditor();
+    if (styleless) {
+        // Swap in a fresh, styleless document before any text is loaded. The
+        // editor drops its reference to the old document inside SetDocPointer,
+        // so only our creation reference is released here; releasing the
+        // previous pointer as well would be a double free.
+        const LRESULT fresh = SendMessageW(
+            editor, SCI_CREATEDOCUMENT, 0,
+            SC_DOCUMENTOPTION_STYLES_NONE | SC_DOCUMENTOPTION_TEXT_LARGE);
+        if (fresh) {
+            SendMessageW(editor, SCI_SETDOCPOINTER, 0, static_cast<LPARAM>(fresh));
+            SendMessageW(editor, SCI_RELEASEDOCUMENT, 0, static_cast<LPARAM>(fresh));
+        }
+    }
     if (g_wrapLines) {
         SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
     }
@@ -10583,7 +10604,13 @@ void openFile(const std::wstring &path) {
     }
     const int eol = detectEol(payload.data(), payload.size());
 
-    HWND editor = createTabEditor();
+    // Above the styling limit the document runs with the null lexer, so the
+    // per-character style array is dead weight: install a styleless document so
+    // the text is not stored twice.
+    constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
+    const bool largeFile = length > kStylingLimit;
+
+    HWND editor = createTabEditor(largeFile);
     if (!editor) {
         UnmapViewOfFile(view);
         CloseHandle(mapping);
@@ -10627,11 +10654,9 @@ void openFile(const std::wstring &path) {
     g_fileName = title;
 
     // Below the threshold the doc is tokenised; above it the tab runs without a
-    // lexer so the style array is never allocated (a huge file costs ~2x its size
-    // in style bytes otherwise). Unknown extensions resolve to PlainText, never
-    // to the lexer of whichever file happened to be open before.
-    constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
-    const bool largeFile = length > kStylingLimit;
+    // lexer and with a styleless document (see createTabEditor). Unknown
+    // extensions resolve to PlainText, never to the lexer of whichever file
+    // happened to be open before.
     setEditorLanguage(editor, largeFile ? nc::LanguageId::PlainText : language);
     if (largeFile) SendMessageW(editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
 
@@ -17345,6 +17370,17 @@ void writeDiagnostics(const std::wstring &path) {
                  g_theme.editorBackground.colorref(),
                  g_theme.token(nc::TokenRole::Keyword).foreground.colorref(),
                  g_theme.token(nc::TokenRole::Comment).foreground.colorref());
+    std::fprintf(f,
+                 "document styles=%s large=%s bytes=%lld\n",
+                 (SendMessageW(g_editor, SCI_GETDOCUMENTOPTIONS, 0, 0) &
+                  SC_DOCUMENTOPTION_STYLES_NONE)
+                     ? "none"
+                     : "allocated",
+                 (SendMessageW(g_editor, SCI_GETDOCUMENTOPTIONS, 0, 0) &
+                  SC_DOCUMENTOPTION_TEXT_LARGE)
+                     ? "1"
+                     : "0",
+                 static_cast<long long>(SendMessageW(g_editor, SCI_GETLENGTH, 0, 0)));
     std::fprintf(f, "lexer=%lld language=%s registered=%s\n",
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETLEXER, 0, 0)),
                  [&] {
