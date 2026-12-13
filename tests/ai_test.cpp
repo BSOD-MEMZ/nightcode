@@ -1,6 +1,6 @@
 // KanadeAI backend model + tool tests. No network, no window: the SSE parser,
 // edit semantics and workspace tools are exercised directly.
-// deps: context.cpp applypatch.cpp glob.cpp todolist.cpp terminal.cpp
+// deps: context.cpp applypatch.cpp glob.cpp todolist.cpp terminal.cpp extensions.cpp
 #include "../src/ai.hpp"
 #include "../src/terminal.hpp"
 

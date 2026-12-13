@@ -1,0 +1,39 @@
+{
+  // NightCode extension index. Copy this file (and the extensions/ directory) to
+  // the root of the index repository - BSOD-MEMZ/nightcode-plugin-index.
+  //
+  // The index carries pointers, not payloads: `rawRoot` + `<path>` + `<file>` is
+  // the URL the client downloads. Nothing is built, so there is no CI to maintain.
+  "schemaVersion": 1,
+  "rawRoot": "https://raw.githubusercontent.com/BSOD-MEMZ/nightcode-plugin-index/main",
+  "extensions": [
+    {
+      "id": "nightcode.demo",
+      "displayName": "Demo Pack",
+      "description": "一个主题、一个语言和一个技能，用来验证客户端的三条通路",
+      "version": "1.0.0",
+      "apiVersion": "1.0.0",
+      "author": "NightCode",
+      "path": "extensions/nightcode.demo",
+      "themes": [
+        { "label": "Demo Dark", "uiTheme": "vs-dark", "file": "themes/demo.json" }
+      ],
+      "languages": [
+        {
+          "id": "gdscript",
+          "displayName": "GDScript",
+          "extensions": ["gd"],
+          "lexer": "python",
+          "role": "python",
+          "keywords": ["func var const self signal"],
+          "lineComment": "#",
+          "lsp": "gdtoolkit-lsp",
+          "node": "18"
+        }
+      ],
+      "skills": [
+        { "name": "Review", "description": "提交前审阅改动", "file": "skills/review.md" }
+      ]
+    }
+  ]
+}

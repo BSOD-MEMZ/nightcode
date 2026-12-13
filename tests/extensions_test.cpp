@@ -1,0 +1,298 @@
+// NightCode - extension model tests.
+//
+// The marketplace is data-only: a manifest, an index and three contribution kinds.
+// These checks pin the parts that fail silently in production - a missing
+// apiVersion (ClassIsland's market dropped such plugins with no error at all), a
+// path that escapes the extension folder, and a broken index entry that would
+// otherwise just be missing from the list.
+//
+// deps: extensions.cpp extensionsview.cpp
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "../src/extensions.hpp"
+#include "../src/extensionsview.hpp"
+#include "../src/json.hpp"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const char *what, int line) {
+    if (condition) return;
+    std::fprintf(stderr, "FAIL line %d: %s\n", line, what);
+    ++g_failures;
+}
+
+#define CHECK(cond) check((cond), #cond, __LINE__)
+
+nc::Extension parse(const std::string &json, bool *ok = nullptr, std::wstring *error = nullptr) {
+    nc::Extension extension;
+    std::wstring failure;
+    const bool parsed =
+        nc::parseExtension(nc::Json::parse(json), &extension, &failure);
+    if (ok) *ok = parsed;
+    if (error) *error = failure;
+    return extension;
+}
+
+void testManifest() {
+    // A theme manifest: label and uiTheme both omitted, so the defaults from
+    // colorThemeData.ts:683-689 have to apply.
+    const std::string themeJson = R"({
+        "id": "acme.tokyo-night",
+        "displayName": "Tokyo Night",
+        "description": "A clean dark theme",
+        "version": "1.2.0",
+        "apiVersion": "1.0.0",
+        "themes": [{ "file": "themes/tokyo-night.json" }]
+    })";
+    bool ok = false;
+    const nc::Extension theme = parse(themeJson, &ok);
+    CHECK(ok);
+    CHECK(theme.themes.size() == 1);
+    CHECK(theme.themes[0].label == "tokyo-night");
+    CHECK(theme.themes[0].uiTheme == "vs-dark");
+    CHECK(theme.contributesAnything());
+    CHECK(!theme.manifestJson.empty());
+
+    // Explicit uiTheme is validated rather than passed through.
+    bool badOk = true;
+    parse(R"({"id":"a.b","version":"1","apiVersion":"1.0.0",
+              "themes":[{"label":"X","uiTheme":"solarized","file":"x.json"}]})",
+          &badOk);
+    CHECK(!badOk);
+
+    // apiVersion is required, and a newer major is refused with a reason instead of
+    // being half-loaded.
+    bool missing = true;
+    std::wstring error;
+    parse(R"({"id":"a.b","version":"1","themes":[{"file":"x.json"}]})", &missing, &error);
+    CHECK(!missing);
+    CHECK(!error.empty());
+    bool tooNew = true;
+    parse(R"({"id":"a.b","version":"1","apiVersion":"9.0.0","themes":[{"file":"x.json"}]})",
+          &tooNew, &error);
+    CHECK(!tooNew);
+
+    // A manifest contributing only something this client does not implement is
+    // refused; the reason names the key.
+    bool iconsOnly = true;
+    parse(R"({"id":"a.b","version":"1","apiVersion":"1.0.0",
+              "iconThemes":[{"id":"x","path":"x.json"}]})", &iconsOnly);
+    CHECK(!iconsOnly);
+
+    // `..` in a contributed file path would escape the extension folder.
+    bool traversal = true;
+    parse(R"({"id":"a.b","version":"1","apiVersion":"1.0.0",
+              "skills":[{"name":"x","file":"../../evil.md"}]})", &traversal);
+    CHECK(!traversal);
+
+    // A language needs a lexer and at least one association.
+    bool noLexer = true;
+    parse(R"({"id":"a.b","version":"1","apiVersion":"1.0.0",
+              "languages":[{"id":"gdscript","extensions":["gd"]}]})", &noLexer);
+    CHECK(!noLexer);
+    bool noAssoc = true;
+    parse(R"({"id":"a.b","version":"1","apiVersion":"1.0.0",
+              "languages":[{"id":"gdscript","lexer":"python"}]})", &noAssoc);
+    CHECK(!noAssoc);
+    bool languageOk = false;
+    const nc::Extension language =
+        parse(R"({"id":"a.b","version":"1","apiVersion":"1.0.0",
+                  "languages":[{"id":"gdscript","displayName":"GDScript","lexer":"python",
+                                "extensions":[".GD"],"keywords":["func var"],"lineComment":"#",
+                                "lsp":"gdtoolkit-lsp","node":"18"}]})",
+              &languageOk);
+    CHECK(languageOk);
+    CHECK(language.languages.size() == 1);
+    CHECK(language.languages[0].extensions.size() == 1);
+    CHECK(language.languages[0].extensions[0] == "gd");  // dot stripped, lower cased
+    CHECK(language.languages[0].node == "18");
+    CHECK(language.languages[0].display == "GDScript");
+
+    // The payload list is the union of the contributed files.
+    const std::vector<std::string> files = nc::contributedFiles(language);
+    CHECK(files.empty());  // a language carries its keywords inline
+    CHECK(nc::contributedFiles(theme).size() == 1);
+}
+
+void testIndex() {
+    const std::string index = R"({
+        "schemaVersion": 1,
+        "rawRoot": "https://example.invalid/raw",
+        "extensions": [
+            { "id": "acme.one", "displayName": "One", "version": "1.0.0",
+              "apiVersion": "1.0.0", "path": "extensions/acme.one",
+              "themes": [{ "label": "One", "file": "one.json" }] },
+            { "id": "acme.broken", "version": "1.0.0" },
+            { "id": "acme.three", "displayName": "Three", "version": "1.0.0",
+              "apiVersion": "1.0.0",
+              "skills": [{ "name": "s", "file": "s.md" }] }
+        ]
+    })";
+    nc::ExtensionIndex parsed;
+    CHECK(nc::parseExtensionIndex(index, &parsed));
+    CHECK(parsed.schemaVersion == 1);
+    CHECK(parsed.rawRoot == "https://example.invalid/raw");
+    // The broken entry stays visible with its reason, and the entry with no `path`
+    // is rejected rather than silently fetched from nowhere.
+    CHECK(parsed.extensions.size() == 3);
+    CHECK(!parsed.extensions[1].error.empty());
+    CHECK(parsed.extensions[0].sourcePath == "extensions/acme.one");
+    CHECK(!parsed.extensions[2].error.empty());
+
+    nc::ExtensionIndex wrongSchema;
+    CHECK(!nc::parseExtensionIndex(R"({"schemaVersion":7,"extensions":[]})", &wrongSchema));
+    CHECK(!wrongSchema.error.empty());
+
+    nc::ExtensionIndex notJson;
+    CHECK(!nc::parseExtensionIndex("nope", &notJson));
+}
+
+void testRows() {
+    std::vector<nc::Extension> installed;
+    nc::Extension one;
+    one.id = "acme.one";
+    one.displayName = "One";
+    one.description = "first";
+    one.installed = true;
+    one.enabled = true;
+    installed.push_back(one);
+
+    std::vector<nc::Extension> market;
+    nc::Extension two;
+    two.id = "acme.two";
+    two.displayName = "Two";
+    two.description = "second";
+    two.fromIndex = true;
+    market.push_back(two);
+    market.push_back(one);  // also installed: the market list still lists it separately
+
+    // Both sections expanded: 2 headers + 1 installed row + 2 market rows.
+    std::vector<nc::ExtensionRow> rows =
+        nc::buildExtensionRows(installed, market, L"", true, true);
+    CHECK(rows.size() == 5);
+    CHECK(rows[0].kind == nc::ExtensionRow::Kind::Section);
+    CHECK(rows[0].count == 1);
+    CHECK(rows[1].kind == nc::ExtensionRow::Kind::Extension);
+    CHECK(rows[1].installed);
+    CHECK(rows[2].kind == nc::ExtensionRow::Kind::Section);
+    CHECK(rows[2].count == 2);
+
+    // Collapsed: the header stays and the body disappears.
+    rows = nc::buildExtensionRows(installed, market, L"", false, false);
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].collapsed);
+    CHECK(rows[1].collapsed);
+
+    // A query drops the sections and filters case-insensitively across name, id and
+    // description.
+    rows = nc::buildExtensionRows(installed, market, L"SECOND", true, true);
+    CHECK(rows.size() == 1);
+    CHECK(rows[0].kind == nc::ExtensionRow::Kind::Extension);
+    CHECK(rows[0].sourceIndex == 0);
+
+    rows = nc::buildExtensionRows(installed, market, L"zzz", true, true);
+    CHECK(rows.size() == 1);
+    CHECK(rows[0].kind == nc::ExtensionRow::Kind::Message);
+
+    // An empty market says so instead of drawing nothing.
+    rows = nc::buildExtensionRows({}, {}, L"", true, true);
+    CHECK(rows.size() == 4);  // 2 headers + 2 messages
+    CHECK(rows[1].kind == nc::ExtensionRow::Kind::Message);
+}
+
+void testDisk() {
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const fs::path root =
+        fs::path(temp) / (L"nightcode-ext-test-" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+
+    nc::Extension entry;
+    entry.id = "acme.disk";
+    entry.displayName = "Disk";
+    entry.version = "1.0.0";
+    entry.apiVersion = "1.0.0";
+    entry.manifestJson = R"({"id":"acme.disk","displayName":"Disk","version":"1.0.0",
+                             "apiVersion":"1.0.0",
+                             "themes":[{"label":"Disk","uiTheme":"vs-dark","file":"themes/disk.json"}],
+                             "skills":[{"name":"s","file":"skills/s.md"}]})";
+    nc::ThemeContribution theme;
+    theme.label = "Disk";
+    theme.uiTheme = "vs-dark";
+    theme.file = "themes/disk.json";
+    entry.themes.push_back(theme);
+
+    std::vector<nc::ExtensionFile> files = {
+        {"themes/disk.json", R"({"name":"Disk","type":"dark","colors":{}})"},
+        {"skills/s.md", "do the thing"},
+    };
+    std::wstring error;
+    CHECK(nc::installExtension(entry, files, root.wstring(), &error));
+    CHECK(fs::exists(root / L"acme.disk" / L"extension.json"));
+    CHECK(fs::exists(root / L"acme.disk" / L"themes" / L"disk.json"));
+
+    std::vector<nc::Extension> installed = nc::scanInstalledExtensions(root.wstring());
+    CHECK(installed.size() == 1);
+    CHECK(installed[0].id == "acme.disk");
+    CHECK(installed[0].installed);
+    CHECK(installed[0].enabled);
+    CHECK(installed[0].themes.size() == 1);
+    CHECK(installed[0].skills.size() == 1);
+
+    // The theme resolves inside the extension folder and the skill text reaches the
+    // prompt.
+    std::vector<nc::ThemeEntry> themes;
+    nc::appendExtensionThemes(installed, &themes);
+    CHECK(themes.size() == 1);
+    CHECK(fs::exists(fs::path(themes[0].path)));
+    const std::string prompt = nc::skillsPrompt(installed);
+    CHECK(prompt.find("do the thing") != std::string::npos);
+    CHECK(prompt.find("# ") != std::string::npos);
+
+    // Disable is a marker file, so the toggle survives a restart.
+    CHECK(nc::setExtensionEnabled(installed[0].folder, false, &error));
+    CHECK(!nc::extensionEnabled(installed[0].folder));
+    installed = nc::scanInstalledExtensions(root.wstring());
+    CHECK(installed.size() == 1);
+    CHECK(!installed[0].enabled);
+    themes.clear();
+    nc::appendExtensionThemes(installed, &themes);
+    CHECK(themes.empty());  // a disabled extension contributes nothing
+    CHECK(nc::skillsPrompt(installed).empty());
+    CHECK(nc::setExtensionEnabled(installed[0].folder, true, &error));
+
+    // Uninstall removes the whole folder.
+    CHECK(nc::removeExtension(installed[0].folder, &error));
+    CHECK(!fs::exists(root / L"acme.disk"));
+
+    // An interrupted install leaves no half extension behind: the staging folder is
+    // renamed only once every file is written.
+    nc::ExtensionFile bad = {"../escape.txt", "x"};
+    CHECK(!nc::installExtension(entry, {bad}, root.wstring(), &error));
+    CHECK(!fs::exists(root / L"acme.disk"));
+    CHECK(!fs::exists(root / L"acme.disk.tmp"));
+
+    fs::remove_all(root, ec);
+}
+
+}  // namespace
+
+int main() {
+    testManifest();
+    testIndex();
+    testRows();
+    testDisk();
+    if (g_failures == 0) std::printf("extensions_test: all checks passed\n");
+    return g_failures == 0 ? 0 : 1;
+}
