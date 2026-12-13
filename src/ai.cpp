@@ -10,6 +10,8 @@
 #include <winhttp.h>
 #include <shlwapi.h>
 
+#include "extensions.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -3169,6 +3171,10 @@ std::string buildSystemPrompt(const std::string &workspace, bool toolsEnabled) {
     prompt += "\n\n# 环境\n- 工作区: " + (workspace.empty() ? "(未打开)" : workspace) +
               "\n- 平台: Windows\n- Shell: cmd.exe\n- 编辑器: NightCode (Scintilla)\n"
               "- 当前时间: 见用户消息的 <context> 块（每轮更新）\n\n";
+    // Skills contributed by installed extensions. The scan is cheap (one directory
+    // per extension) and it keeps this module independent of the UI's copy of the
+    // installed list.
+    prompt += skillsPrompt(scanInstalledExtensions(extensionRoot()));
     if (toolsEnabled) {
         prompt +=
             "# 工具与工作方式\n"

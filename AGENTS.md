@@ -122,6 +122,13 @@ src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / 
                       terminal find widget, mouse selection
 src/lsp.*             LSP client: JSON-RPC framing, child process, diagnostics/completion/
                       definition/formatting (server command chosen by languages.cpp)
+src/extensions.*      Extension registry: index.json + manifest parsing, install into
+                      %APPDATA%\NightCode\extensions\<id>, the .disabled marker, and
+                      the skill block appended to Kanade's prompt. Data only - no DLL.
+                      Pure model, unit tested
+src/extensionsview.*  Extensions view rows: two sections, query filter, collapse state
+                      (no Win32; unit tested)
+src/httpget.*         One blocking WinHTTP GET with redirects, for index.json
 tests/                Standalone checks, built and run by tests/run.ps1
 themes/               dark_plus.json / dark_vs.json / dark_modern.json, the two high
                       contrast themes (hc_black.json, hc_light.json, `type: "hc"`) and
@@ -297,6 +304,13 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   query/replace/toggles, the details and message rows, `rowsTop`, `rowRight`) plus the first
   rows' kind/depth/label. It is how the sidebar geometry is checked against the 1.148.0
   rules without a screenshot.
+  `--ext-check` writes `build\ext-check.txt` for the Extensions view: the install root, every
+  installed manifest and what it contributed, the reason each refused one was refused, the
+  dynamic language ids the registry actually holds, and every row's height and `y`. The list
+  starts at `titleBarHeight + extensionsHeaderHeight` (35 + 41 = 111 with the menu bar) and
+  extension rows are 72 px — that is the proof the painter used VS Code's numbers. The market
+  half is fetched **synchronously** for this flag, so `HTTP 404` in the dump is a real reply,
+  not "not loaded yet".
   `--touch-check` replays synthetic finger sequences through `dispatchTouch()` — the same
   entry point WM_TOUCH uses — and writes `build\touch-check.txt` with the observable results
   (`pan=1 lines=5`, `tap=1 line=12`, `double_tap=1 word=beta`, `hold=1`, `pinch=1 zoom=2`,
@@ -407,6 +421,34 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   every closure-based quick pick — encoding, EOL, indentation, the editor-type picker,
   Customize Layout — was dispatched to the code-action branch and silently did nothing. A
   bare `>=` chain only works if the bases are tested in descending order.
+
+**Extensions (the market)**
+- **Extensions are data.** A colour theme is a VS Code theme JSON, a language is a row in
+  the registry plus an LSP command, a skill is Markdown. There is no DLL, no helper process,
+  no `.NET`; that is what keeps "an extension cannot crash the editor" true and the idle
+  budget intact. The four hard constraints apply to extensions too.
+- **The index carries pointers, not payloads.** `index.json` names `rawRoot` + `path` +
+  `file`; the client downloads each contributed file from there. No build step, no server.
+- **A refused extension must say why, in the UI.** `parseExtension` returns a reason for a
+  missing `apiVersion`, an unsupported one, an unknown contribution key and a path that
+  escapes the folder, and `buildExtensionRows` keeps a market entry that failed as a visible
+  row. The market's own failure is a red message row (`HTTP 404` today, because the index
+  repository is empty). ClassIsland's index dropped `apiVersion`-less plugins with **no
+  error at all**; do not repeat that.
+- **The lexer and the role map are the hard boundary of a language extension.** Lexilla is
+  static, so `lexer` must name one the binary already links, and `role` must name a built-in
+  style-id map (`roleForName`, languages.cpp) because that map is a function pointer. A new
+  lexer is a C++ change. Say that in the market docs instead of letting people submit
+  languages that cannot work.
+- **Built-in languages win every collision.** A contributed `vscodeId` or file extension that
+  already exists is refused with the reason, so an extension can never silently take over
+  `.py`. Extension ids start at `LanguageId::Count` and the owned strings live in deques so
+  registering one cannot move the storage the `LanguageDef` points into.
+- **Install writes under `<id>.tmp` and renames.** An interrupted download must not leave a
+  half extension behind; disable is the `.disabled` marker (ClassIsland's trick) so a toggle
+  never rewrites a running folder. Both are asserted in `tests/extensions_test.cpp`.
+- **Windows 7 tops out at Node 13.14.** A language contributing `node: "18"` gets a warning
+  on its row when the OS is Win7, instead of a bare "language server not found" at launch.
 
 **Search / replace**
 - **One matcher, used by both directions.** `findMatchesInBuffer()` is what

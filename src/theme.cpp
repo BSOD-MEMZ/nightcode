@@ -644,6 +644,26 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("activityBarIndicatorInset", &activityBarIndicatorInset);
     metric("menuBarPadding", &menuBarPadding);
     metric("splitSashWidth", &splitSashWidth);
+    // Extensions view: extensionsViewlet.css, extension.css and the
+    // EXTENSION_LIST_ELEMENT_HEIGHT constant in extensionsList.ts:29.
+    metric("extensionsHeaderHeight", &extensionsHeaderHeight);
+    metric("extensionsHeaderPadLeft", &extensionsHeaderPadLeft);
+    metric("extensionsHeaderPadRight", &extensionsHeaderPadRight);
+    metric("extensionsSearchHeight", &extensionsSearchHeight);
+    metric("extensionsSearchPadding", &extensionsSearchPadding);
+    metric("extensionsSearchActionSize", &extensionsSearchActionSize);
+    metric("extensionsRowHeight", &extensionsRowHeight);
+    metric("extensionsRowPadLeft", &extensionsRowPadLeft);
+    metric("extensionsIconSize", &extensionsIconSize);
+    metric("extensionsIconGap", &extensionsIconGap);
+    metric("extensionsHeaderRowHeight", &extensionsHeaderRowHeight);
+    metric("extensionsTextPadRight", &extensionsTextPadRight);
+    metric("extensionsFooterHeight", &extensionsFooterHeight);
+    metric("extensionsFooterPadRight", &extensionsFooterPadRight);
+    metric("extensionsDescriptionLineHeight", &extensionsDescriptionLineHeight);
+    metric("extensionsBadgePadRight", &extensionsBadgePadRight);
+    metric("extensionsNarrowWidth", &extensionsNarrowWidth);
+    metric("extensionsMiniWidth", &extensionsMiniWidth);
     metric("panelHeight", &panelHeight);
     metric("quickInputWidth", &quickInputWidth);
     metric("quickInputTop", &quickInputTop);

@@ -357,6 +357,28 @@ struct Theme {
     int suggestBorderWidth = 1;      // suggest.css:24-28 border-width: 1px
     int suggestBorderWidthHighContrast = 2;  // suggest.css:33-38
     int listDescriptionGap = 6;      // iconlabel.css:85 margin-left: .5em (5.85 px)
+    // Extensions view (extensionsViewlet.css + extension.css + extensionsList.ts).
+    // The row height is a TypeScript constant, not CSS: extensionsList.ts:29
+    // `EXTENSION_LIST_ELEMENT_HEIGHT = 72`.
+    int extensionsHeaderHeight = 41;      // extensionsViewlet.css:26 height: 41px
+    int extensionsHeaderPadLeft = 20;     // extensionsViewlet.css:28 padding: 5px 12px 6px 20px
+    int extensionsHeaderPadRight = 12;
+    int extensionsSearchHeight = 28;      // extensionsViewlet.css:37 height: 28px
+    int extensionsSearchPadding = 4;      // extensionsViewlet.css:40 padding: 4px
+    int extensionsSearchActionSize = 24;  // extensionsViewlet.css:47-52 (two 24 px actions)
+    int extensionsRowHeight = 72;         // extensionsList.ts:29 EXTENSION_LIST_ELEMENT_HEIGHT
+    int extensionsRowPadLeft = 16;        // extension.css:18 padding: 0 0 0 16px
+    int extensionsIconSize = 42;          // extensionsWidgets.css:7-9 .extension-icon .icon 42x42
+    int extensionsIconGap = 14;           // extensionsWidgets.css:10 padding-right: 14px
+    int extensionsHeaderRowHeight = 19;   // extension.css:58 .header-container height: 19px
+    int extensionsTextPadRight = 11;      // extension.css:59,151 padding-right: 11px
+    int extensionsFooterHeight = 24;      // extension.css:170 .footer height: 24px
+    int extensionsFooterPadRight = 7;     // extension.css:169 padding-right: 7px
+    int extensionsDescriptionLineHeight = 16;  // inferred: line-height: normal at 13 px
+    int extensionsBadgePadRight = 12;     // extensionsViewlet.css:104 count badge margin-right
+    // extensionsViewlet.ts:721-722: the viewlet gains .narrow / .mini classes.
+    int extensionsNarrowWidth = 250;
+    int extensionsMiniWidth = 200;
     // Count badges (search results): countBadge.css:7-12.
     int countBadgeRadius = 11;       // countBadge.css:8 border-radius: 11px
     int countBadgePaddingX = 5;      // countBadge.css:7 padding: 3px 5px

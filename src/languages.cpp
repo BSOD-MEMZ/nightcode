@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cwctype>
+#include <deque>
 #include <iterator>
 #include <string>
 
@@ -1085,6 +1086,183 @@ static_assert(std::size(kLanguages) == static_cast<std::size_t>(LanguageId::Coun
 #undef NC_EXT
 #undef NC_NAMES
 
+// ------------------------------------------------------- extension languages
+//
+// Ids past LanguageId::Count are dynamic. The owned strings live in deques so a
+// later registration cannot move the storage a LanguageDef points into.
+namespace {
+
+std::deque<ExtensionLanguage> g_extensionSpecs;
+std::deque<std::wstring> g_extensionDisplays;
+std::deque<std::vector<const char *>> g_extensionExtensionPtrs;
+std::deque<std::vector<const char *>> g_extensionFileNamePtrs;
+std::deque<LanguageDef> g_extensionDefs;
+const std::string kNoNode;
+
+std::wstring asciiWide(const std::string &text) {
+    // Only used inside messages, and ids/lexer names are ASCII by schema.
+    return std::wstring(text.begin(), text.end());
+}
+
+TokenRole (*roleForName(const std::string &name))(int) {
+    struct Entry {
+        const char *name;
+        TokenRole (*fn)(int);
+    };
+    static const Entry kEntries[] = {
+        {"plain", roleForPlain},       {"cpp", roleForCpp},       {"python", roleForPython},
+        {"json", roleForJson},         {"markdown", roleForMarkdown}, {"html", roleForHtml},
+        {"css", roleForCss},           {"yaml", roleForYaml},     {"shell", roleForShell},
+        {"powershell", roleForPowerShell}, {"batch", roleForBatch}, {"sql", roleForSql},
+        {"rust", roleForRust},         {"toml", roleForToml},     {"ini", roleForIni},
+        {"diff", roleForDiff},         {"makefile", roleForMakefile}, {"cmake", roleForCMake},
+        {"lua", roleForLua},           {"ruby", roleForRuby},     {"perl", roleForPerl},
+        {"php", roleForHtml},          {"latex", roleForLatex},   {"dart", roleForDart},
+    };
+    for (const Entry &entry : kEntries) {
+        if (name == entry.name) return entry.fn;
+    }
+    return nullptr;
+}
+
+}  // namespace (extension-language storage)
+}  // namespace
+
+LanguageId registerExtensionLanguage(const ExtensionLanguage &language, std::wstring *error) {
+    auto fail = [error](const std::wstring &reason, LanguageId id) {
+        if (error) *error = reason;
+        return id;
+    };
+    if (language.vscodeId.empty()) return fail(L"languages 缺少 id", LanguageId::PlainText);
+    if (language.lexer.empty()) return fail(L"languages 缺少 lexer", LanguageId::PlainText);
+
+    // The lexer has to be one this binary already links: Lexilla is static, so a
+    // new lexer is a C++ change, not a manifest field.
+    bool lexerKnown = false;
+    for (const LanguageDef &def : kLanguages) {
+        if (def.lexer && language.lexer == def.lexer) {
+            lexerKnown = true;
+            break;
+        }
+    }
+    if (!lexerKnown) {
+        return fail(L"lexer \"" + asciiWide(language.lexer) +
+                        L"\" 不在 NightCode 已编译的 lexer 里（语言扩展只能用已有的 lexer）",
+                    LanguageId::PlainText);
+    }
+
+    TokenRole (*role)(int) = nullptr;
+    if (!language.role.empty()) role = roleForName(language.role);
+    if (!role) {
+        for (const LanguageDef &def : kLanguages) {
+            if (def.lexer && language.lexer == def.lexer && def.roleForStyle) {
+                role = def.roleForStyle;
+                break;
+            }
+        }
+    }
+    if (!role) {
+        return fail(L"lexer \"" + asciiWide(language.lexer) +
+                        L"\" 没有可复用的角色映射，请在清单里写 role（如 \"cpp\"）",
+                    LanguageId::PlainText);
+    }
+
+    for (const LanguageDef &def : kLanguages) {
+        if (language.vscodeId == def.vscodeId) {
+            return fail(L"语言 id \"" + asciiWide(language.vscodeId) + L"\" 已被内置语言占用",
+                        LanguageId::PlainText);
+        }
+    }
+    for (const LanguageDef &def : g_extensionDefs) {
+        if (language.vscodeId == def.vscodeId) {
+            return fail(L"语言 id \"" + asciiWide(language.vscodeId) + L"\" 已被另一个扩展占用",
+                        LanguageId::PlainText);
+        }
+    }
+
+    auto extensionTaken = [](const std::string &extension) {
+        for (const LanguageDef &def : kLanguages) {
+            for (std::size_t i = 0; i < def.extensionCount; ++i) {
+                if (extension == def.extensions[i]) return true;
+            }
+        }
+        for (const LanguageDef &def : g_extensionDefs) {
+            for (std::size_t i = 0; i < def.extensionCount; ++i) {
+                if (extension == def.extensions[i]) return true;
+            }
+        }
+        return false;
+    };
+    for (const std::string &extension : language.extensions) {
+        if (extensionTaken(extension)) {
+            return fail(L"扩展名 ." + asciiWide(extension) + L" 已被另一个语言占用",
+                        LanguageId::PlainText);
+        }
+    }
+
+    g_extensionSpecs.push_back(language);
+    const ExtensionLanguage &owned = g_extensionSpecs.back();
+
+    g_extensionDisplays.push_back(asciiWide(language.display.empty() ? language.vscodeId
+                                                                     : language.display));
+
+    std::vector<const char *> extensionPtrs;
+    extensionPtrs.reserve(owned.extensions.size());
+    for (const std::string &extension : owned.extensions) extensionPtrs.push_back(extension.c_str());
+    g_extensionExtensionPtrs.push_back(std::move(extensionPtrs));
+
+    std::vector<const char *> fileNamePtrs;
+    fileNamePtrs.reserve(owned.filenames.size());
+    for (const std::string &name : owned.filenames) fileNamePtrs.push_back(name.c_str());
+    g_extensionFileNamePtrs.push_back(std::move(fileNamePtrs));
+
+    LanguageDef def;
+    def.id = static_cast<LanguageId>(std::size(kLanguages) + g_extensionDefs.size());
+    def.vscodeId = owned.vscodeId.c_str();
+    def.display = g_extensionDisplays.back().c_str();
+    def.lexer = owned.lexer.c_str();
+    def.extensions = g_extensionExtensionPtrs.back().data();
+    def.extensionCount = g_extensionExtensionPtrs.back().size();
+    def.fileNames = g_extensionFileNamePtrs.back().data();
+    def.fileNameCount = g_extensionFileNamePtrs.back().size();
+    for (std::size_t i = 0; i < owned.keywords.size() && i < 9; ++i) {
+        def.keywords[i] = owned.keywords[i].c_str();
+    }
+    for (std::size_t i = 0; i < owned.properties.size() && i < 4; ++i) {
+        def.properties[i] = LanguageProperty{owned.properties[i].first.c_str(),
+                                             owned.properties[i].second.c_str()};
+    }
+    def.roleForStyle = role;
+    def.lspCommand = owned.lspCommand.empty() ? nullptr : owned.lspCommand.c_str();
+    def.lineComment = owned.lineComment.empty() ? nullptr : owned.lineComment.c_str();
+    def.blockCommentOpen =
+        owned.blockCommentOpen.empty() ? nullptr : owned.blockCommentOpen.c_str();
+    def.blockCommentClose =
+        owned.blockCommentClose.empty() ? nullptr : owned.blockCommentClose.c_str();
+    g_extensionDefs.push_back(def);
+    return def.id;
+}
+
+void clearExtensionLanguages() {
+    g_extensionSpecs.clear();
+    g_extensionDisplays.clear();
+    g_extensionExtensionPtrs.clear();
+    g_extensionFileNamePtrs.clear();
+    g_extensionDefs.clear();
+}
+
+std::size_t extensionLanguageCount() { return g_extensionDefs.size(); }
+
+const std::string &extensionLanguageNode(LanguageId id) {
+    const std::size_t index = static_cast<std::size_t>(id);
+    if (index < std::size(kLanguages)) return kNoNode;
+    const std::size_t dynamic = index - std::size(kLanguages);
+    if (dynamic >= g_extensionSpecs.size()) return kNoNode;
+    return g_extensionSpecs[dynamic].node;
+}
+
+namespace {
+
 std::wstring lowerCase(std::wstring text) {
     std::transform(text.begin(), text.end(), text.begin(),
                    [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
@@ -1109,8 +1287,10 @@ bool matchesAscii(const std::wstring &text, const char *candidate) {
 
 const LanguageDef &language(LanguageId id) {
     const std::size_t index = static_cast<std::size_t>(id);
-    if (index >= std::size(kLanguages)) return kLanguages[0];
-    return kLanguages[index];
+    if (index < std::size(kLanguages)) return kLanguages[index];
+    const std::size_t dynamic = index - std::size(kLanguages);
+    if (dynamic < g_extensionDefs.size()) return g_extensionDefs[dynamic];
+    return kLanguages[0];
 }
 
 LanguageId languageIdForPath(const std::wstring &path) {
@@ -1122,11 +1302,23 @@ LanguageId languageIdForPath(const std::wstring &path) {
             if (matchesAscii(name, def.fileNames[i])) return def.id;
         }
     }
+    for (const LanguageDef &def : g_extensionDefs) {
+        for (std::size_t i = 0; i < def.fileNameCount; ++i) {
+            if (matchesAscii(name, def.fileNames[i])) return def.id;
+        }
+    }
 
     const std::size_t dot = name.find_last_of(L'.');
     if (dot == std::wstring::npos || dot + 1 >= name.size()) return LanguageId::PlainText;
     const std::wstring extension = name.substr(dot + 1);
     for (const LanguageDef &def : kLanguages) {
+        for (std::size_t i = 0; i < def.extensionCount; ++i) {
+            if (matchesAscii(extension, def.extensions[i])) return def.id;
+        }
+    }
+    // Extensions are matched after the built-ins, so a contributed language can
+    // never silently take over a file the editor already knew.
+    for (const LanguageDef &def : g_extensionDefs) {
         for (std::size_t i = 0; i < def.extensionCount; ++i) {
             if (matchesAscii(extension, def.extensions[i])) return def.id;
         }
@@ -1143,6 +1335,9 @@ LanguageId languageIdFromName(const std::string &name) {
     std::transform(lower.begin(), lower.end(), lower.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     for (const LanguageDef &def : kLanguages) {
+        if (lower == def.vscodeId) return def.id;
+    }
+    for (const LanguageDef &def : g_extensionDefs) {
         if (lower == def.vscodeId) return def.id;
     }
     if (lower == "c++") return LanguageId::Cpp;
@@ -1165,6 +1360,8 @@ bool isCppLanguage(LanguageId id) { return id == LanguageId::C || id == Language
 // Code (lineComment / blockComment). A null return means the language has no such
 // form, and the editor command reports that instead of inserting a wrong token.
 const char *lineCommentToken(LanguageId id) {
+    const LanguageDef &def = language(id);
+    if (def.lineComment) return def.lineComment;
     switch (id) {
         case LanguageId::C:
         case LanguageId::Cpp:
@@ -1209,6 +1406,8 @@ const char *lineCommentToken(LanguageId id) {
 }
 
 const char *blockCommentOpen(LanguageId id) {
+    const LanguageDef &def = language(id);
+    if (def.blockCommentOpen) return def.blockCommentOpen;
     switch (id) {
         case LanguageId::C:
         case LanguageId::Cpp:
@@ -1239,6 +1438,8 @@ const char *blockCommentOpen(LanguageId id) {
 }
 
 const char *blockCommentClose(LanguageId id) {
+    const LanguageDef &def = language(id);
+    if (def.blockCommentClose) return def.blockCommentClose;
     switch (id) {
         case LanguageId::C:
         case LanguageId::Cpp:
@@ -1319,6 +1520,11 @@ const wchar_t *languageDisplayName(LanguageId id) { return language(id).display;
 std::vector<std::string> sourceFileExtensions() {
     std::vector<std::string> extensions;
     for (const LanguageDef &def : kLanguages) {
+        for (std::size_t i = 0; i < def.extensionCount; ++i) {
+            extensions.push_back(std::string(".") + def.extensions[i]);
+        }
+    }
+    for (const LanguageDef &def : g_extensionDefs) {
         for (std::size_t i = 0; i < def.extensionCount; ++i) {
             extensions.push_back(std::string(".") + def.extensions[i]);
         }

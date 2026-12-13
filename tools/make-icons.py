@@ -32,6 +32,8 @@ CODICONS = {
     "scm": 0xEA68,
     "run": 0xEB2C,
     "settings": 0xEB51,
+    # Activity bar: the Extensions container (codicon.css `codicon-extensions`).
+    "extensions": 0xEAE6,
     "chevron-right": 0xEAB6,
     "chevron-down": 0xEAB4,
     "close": 0xEA76,

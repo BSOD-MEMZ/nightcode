@@ -397,6 +397,21 @@ constexpr Entry kStrings[] = {
     {L"Tool definitions", L"工具定义"},                                        // ChatContextTools
     {L"Messages", L"对话消息"},                                               // ChatContextMessages
     {L"Recent", L"最近"},                                                     // WelcomeRecent
+    {L"Extensions", L"扩展"},                                                 // ExtensionsViewTitle
+    {L"Search Extensions in Marketplace", L"在市场中搜索扩展"},                 // ExtensionsSearchPlaceholder
+    {L"Installed", L"已安装"},                                                // ExtensionsInstalledSection
+    {L"Available", L"可安装"},                                                // ExtensionsAvailableSection
+    {L"No extensions installed", L"尚未安装任何扩展"},                          // ExtensionsNoInstalled
+    {L"No extensions in the marketplace", L"插件源里还没有扩展"},               // ExtensionsNoAvailable
+    {L"No matching extensions", L"没有匹配的扩展"},                            // ExtensionsNoMatch
+    {L"Install", L"安装"},                                                    // ExtensionsInstall
+    {L"Uninstall", L"卸载"},                                                  // ExtensionsUninstall
+    {L"Enable", L"启用"},                                                     // ExtensionsEnable
+    {L"Disable", L"禁用"},                                                    // ExtensionsDisable
+    {L"Disabled", L"已禁用"},                                                 // ExtensionsDisabled
+    {L"Reload NightCode to apply", L"需要重启 NightCode 才能生效"},             // ExtensionsReloadRequired
+    {L"Cannot load the extension index: %s", L"无法加载扩展源：%s"},             // ExtensionsIndexFailed
+    {L"Refreshing the extension index...", L"正在刷新扩展源..."},               // ExtensionsRefreshing
 };
 
 bool g_chinese = false;

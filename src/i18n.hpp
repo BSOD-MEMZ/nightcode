@@ -347,6 +347,24 @@ enum class Str {
     // The welcome page's "Recent" heading (appended); "Start" already existed as
     // WelcomeStart but the painter drew both headings as literals.
     WelcomeRecent,
+    // Extensions view (appended). The marketplace is the BSOD-MEMZ/nightcode-plugin-index
+    // repository; these are the labels the view, the section headers and the row
+    // buttons draw.
+    ExtensionsViewTitle,
+    ExtensionsSearchPlaceholder,
+    ExtensionsInstalledSection,
+    ExtensionsAvailableSection,
+    ExtensionsNoInstalled,
+    ExtensionsNoAvailable,
+    ExtensionsNoMatch,
+    ExtensionsInstall,
+    ExtensionsUninstall,
+    ExtensionsEnable,
+    ExtensionsDisable,
+    ExtensionsDisabled,
+    ExtensionsReloadRequired,
+    ExtensionsIndexFailed,
+    ExtensionsRefreshing,
     Count
 };
 

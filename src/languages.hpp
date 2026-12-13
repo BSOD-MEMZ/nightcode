@@ -77,6 +77,11 @@ struct LanguageDef {
     // Resolved against PATH plus the npm global bin directories at runtime; when
     // it is null or missing, NightCode keeps the word/keyword completion.
     const char *lspCommand = nullptr;
+    // Comment tokens. Built-in rows leave these null and the switches in
+    // languages.cpp stay authoritative; extension rows set them.
+    const char *lineComment = nullptr;
+    const char *blockCommentOpen = nullptr;
+    const char *blockCommentClose = nullptr;
 };
 
 const LanguageDef &language(LanguageId id);
@@ -113,5 +118,42 @@ const char *blockCommentClose(LanguageId id);
 // Every extension the registry knows, as ".cpp" style (UTF-8) strings. Used by
 // find in files so a new language is searchable without a second list.
 std::vector<std::string> sourceFileExtensions();
+
+// ---------------------------------------------------------------- extensions
+//
+// A language an installed extension contributes. It is data, with one hard
+// boundary: `lexer` must name a Lexilla lexer that is already compiled into the
+// editor (a new lexer needs C++, not JSON), and `role` names the built-in
+// style-id -> TokenRole map to reuse (that map is a function pointer).
+struct ExtensionLanguage {
+    std::string vscodeId;
+    std::string display;
+    std::vector<std::string> extensions;
+    std::vector<std::string> filenames;
+    std::string lexer;
+    std::string role;  // empty = the built-in language that uses the same lexer
+    std::vector<std::string> keywords;  // sets 0..8, space separated
+    std::vector<std::pair<std::string, std::string>> properties;
+    std::string lineComment;
+    std::string blockCommentOpen;
+    std::string blockCommentClose;
+    std::string lspCommand;
+    std::string node;  // minimum Node.js major, for the Windows 7 note
+};
+
+// Registers one extension language and returns its dynamic id, or PlainText with
+// `error` set. Built-in languages always win a collision, so the error says which
+// one it hit rather than silently shadowing it.
+LanguageId registerExtensionLanguage(const ExtensionLanguage &language, std::wstring *error);
+
+// Drops every extension language (used by the tests and a settings reload).
+void clearExtensionLanguages();
+
+// The Node.js requirement the language declares, or an empty string.
+const std::string &extensionLanguageNode(LanguageId id);
+
+// How many extension languages are registered (index into the dynamic ids is
+// Count + n, see LanguageId).
+std::size_t extensionLanguageCount();
 
 }  // namespace nc

@@ -28,6 +28,7 @@
 #include <wincodec.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <versionhelpers.h>
 
 #include <algorithm>
 #include <cctype>
@@ -38,10 +39,12 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
 #include <map>
+#include <thread>
 #include <utility>
 #include <unordered_set>
 #include <vector>
@@ -64,6 +67,9 @@
 #include "lsp.hpp"
 #include "i18n.hpp"
 #include "json.hpp"
+#include "extensions.hpp"
+#include "extensionsview.hpp"
+#include "httpget.hpp"
 #include "links.hpp"
 #include "menupopup.hpp"
 #include "autotag.hpp"
@@ -145,6 +151,7 @@ bool g_tearCheck = false;
 // --ui-check: drive the title bar / breadcrumbs / mode picker / status bar
 // through their real entry points and dump the result (build\ui-check.txt).
 bool g_uiCheck = false;
+bool g_extCheck = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
@@ -3310,14 +3317,15 @@ void paintActivityBar(const Layout &l) {
     if (!g_sidebarVisible) return;
     fillRect(l.activityBar, g_theme.activityBarBackground);
 
-    static const char *kIcons[] = {"files", "search", "scm", "run", "settings", "chat-sparkle"};
+    static const char *kIcons[] = {"files",   "search", "scm",        "run",
+                                   "extensions", "settings", "chat-sparkle"};
     const int iconCount = static_cast<int>(std::size(kIcons));
     const int iconSize = S(g_theme.activityBarActionSize);
 
     for (int k = 0; k < iconCount; ++k) {
         RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
                     l.activityBar.top + (k + 1) * iconSize};
-        const bool active = (k == 5) ? g_chatVisible : (k == g_activityIndex);
+        const bool active = (k == 6) ? g_chatVisible : (k == g_activityIndex);
         const bool highlighted = active || k == g_hoverActivity;
         drawIconBitmap(kIcons[k], box, highlighted, g_theme.activityBarIconSize);
         if (active) {
@@ -4038,7 +4046,7 @@ struct EditCue {
     HWND edit = nullptr;
     const wchar_t *text = L"";
 };
-EditCue g_editCues[4];
+EditCue g_editCues[5];  // 0..3 = the search view, 4 = the Extensions view search box
 
 const wchar_t *searchCueFor(HWND edit) {
     for (const EditCue &cue : g_editCues) {
@@ -6697,15 +6705,660 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
     return true;
 }
 
-void paintSidebar(const Layout &l) {
-    if (!g_sidebarVisible) {
+// ---------------------------------------------------------------- extensions
+//
+// The Extensions view. Geometry is VS Code 1.104.0's, and every number below is a
+// token in themes/tokens.json carrying its `file:line`:
+//   extensionsViewlet.css:26   .header { height: 41px; padding: 5px 12px 6px 20px }
+//   extensionsViewlet.css:37   .search-box { height: 28px; padding: 4px; border: 1px solid transparent }
+//   extensionsList.ts:29       EXTENSION_LIST_ELEMENT_HEIGHT = 72
+//   extension.css:18           .extension-list-item { padding: 0 0 0 16px; display: flex }
+//   extensionsWidgets.css:7-10 .extension-icon .icon { width/height: 42px; padding-right: 14px }
+//                              -> the text column starts 16 + 42 + 14 = 72 px into the row
+//   extension.css:49-55        .details { flex: 1; column; justify-content: center }
+//   extension.css:57-59        .header-container { height: 19px; padding-right: 11px }
+//   extension.css:151-155      .description { color: descriptionForeground }
+//   extension.css:166-173      .footer { height: 24px; padding-right: 7px }
+//   extension.css:185-189      .publisher-name { font-size: 90%; font-weight: 600; descriptionForeground }
+// Rows come from nc::buildExtensionRows(); this file only paints and hit-tests.
+constexpr UINT kExtensionsIndexMessage = WM_APP + 0x330;
+constexpr UINT kExtensionsJobMessage = WM_APP + 0x331;
+
+std::vector<nc::Extension> g_installedExtensions;
+std::vector<nc::Extension> g_marketExtensions;
+std::vector<nc::ThemeEntry> g_extensionThemes;
+std::string g_marketRawRoot;
+std::wstring g_marketError;
+std::wstring g_extensionStatus;
+bool g_installedSectionExpanded = true;
+bool g_marketSectionExpanded = true;
+bool g_marketLoaded = false;
+bool g_marketLoading = false;
+bool g_extensionRestartPending = false;
+int g_extensionScroll = 0;
+int g_extensionHoverRow = -1;
+std::vector<nc::ExtensionRow> g_extensionRows;
+std::vector<RECT> g_extensionRowBoxes;
+// One action button per installed / market row, aligned with g_extensionRowBoxes.
+std::vector<RECT> g_extensionActionBoxes;
+std::vector<int> g_extensionActionKind;  // 0 none, 1 install, 2 uninstall, 3 toggle enable
+RECT g_extensionListRect{};
+RECT g_extensionSearchBox{};
+RECT g_extensionSearchActions{};
+RECT g_extensionRefreshBox{};
+HWND g_extensionSearchEdit = nullptr;
+std::wstring g_extensionQuery;
+// The fetch/install worker and the UI thread share exactly these two fields.
+std::mutex g_extensionJobMutex;
+std::wstring g_extensionJobResult;
+bool g_extensionJobOk = false;
+nc::ExtensionIndex g_pendingMarket;  // moved out on the UI thread
+
+LRESULT CALLBACK extensionSearchProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CHAR:
+            // A single-line EDIT beeps on Return.
+            if (wParam == VK_RETURN) return 0;
+            break;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+            paintEditCue(dc, hwnd);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+std::wstring widenAsciiText(const std::string &text) {
+    return widen(text);
+}
+
+// Defined below; the click handler above needs both.
+void extensionRefreshMarket();
+void extensionInstallFromMarket(int marketIndex);
+
+void extensionRebuildRows() {
+    g_extensionRows = nc::buildExtensionRows(g_installedExtensions, g_marketExtensions,
+                                             g_extensionQuery, g_installedSectionExpanded,
+                                             g_marketSectionExpanded);
+    // A market that failed to load must say why. Without this the section just
+    // reads "no extensions", which is exactly the silent failure ClassIsland's
+    // index had when a manifest forgot `apiVersion`.
+    if (!g_marketError.empty()) {
+        nc::ExtensionRow row;
+        row.kind = nc::ExtensionRow::Kind::Message;
+        row.error = g_marketError;
+        row.label = g_marketError;
+        g_extensionRows.push_back(std::move(row));
+    }
+}
+
+// Where the market index comes from. The environment variable exists so a school
+// network (or this repository's tests) can point at a mirror without a rebuild.
+std::string extensionIndexUrl() {
+    wchar_t buffer[2048]{};
+    const DWORD length =
+        GetEnvironmentVariableW(L"NIGHTCODE_EXTENSION_INDEX", buffer, static_cast<DWORD>(std::size(buffer)));
+    if (length > 0 && length < std::size(buffer)) {
+        std::string url = narrow(buffer);
+        if (!url.empty()) return url;
+    }
+    return "https://raw.githubusercontent.com/BSOD-MEMZ/nightcode-plugin-index/main/index.json";
+}
+
+// The blocking variant, for --ext-check: one fetch, applied on this thread, so the
+// dump describes a real market reply instead of "not loaded yet".
+void extensionFetchMarketSync() {
+    nc::HttpGetResult result = nc::httpGet(extensionIndexUrl(), 8000);
+    if (!result.ok) {
+        g_marketExtensions.clear();
+        g_marketError = widenAsciiText(result.error);
+        return;
+    }
+    nc::ExtensionIndex parsed;
+    if (!nc::parseExtensionIndex(result.body, &parsed)) {
+        g_marketExtensions.clear();
+        g_marketError = parsed.error;
+        return;
+    }
+    g_marketExtensions = std::move(parsed.extensions);
+    g_marketRawRoot = parsed.rawRoot;
+    g_marketError.clear();
+}
+
+void extensionReloadInstalled() {
+    g_installedExtensions = nc::scanInstalledExtensions(nc::extensionRoot());
+    g_extensionThemes.clear();
+    nc::appendExtensionThemes(g_installedExtensions, &g_extensionThemes);
+    extensionRebuildRows();
+}
+
+// Applies every installed extension's language contributions and records the
+// reason on the extension when one is refused, so the row can show it.
+void applyExtensionLanguages() {
+    nc::clearExtensionLanguages();
+    const bool win7 = IsWindows7OrGreater() && !IsWindows8OrGreater();
+    for (nc::Extension &extension : g_installedExtensions) {
+        if (!extension.enabled || !extension.error.empty()) continue;
+        for (const nc::LanguageContribution &language : extension.languages) {
+            nc::ExtensionLanguage spec;
+            spec.vscodeId = language.id;
+            spec.display = language.display;
+            spec.extensions = language.extensions;
+            spec.filenames = language.filenames;
+            spec.lexer = language.lexer;
+            spec.role = language.role;
+            spec.keywords = language.keywords;
+            spec.properties = language.properties;
+            spec.lineComment = language.lineComment;
+            spec.blockCommentOpen = language.blockCommentOpen;
+            spec.blockCommentClose = language.blockCommentClose;
+            spec.lspCommand = language.lsp;
+            spec.node = language.node;
+            std::wstring error;
+            if (nc::registerExtensionLanguage(spec, &error) == nc::LanguageId::PlainText) {
+                extension.notes.push_back(error);
+                continue;
+            }
+            // The last Node that installs on Windows 7 is 13.14, so a server that
+            // needs 14+ cannot run there. Say so on the row instead of failing at
+            // launch with a bare "language server not found".
+            const int required = language.node.empty() ? 0 : std::atoi(language.node.c_str());
+            if (win7 && required > 13) {
+                extension.notes.push_back(L"该语言服务器需要 Node " +
+                                          widenAsciiText(language.node) +
+                                          L"+，Windows 7 最高只能装 Node 13，LSP 不可用");
+            }
+        }
+    }
+}
+
+int extensionContentHeight() {
+    int total = 0;
+    for (const nc::ExtensionRow &row : g_extensionRows) {
+        total += row.kind == nc::ExtensionRow::Kind::Extension ? S(g_theme.extensionsRowHeight)
+                                                               : S(g_theme.paneHeaderHeight);
+    }
+    return total;
+}
+
+void extensionClampScroll(const Layout &l) {
+    const int viewTop =
+        l.sidebar.top + S(g_theme.titleBarHeight) + S(g_theme.extensionsHeaderHeight);
+    const int viewHeight = l.sidebar.bottom - viewTop;
+    const int maxScroll = std::max(0, extensionContentHeight() - viewHeight);
+    g_extensionScroll = std::clamp(g_extensionScroll, 0, maxScroll);
+}
+
+// Clicks inside the Extensions view. Returns true when the click was ours, so the
+// shell does not fall through to the explorer's row handling.
+bool extensionsHandleClick(const POINT &pt) {
+    if (rectContains(g_extensionRefreshBox, pt)) {
+        extensionRefreshMarket();
+        return true;
+    }
+    if (pt.y < g_extensionListRect.top) return true;  // the header owns the rest
+
+    for (size_t i = 0; i < g_extensionRowBoxes.size(); ++i) {
+        if (!rectContains(g_extensionRowBoxes[i], pt)) continue;
+        const nc::ExtensionRow &row = g_extensionRows[i];
+        if (row.kind == nc::ExtensionRow::Kind::Section) {
+            if (row.section == 0) {
+                g_installedSectionExpanded = !g_installedSectionExpanded;
+            } else {
+                g_marketSectionExpanded = !g_marketSectionExpanded;
+            }
+            extensionRebuildRows();
+            g_extensionScroll = 0;
+            InvalidateRect(g_main, nullptr, FALSE);
+            return true;
+        }
+        if (row.kind != nc::ExtensionRow::Kind::Extension) return true;
+        if (!rectContains(g_extensionActionBoxes[i], pt)) return true;
+
+        const int kind = g_extensionActionKind[i];
+        if (kind == 1) {
+            extensionInstallFromMarket(row.sourceIndex);
+            InvalidateRect(g_main, nullptr, FALSE);
+            return true;
+        }
+        if (row.source != 0 || row.sourceIndex < 0 ||
+            row.sourceIndex >= static_cast<int>(g_installedExtensions.size())) {
+            return true;
+        }
+        const nc::Extension &installed = g_installedExtensions[static_cast<size_t>(row.sourceIndex)];
+        std::wstring error;
+        bool ok = false;
+        if (kind == 3) {
+            ok = nc::setExtensionEnabled(installed.folder, true, &error);
+            if (ok) g_extensionRestartPending = true;
+        } else if (kind == 2) {
+            ok = nc::removeExtension(installed.folder, &error);
+        }
+        if (!ok && !error.empty()) {
+            g_extensionStatus = error;
+            g_infobar.show(g_main, nc::InfobarSeverity::Error, error);
+        }
+        extensionReloadInstalled();
+        InvalidateRect(g_main, nullptr, FALSE);
+        return true;
+    }
+    return true;
+}
+
+// The refresh button and the startup probe both land here. The download runs on a
+// worker because WinHTTP would otherwise block the message loop for the timeout.
+void extensionRefreshMarket() {
+    if (g_marketLoading) return;
+    g_marketLoading = true;
+    g_marketError.clear();
+    g_extensionStatus = nc::T(nc::Str::ExtensionsRefreshing);
+    std::thread([]() {
+        nc::HttpGetResult result = nc::httpGet(extensionIndexUrl());
+        nc::ExtensionIndex parsed;
+        bool ok = false;
+        std::wstring error;
+        if (!result.ok) {
+            error = widenAsciiText(result.error);
+        } else {
+            ok = nc::parseExtensionIndex(result.body, &parsed);
+            error = parsed.error;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_extensionJobMutex);
+            g_extensionJobOk = ok;
+            g_extensionJobResult = error;
+            if (ok) g_pendingMarket = std::move(parsed);
+        }
+        PostMessageW(g_main, kExtensionsIndexMessage, ok ? 1 : 0, 0);
+    }).detach();
+}
+
+void extensionInstallFromMarket(int marketIndex) {
+    if (marketIndex < 0 || marketIndex >= static_cast<int>(g_marketExtensions.size())) return;
+    const nc::Extension entry = g_marketExtensions[static_cast<size_t>(marketIndex)];
+    if (entry.sourcePath.empty()) return;
+    g_extensionStatus = L"正在安装 " + widenAsciiText(entry.displayName) + L"...";
+    const std::string rawRoot = g_marketRawRoot;
+    const std::wstring root = nc::extensionRoot();
+    std::thread([entry, rawRoot, root]() {
+        std::vector<nc::ExtensionFile> files;
+        std::wstring error;
+        for (const std::string &relative : nc::contributedFiles(entry)) {
+            const std::string url = rawRoot + "/" + entry.sourcePath + "/" + relative;
+            nc::HttpGetResult result = nc::httpGet(url, 15000, 8 * 1024 * 1024);
+            if (!result.ok) {
+                error = L"下载 " + widenAsciiText(relative) + L" 失败：" +
+                        widenAsciiText(result.error);
+                break;
+            }
+            files.push_back(nc::ExtensionFile{relative, std::move(result.body)});
+        }
+        bool ok = error.empty();
+        if (ok) ok = nc::installExtension(entry, files, root, &error);
+        {
+            std::lock_guard<std::mutex> lock(g_extensionJobMutex);
+            g_extensionJobOk = ok;
+            g_extensionJobResult = ok ? L"" : error;
+        }
+        PostMessageW(g_main, kExtensionsJobMessage, ok ? 1 : 0, 0);
+    }).detach();
+}
+
+// A section header: chevron + 11 px title + count badge. Mirrors
+// paintViewPaneHeader but toggles the chevron and draws the count the way
+// extensionsViewlet.css:98-105 places it (12 px to the right of the title).
+void paintExtensionSectionHeader(const RECT &header, const nc::ExtensionRow &row) {
+    const int height = header.bottom - header.top;
+    const int twistyLeft = header.left + S(g_theme.listTwistyInset);
+    RECT twisty{twistyLeft, header.top, twistyLeft + S(g_theme.listTwistySize),
+                header.top + height};
+    drawIconVariant(row.collapsed ? "chevron-right" : "chevron-down", twisty, "normal", 16);
+
+    std::wstring text = row.label;
+    if (!nc::isChinese()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    const int labelLeft = header.left + S(g_theme.graphHeaderTitleInset);
+    drawText(text, g_fmtUiTinyBold, g_theme.sideBarTitleForeground,
+             static_cast<float>(labelLeft), static_cast<float>(header.top),
+             static_cast<float>(header.right - labelLeft), static_cast<float>(height));
+
+    wchar_t count[16]{};
+    swprintf_s(count, L"%d", row.count);
+    const int textWidth = static_cast<int>(measureText(g_fmtUiTiny, count));
+    const int badgeWidth =
+        std::max(S(g_theme.countBadgeMinSize), textWidth + 2 * S(g_theme.countBadgePaddingX));
+    const int badgeHeight = S(g_theme.countBadgeMinSize);
+    const int badgeLeft = labelLeft + static_cast<int>(measureText(g_fmtUiTinyBold, text)) +
+                          S(g_theme.extensionsBadgePadRight);
+    RECT badge{badgeLeft, header.top + (height - badgeHeight) / 2, badgeLeft + badgeWidth,
+               header.top + (height - badgeHeight) / 2 + badgeHeight};
+    if (badge.right < header.right) {
+        fillRound(badge, g_theme.badgeBackground, static_cast<float>(S(g_theme.countBadgeRadius)));
+        drawText(count, g_fmtUiTiny, g_theme.badgeForeground, static_cast<float>(badge.left),
+                 static_cast<float>(badge.top), static_cast<float>(badgeWidth),
+                 static_cast<float>(badgeHeight));
+    }
+}
+
+// One extension row. `action` is the button box the caller recorded for hit testing.
+void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovered,
+                       bool selected, const RECT &action) {
+    if (selected) {
+        fillRect(box, g_theme.listActiveSelectionBackground);
+    } else if (hovered) {
+        fillRect(box, g_theme.listHoverBackground);
+    }
+    const bool disabled = row.installed && !row.enabled;
+    const int iconSize = S(g_theme.extensionsIconSize);
+    const int iconLeft = box.left + S(g_theme.extensionsRowPadLeft);
+    const int iconTop = box.top + ((box.bottom - box.top) - iconSize) / 2;
+    RECT iconBox{iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize};
+    // No per-extension icon yet (v1 ships colour themes, languages and skills).
+    // The container's own codicon stands in, dimmed when the extension is disabled
+    // (extensionsViewlet.css:187-192 draws a disabled icon at 0.5 opacity).
+    drawIconBitmap("extensions", iconBox, false, iconSize);
+    if (disabled) fillRect(iconBox, nc::Rgba{0, 0, 0, 128});
+
+    const int textLeft = iconLeft + iconSize + S(g_theme.extensionsIconGap);
+    const int textRight = box.right - S(g_theme.extensionsTextPadRight);
+    const int headerHeight = S(g_theme.extensionsHeaderRowHeight);
+    const int footerHeight = S(g_theme.extensionsFooterHeight);
+    const int descriptionHeight = S(g_theme.extensionsDescriptionLineHeight);
+    const int detailsHeight = headerHeight + descriptionHeight + footerHeight;
+    const int detailsTop = static_cast<int>(box.top) +
+                           std::max(0, (static_cast<int>(box.bottom - box.top) - detailsHeight) / 2);
+
+    const nc::Rgba nameColor =
+        disabled ? g_theme.disabledForeground
+                 : (selected ? g_theme.listActiveSelectionForeground : g_theme.foreground);
+    drawText(elideText(row.name, g_fmtUiBold, static_cast<float>(std::max(0, textRight - textLeft))),
+             g_fmtUiBold, nameColor, static_cast<float>(textLeft),
+             static_cast<float>(detailsTop), static_cast<float>(std::max(0, textRight - textLeft)),
+             static_cast<float>(headerHeight));
+
+    const std::wstring detail = row.error.empty() ? row.description : row.error;
+    const nc::Rgba detailColor = row.error.empty()
+                                     ? (selected ? g_theme.listActiveSelectionForeground
+                                                 : g_theme.descriptionForeground)
+                                     : g_theme.editorErrorForeground;
+    drawText(elideText(detail, g_fmtUi, static_cast<float>(std::max(0, textRight - textLeft))),
+             g_fmtUi, detailColor, static_cast<float>(textLeft),
+             static_cast<float>(detailsTop + headerHeight),
+             static_cast<float>(std::max(0, textRight - textLeft)),
+             static_cast<float>(descriptionHeight));
+
+    const int footerTop = detailsTop + headerHeight + descriptionHeight;
+    // .footer .publisher-container { flex: 1; line-height: 24px }
+    const int publisherRight = disabled || action.right <= action.left ? textRight : action.left - S(6);
+    // A note wins the footer over the version: it is the thing the user has to act
+    // on (a refused language, a Node requirement this Windows cannot meet).
+    const bool hasNote = !row.note.empty();
+    const std::wstring meta = hasNote ? row.note : (row.error.empty() ? row.version : L"");
+    if (!meta.empty()) {
+        const nc::Rgba metaColor = hasNote ? g_theme.editorWarningForeground
+                                           : (disabled ? g_theme.disabledForeground
+                                                       : g_theme.descriptionForeground);
+        drawText(elideText(meta, g_fmtUiDescription,
+                           static_cast<float>(std::max(0, publisherRight - textLeft))),
+                 g_fmtUiDescription, metaColor,
+                 static_cast<float>(textLeft), static_cast<float>(footerTop),
+                 static_cast<float>(std::max(0, publisherRight - textLeft)),
+                 static_cast<float>(footerHeight));
+    }
+
+    // The row action: a prominent button for "install", plain text otherwise
+    // (extensionActions.css:44-62 uses extensionButton.* for the install button).
+    if (action.right > action.left) {
+        const bool actionHovered = rectContains(action, g_mousePoint);
+        if (!row.installed) {
+            fillRound(action, actionHovered ? g_theme.buttonHoverBackground : g_theme.buttonBackground,
+                      static_cast<float>(S(2)));
+            const wchar_t *label = nc::T(nc::Str::ExtensionsInstall);
+            drawText(label, g_fmtUiSmall, g_theme.buttonForeground,
+                     static_cast<float>(action.left + S(5)), static_cast<float>(action.top),
+                     static_cast<float>(action.right - action.left - 2 * S(5)),
+                     static_cast<float>(action.bottom - action.top));
+        } else {
+            const wchar_t *label = nc::T(row.enabled ? nc::Str::ExtensionsUninstall
+                                                     : nc::Str::ExtensionsEnable);
+            drawText(label, g_fmtUiSmall,
+                     actionHovered ? g_theme.foreground : g_theme.descriptionForeground,
+                     static_cast<float>(action.left), static_cast<float>(action.top),
+                     static_cast<float>(action.right - action.left),
+                     static_cast<float>(action.bottom - action.top));
+        }
+    }
+}
+
+void paintExtensionsSidebar(const Layout &l) {
+    paintSidebarTitle(l, nc::T(nc::Str::ExtensionsViewTitle), {"refresh"});
+
+    const int headerTop = l.sidebar.top + S(g_theme.titleBarHeight);
+    const RECT header{l.sidebar.left, headerTop, l.sidebar.right,
+                      headerTop + S(g_theme.extensionsHeaderHeight)};
+    const int actionSize = S(g_theme.extensionsSearchActionSize);
+    const int boxLeft = header.left + S(g_theme.extensionsHeaderPadLeft);
+    const int boxRight = header.right - S(g_theme.extensionsHeaderPadRight);
+
+    // .extensions-search-actions-container: absolute, top 0, right 0, height 100%.
+    g_extensionSearchActions = RECT{boxRight - actionSize, header.top + S(g_theme.extensionsSearchPadding),
+                                    boxRight, header.top + S(g_theme.extensionsHeaderHeight) -
+                                                  S(g_theme.extensionsSearchPadding)};
+    g_extensionRefreshBox = g_extensionSearchActions;
+    g_extensionSearchBox = RECT{boxLeft, header.top + S(g_theme.extensionsSearchPadding),
+                                g_extensionSearchActions.left - S(g_theme.extensionsSearchPadding),
+                                header.top + S(g_theme.extensionsSearchPadding) +
+                                    S(g_theme.extensionsSearchHeight)};
+    paintInputBox(g_extensionSearchBox, g_extensionSearchEdit && GetFocus() == g_extensionSearchEdit);
+    paintIconAction(g_extensionRefreshBox, "refresh",
+                    rectContains(g_extensionRefreshBox, g_mousePoint));
+
+    // The real EDIT sits inside the 1 px border; margins are set once at creation
+    // because re-setting them from the paint path makes the control flicker.
+    if (!g_extensionSearchEdit) {
+        g_extensionSearchEdit = CreateWindowExW(
+            0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10,
+            g_main, nullptr, g_instance, nullptr);
+        if (g_extensionSearchEdit) {
+            SendMessageW(g_extensionSearchEdit, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(editFont()), TRUE);
+            SendMessageW(g_extensionSearchEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                         MAKELPARAM(S(g_theme.extensionsSearchPadding), S(2)));
+            SetWindowLongPtrW(g_extensionSearchEdit, GWLP_WNDPROC,
+                              reinterpret_cast<LONG_PTR>(extensionSearchProc));
+            g_editCues[4] = EditCue{g_extensionSearchEdit,
+                                    nc::T(nc::Str::ExtensionsSearchPlaceholder)};
+        }
+    }
+    if (g_extensionSearchEdit) {
+        placeChild(g_extensionSearchEdit,
+                   RECT{g_extensionSearchBox.left + S(1), g_extensionSearchBox.top + S(1),
+                        g_extensionSearchBox.right - S(1), g_extensionSearchBox.bottom - S(1)});
+    }
+
+    // .extensions-viewlet > .extensions { height: calc(100% - 41px) }
+    g_extensionListRect = RECT{l.sidebar.left, header.bottom, l.sidebar.right, l.sidebar.bottom};
+    g_extensionRowBoxes.assign(g_extensionRows.size(), RECT{});
+    g_extensionActionBoxes.assign(g_extensionRows.size(), RECT{});
+    g_extensionActionKind.assign(g_extensionRows.size(), 0);
+
+    g_renderTarget->PushAxisAlignedClip(
+        D2D1::RectF(static_cast<float>(g_extensionListRect.left),
+                    static_cast<float>(g_extensionListRect.top),
+                    static_cast<float>(g_extensionListRect.right),
+                    static_cast<float>(g_extensionListRect.bottom)),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+
+    int y = g_extensionListRect.top - g_extensionScroll;
+    for (size_t i = 0; i < g_extensionRows.size(); ++i) {
+        const nc::ExtensionRow &row = g_extensionRows[i];
+        int height = 0;
+        if (row.kind == nc::ExtensionRow::Kind::Section) {
+            height = S(g_theme.paneHeaderHeight);
+        } else if (row.kind == nc::ExtensionRow::Kind::Message) {
+            height = S(g_theme.paneHeaderHeight);
+        } else {
+            height = S(g_theme.extensionsRowHeight);
+        }
+        const RECT box{l.sidebar.left, y, l.sidebar.right, y + height};
+        g_extensionRowBoxes[i] = box;
+        if (box.bottom > g_extensionListRect.top && box.top < g_extensionListRect.bottom) {
+            if (row.kind == nc::ExtensionRow::Kind::Section) {
+                paintExtensionSectionHeader(box, row);
+            } else if (row.kind == nc::ExtensionRow::Kind::Message) {
+                // .message-container { padding: 5px 9px 5px 20px }
+                drawText(elideText(row.label, g_fmtUi,
+                                   static_cast<float>(box.right - box.left - S(29))),
+                         g_fmtUi,
+                         row.error.empty() ? g_theme.descriptionForeground
+                                           : g_theme.editorErrorForeground,
+                         static_cast<float>(box.left + S(20)), static_cast<float>(box.top),
+                         static_cast<float>(box.right - box.left - S(29)),
+                         static_cast<float>(height));
+            } else {
+                RECT action{};
+                const int kind = row.installed ? (row.enabled ? 2 : 3) : 1;
+                if (row.error.empty()) {
+                    const wchar_t *label = nc::T(row.installed ? (row.enabled
+                                                                      ? nc::Str::ExtensionsUninstall
+                                                                      : nc::Str::ExtensionsEnable)
+                                                               : nc::Str::ExtensionsInstall);
+                    const int textWidth = static_cast<int>(measureText(g_fmtUiSmall, label));
+                    const int padding = row.installed ? S(6) : S(5);
+                    const int width = textWidth + 2 * padding;
+                    const int height16 = S(g_theme.uiFontSizePx + 5);
+                    const int top = box.top + (box.bottom - box.top - height16) / 2;
+                    action = RECT{box.right - S(g_theme.extensionsFooterPadRight) - width, top,
+                                  box.right - S(g_theme.extensionsFooterPadRight), top + height16};
+                    g_extensionActionBoxes[i] = action;
+                    g_extensionActionKind[i] = kind;
+                }
+                paintExtensionRow(box, row, static_cast<int>(i) == g_extensionHoverRow, false,
+                                  action);
+            }
+        }
+        y += height;
+        if (y > g_extensionListRect.bottom) break;
+    }
+    g_renderTarget->PopAxisAlignedClip();
+
+    RECT sep{l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
+    fillRect(sep, g_theme.border);
+}
+
+// --ext-check: the extension system has almost no pixel-verifiable surface, so the
+// state is what gets asserted: what is installed, what each manifest contributed,
+// what was refused and why, and what the language registry ended up holding.
+void writeExtensionCheck() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    PathRemoveFileSpecW(exe);
+    const std::wstring path = std::wstring(exe) + L"\\ext-check.txt";
+    FILE *file = _wfopen(path.c_str(), L"w, ccs=UTF-8");
+    if (!file) return;
+
+    fwprintf(file, L"root=%ls\n", nc::extensionRoot().c_str());
+    fwprintf(file, L"installed=%zu market=%zu rows=%zu languages=%zu\n",
+             g_installedExtensions.size(), g_marketExtensions.size(), g_extensionRows.size(),
+             nc::extensionLanguageCount());
+    fwprintf(file, L"themeEntries=%zu searchEdit=%d columns=%d\n", g_extensionThemes.size(),
+             g_extensionSearchEdit ? 1 : 0,
+             static_cast<int>(g_extensionThemes.size()));
+
+    for (size_t i = 0; i < g_installedExtensions.size(); ++i) {
+        const nc::Extension &extension = g_installedExtensions[i];
+        fwprintf(file,
+                 L"ext[%zu] id=%hs name=%hs version=%hs api=%hs enabled=%d themes=%zu lang=%zu "
+                 L"skills=%zu error=%ls\n",
+                 i, extension.id.c_str(), extension.displayName.c_str(),
+                 extension.version.c_str(), extension.apiVersion.c_str(),
+                 extension.enabled ? 1 : 0, extension.themes.size(), extension.languages.size(),
+                 extension.skills.size(),
+                 extension.error.empty() ? L"-" : extension.error.c_str());
+        for (const std::wstring &note : extension.notes) {
+            fwprintf(file, L"  note=%ls\n", note.c_str());
+        }
+        for (const nc::ThemeContribution &theme : extension.themes) {
+            fwprintf(file, L"  theme=%hs uiTheme=%hs file=%hs resolved=%ls\n", theme.label.c_str(),
+                     theme.uiTheme.c_str(), theme.file.c_str(),
+                     nc::contributionPath(extension.folder, theme.file).c_str());
+        }
+        for (const nc::LanguageContribution &language : extension.languages) {
+            fwprintf(file, L"  language=%hs lexer=%hs role=%hs lsp=%hs node=%hs\n",
+                     language.id.c_str(), language.lexer.c_str(),
+                     language.role.empty() ? "-" : language.role.c_str(),
+                     language.lsp.empty() ? "-" : language.lsp.c_str(),
+                     language.node.empty() ? "-" : language.node.c_str());
+        }
+        for (const nc::SkillContribution &skill : extension.skills) {
+            fwprintf(file, L"  skill=%hs file=%hs\n", skill.name.c_str(), skill.file.c_str());
+        }
+    }
+
+    // The dynamic id range is Count..Count+n-1; report what it resolves to.
+    for (size_t i = 0; i < nc::extensionLanguageCount(); ++i) {
+        const nc::LanguageId id =
+            static_cast<nc::LanguageId>(static_cast<size_t>(nc::LanguageId::Count) + i);
+        const nc::LanguageDef &def = nc::language(id);
+        fwprintf(file, L"lang[%zu] id=%hs display=%ls lexer=%hs lsp=%hs\n", i, def.vscodeId,
+                 def.display ? def.display : L"?", def.lexer ? def.lexer : "-",
+                 def.lspCommand ? def.lspCommand : "-");
+    }
+
+    int sections = 0;
+    int extensionRows = 0;
+    int messageRows = 0;
+    for (const nc::ExtensionRow &row : g_extensionRows) {
+        switch (row.kind) {
+            case nc::ExtensionRow::Kind::Section: ++sections; break;
+            case nc::ExtensionRow::Kind::Extension: ++extensionRows; break;
+            case nc::ExtensionRow::Kind::Message: ++messageRows; break;
+        }
+    }
+    fwprintf(file, L"rows sections=%d extensions=%d messages=%d\n", sections, extensionRows,
+             messageRows);
+    // The rows the painter just laid out: proves the list starts under the 41 px
+    // header and that every row is 72 px tall.
+    if (!g_extensionRowBoxes.empty()) {
+        fwprintf(file, L"list=top:%ld first_row_top:%ld first_row_height:%ld\n",
+                 static_cast<long>(g_extensionListRect.top),
+                 static_cast<long>(g_extensionRowBoxes.front().top),
+                 static_cast<long>(g_extensionRowBoxes.front().bottom -
+                                   g_extensionRowBoxes.front().top));
+    }
+    for (size_t i = 0; i < g_extensionRowBoxes.size(); ++i) {
+        const RECT &box = g_extensionRowBoxes[i];
+        fwprintf(file, L"row[%zu] h=%ld y=%ld kind=%d label=%ls\n", i,
+                 static_cast<long>(box.bottom - box.top), static_cast<long>(box.top),
+                 static_cast<int>(g_extensionRows[i].kind), g_extensionRows[i].label.c_str());
+    }
+
+    const std::string skills = nc::skillsPrompt(g_installedExtensions);
+    fwprintf(file, L"skillsprompt=%zu bytes\n", skills.size());
+    fclose(file);
+}
+
+void paintSidebar(const Layout &l) {    if (!g_sidebarVisible) {
         // Hidden part: nothing is drawn and every sidebar child (the search and SCM
         // EDITs) is hidden, otherwise it floats over the editor.
         if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
+        if (g_extensionSearchEdit) ShowWindow(g_extensionSearchEdit, SW_HIDE);
         searchHideEdits();
         return;
     }
     fillRect(l.sidebar, g_theme.sideBarBackground);
+
+    if (g_activityIndex == 4) {
+        paintExtensionsSidebar(l);
+        searchHideEdits();
+        return;
+    }
+    if (g_extensionSearchEdit) ShowWindow(g_extensionSearchEdit, SW_HIDE);
 
     if (g_activityIndex == 2) {
         paintSourceControlSidebar(l);
@@ -14776,6 +15429,52 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             syncLinkedTagEdit();
             updateLinkedTag();
             return 0;
+        case kExtensionsIndexMessage: {
+            nc::ExtensionIndex loaded;
+            std::wstring error;
+            {
+                std::lock_guard<std::mutex> lock(g_extensionJobMutex);
+                g_marketLoading = false;
+                g_marketLoaded = g_extensionJobOk;
+                error = g_extensionJobResult;
+                if (g_extensionJobOk) loaded = std::move(g_pendingMarket);
+            }
+            if (g_extensionJobOk) {
+                g_marketExtensions = std::move(loaded.extensions);
+                g_marketRawRoot = loaded.rawRoot;
+                g_marketError.clear();
+                g_extensionStatus.clear();
+            } else {
+                g_marketExtensions.clear();
+                g_marketError = error;
+                wchar_t buffer[512]{};
+                swprintf_s(buffer, nc::T(nc::Str::ExtensionsIndexFailed), error.c_str());
+                g_extensionStatus = buffer;
+            }
+            extensionRebuildRows();
+            layoutChildren();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case kExtensionsJobMessage: {
+            std::wstring error;
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lock(g_extensionJobMutex);
+                ok = g_extensionJobOk;
+                error = g_extensionJobResult;
+            }
+            g_extensionStatus = ok ? std::wstring() : error;
+            extensionReloadInstalled();
+            if (ok) g_extensionRestartPending = true;
+            layoutChildren();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (ok) {
+                g_infobar.show(g_main, nc::InfobarSeverity::Info,
+                               nc::T(nc::Str::ExtensionsReloadRequired));
+            }
+            return 0;
+        }
         case WM_SIZE: {
             layoutChildren();
             // The toast is anchored to the bottom-right of the client area.
@@ -14920,6 +15619,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // code, so the two cases must be told apart before dispatching.
             if (HIWORD(wParam) == EN_CHANGE) {
                 const HWND source = reinterpret_cast<HWND>(lParam);
+                if (source == g_extensionSearchEdit) {
+                    // VS Code filters the two lists as you type; there is no debounce
+                    // because nothing here touches the disk.
+                    wchar_t text[512]{};
+                    GetWindowTextW(source, text, static_cast<int>(std::size(text)));
+                    g_extensionQuery = text;
+                    extensionRebuildRows();
+                    g_extensionScroll = 0;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 if (source == g_searchQueryEdit || source == g_searchIncludeEdit ||
                     source == g_searchExcludeEdit || source == g_searchReplaceEdit) {
                     // Debounce: typing must not spawn `git`-less directory walks on
@@ -16321,6 +17031,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd, &layout.sidebar, FALSE);
                     return 0;
                 }
+                if (g_activityIndex == 4) {
+                    // VS Code scrolls a list by three rows per wheel notch.
+                    const int step = S(g_theme.listRowHeight) * 3 * (delta > 0 ? -1 : 1);
+                    g_extensionScroll += step;
+                    extensionClampScroll(layout);
+                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    return 0;
+                }
                 const int rowCount = g_showingResults
                                          ? static_cast<int>(g_searchRows.size())
                                          : static_cast<int>(g_treeRows.size());
@@ -16676,11 +17394,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Activity bar: switch the side view.
             if (PtInRect(&layout.activityBar, pt)) {
                 const int index = (pt.y - layout.activityBar.top) / S(g_theme.activityBarActionSize);
-                if (index == 5) {
+                if (index == 6) {
                     toggleChat();
                     return 0;
                 }
-                if (index >= 0 && index < 5) {
+                if (index >= 0 && index < 6) {
                     if (index == 2) {
                         // Source Control: the sidebar hosts the Graph view, like VS
                         // Code's Source Control container (Ctrl+Shift+G).
@@ -16693,13 +17411,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_showingResults = false;
                     } else if (index == 1) {
                         g_showingResults = true;
-                    } else if (index == 4) {
+                    } else if (index == 5) {
                         executeCommand(CmdAbout);
+                    } else if (index == 4) {
+                        // The market list is fetched on first open, and on demand
+                        // afterwards (the title-bar refresh button re-runs it).
+                        if (!g_marketLoaded && !g_marketLoading) extensionRefreshMarket();
                     }
                     if (index < 2) SetFocus(g_editor);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
+            }
+
+            // Extensions: section headers fold, and a row's button installs,
+            // uninstalls or re-enables.
+            if (g_activityIndex == 4 && PtInRect(&layout.sidebar, pt)) {
+                if (extensionsHandleClick(pt)) return 0;
             }
 
             // Source Control: both pane headers and the change rows consume their
@@ -16944,43 +17672,51 @@ void loadTheme() {
     PathRemoveFileSpecW(exePath);
     g_themesDir = std::wstring(exePath) + L"\\themes";
 
-    // workbench.colorTheme names a bundled theme; the file's base name is also
-    // accepted so `settings.json` can say either "Dark+" or "dark_plus".
-    std::wstring fileName = L"dark_plus";
+    // workbench.colorTheme names a theme; the file's base name is also accepted so
+    // `settings.json` can say either "Dark+" or "dark_plus". An extension theme is
+    // matched by the label its manifest declares.
+    std::wstring candidate;
     const std::wstring requested = !g_startupTheme.empty() ? g_startupTheme
                                                           : widen(g_settings.colorTheme);
     if (!requested.empty()) {
         const std::wstring wanted = requested;
-        const std::wstring asFile = g_themesDir + L"\\" + wanted + L".json";
-        if (GetFileAttributesW(asFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            fileName = wanted;
-        } else {
-            // Match the label inside each theme file.
-            WIN32_FIND_DATAW data{};
-            HANDLE find = FindFirstFileW((g_themesDir + L"\\*.json").c_str(), &data);
-            if (find != INVALID_HANDLE_VALUE) {
-                do {
-                    if (wcscmp(data.cFileName, L"tokens.json") == 0) continue;
-                    const std::wstring path = g_themesDir + L"\\" + data.cFileName;
-                    std::vector<char> bytes;
-                    if (!readWholeFile(path, &bytes)) continue;
-                    const nc::Json parsed =
-                        nc::Json::parse(std::string(bytes.begin(), bytes.end()));
-                    const nc::Json *name = parsed.find("name");
-                    std::wstring themeName;
-                    if (name && name->isString()) themeName = widen(name->stringValue);
-                    if ((!themeName.empty() && _wcsicmp(themeName.c_str(), wanted.c_str()) == 0)) {
-                        fileName = data.cFileName;
-                        fileName = fileName.substr(0, fileName.size() - 5);
-                        break;
-                    }
-                } while (FindNextFileW(find, &data));
-                FindClose(find);
+        for (const nc::ThemeEntry &entry : g_extensionThemes) {
+            if (_wcsicmp(entry.label.c_str(), wanted.c_str()) == 0) {
+                candidate = entry.path;
+                break;
+            }
+        }
+        if (candidate.empty()) {
+            const std::wstring asFile = g_themesDir + L"\\" + wanted + L".json";
+            if (GetFileAttributesW(asFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                candidate = asFile;
+            } else {
+                // Match the label inside each theme file.
+                WIN32_FIND_DATAW data{};
+                HANDLE find = FindFirstFileW((g_themesDir + L"\\*.json").c_str(), &data);
+                if (find != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (wcscmp(data.cFileName, L"tokens.json") == 0) continue;
+                        const std::wstring path = g_themesDir + L"\\" + data.cFileName;
+                        std::vector<char> bytes;
+                        if (!readWholeFile(path, &bytes)) continue;
+                        const nc::Json parsed =
+                            nc::Json::parse(std::string(bytes.begin(), bytes.end()));
+                        const nc::Json *name = parsed.find("name");
+                        std::wstring themeName;
+                        if (name && name->isString()) themeName = widen(name->stringValue);
+                        if ((!themeName.empty() &&
+                             _wcsicmp(themeName.c_str(), wanted.c_str()) == 0)) {
+                            candidate = path;
+                            break;
+                        }
+                    } while (FindNextFileW(find, &data));
+                    FindClose(find);
+                }
             }
         }
     }
-
-    const std::wstring candidate = g_themesDir + L"\\" + fileName + L".json";
+    if (candidate.empty()) candidate = g_themesDir + L"\\dark_plus.json";
     std::string error;
     if (!g_theme.loadFromFile(narrow(candidate), &error)) {
         OutputDebugStringA("[nightcode] theme: ");
@@ -17133,10 +17869,16 @@ void showThemePicker() {
             std::wstring label = data.cFileName;
             label = label.substr(0, label.size() - 5);
             if (name && name->isString()) label = widen(name->stringValue);
-            files.push_back(data.cFileName);
+            files.push_back(path);
             labels.push_back(label);
         } while (FindNextFileW(find, &data));
         FindClose(find);
+    }
+    // Installed extension themes follow the bundled ones (the marketplace's
+    // "available" entries are not listed until they are installed).
+    for (const nc::ThemeEntry &entry : g_extensionThemes) {
+        files.push_back(entry.path);
+        labels.push_back(entry.label);
     }
     if (files.empty()) {
         g_statusMessage = nc::isChinese() ? L"未找到主题文件" : L"No theme files found";
@@ -17154,10 +17896,9 @@ void showThemePicker() {
     const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items.data(),
                                          static_cast<int>(items.size()), g_theme);
     if (chosen <= 0) return;
-    const std::wstring fileName = files[static_cast<size_t>(chosen - 1)];
-    std::wstring base = fileName.substr(0, fileName.size() - 5);
+    const std::wstring filePath = files[static_cast<size_t>(chosen - 1)];
     std::string error;
-    if (!g_theme.loadFromFile(narrow(g_themesDir + L"\\" + fileName), &error)) {
+    if (!g_theme.loadFromFile(narrow(filePath), &error)) {
         g_statusMessage = nc::isChinese() ? L"无法加载主题" : L"Cannot load theme";
         InvalidateRect(g_main, nullptr, TRUE);
         return;
@@ -17166,7 +17907,6 @@ void showThemePicker() {
     g_settings.save();
     applyThemeEverywhere();
     g_statusMessage = labels[static_cast<size_t>(chosen - 1)];
-    (void)base;
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
@@ -17715,6 +18455,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // Follow the Windows UI language: Chinese UI gets Chinese menus.
     nc::setLanguage((GetUserDefaultUILanguage() & 0x3FF) == 0x04);
 
+    // Installed extensions first: their colour themes have to be known before
+    // loadTheme() resolves `workbench.colorTheme`, and their languages before the
+    // first file is opened.
+    extensionReloadInstalled();
+    applyExtensionLanguages();
+    startupTrace("extensions");
+
     loadTheme();
     startupTrace("theme");
 
@@ -17889,6 +18636,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_tearCheck = true;
                 } else if (arg == L"--ui-check") {
                     g_uiCheck = true;
+                } else if (arg == L"--ext-check") {
+                    g_extCheck = true;
                 } else if (arg == L"--demo-new") {
                     g_demoNew = true;
                 } else if (arg == L"--demo-split") {
@@ -19384,6 +20133,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         InvalidateRect(g_main, nullptr, TRUE);
         UpdateWindow(g_main);
         writeUiCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+    if (g_extCheck) {
+        // The extension list has no pixel-verifiable surface (rows are painted, the
+        // search field is a real EDIT), so the dump is the honest signal: what was
+        // installed, what was contributed, what was refused and why. The market is
+        // fetched synchronously here so the dump reflects a real reply.
+        extensionReloadInstalled();
+        applyExtensionLanguages();
+        extensionFetchMarketSync();
+        extensionRebuildRows();
+        g_activityIndex = 4;
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, TRUE);
+        UpdateWindow(g_main);
+        writeExtensionCheck();
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
 
