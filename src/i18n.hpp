@@ -570,6 +570,17 @@ enum class Str {
     LanguageMissingRole,
     LanguageIdBuiltIn,
     LanguageIdExtension,
+    LanguageExtensionTaken,
+    WeekdaySun,
+    WeekdayMon,
+    WeekdayTue,
+    WeekdayWed,
+    WeekdayThu,
+    WeekdayFri,
+    WeekdaySat,
+    WarningNodeRequired,
+    ExtensionInstalling,
+    ExtensionDownloadFailed,
     Count
 };
 

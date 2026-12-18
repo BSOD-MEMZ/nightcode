@@ -2293,6 +2293,50 @@ constexpr Entry kStrings[] = {
      L"语言 id \"%s\" 已被另一个扩展占用",
      L"語言 id \"%s\" 已被另一個擴充功能占用",
      L"言語 id \"%s\" は別の拡張機能で既に使用されています"}, // LanguageIdExtension
+    {L"extension .%s is already used by another language",
+     L"扩展名 .%s 已被另一个语言占用",
+     L"副檔名 .%s 已被另一個語言占用",
+     L"拡張子 .%s は別の言語で既に使用されています"}, // LanguageExtensionTaken
+    {L"Sun",
+     L"周日",
+     L"週日",
+     L"日"}, // WeekdaySun
+    {L"Mon",
+     L"周一",
+     L"週一",
+     L"月"}, // WeekdayMon
+    {L"Tue",
+     L"周二",
+     L"週二",
+     L"火"}, // WeekdayTue
+    {L"Wed",
+     L"周三",
+     L"週三",
+     L"水"}, // WeekdayWed
+    {L"Thu",
+     L"周四",
+     L"週四",
+     L"木"}, // WeekdayThu
+    {L"Fri",
+     L"周五",
+     L"週五",
+     L"金"}, // WeekdayFri
+    {L"Sat",
+     L"周六",
+     L"週六",
+     L"土"}, // WeekdaySat
+    {L"This language server needs Node %s+; Windows 7 supports at most Node 13, so LSP is unavailable",
+     L"该语言服务器需要 Node %s+，Windows 7 最高只能装 Node 13，LSP 不可用",
+     L"此語言伺服器需要 Node %s+，Windows 7 最高只能安裝 Node 13，LSP 無法使用",
+     L"この言語サーバーには Node %s+ が必要ですが、Windows 7 で使用できるのは Node 13 までなので LSP は利用できません"}, // WarningNodeRequired
+    {L"Installing %s...",
+     L"正在安装 %s...",
+     L"正在安裝 %s...",
+     L"%s をインストールしています..."}, // ExtensionInstalling
+    {L"Failed to download %s: %s",
+     L"下载 %s 失败：%s",
+     L"下載 %s 失敗：%s",
+     L"%s のダウンロードに失敗しました: %s"}, // ExtensionDownloadFailed
 };
 
 Language g_language = Language::English;

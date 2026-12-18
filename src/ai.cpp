@@ -2665,12 +2665,14 @@ std::wstring aiCurrentTimeLabel() {
     const int offset = -bias;
     const wchar_t sign = offset < 0 ? L'-' : L'+';
     const int absolute = std::abs(offset);
-    static const wchar_t *const weekdays[] = {L"周日", L"周一", L"周二", L"周三",
-                                              L"周四", L"周五", L"周六"};
+    static const Str kDayIds[] = {Str::WeekdaySun, Str::WeekdayMon, Str::WeekdayTue,
+                                  Str::WeekdayWed, Str::WeekdayThu, Str::WeekdayFri,
+                                  Str::WeekdaySat};
+    const wchar_t *weekday = T(kDayIds[local.wDayOfWeek % 7]);
     wchar_t buffer[160]{};
     swprintf_s(buffer, L"%04d-%02d-%02d %02d:%02d %s (UTC%c%02d:%02d)",
                local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute,
-               weekdays[std::min<int>(local.wDayOfWeek, 6)], sign, absolute / 60,
+               weekday, sign, absolute / 60,
                absolute % 60);
     return buffer;
 }

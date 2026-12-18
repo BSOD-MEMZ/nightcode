@@ -1202,8 +1202,9 @@ LanguageId registerExtensionLanguage(const ExtensionLanguage &language, std::wst
     };
     for (const std::string &extension : language.extensions) {
         if (extensionTaken(extension)) {
-            return fail(L"扩展名 ." + asciiWide(extension) + L" 已被另一个语言占用",
-                        LanguageId::PlainText);
+            wchar_t message[512]{};
+            swprintf_s(message, T(Str::LanguageExtensionTaken), asciiWide(extension).c_str());
+            return fail(message, LanguageId::PlainText);
         }
     }
 

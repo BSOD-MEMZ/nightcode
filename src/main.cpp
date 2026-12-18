@@ -6888,9 +6888,10 @@ void applyExtensionLanguages() {
             // launch with a bare "language server not found".
             const int required = language.node.empty() ? 0 : std::atoi(language.node.c_str());
             if (win7 && required > 13) {
-                extension.notes.push_back(L"该语言服务器需要 Node " +
-                                          widenAsciiText(language.node) +
-                                          L"+，Windows 7 最高只能装 Node 13，LSP 不可用");
+                wchar_t note[256]{};
+                swprintf_s(note, nc::T(nc::Str::WarningNodeRequired),
+                           widenAsciiText(language.node).c_str());
+                extension.notes.push_back(note);
             }
         }
     }
@@ -7009,7 +7010,12 @@ void extensionInstallFromMarket(int marketIndex) {
     if (marketIndex < 0 || marketIndex >= static_cast<int>(g_marketExtensions.size())) return;
     const nc::Extension entry = g_marketExtensions[static_cast<size_t>(marketIndex)];
     if (entry.sourcePath.empty()) return;
-    g_extensionStatus = L"正在安装 " + widenAsciiText(entry.displayName) + L"...";
+    {
+        wchar_t status[512]{};
+        swprintf_s(status, nc::T(nc::Str::ExtensionInstalling),
+                   widenAsciiText(entry.displayName).c_str());
+        g_extensionStatus = status;
+    }
     setExtensionBusy(true);
     const std::string rawRoot = g_marketRawRoot;
     const std::wstring root = nc::extensionRoot();
@@ -7020,8 +7026,11 @@ void extensionInstallFromMarket(int marketIndex) {
             const std::string url = rawRoot + "/" + entry.sourcePath + "/" + relative;
             nc::HttpGetResult result = nc::httpGet(url, 15000, 8 * 1024 * 1024);
             if (!result.ok) {
-                error = L"下载 " + widenAsciiText(relative) + L" 失败：" +
-                        widenAsciiText(result.error);
+                wchar_t message[1024]{};
+                swprintf_s(message, nc::T(nc::Str::ExtensionDownloadFailed),
+                           widenAsciiText(relative).c_str(),
+                           widenAsciiText(result.error).c_str());
+                error = message;
                 break;
             }
             files.push_back(nc::ExtensionFile{relative, std::move(result.body)});
