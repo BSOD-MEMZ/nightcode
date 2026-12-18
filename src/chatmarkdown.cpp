@@ -8,6 +8,8 @@
 #include <utility>
 #include <wincodec.h>
 
+#include "i18n.hpp"
+
 namespace nc {
 namespace {
 
@@ -1555,7 +1557,8 @@ ChatMarkdownResult layoutChatMarkdownCached(HDC dc, ChatMarkdownCache *cache,
                 SelectObject(memory, old);
                 DeleteDC(memory);
             } else {
-                std::wstring alt = block.imagePath.empty() ? L"[image]" : L"[image unavailable]";
+                std::wstring alt = block.imagePath.empty() ? L"[image]"
+                                                            : std::wstring(T(Str::ImageUnavailable));
                 HGDIOBJ oldFont = SelectObject(dc, fonts.body);
                 SetTextColor(dc, style.muted);
                 RECT box{x, y + block.y, x + width, y + block.y + block.height};

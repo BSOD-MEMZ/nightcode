@@ -15,6 +15,7 @@
 #include <string>
 
 #include "SciLexer.h"
+#include "i18n.hpp"
 #include "syntax.hpp"
 
 namespace nc {
@@ -1133,8 +1134,12 @@ LanguageId registerExtensionLanguage(const ExtensionLanguage &language, std::wst
         if (error) *error = reason;
         return id;
     };
-    if (language.vscodeId.empty()) return fail(L"languages 缺少 id", LanguageId::PlainText);
-    if (language.lexer.empty()) return fail(L"languages 缺少 lexer", LanguageId::PlainText);
+    if (language.vscodeId.empty()) {
+        return fail(T(Str::ExtLanguageMissingId), LanguageId::PlainText);
+    }
+    if (language.lexer.empty()) {
+        return fail(T(Str::ExtLanguageMissingLexer), LanguageId::PlainText);
+    }
 
     // The lexer has to be one this binary already links: Lexilla is static, so a
     // new lexer is a C++ change, not a manifest field.
@@ -1146,9 +1151,9 @@ LanguageId registerExtensionLanguage(const ExtensionLanguage &language, std::wst
         }
     }
     if (!lexerKnown) {
-        return fail(L"lexer \"" + asciiWide(language.lexer) +
-                        L"\" 不在 NightCode 已编译的 lexer 里（语言扩展只能用已有的 lexer）",
-                    LanguageId::PlainText);
+        wchar_t message[512]{};
+        swprintf_s(message, T(Str::LanguageLexerUnknown), asciiWide(language.lexer).c_str());
+        return fail(message, LanguageId::PlainText);
     }
 
     TokenRole (*role)(int) = nullptr;
@@ -1162,21 +1167,23 @@ LanguageId registerExtensionLanguage(const ExtensionLanguage &language, std::wst
         }
     }
     if (!role) {
-        return fail(L"lexer \"" + asciiWide(language.lexer) +
-                        L"\" 没有可复用的角色映射，请在清单里写 role（如 \"cpp\"）",
-                    LanguageId::PlainText);
+        wchar_t message[512]{};
+        swprintf_s(message, T(Str::LanguageMissingRole), asciiWide(language.lexer).c_str());
+        return fail(message, LanguageId::PlainText);
     }
 
     for (const LanguageDef &def : kLanguages) {
         if (language.vscodeId == def.vscodeId) {
-            return fail(L"语言 id \"" + asciiWide(language.vscodeId) + L"\" 已被内置语言占用",
-                        LanguageId::PlainText);
+            wchar_t message[512]{};
+            swprintf_s(message, T(Str::LanguageIdBuiltIn), asciiWide(language.vscodeId).c_str());
+            return fail(message, LanguageId::PlainText);
         }
     }
     for (const LanguageDef &def : g_extensionDefs) {
         if (language.vscodeId == def.vscodeId) {
-            return fail(L"语言 id \"" + asciiWide(language.vscodeId) + L"\" 已被另一个扩展占用",
-                        LanguageId::PlainText);
+            wchar_t message[512]{};
+            swprintf_s(message, T(Str::LanguageIdExtension), asciiWide(language.vscodeId).c_str());
+            return fail(message, LanguageId::PlainText);
         }
     }
 

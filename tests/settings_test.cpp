@@ -117,8 +117,9 @@ int main() {
             std::string value;
             std::string fallback;
             if (!nc::settingGet(defaults, descriptor.key, &value) ||
-                !nc::settingDefault(descriptor.key, &fallback) || descriptor.label.empty() ||
-                descriptor.description.empty()) {
+                !nc::settingDefault(descriptor.key, &fallback) ||
+                std::wstring(nc::T(descriptor.label)).empty() ||
+                std::wstring(nc::T(descriptor.description)).empty()) {
                 allPresent = false;
                 std::printf("FAIL: descriptor %s is incomplete\n", descriptor.key.c_str());
             }
@@ -133,6 +134,16 @@ int main() {
             }
         }
         check(filesInTextEditor, "files.autoSave is under Text Editor / Files");
+
+        // The colour-theme row is an enum. A legacy file-base value still loads
+        // and is normalised to the label VS Code shows in the dropdown.
+        nc::Settings themeSettings;
+        std::string themeValue;
+        check(nc::settingSet(&themeSettings, "workbench.colorTheme", "dark_plus"),
+              "legacy colour theme base name is accepted");
+        check(nc::settingGet(themeSettings, "workbench.colorTheme", &themeValue) &&
+                  themeValue == "Default Dark+",
+              "colour theme base name normalises to its label");
     }
 
     // Unknown VS Code settings survive a Settings editor write. Before rawRoot

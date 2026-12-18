@@ -47,7 +47,8 @@ src/links.*           Editor link scanner: VS Code's LinkComputer state machine 
                       http(s)/file URLs plus HTML attribute and Markdown document
                       links (no Win32; unit tested)
 src/syntax.hpp        C/C++ style id -> TokenRole mapping (reused by languages.cpp)
-src/i18n.*            String table (en/zh), follows the Windows UI language
+src/i18n.*            String table (en/sc/tc/ja); locale.json preference or Windows UI
+                      language, switchable live from Help > Configure Display Language
 src/settings.*        VS Code settings model: editor.* / files.* / workbench.colorTheme,
                       [language] overrides, JSONC read/write, guessIndentation (tested)
 src/json.hpp          Minimal JSON parser AND writer (parser + dump()/make* helpers)
@@ -499,6 +500,12 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **The i18n table is positional.** `kStrings` is indexed by `Str`, so a row inserted in the
   wrong place shifts every later string (this shipped: "保存" rendered as "已替换 %d 处").
   `i18n.cpp` has a `static_assert` on the row count; keep enum and table in the same order.
+  Every row has English, Simplified Chinese, Traditional Chinese and Japanese columns.
+  The Settings editor's labels/descriptions and the Welcome page entries use the table too,
+  and the display language is persisted in `%APPDATA%\NightCode\locale.json` (`"locale"`).
+  Use VS Code's own label/description wording and language-pack translations when the
+  corresponding upstream message exists; `tests/i18n_test.cpp` checks every id resolves in
+  all four languages.
 - **Use `T(nc::Str::...)` for every user-visible string.** The palette matches both the
   localised and English label (`TEnglish`), so an ASCII query still finds 保存.
 - **Never draw an icon by hand.** Chrome glyphs come from codicon.ttf, file types from Seti +

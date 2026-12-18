@@ -260,6 +260,17 @@ void collectRaw(const std::string &prefix, const Json &section,
     }
 }
 
+// VS Code stores a theme by its label. Older NightCode builds accepted the file
+// base name too; normalize those so the Settings enum shows the real label.
+std::string normalizeColorTheme(const std::string &value) {
+    if (value == "dark_plus") return "Default Dark+";
+    if (value == "dark_modern") return "Default Dark Modern";
+    if (value == "dark_vs") return "Dark (Visual Studio)";
+    if (value == "hc_black") return "Dark High Contrast";
+    if (value == "hc_light") return "Light High Contrast";
+    return value;
+}
+
 std::string autoSaveToString(AutoSaveMode mode) {
     switch (mode) {
         case AutoSaveMode::AfterDelay: return "afterDelay";
@@ -357,7 +368,7 @@ bool Settings::loadFrom(const std::wstring &path, std::string *error) {
     }
     if (const Json *workbench = root.find("workbench"); workbench && workbench->isObject()) {
         if (const Json *theme = workbench->find("colorTheme"); theme && theme->isString()) {
-            colorTheme = theme->stringValue;
+            colorTheme = normalizeColorTheme(theme->stringValue);
         }
     }
     const Json *files = root.find("files");    if (files && files->isObject()) {
@@ -535,7 +546,7 @@ namespace {
 // reads like the real Settings editor.
 std::vector<SettingDescriptor> buildDescriptors() {
     std::vector<SettingDescriptor> out;
-    auto add = [&out](const char *key, int type, const wchar_t *label, const wchar_t *description,
+    auto add = [&out](const char *key, int type, Str label, Str description,
                       const char *category, const char *subcategory) {
         SettingDescriptor d;
         d.key = key;
@@ -546,7 +557,7 @@ std::vector<SettingDescriptor> buildDescriptors() {
         d.subcategory = subcategory;
         out.push_back(std::move(d));
     };
-    auto addEnum = [&out](const char *key, const wchar_t *label, const wchar_t *description,
+    auto addEnum = [&out](const char *key, Str label, Str description,
                           const char *category, const char *subcategory,
                           std::vector<std::wstring> labels, std::vector<std::string> values) {
         SettingDescriptor d;
@@ -569,68 +580,58 @@ std::vector<SettingDescriptor> buildDescriptors() {
     // from the key (`wordifyKey`), descriptions come from the settings' own
     // registration. Keeping the wording upstream is what makes the rows
     // recognisable and lets the translations come from VS Code's language packs.
-    add("editor.fontSize", SettingNumber, L"Font Size",
-        L"Controls the font size in pixels.", kEditor, "Font");
-    add("editor.tabSize", SettingNumber, L"Tab Size",
-        L"The number of spaces a tab is equal to.", kEditor, "");
-    add("editor.insertSpaces", SettingBoolean, L"Insert Spaces",
-        L"Insert spaces when pressing Tab.", kEditor, "");
-    add("editor.detectIndentation", SettingBoolean, L"Detect Indentation",
-        L"Controls whether Tab Size and Insert Spaces will be automatically detected when a "
-        L"file is opened based on the file contents.",
-        kEditor, "");
+    add("editor.fontSize", SettingNumber, Str::SettingFontSizeLabel,
+        Str::SettingFontSizeDescription, kEditor, "Font");
+    add("editor.tabSize", SettingNumber, Str::SettingTabSizeLabel,
+        Str::SettingTabSizeDescription, kEditor, "");
+    add("editor.insertSpaces", SettingBoolean, Str::SettingInsertSpacesLabel,
+        Str::SettingInsertSpacesDescription, kEditor, "");
+    add("editor.detectIndentation", SettingBoolean, Str::SettingDetectIndentationLabel,
+        Str::SettingDetectIndentationDescription, kEditor, "");
     // Text Editor / Formatting
-    add("editor.formatOnSave", SettingBoolean, L"Format On Save",
-        L"Format a file on save. A formatter must be available and the editor must not be "
-        L"shutting down.",
-        kEditor, "Formatting");
-    add("editor.trimTrailingWhitespace", SettingBoolean, L"Trim Trailing Whitespace",
-        L"When enabled, will trim trailing whitespace when saving a file.", kEditor, "");
-    add("editor.insertFinalNewline", SettingBoolean, L"Insert Final Newline",
-        L"When enabled, insert a final new line at the end of the file when saving it.", kEditor,
-        "");
-    add("editor.trimFinalNewlines", SettingBoolean, L"Trim Final Newlines",
-        L"When enabled, will trim all new lines after the final new line at the end of the file "
-        L"when saving it.",
+    add("editor.formatOnSave", SettingBoolean, Str::SettingFormatOnSaveLabel,
+        Str::SettingFormatOnSaveDescription, kEditor, "Formatting");
+    add("editor.trimTrailingWhitespace", SettingBoolean,
+        Str::SettingTrimTrailingWhitespaceLabel, Str::SettingTrimTrailingWhitespaceDescription,
         kEditor, "");
+    add("editor.insertFinalNewline", SettingBoolean, Str::SettingInsertFinalNewlineLabel,
+        Str::SettingInsertFinalNewlineDescription, kEditor, "");
+    add("editor.trimFinalNewlines", SettingBoolean, Str::SettingTrimFinalNewlinesLabel,
+        Str::SettingTrimFinalNewlinesDescription, kEditor, "");
     // Text Editor / Suggestions
-    add("editor.suggest.preview", SettingBoolean, L"Preview",
-        L"Controls whether to preview the suggestion outcome in the editor.", kEditor,
-        "Suggestions");
+    add("editor.suggest.preview", SettingBoolean, Str::SettingSuggestPreviewLabel,
+        Str::SettingSuggestPreviewDescription, kEditor, "Suggestions");
     // Text Editor (VS Code has no Folding TOC group; its folding settings live
-    // directly under Text Editor, as do trim/newline and indentation))
-    add("editor.folding", SettingBoolean, L"Folding",
-        L"Controls whether the editor has code folding enabled.", kEditor, "");
-    add("editor.guides.indentation", SettingBoolean, L"Indentation",
-        L"Controls whether the editor should render indent guides.", kEditor, "");
+    // directly under Text Editor, as do the trim/newline and indentation rows).
+    add("editor.folding", SettingBoolean, Str::SettingFoldingLabel,
+        Str::SettingFoldingDescription, kEditor, "");
+    add("editor.guides.indentation", SettingBoolean, Str::SettingIndentationLabel,
+        Str::SettingIndentationDescription, kEditor, "");
     // Workbench / Appearance
-    addEnum("workbench.colorTheme", L"Color Theme",
-            L"Specifies the color theme used in the workbench.", kWorkbench, "Appearance",
+    addEnum("workbench.colorTheme", Str::SettingColorThemeLabel,
+            Str::SettingColorThemeDescription, kWorkbench, "Appearance",
             {L"Default Dark+", L"Default Dark Modern", L"Dark (Visual Studio)",
              L"Dark High Contrast", L"Light High Contrast"},
             {"Default Dark+", "Default Dark Modern", "Dark (Visual Studio)",
              "Dark High Contrast", "Light High Contrast"});
-    add("workbench.tree.indent", SettingNumber, L"Indent",
-        L"Controls tree indentation in pixels.", kWorkbench, "Appearance");
+    add("workbench.tree.indent", SettingNumber, Str::SettingIndentLabel,
+        Str::SettingIndentDescription, kWorkbench, "Appearance");
     // Text Editor / Files (files.* belongs to the Text Editor TOC, not Features)
-    addEnum("files.autoSave", L"Auto Save",
-            L"Controls auto save of editors that have unsaved changes.", kEditor, "Files",
+    addEnum("files.autoSave", Str::SettingAutoSaveLabel, Str::SettingAutoSaveDescription,
+            kEditor, "Files",
             {L"off", L"afterDelay", L"onFocusChange", L"onWindowChange"},
             {"off", "afterDelay", "onFocusChange", "onWindowChange"});
-    add("files.autoSaveDelay", SettingNumber, L"Auto Save Delay",
-        L"Controls the delay in milliseconds after which an editor with unsaved changes is saved "
-        L"automatically. Only applies when files.autoSave is set to afterDelay.",
-        kEditor, "Files");
+    add("files.autoSaveDelay", SettingNumber, Str::SettingAutoSaveDelayLabel,
+        Str::SettingAutoSaveDelayDescription, kEditor, "Files");
     // KanadeAI (Features / Chat)
-    add("kanadeai.compact.thresholdRatio", SettingNumber, L"Context Compaction Threshold",
-        L"Condense the conversation once this fraction of the model's context window is used.",
-        kChat, "Chat");
-    add("kanadeai.compact.headroomTokens", SettingNumber, L"Context Compaction Headroom",
-        L"Tokens kept free beyond the request's output reservation.", kChat, "Chat");
-    add("kanadeai.compact.retainRatio", SettingNumber, L"Context Compaction Retention",
-        L"Fraction of the message budget kept verbatim after a condensation.", kChat, "Chat");
-    add("kanadeai.compact.enabled", SettingBoolean, L"Automatic Context Compaction",
-        L"Condense older history automatically as token pressure builds.", kChat, "Chat");
+    add("kanadeai.compact.thresholdRatio", SettingNumber, Str::SettingCompactThresholdLabel,
+        Str::SettingCompactThresholdDescription, kChat, "Chat");
+    add("kanadeai.compact.headroomTokens", SettingNumber, Str::SettingCompactHeadroomLabel,
+        Str::SettingCompactHeadroomDescription, kChat, "Chat");
+    add("kanadeai.compact.retainRatio", SettingNumber, Str::SettingCompactRetentionLabel,
+        Str::SettingCompactRetentionDescription, kChat, "Chat");
+    add("kanadeai.compact.enabled", SettingBoolean, Str::SettingCompactEnabledLabel,
+        Str::SettingCompactEnabledDescription, kChat, "Chat");
     return out;
 }
 
@@ -796,7 +797,7 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
         return true;
     }
     if (key == "workbench.colorTheme") {
-        settings->colorTheme = value;
+        settings->colorTheme = normalizeColorTheme(value);
         return true;
     }
     if (key == "workbench.tree.indent") {

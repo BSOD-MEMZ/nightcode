@@ -121,7 +121,7 @@ void FindBar::destroyFonts() {
 
 void FindBar::ensureFonts() {
     destroyFonts();
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     auto make = [this](int sizePx, int weight, const wchar_t *fontFamily) {
         return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,

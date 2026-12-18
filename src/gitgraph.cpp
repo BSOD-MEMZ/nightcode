@@ -8,6 +8,8 @@
 #include <set>
 #include <sstream>
 
+#include "i18n.hpp"
+
 namespace nc {
 namespace {
 
@@ -21,7 +23,7 @@ bool runGit(const std::wstring &repo, const std::wstring &args, std::string *out
     HANDLE writePipe = nullptr;
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     if (!CreatePipe(&readPipe, &writePipe, &security, 256 * 1024)) {
-        if (error) *error = L"CreatePipe failed";
+        if (error) *error = T(Str::GitCreatePipeFailed);
         return false;
     }
     SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
@@ -45,7 +47,7 @@ bool runGit(const std::wstring &repo, const std::wstring &args, std::string *out
     CloseHandle(writePipe);
     if (!created) {
         CloseHandle(readPipe);
-        if (error) *error = L"git is not available on PATH";
+        if (error) *error = T(Str::GitNotAvailableOnPath);
         return false;
     }
 
@@ -66,12 +68,15 @@ bool runGit(const std::wstring &repo, const std::wstring &args, std::string *out
 
     if (exitCode != 0) {
         if (error) {
-            *error = L"git exited with code " + std::to_wstring(exitCode);
+            wchar_t exitMessage[256]{};
+            swprintf_s(exitMessage, T(Str::GitExitedWithCode),
+                       std::to_wstring(exitCode).c_str());
+            *error = exitMessage;
             if (!text.empty()) {
                 // Git writes its own errors to stderr, which this pipe does not
                 // carry; the exit code plus the (empty) stdout is enough to say
                 // "not a repository" versus a real failure.
-                *error += L" (not a git repository?)";
+                *error += T(Str::GitNotARepository);
             }
         }
         return false;

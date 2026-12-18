@@ -38,6 +38,12 @@ public:
     void bind(Settings *settings, std::function<void()> apply);
     // Rebuilds the visible rows from the settings (after an external reload).
     void reload();
+    // The installed colour themes (bundled + extension), so the workbench.colorTheme
+    // dropdown lists real choices instead of only the five compiled labels.
+    void setThemeChoices(std::vector<std::wstring> labels);
+    // Rebuilds the label/description strings, cue banner and fonts after the
+    // display language changes.
+    void refreshLanguage();
 
     // Test seam: the search query and the resulting row count, for --settings-ui-check.
     void setQueryForTest(const std::wstring &query);
@@ -144,6 +150,7 @@ private:
 
     std::vector<Row> rows_;
     std::vector<TocRow> toc_;
+    std::vector<std::wstring> themeLabels_;
     std::wstring query_;
     std::string selectedCategory_;
     std::string selectedSubcategory_;

@@ -94,7 +94,7 @@ void MarkdownPreview::destroyFonts() {
 
 void MarkdownPreview::ensureFonts() {
     destroyFonts();
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     auto make = [this, family](int sizePx, int weight, bool italic, const wchar_t *face) {
         return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, italic ? TRUE : FALSE,
                            FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,

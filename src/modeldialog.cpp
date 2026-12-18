@@ -103,7 +103,7 @@ bool ModelDialog::create(HWND owner, const Theme &theme, const std::wstring &ass
         registered = true;
     }
 
-    window_ = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, L"KanadeAI Models", WS_POPUP,
+    window_ = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, T(Str::ModelDialogTitle), WS_POPUP,
                               0, 0, S(640), S(540), owner, nullptr, GetModuleHandleW(nullptr),
                               this);
     if (!window_) return false;
@@ -141,7 +141,7 @@ void ModelDialog::destroyFonts() {
 
 void ModelDialog::ensureFonts() {
     destroyFonts();
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     auto make = [this, family](int sizePx, int weight) {
         return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -322,7 +322,7 @@ void ModelDialog::save() {
     maxTokens_ = std::clamp(_wtoi(fieldText(tokensEdit_).c_str()), 256, 32768);
     while (!baseUrl_.empty() && baseUrl_.back() == '/') baseUrl_.pop_back();
     if (baseUrl_.empty() || model_.empty()) {
-        error_ = L"Base URL and model are required.";
+        error_ = T(Str::ModelErrorBaseUrlModel);
         InvalidateRect(window_, nullptr, FALSE);
         return;
     }
@@ -356,7 +356,7 @@ void ModelDialog::save() {
         store_.active = providerId_;
     }
     if (!saveAiProviderStore(store_)) {
-        error_ = L"Could not write models.json.";
+        error_ = T(Str::ModelErrorWrite);
         InvalidateRect(window_, nullptr, FALSE);
         return;
     }
@@ -369,7 +369,7 @@ void ModelDialog::save() {
 
 void ModelDialog::removeProvider() {
     if (store_.providers.size() <= 1) {
-        error_ = L"At least one provider is required.";
+        error_ = T(Str::ModelErrorProvider);
         InvalidateRect(window_, nullptr, FALSE);
         return;
     }
@@ -452,12 +452,12 @@ void ModelDialog::paint(HDC dc) {
     SetTextColor(dc, toColor(theme_.foreground));
     HGDIOBJ old = SelectObject(dc, titleFont_);
     RECT title{S(20), S(14), client.right - S(60), S(42)};
-    DrawTextW(dc, L"KanadeAI models", -1, &title,
+    DrawTextW(dc, T(Str::ModelDialogTitle), -1, &title,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, smallFont_);
     SetTextColor(dc, toColor(theme_.descriptionForeground));
     RECT subtitle{S(20), S(42), client.right - S(60), S(64)};
-    DrawTextW(dc, L"API provider, endpoint, model and reasoning effort", -1, &subtitle,
+    DrawTextW(dc, T(Str::ModelDialogSubtitle), -1, &subtitle,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SetTextColor(dc, toColor(theme_.descriptionForeground));
@@ -496,14 +496,14 @@ void ModelDialog::paint(HDC dc) {
         DrawTextW(dc, text, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     };
     const int first = S(78);
-    label(first, L"API base URL");
-    label(S(78) + S(28) + S(24) + S(24), L"API key");
-    label(S(78) + 2 * (S(28) + S(24) + S(24)), L"Model");
-    label(S(78) + 3 * (S(28) + S(24) + S(24)), L"Reasoning effort");
+    label(first, T(Str::ModelBaseUrl));
+    label(S(78) + S(28) + S(24) + S(24), T(Str::ModelApiKey));
+    label(S(78) + 2 * (S(28) + S(24) + S(24)), T(Str::ModelName));
+    label(S(78) + 3 * (S(28) + S(24) + S(24)), T(Str::ModelReasoning));
     RECT tokensLabel{effortRect_.right + S(30), effortRect_.top - S(22),
                      client.right - S(20), effortRect_.top};
     SetTextColor(dc, toColor(theme_.descriptionForeground));
-    DrawTextW(dc, L"Max output tokens", -1, &tokensLabel,
+    DrawTextW(dc, T(Str::ModelMaxTokens), -1, &tokensLabel,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     if (hover_ == kHoverEffort) {
@@ -540,9 +540,9 @@ void ModelDialog::paint(HDC dc) {
         DrawTextW(dc, text, -1, &textRect,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     };
-    button(saveRect_, L"Save", true, kHoverSave);
-    button(cancelRect_, L"Cancel", false, kHoverCancel);
-    button(deleteRect_, L"Delete", false, kHoverDelete);
+    button(saveRect_, T(Str::Save), true, kHoverSave);
+    button(cancelRect_, T(Str::Cancel), false, kHoverCancel);
+    button(deleteRect_, T(Str::ModelDeleteButton), false, kHoverDelete);
 
     SelectObject(dc, old);
 }

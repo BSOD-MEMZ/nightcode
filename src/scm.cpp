@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "gitgraph.hpp"
+#include "i18n.hpp"
 
 namespace nc {
 namespace {
@@ -104,7 +105,7 @@ GitResult gitRun(const std::wstring &repo, const std::vector<std::wstring> &args
     GitResult result;
     const std::wstring gitExe = gitExecutable();
     if (gitExe.empty()) {
-        result.error = L"git.exe was not found on PATH";
+        result.error = T(Str::GitExeNotFound);
         return result;
     }
 
@@ -112,7 +113,7 @@ GitResult gitRun(const std::wstring &repo, const std::vector<std::wstring> &args
     HANDLE writePipe = nullptr;
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     if (!CreatePipe(&readPipe, &writePipe, &security, 256 * 1024)) {
-        result.error = L"CreatePipe failed";
+        result.error = T(Str::GitCreatePipeFailed);
         return result;
     }
     SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
@@ -138,8 +139,10 @@ GitResult gitRun(const std::wstring &repo, const std::vector<std::wstring> &args
     CloseHandle(writePipe);
     if (!created) {
         CloseHandle(readPipe);
-        result.error = L"could not start git.exe (error " +
-                       std::to_wstring(static_cast<unsigned long>(GetLastError())) + L")";
+        wchar_t message[256]{};
+        swprintf_s(message, T(Str::GitStartFailed),
+                   std::to_wstring(static_cast<unsigned long>(GetLastError())).c_str());
+        result.error = message;
         return result;
     }
 
@@ -172,7 +175,7 @@ GitResult gitRun(const std::wstring &repo, const std::vector<std::wstring> &args
     result.exitCode = static_cast<int>(exitCode);
     result.output = std::move(text);
     result.ok = !result.timedOut && exitCode == 0;
-    if (result.timedOut) result.error = L"git timed out";
+    if (result.timedOut) result.error = T(Str::GitTimedOut);
     return result;
 }
 
@@ -233,7 +236,7 @@ GitResult gitCommit(const std::wstring &repo, const std::wstring &message,
                     const GitCommitOptions &options) {
     if (message.empty()) {
         GitResult result;
-        result.error = L"the commit message is empty";
+        result.error = T(Str::GitEmptyCommitMessage);
         return result;
     }
     std::vector<std::wstring> args{L"commit", L"-m", message};

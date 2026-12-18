@@ -2,7 +2,14 @@
 // the hot path: T() returns a pointer into a static table.
 #pragma once
 
+#include <string>
+
 namespace nc {
+
+// The four display languages NightCode ships. `sc`/`tc` are the short tags
+// used in locale.json; `languageTag()` returns the BCP-47-ish canonical form
+// ("zh-cn", "zh-tw", "en", "ja").
+enum class Language { English, SimplifiedChinese, TraditionalChinese, Japanese };
 
 enum class Str {
     AppName,
@@ -26,7 +33,8 @@ enum class Str {
     Untitled, NoFolder, EmptyFolder, LnCol, NoResults, Matches, Replaced,
     NoMatchingCommands,
     Wrapped, OutOfRange, AboutBody,
-    // Search panel
+    // Help > Configure Display Language. The identifier is historical; the string
+    // uses VS Code's official `configureLocale` wording.
     SwitchLanguage,
     // Bottom panel / terminal (appended: keeps every earlier index stable)
     Problems,
@@ -382,12 +390,196 @@ enum class Str {
     TocAppearance,
     TocFeatures,
     TocChat,
+    // Settings rows: labels are the names VS Code's settings model derives from
+    // each key (wordifyKey); descriptions are the official registration text.
+    SettingFontSizeLabel, SettingFontSizeDescription,
+    SettingTabSizeLabel, SettingTabSizeDescription,
+    SettingInsertSpacesLabel, SettingInsertSpacesDescription,
+    SettingDetectIndentationLabel, SettingDetectIndentationDescription,
+    SettingFormatOnSaveLabel, SettingFormatOnSaveDescription,
+    SettingTrimTrailingWhitespaceLabel, SettingTrimTrailingWhitespaceDescription,
+    SettingInsertFinalNewlineLabel, SettingInsertFinalNewlineDescription,
+    SettingTrimFinalNewlinesLabel, SettingTrimFinalNewlinesDescription,
+    SettingSuggestPreviewLabel, SettingSuggestPreviewDescription,
+    SettingFoldingLabel, SettingFoldingDescription,
+    SettingIndentationLabel, SettingIndentationDescription,
+    SettingColorThemeLabel, SettingColorThemeDescription,
+    SettingIndentLabel, SettingIndentDescription,
+    SettingAutoSaveLabel, SettingAutoSaveDescription,
+    SettingAutoSaveDelayLabel, SettingAutoSaveDelayDescription,
+    // KanadeAI's compaction policy. These are NightCode extension settings, not
+    // VS Code built-ins, so their wording is ours by necessity.
+    SettingCompactThresholdLabel, SettingCompactThresholdDescription,
+    SettingCompactHeadroomLabel, SettingCompactHeadroomDescription,
+    SettingCompactRetentionLabel, SettingCompactRetentionDescription,
+    SettingCompactEnabledLabel, SettingCompactEnabledDescription,
+    // The display-language picker's placeholder, official string
+    // (localizationsActions.ts `chooseLocale`).
+    SelectDisplayLanguage,
+    SettingsTitle,
+    // Status-bar, language-server and save diagnostics moved out of main.cpp.
+    NewFileSubtitle,
+    WordWrapSkipped,
+    WordWrapOn,
+    WordWrapOff,
+    OpenFolderFirst,
+    InvalidRegex,
+    ReplacedInFiles,
+    SomeFilesFailed,
+    Pushed,
+    BranchPublished,
+    Synced,
+    Pulled,
+    PlainText,
+    NoLanguageServerConfigured,
+    LspNotFound,
+    LspStartFailed,
+    LspInitFailed,
+    NoLineComment,
+    NoBlockComment,
+    SelectSomethingToFormat,
+    NoRecentFolderToOpen,
+    LanguageServerUnavailable,
+    LspReferences,
+    AccessDenied,
+    FileInUse,
+    NotEnoughSpace,
+    PathDoesNotExist,
+    DiskWriteProtected,
+    UnknownError,
+    SaveFailed,
+    ViewerReadOnly,
+    IndentationDetected,
+    IndentationNotFound,
+    ChangeLanguageMode,
+    OnlyOneEditorForFile,
+    NoLanguageServerForFile,
+    ServerCommandUnsupported,
+    FeatureNotImplemented,
+    FoldingDisabled,
+    SettingsCreateFailed,
+    NoThemeFiles,
+    CannotLoadTheme,
+    SpacesCount,
+    TabSizeCount,
+    EditingEvolved,
+    ShowWelcomeOnStartup,
+    // Welcome page / empty editor group content (welcomepage.cpp).
+    WelcomeNewFileTitle,
+    WelcomeNewFileDescription,
+    WelcomeOpenFileTitle,
+    WelcomeOpenFileDescription,
+    WelcomeOpenFolderTitle,
+    WelcomeOpenFolderDescription,
+    WelcomeCloneRepoTitle,
+    WelcomeCloneRepoDescription,
+    WelcomeConnectTitle,
+    WelcomeConnectDescription,
+    WelcomeGenerateTitle,
+    WelcomeGenerateDescription,
+    WelcomeOpenRecentTitle,
+    WelcomeOpenRecentDescription,
+    EmptyShowAllCommands,
+    EmptyOpenFile,
+    EmptyOpenFolder,
+    EmptyOpenRecent,
+    EmptyGoToFile,
+    EmptyFindInFiles,
+    WelcomeRecentEmptyPrefix,
+    WelcomeRecentEmptyLink,
+    WelcomeRecentEmptySuffix,
+    OccurrencesCount,
+    FileSaved,
+    // Terminal, viewers, model dialog and chat composer labels.
+    ShellStarting,
+    ConPtyUnavailable,
+    FileUnreadable,
+    EmptyFile,
+    ImageLoadFailed,
+    NoImage,
+    ImageUnavailable,
+    ModelDialogTitle,
+    ModelDialogSubtitle,
+    ModelBaseUrl,
+    ModelApiKey,
+    ModelName,
+    ModelReasoning,
+    ModelMaxTokens,
+    ModelDeleteButton,
+    ModelErrorBaseUrlModel,
+    ModelErrorWrite,
+    ModelErrorProvider,
+    ChatNoModel,
+    ChatAutoModel,
+    // Extension manifest/index refusal reasons (extensions.cpp). These were
+    // Chinese-only literals; each row must say why the extension was refused.
+    ExtWriteFailed,
+    ExtIncompleteWrite,
+    ExtNotJsonObject,
+    ExtThemesArray,
+    ExtThemesEachObject,
+    ExtThemeFileMissing,
+    ExtThemeUiThemeInvalid,
+    ExtLanguagesArray,
+    ExtLanguagesEachObject,
+    ExtLanguageMissingId,
+    ExtLanguageMissingLexer,
+    ExtLanguageNoFiles,
+    ExtSkillsArray,
+    ExtSkillsEachObject,
+    ExtSkillMissingName,
+    ExtSkillFileMissing,
+    ExtManifestNotObject,
+    ExtManifestMissingId,
+    ExtInvalidId,
+    ExtManifestMissingApiVersion,
+    ExtNeedsNewerVersion,
+    ExtManifestMissingVersion,
+    ExtPathEscapes,
+    ExtNoSupportedContribution,
+    ExtIndexParseFailed,
+    ExtIndexMissingSchemaVersion,
+    ExtIndexUnsupportedSchemaVersion,
+    ExtIndexMissingExtensions,
+    ExtIndexEntryMissingPath,
+    ExtManifestIncomplete,
+    ExtCreateDirectoryFailed,
+    ExtCreateStagingFailed,
+    ExtFilePathEscapes,
+    ExtInstallFailed,
+    ExtEmptyDirectory,
+    ExtDeleteFailed,
+    ExtEnableFailed,
+    ExtUnsupportedContribution,
+    ExtManifestParseFailed,
+    // Standard Open/Save dialog filters.
+    DialogAllFiles,
+    DialogCppSource,
+    DialogTextFiles,
+    // Git and language-extension failure reasons shown by the SCM view and the
+    // extensions view.
+    GitCreatePipeFailed,
+    GitExeNotFound,
+    GitStartFailed,
+    GitTimedOut,
+    GitNotAvailableOnPath,
+    GitExitedWithCode,
+    GitNotARepository,
+    GitEmptyCommitMessage,
+    LanguageLexerUnknown,
+    LanguageMissingRole,
+    LanguageIdBuiltIn,
+    LanguageIdExtension,
     Count
 };
 
-// Selects the language: true = Simplified Chinese, false = English.
-void setLanguage(bool chinese);
-bool isChinese();
+// Selects the display language. T() resolves against it immediately, so every
+// widget that paints through T() updates on the next frame.
+void setLanguage(Language language);
+Language language();
+bool isChinese();    // Simplified or Traditional Chinese
+bool isJapanese();
+bool isCjk();
 
 // Returns the string for the current language.
 const wchar_t *T(Str id);
@@ -395,5 +587,23 @@ const wchar_t *T(Str id);
 // Returns the English string regardless of the current language. The command
 // palette matches queries against both, so typing "save" finds 保存.
 const wchar_t *TEnglish(Str id);
+
+// The UI font for the current display language: Microsoft YaHei UI for both
+// Chinese variants, Yu Gothic UI for Japanese, Segoe UI otherwise. Every GDI
+// child uses this instead of a per-file isChinese() ternary.
+const wchar_t *uiFontFamily();
+
+// Locale tags and the Windows detection rules.
+const wchar_t *languageTag(Language language);
+Language languageFromTag(const std::wstring &tag);
+Language languageFromLangId(unsigned short langId);
+Language detectWindowsLanguage();
+
+// The user's explicit display-language choice, stored in
+// %APPDATA%\NightCode\locale.json (same "locale" shape VS Code writes). Missing
+// or malformed files fall back to the Windows UI language.
+bool loadLanguagePreference(Language *out);
+bool saveLanguagePreference(Language language);
+Language detectStartupLanguage();
 
 }  // namespace nc

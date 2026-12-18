@@ -9,6 +9,8 @@
 
 #include <wincodec.h>
 
+#include "i18n.hpp"
+
 namespace nc {
 namespace {
 
@@ -262,7 +264,7 @@ void ImageViewer::paint(HDC dc) {
         SetTextColor(dc, toColor(theme_.descriptionForeground));
         HGDIOBJ oldFont = SelectObject(dc, uiFont_);
         RECT center{0, 0, client.right, client.bottom};
-        DrawTextW(dc, failed_ ? L"Unable to load image" : L"No image", -1, &center,
+        DrawTextW(dc, T(failed_ ? Str::ImageLoadFailed : Str::NoImage), -1, &center,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, oldFont);
         return;

@@ -64,7 +64,7 @@ void MentionPopup::setTheme(const Theme &theme) {
     theme_ = theme;
     if (font_) DeleteObject(font_);
     if (smallFont_) DeleteObject(smallFont_);
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     font_ = CreateFontW(-MulDiv(theme_.chatBodyFontSize, dpi_, 96), 0, 0, 0, FW_NORMAL, FALSE,
                         FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);

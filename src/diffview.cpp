@@ -8,6 +8,7 @@
 #include <algorithm>
 
 #include "Scintilla.h"
+#include "i18n.hpp"
 #include "icons.hpp"
 
 namespace nc {
@@ -258,7 +259,7 @@ void DiffViewer::paintHeader(HDC dc) {
 
     HFONT font = CreateFontW(-fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, uiFontFamily());
     HGDIOBJ previous = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
 

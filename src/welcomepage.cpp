@@ -6,28 +6,24 @@
 #include <algorithm>
 #include <string>
 
+#include "i18n.hpp"
+
 namespace nc {
 namespace {
 
 // One "Start" entry per gettingStartedContent.ts row that can appear on a Windows
-// desktop. The labels are the untranslated English strings; i18n is handled by the
-// paint path through its own string table, exactly like the rest of the chrome.
-const WelcomeEntry kNewFile{L"New File...",
-                            L"Open a new untitled text file, notebook, or custom editor.",
-                            WelcomeAction::NewFile, "file-add", L""};
-const WelcomeEntry kOpenFile{L"Open File...", L"Open a file to start working",
-                             WelcomeAction::OpenFile, "go-to-file", L"Ctrl+O"};
-const WelcomeEntry kOpenFolder{L"Open Folder...", L"Open a folder to start working",
-                               WelcomeAction::OpenFolder, "folder-opened", L""};
-const WelcomeEntry kCloneRepo{
-    L"Clone Git Repository...", L"Clone a remote repository to a local folder",
-    WelcomeAction::CloneRepository, "source-control", L""};
-const WelcomeEntry kConnectTo{L"Connect to...", L"Connect to remote development workspaces.",
-                              WelcomeAction::ConnectTo, "remote", L""};
-const WelcomeEntry kGenerate{L"Generate New Workspace...", L"Chat to create a new workspace",
-                             WelcomeAction::GenerateWorkspace, "chat-sparkle", L""};
-const WelcomeEntry kOpenRecent{L"Open Recent...", L"Open a recent folder",
-                               WelcomeAction::OpenRecent, "history", L"Ctrl+R"};
+// desktop. The labels and descriptions come from the display-string table, so
+// they follow the active language rather than being frozen English constants.
+WelcomeEntry makeEntry(Str title, Str description, WelcomeAction action, const char *icon,
+                       const wchar_t *keybinding) {
+    WelcomeEntry entry;
+    entry.title = T(title);
+    entry.description = T(description);
+    entry.action = action;
+    entry.icon = icon;
+    entry.keybinding = keybinding;
+    return entry;
+}
 
 // The window state is not persisted across launches yet, so a folder is "open"
 // only when the caller says so.
@@ -142,39 +138,52 @@ void rememberRecentFolder(const std::wstring &path) {
 
 std::vector<WelcomeEntry> welcomeStartEntries(bool hasWorkspace) {
     std::vector<WelcomeEntry> entries;
-    entries.push_back(kNewFile);
-    entries.push_back(kOpenFile);
-    entries.push_back(kOpenFolder);
+    entries.push_back(makeEntry(Str::WelcomeNewFileTitle, Str::WelcomeNewFileDescription,
+                                WelcomeAction::NewFile, "file-add", L""));
+    entries.push_back(makeEntry(Str::WelcomeOpenFileTitle, Str::WelcomeOpenFileDescription,
+                                WelcomeAction::OpenFile, "go-to-file", L"Ctrl+O"));
+    entries.push_back(makeEntry(Str::WelcomeOpenFolderTitle, Str::WelcomeOpenFolderDescription,
+                                WelcomeAction::OpenFolder, "folder-opened", L""));
     // The git and remote rows need their extensions; showing them unconditionally
     // would promise commands this build cannot run, so they are only offered once a
     // workspace exists (where "Open Recent" is useful too).
     if (hasWorkspace) {
-        entries.push_back(kCloneRepo);
-        entries.push_back(kOpenRecent);
+        entries.push_back(makeEntry(Str::WelcomeCloneRepoTitle, Str::WelcomeCloneRepoDescription,
+                                    WelcomeAction::CloneRepository, "source-control", L""));
+        entries.push_back(makeEntry(Str::WelcomeOpenRecentTitle, Str::WelcomeOpenRecentDescription,
+                                    WelcomeAction::OpenRecent, "history", L"Ctrl+R"));
     } else {
-        entries.push_back(kConnectTo);
-        entries.push_back(kGenerate);
+        entries.push_back(makeEntry(Str::WelcomeConnectTitle, Str::WelcomeConnectDescription,
+                                    WelcomeAction::ConnectTo, "remote", L""));
+        entries.push_back(makeEntry(Str::WelcomeGenerateTitle, Str::WelcomeGenerateDescription,
+                                    WelcomeAction::GenerateWorkspace, "chat-sparkle", L""));
     }
     return entries;
 }
 
-WelcomeRecentEmpty welcomeRecentEmptyText() { return WelcomeRecentEmpty{}; }
+WelcomeRecentEmpty welcomeRecentEmptyText() {
+    WelcomeRecentEmpty text;
+    text.prefix = T(Str::WelcomeRecentEmptyPrefix);
+    text.link = T(Str::WelcomeRecentEmptyLink);
+    text.suffix = T(Str::WelcomeRecentEmptySuffix);
+    return text;
+}
 
 std::vector<EmptyGroupRow> emptyGroupRows(bool emptyWindow) {
     // editorGroupWatermark.ts caps the block at 5 rows and drops rows whose command
     // has no default keybinding, so this list is already the filtered result for a
     // Windows desktop build.
     std::vector<EmptyGroupRow> rows;
-    rows.push_back({L"Show All Commands", L"Ctrl+Shift+P"});
+    rows.push_back({T(Str::EmptyShowAllCommands), L"Ctrl+Shift+P"});
     if (emptyWindow) {
-        rows.push_back({L"Open File", L"Ctrl+O"});
-        rows.push_back({L"Open Folder", L"Ctrl+K Ctrl+O"});
-        rows.push_back({L"Open Recent", L"Ctrl+R"});
+        rows.push_back({T(Str::EmptyOpenFile), L"Ctrl+O"});
+        rows.push_back({T(Str::EmptyOpenFolder), L"Ctrl+K Ctrl+O"});
+        rows.push_back({T(Str::EmptyOpenRecent), L"Ctrl+R"});
     } else {
-        rows.push_back({L"Go to File", L"Ctrl+P"});
+        rows.push_back({T(Str::EmptyGoToFile), L"Ctrl+P"});
     }
-    rows.push_back({L"Open Chat", L"Ctrl+Alt+I"});
-    rows.push_back({L"Find in Files", L"Ctrl+Shift+F"});
+    rows.push_back({T(Str::ChatSessionOpen), L"Ctrl+Alt+I"});
+    rows.push_back({T(Str::EmptyFindInFiles), L"Ctrl+Shift+F"});
     if (rows.size() > 5) rows.resize(5);
     return rows;
 }

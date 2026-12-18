@@ -10,10 +10,24 @@
 #include <string>
 #include <vector>
 
+#include "i18n.hpp"
+
 namespace nc {
 namespace {
 
 namespace fs = std::filesystem;
+
+std::wstring extFormat(Str id, const std::wstring &argument) {
+    wchar_t buffer[2048]{};
+    swprintf_s(buffer, T(id), argument.c_str());
+    return buffer;
+}
+
+std::wstring extFormat2(Str id, const std::wstring &first, const std::wstring &second) {
+    wchar_t buffer[2048]{};
+    swprintf_s(buffer, T(id), first.c_str(), second.c_str());
+    return buffer;
+}
 
 constexpr size_t kMaxManifestBytes = 1024 * 1024;
 constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
@@ -150,7 +164,7 @@ bool writeWholeFile(const fs::path &path, const std::string &bytes, std::wstring
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        if (error) *error = L"无法写入 " + path.wstring();
+        if (error) *error = extFormat(Str::ExtWriteFailed, path.wstring());
         return false;
     }
     DWORD written = 0;
@@ -159,7 +173,7 @@ bool writeWholeFile(const fs::path &path, const std::string &bytes, std::wstring
                               nullptr) != 0;
     CloseHandle(file);
     if (!ok || written != bytes.size()) {
-        if (error) *error = L"写入不完整：" + path.wstring();
+        if (error) *error = extFormat(Str::ExtIncompleteWrite, path.wstring());
         DeleteFileW(path.c_str());
         return false;
     }
@@ -168,12 +182,12 @@ bool writeWholeFile(const fs::path &path, const std::string &bytes, std::wstring
 
 bool parseThemes(const Json *value, Extension *out, std::wstring *error) {
     if (!value || !value->isArray()) {
-        if (error) *error = L"themes 必须是数组";
+        if (error) *error = T(Str::ExtThemesArray);
         return false;
     }
     for (const Json &item : value->arrayValue) {
         if (!item.isObject()) {
-            if (error) *error = L"themes 的每一项必须是对象";
+            if (error) *error = T(Str::ExtThemesEachObject);
             return false;
         }
         ThemeContribution theme;
@@ -181,7 +195,7 @@ bool parseThemes(const Json *value, Extension *out, std::wstring *error) {
         const Json *uiTheme = item.find("uiTheme");
         const Json *file = item.find("file");
         if (!file || !file->isString() || containsUnsafeSegment(file->stringValue)) {
-            if (error) *error = L"themes 的 file 缺失或指向扩展目录之外";
+            if (error) *error = T(Str::ExtThemeFileMissing);
             return false;
         }
         theme.file = trim(file->stringValue);
@@ -202,7 +216,7 @@ bool parseThemes(const Json *value, Extension *out, std::wstring *error) {
 
         if (theme.uiTheme != "vs" && theme.uiTheme != "vs-dark" && theme.uiTheme != "hc-black" &&
             theme.uiTheme != "hc-light") {
-            if (error) *error = L"themes 的 uiTheme 只能是 vs / vs-dark / hc-black / hc-light";
+            if (error) *error = T(Str::ExtThemeUiThemeInvalid);
             return false;
         }
         out->themes.push_back(std::move(theme));
@@ -212,23 +226,23 @@ bool parseThemes(const Json *value, Extension *out, std::wstring *error) {
 
 bool parseLanguages(const Json *value, Extension *out, std::wstring *error) {
     if (!value || !value->isArray()) {
-        if (error) *error = L"languages 必须是数组";
+        if (error) *error = T(Str::ExtLanguagesArray);
         return false;
     }
     for (const Json &item : value->arrayValue) {
         if (!item.isObject()) {
-            if (error) *error = L"languages 的每一项必须是对象";
+            if (error) *error = T(Str::ExtLanguagesEachObject);
             return false;
         }
         LanguageContribution language;
         const Json *id = item.find("id");
         const Json *lexer = item.find("lexer");
         if (!id || !id->isString() || trim(id->stringValue).empty()) {
-            if (error) *error = L"languages 缺少 id";
+            if (error) *error = T(Str::ExtLanguageMissingId);
             return false;
         }
         if (!lexer || !lexer->isString() || trim(lexer->stringValue).empty()) {
-            if (error) *error = L"languages 缺少 lexer";
+            if (error) *error = T(Str::ExtLanguageMissingLexer);
             return false;
         }
         language.id = trim(id->stringValue);
@@ -246,8 +260,7 @@ bool parseLanguages(const Json *value, Extension *out, std::wstring *error) {
         }
         if (language.extensions.empty() && language.filenames.empty()) {
             if (error) {
-                *error = L"languages 的 " + widen(language.id) +
-                         L" 既没有 extensions 也没有 filenames";
+                *error = extFormat(Str::ExtLanguageNoFiles, widen(language.id));
             }
             return false;
         }
@@ -285,23 +298,23 @@ bool parseLanguages(const Json *value, Extension *out, std::wstring *error) {
 
 bool parseSkills(const Json *value, Extension *out, std::wstring *error) {
     if (!value || !value->isArray()) {
-        if (error) *error = L"skills 必须是数组";
+        if (error) *error = T(Str::ExtSkillsArray);
         return false;
     }
     for (const Json &item : value->arrayValue) {
         if (!item.isObject()) {
-            if (error) *error = L"skills 的每一项必须是对象";
+            if (error) *error = T(Str::ExtSkillsEachObject);
             return false;
         }
         SkillContribution skill;
         const Json *name = item.find("name");
         const Json *file = item.find("file");
         if (!name || !name->isString() || trim(name->stringValue).empty()) {
-            if (error) *error = L"skills 缺少 name";
+            if (error) *error = T(Str::ExtSkillMissingName);
             return false;
         }
         if (!file || !file->isString() || containsUnsafeSegment(file->stringValue)) {
-            if (error) *error = L"skills 的 file 缺失或指向扩展目录之外";
+            if (error) *error = T(Str::ExtSkillFileMissing);
             return false;
         }
         skill.name = trim(name->stringValue);
@@ -322,31 +335,31 @@ bool Extension::contributesAnything() const {
 bool parseExtension(const Json &object, Extension *out, std::wstring *error) {
     if (!out) return false;
     if (!object.isObject()) {
-        if (error) *error = L"清单不是一个 JSON 对象";
+        if (error) *error = T(Str::ExtManifestNotObject);
         return false;
     }
     const Json *id = object.find("id");
     if (!id || !id->isString() || trim(id->stringValue).empty()) {
-        if (error) *error = L"清单缺少 id";
+        if (error) *error = T(Str::ExtManifestMissingId);
         return false;
     }
     const std::string extensionId = trim(id->stringValue);
     // The id names a directory, so it may not contain path separators.
     if (extensionId.find_first_of("/\\:") != std::string::npos ||
         extensionId.find("..") != std::string::npos) {
-        if (error) *error = L"id 含非法字符：" + widen(extensionId);
+        if (error) *error = extFormat(Str::ExtInvalidId, widen(extensionId));
         return false;
     }
     const Json *apiVersion = object.find("apiVersion");
     if (!apiVersion || !apiVersion->isString() || trim(apiVersion->stringValue).empty()) {
-        if (error) *error = L"清单缺少 apiVersion";
+        if (error) *error = T(Str::ExtManifestMissingApiVersion);
         return false;
     }
     const std::string api = trim(apiVersion->stringValue);
     if (compareVersion(api, kExtensionApiVersion) > 0) {
         if (error) {
-            *error = L"需要更新的 NightCode（扩展要求 API " + widen(api) + L"，当前支持 " +
-                     widen(kExtensionApiVersion) + L"）";
+            *error = extFormat2(Str::ExtNeedsNewerVersion, widen(api),
+                                widen(kExtensionApiVersion));
         }
         return false;
     }
@@ -364,7 +377,7 @@ bool parseExtension(const Json &object, Extension *out, std::wstring *error) {
     else if (description && description->isArray()) extension.description = "";  // VS Code allows localized arrays
     const Json *version = object.find("version");
     if (!version || !version->isString() || trim(version->stringValue).empty()) {
-        if (error) *error = L"清单缺少 version";
+        if (error) *error = T(Str::ExtManifestMissingVersion);
         return false;
     }
     extension.version = trim(version->stringValue);
@@ -378,7 +391,7 @@ bool parseExtension(const Json &object, Extension *out, std::wstring *error) {
             extension.sourcePath.pop_back();
         }
         if (containsUnsafeSegment(extension.sourcePath)) {
-            if (error) *error = L"path 指向扩展目录之外";
+            if (error) *error = T(Str::ExtPathEscapes);
             return false;
         }
     }
@@ -403,11 +416,11 @@ bool parseExtension(const Json &object, Extension *out, std::wstring *error) {
         if (entry.first == "themes" || entry.first == "languages" || entry.first == "skills") {
             continue;
         }
-        extension.notes.push_back(L"不支持的贡献点 \"" + widen(entry.first) + L"\"，已忽略");
+        extension.notes.push_back(extFormat(Str::ExtUnsupportedContribution, widen(entry.first)));
     }
 
     if (!extension.contributesAnything()) {
-        if (error) *error = L"清单没有 NightCode 支持的贡献点（themes / languages / skills）";
+        if (error) *error = T(Str::ExtNoSupportedContribution);
         return false;
     }
     extension.manifestJson = object.dump();
@@ -421,20 +434,22 @@ bool parseExtensionIndex(const std::string &text, ExtensionIndex *out) {
     std::string parseError;
     const Json root = Json::parse(text, &parseError);
     if (!root.isObject()) {
-        index.error = L"index.json 无法解析：" + widen(parseError.empty() ? "不是 JSON 对象" : parseError);
+        index.error = extFormat(
+            Str::ExtIndexParseFailed,
+            parseError.empty() ? std::wstring(T(Str::ExtNotJsonObject)) : widen(parseError));
         *out = std::move(index);
         return false;
     }
     const Json *schema = root.find("schemaVersion");
     if (!schema || schema->type != Json::Type::Number) {
-        index.error = L"index.json 缺少 schemaVersion";
+        index.error = T(Str::ExtIndexMissingSchemaVersion);
         *out = std::move(index);
         return false;
     }
     index.schemaVersion = static_cast<int>(schema->numberValue);
     if (index.schemaVersion != 1) {
-        index.error = L"index.json 的 schemaVersion=" + std::to_wstring(index.schemaVersion) +
-                      L" 不受支持（需要 1）";
+        index.error = extFormat(Str::ExtIndexUnsupportedSchemaVersion,
+                                std::to_wstring(index.schemaVersion));
         *out = std::move(index);
         return false;
     }
@@ -442,7 +457,7 @@ bool parseExtensionIndex(const std::string &text, ExtensionIndex *out) {
     if (rawRoot && rawRoot->isString()) index.rawRoot = trim(rawRoot->stringValue);
     const Json *list = root.find("extensions");
     if (!list || !list->isArray()) {
-        index.error = L"index.json 缺少 extensions 数组";
+        index.error = T(Str::ExtIndexMissingExtensions);
         *out = std::move(index);
         return false;
     }
@@ -462,7 +477,7 @@ bool parseExtensionIndex(const std::string &text, ExtensionIndex *out) {
             continue;
         }
         if (extension.sourcePath.empty()) {
-            extension.error = L"index.json 的条目缺少 path（扩展文件在仓库中的目录）";
+            extension.error = T(Str::ExtIndexEntryMissingPath);
             extension.fromIndex = true;
             index.extensions.push_back(std::move(extension));
             continue;
@@ -604,7 +619,7 @@ std::vector<Extension> scanInstalledExtensions(const std::wstring &root, bool *o
         broken.installed = true;
         broken.enabled = extensionEnabled(folder.wstring());
         broken.error = error.empty()
-                           ? (L"extension.json 无法解析：" + widen(parseError))
+                           ? extFormat(Str::ExtManifestParseFailed, widen(parseError))
                            : error;
         extensions.push_back(std::move(broken));
     }
@@ -614,14 +629,14 @@ std::vector<Extension> scanInstalledExtensions(const std::wstring &root, bool *o
 bool installExtension(const Extension &entry, const std::vector<ExtensionFile> &files,
                       const std::wstring &root, std::wstring *error) {
     if (entry.id.empty() || entry.manifestJson.empty()) {
-        if (error) *error = L"扩展清单不完整";
+        if (error) *error = T(Str::ExtManifestIncomplete);
         return false;
     }
     std::error_code ec;
     const fs::path rootPath(root);
     fs::create_directories(rootPath, ec);
     if (ec) {
-        if (error) *error = L"无法创建扩展目录：" + rootPath.wstring();
+        if (error) *error = extFormat(Str::ExtCreateDirectoryFailed, rootPath.wstring());
         return false;
     }
     const fs::path target = rootPath / widen(entry.id);
@@ -629,7 +644,7 @@ bool installExtension(const Extension &entry, const std::vector<ExtensionFile> &
     fs::remove_all(staging, ec);
     fs::create_directories(staging, ec);
     if (ec) {
-        if (error) *error = L"无法创建暂存目录：" + staging.wstring();
+        if (error) *error = extFormat(Str::ExtCreateStagingFailed, staging.wstring());
         return false;
     }
     if (!writeWholeFile(staging / L"extension.json", entry.manifestJson, error)) {
@@ -638,7 +653,7 @@ bool installExtension(const Extension &entry, const std::vector<ExtensionFile> &
     }
     for (const ExtensionFile &file : files) {
         if (containsUnsafeSegment(file.relativePath)) {
-            if (error) *error = L"扩展文件路径越界：" + widen(file.relativePath);
+            if (error) *error = extFormat(Str::ExtFilePathEscapes, widen(file.relativePath));
             fs::remove_all(staging, ec);
             return false;
         }
@@ -662,7 +677,7 @@ bool installExtension(const Extension &entry, const std::vector<ExtensionFile> &
     fs::remove_all(target, ec);
     fs::rename(staging, target, ec);
     if (ec) {
-        if (error) *error = L"无法安装到 " + target.wstring();
+        if (error) *error = extFormat(Str::ExtInstallFailed, target.wstring());
         fs::remove_all(staging, ec);
         return false;
     }
@@ -671,13 +686,13 @@ bool installExtension(const Extension &entry, const std::vector<ExtensionFile> &
 
 bool removeExtension(const std::wstring &folder, std::wstring *error) {
     if (folder.empty()) {
-        if (error) *error = L"扩展目录为空";
+        if (error) *error = T(Str::ExtEmptyDirectory);
         return false;
     }
     std::error_code ec;
     fs::remove_all(fs::path(folder), ec);
     if (ec) {
-        if (error) *error = L"无法删除 " + folder;
+        if (error) *error = extFormat(Str::ExtDeleteFailed, folder);
         return false;
     }
     return true;
@@ -691,7 +706,7 @@ bool extensionEnabled(const std::wstring &folder) {
 
 bool setExtensionEnabled(const std::wstring &folder, bool enabled, std::wstring *error) {
     if (folder.empty()) {
-        if (error) *error = L"扩展目录为空";
+        if (error) *error = T(Str::ExtEmptyDirectory);
         return false;
     }
     const fs::path marker = fs::path(folder) / L".disabled";
@@ -699,7 +714,7 @@ bool setExtensionEnabled(const std::wstring &folder, bool enabled, std::wstring 
     if (enabled) {
         fs::remove(marker, ec);
         if (ec) {
-            if (error) *error = L"无法启用该扩展（删除 .disabled 失败）";
+            if (error) *error = T(Str::ExtEnableFailed);
             return false;
         }
         return true;

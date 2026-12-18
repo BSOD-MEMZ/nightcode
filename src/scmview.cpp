@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cwchar>
 
+#include "i18n.hpp"
+
 namespace nc {
 
 void ScmView::setRepository(const std::wstring &repo) {
@@ -76,7 +78,7 @@ void ScmView::rebuildRows() {
     if (repo_.empty()) {
         ScmRow welcome;
         welcome.kind = ScmRow::Kind::Welcome;
-        welcome.label = L"No repository";
+        welcome.label = T(Str::NoRepository);
         rows_.push_back(std::move(welcome));
         return;
     }
@@ -88,7 +90,7 @@ void ScmView::rebuildRows() {
         ScmRow header;
         header.kind = ScmRow::Kind::GroupHeader;
         header.stagedGroup = true;
-        header.label = L"Staged Changes";
+        header.label = T(Str::StagedChanges);
         rows_.push_back(std::move(header));
         if (!stagedCollapsed_) {
             for (int index : staged) {
@@ -110,7 +112,7 @@ void ScmView::rebuildRows() {
         ScmRow header;
         header.kind = ScmRow::Kind::GroupHeader;
         header.stagedGroup = false;
-        header.label = L"Changes";
+        header.label = T(Str::Changes);
         rows_.push_back(std::move(header));
         if (!changesCollapsed_) {
             for (int index : unstaged) {

@@ -336,7 +336,7 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // falls back to the DC's bitmap System font (the Win3.x look). Shared by the
 // popup and probeMenuPopup so the probe measures the font that is really used.
 HFONT createMenuFont(const Theme &theme, int dpi) {
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     return CreateFontW(-MulDiv(theme.uiFontSizePx, dpi > 0 ? dpi : 96, 96), 0, 0, 0,
                        FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,

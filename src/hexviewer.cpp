@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "i18n.hpp"
+
 namespace nc {
 namespace {
 
@@ -256,7 +258,7 @@ void HexViewer::paint(HDC dc) {
     if (!data_ || size_ == 0) {
         SelectObject(dc, font_);
         SetTextColor(dc, toColor(theme_.descriptionForeground));
-        const wchar_t *message = failed_ ? L"Unable to read file" : L"Empty file";
+        const wchar_t *message = T(failed_ ? Str::FileUnreadable : Str::EmptyFile);
         RECT center{0, header, width, height};
         DrawTextW(dc, message, -1, &center, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, oldFont);

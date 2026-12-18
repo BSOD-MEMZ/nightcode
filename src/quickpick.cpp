@@ -55,7 +55,7 @@ void CommandPalette::destroyFonts() {
 
 void CommandPalette::ensureFonts() {
     destroyFonts();
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     uiFont_ = CreateFontW(-px(theme_.uiFontSizePx), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);

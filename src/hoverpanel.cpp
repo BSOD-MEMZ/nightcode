@@ -99,7 +99,7 @@ void HoverPanel::destroyFonts() {
 void HoverPanel::ensureFonts() {
     destroyFonts();
     const int scale = dpi_;
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     auto make = [scale, family](int sizePx, int weight, bool italic, const wchar_t *face) {
         return CreateFontW(-MulDiv(sizePx, scale, 96), 0, 0, 0, weight, italic ? TRUE : FALSE,
                            FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 
+#include "i18n.hpp"
 #include "icons.hpp"
 
 namespace nc {
@@ -42,7 +43,7 @@ HFONT dlgFont(int sizePx, int dpi, int weight = FW_NORMAL) {
     if (found != cache.end()) return found->second;
     HFONT font = CreateFontW(-MulDiv(sizePx, dpi, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, uiFontFamily());
     cache[key] = font;
     return font;
 }

@@ -333,7 +333,7 @@ void TerminalPanel::destroyFonts() {
 
 void TerminalPanel::ensureFonts() {
     destroyFonts();
-    const wchar_t *uiFamily = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *uiFamily = uiFontFamily();
     auto make = [this](int sizePx, int weight, const wchar_t *family) {
         return CreateFontW(-px(sizePx), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH,
@@ -1368,10 +1368,8 @@ void TerminalPanel::paintTerminal(HDC dc, const Bounds &bounds) {
         SetTextColor(dc, toColor(theme_.terminalForeground));
         RECT text = bounds.grid;
         text.left += px(4);
-        DrawTextW(dc,
-                  Terminal::available() ? L"Shell is starting..."
-                                        : L"ConPTY is unavailable (Windows 10 1809+ required).",
-                  -1, &text, DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS);
+        DrawTextW(dc, T(Terminal::available() ? Str::ShellStarting : Str::ConPtyUnavailable), -1,
+                  &text, DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS);
         SelectObject(dc, oldFont);
         return;
     }

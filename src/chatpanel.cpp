@@ -333,7 +333,7 @@ std::string ChatPanel::promptForTest() const { return composePrompt(inputText())
 
 void ChatPanel::updateModelLabel() {
     if (models_.empty()) {
-        modelLabel_ = L"no model";
+        modelLabel_ = T(Str::ChatNoModel);
         return;
     }
     const int index = std::clamp(modelIndex_, 0, static_cast<int>(models_.size()) - 1);
@@ -353,7 +353,7 @@ void ChatPanel::destroyFonts() {
 
 void ChatPanel::ensureFonts() {
     destroyFonts();
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     auto make = [this, family](int sizePx, int weight, bool italic, const wchar_t *face) {
         return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, italic ? TRUE : FALSE,
                            FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,

@@ -139,7 +139,7 @@ void InlineChat::destroyFonts() {
 
 void InlineChat::ensureFonts() {
     destroyFonts();
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     auto make = [this, family](int sizePx, int weight, bool italic, const wchar_t *face) {
         return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, italic ? TRUE : FALSE,
                            FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
@@ -477,7 +477,9 @@ void InlineChat::layout() {
     HDC modelDc = GetDC(window_);
     HGDIOBJ modelFont = SelectObject(modelDc, smallFont_);
     SIZE modelSize{};
-    GetTextExtentPoint32W(modelDc, L"Auto", 4, &modelSize);
+    const std::wstring autoLabel = T(Str::ChatAutoModel);
+    GetTextExtentPoint32W(modelDc, autoLabel.c_str(), static_cast<int>(autoLabel.size()),
+                          &modelSize);
     SelectObject(modelDc, modelFont);
     ReleaseDC(window_, modelDc);
     modelRect_ = {attachRect_.right + S(theme_.spacingUnit), sendRect_.top,
@@ -727,7 +729,7 @@ void InlineChat::paint(HDC dc) {
     SetTextColor(target, toColor(theme_.inputForeground));
     RECT modelText{modelRect_.left + S(6), modelRect_.top, modelRect_.right - S(14),
                    modelRect_.bottom};
-    DrawTextW(target, L"Auto", -1, &modelText,
+    DrawTextW(target, T(Str::ChatAutoModel), -1, &modelText,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     RECT modelChevron{modelRect_.right - S(14), modelRect_.top, modelRect_.right - S(2),
                       modelRect_.bottom};

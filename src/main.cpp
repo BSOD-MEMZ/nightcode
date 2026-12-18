@@ -562,7 +562,11 @@ void layoutChildren();
 void newDocument();
 void openLanguagePicker();
 void applyLanguageToActiveTab(nc::LanguageId language);
+void loadTheme();
 void showThemePicker();
+std::vector<std::wstring> availableThemeLabels();
+void showDisplayLanguagePicker();
+void applyDisplayLanguage(nc::Language language);
 void openSettingsFile();
 void openSettingsEditor();
 void applySettingsToEditors();
@@ -781,9 +785,11 @@ void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged
     g_dirty = false;
     g_showWelcome = false;
 
-    std::wstring subtitle = staged ? L"HEAD \u2194 Index" : L"Index \u2194 Working Tree";
-    if (!staged && original.empty()) subtitle = nc::isChinese() ? L"新文件" : L"New file";
-    if (staged) subtitle = L"HEAD \u2194 " + std::wstring(nc::isChinese() ? L"暂存区" : L"Index");
+    std::wstring subtitle = staged
+                                ? std::wstring(L"HEAD \u2194 ") + nc::T(nc::Str::Index)
+                                : std::wstring(nc::T(nc::Str::Index)) + L" \u2194 " +
+                                      nc::T(nc::Str::WorkingTree);
+    if (!staged && original.empty()) subtitle = nc::T(nc::Str::NewFileSubtitle);
     g_diffViewer.open(tab.title, subtitle, diff);
     updateActiveViewers();
     layoutChildren();
@@ -1725,7 +1731,7 @@ void rebuildTextFormats() {
     // Resolve the family before creating any format: Chinese UI text must use
     // Microsoft YaHei UI, otherwise DirectWrite falls back to bitmap SimSun.
     if (g_uiFontFamily.empty()) {
-        g_uiFontFamily = nc::isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+        g_uiFontFamily = nc::uiFontFamily();
     }
     if (g_fmtUi) g_fmtUi->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
@@ -1748,8 +1754,8 @@ void rebuildTextFormats() {
     // View pane headers are bold in VS Code, except for CJK locales where
     // paneview.css:96-104 forces normal weight.
     g_fmtUiTinyBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 2),
-                                 nc::isChinese() ? DWRITE_FONT_WEIGHT_NORMAL
-                                                 : DWRITE_FONT_WEIGHT_BOLD);
+                                 nc::isCjk() ? DWRITE_FONT_WEIGHT_NORMAL
+                                             : DWRITE_FONT_WEIGHT_BOLD);
     // List label descriptions are 0.9em of the 13 px workbench font (iconlabel.css:70).
     g_fmtUiDescription =
         makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx) * 0.9f,
@@ -3224,7 +3230,7 @@ void toggleWordWrap() {
     constexpr long long kWrapLineLimit = 200000;
 
     if (!g_wrapLines && (length > kWrapLengthLimit || lines > kWrapLineLimit)) {
-        g_statusMessage = nc::isChinese() ? L"文件过大，已跳过自动换行" : L"Word wrap skipped: file too large";
+        g_statusMessage = nc::T(nc::Str::WordWrapSkipped);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -3235,8 +3241,7 @@ void toggleWordWrap() {
     // recomputed; otherwise the horizontal scrollbar keeps its old range.
     SendMessageW(g_editor, SCI_SETSCROLLWIDTHTRACKING, g_wrapLines ? 0 : 1, 0);
 
-    g_statusMessage = g_wrapLines ? (nc::isChinese() ? L"自动换行：开" : L"Word wrap: on")
-                                  : (nc::isChinese() ? L"自动换行：关" : L"Word wrap: off");
+    g_statusMessage = nc::T(g_wrapLines ? nc::Str::WordWrapOn : nc::Str::WordWrapOff);
     layoutChildren();
     InvalidateRect(g_main, nullptr, TRUE);
 }
@@ -3739,7 +3744,7 @@ void paintWelcome(const Layout &l) {
     IDWriteTextFormat *h1Format = makeFormat(family(), static_cast<float>(h1Size),
                                              DWRITE_FONT_WEIGHT_NORMAL);
     if (h1Format) {
-        drawText(L"NightCode", h1Format, (g_theme.foreground),
+        drawText(nc::T(nc::Str::AppName), h1Format, (g_theme.foreground),
                  static_cast<float>(geometry.header.left), static_cast<float>(headerTop),
                  static_cast<float>(geometry.header.right - geometry.header.left),
                  static_cast<float>(h1Line));
@@ -3748,7 +3753,7 @@ void paintWelcome(const Layout &l) {
     IDWriteTextFormat *subtitleFormat = makeFormat(family(), static_cast<float>(subtitleSize),
                                                    DWRITE_FONT_WEIGHT_NORMAL);
     if (subtitleFormat) {
-        drawText(L"Editing evolved", subtitleFormat, (g_theme.descriptionForeground),
+        drawText(nc::T(nc::Str::EditingEvolved), subtitleFormat, (g_theme.descriptionForeground),
                  static_cast<float>(geometry.header.left), static_cast<float>(headerTop + h1Line),
                  static_cast<float>(geometry.header.right - geometry.header.left),
                  static_cast<float>(subtitleLine));
@@ -3824,8 +3829,9 @@ void paintWelcome(const Layout &l) {
     // :839-845). Checkbox is 18 px with a 3 px radius and a 9 px right margin.
     const int checkbox = S(18);
     const int footerY = geometry.footer.top;
-    int footerContentWidth = checkbox + S(9) + static_cast<int>(measureText(
-                                                       g_fmtUi, L"Show welcome page on startup"));
+    int footerContentWidth =
+        checkbox + S(9) +
+        static_cast<int>(measureText(g_fmtUi, nc::T(nc::Str::ShowWelcomeOnStartup)));
     int footerX = geometry.footer.left + (geometry.footer.right - geometry.footer.left -
                                           footerContentWidth) / 2;
     RECT box{footerX, footerY + (S(24) - checkbox) / 2, footerX + checkbox,
@@ -3835,7 +3841,7 @@ void paintWelcome(const Layout &l) {
     if (g_welcomeOnStartup) {
         drawIconBitmap("check", box, false, 16);
     }
-    drawText(L"Show welcome page on startup", g_fmtUi, (g_theme.foreground),
+    drawText(nc::T(nc::Str::ShowWelcomeOnStartup), g_fmtUi, (g_theme.foreground),
              static_cast<float>(box.right + S(9)), static_cast<float>(footerY),
              static_cast<float>(geometry.footer.right - box.right - S(9)),
              static_cast<float>(S(24)));
@@ -4213,7 +4219,7 @@ void searchReplaceAll() {
     const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
     if (query.empty()) return;
     if (g_rootDir.empty()) {
-        g_statusMessage = nc::isChinese() ? L"请先打开一个文件夹" : L"Open a folder first";
+        g_statusMessage = nc::T(nc::Str::OpenFolderFirst);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -4234,16 +4240,14 @@ void searchReplaceAll() {
     const nc::ReplaceResult result = nc::replaceInFiles(request, replacement, options);
 
     if (result.patternInvalid) {
-        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
+        g_statusMessage = nc::T(nc::Str::InvalidRegex);
     } else {
         wchar_t message[200]{};
-        swprintf_s(message, nc::isChinese() ? L"已替换 %d 处，涉及 %d 个文件" : L"Replaced %d in %d files",
-                   result.replaced, result.filesChanged);
+        swprintf_s(message, nc::T(nc::Str::ReplacedInFiles), result.replaced,
+                   result.filesChanged);
         g_statusMessage = message;
         if (!result.failed.empty()) {
-            g_statusMessage += L"  (" +
-                               std::wstring(nc::isChinese() ? L"部分文件失败" : L"some files failed") +
-                               L")";
+            g_statusMessage += L"  (" + std::wstring(nc::T(nc::Str::SomeFilesFailed)) + L")";
         }
     }
     // Reload any tab whose file just changed, so the editor never shows stale text.
@@ -4294,7 +4298,7 @@ void paintSidebarTitle(const Layout &l, const std::wstring &label,
     fillRect(title, g_theme.sideBarBackground);
 
     std::wstring text = label;
-    if (!nc::isChinese()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    if (!nc::isCjk()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
     drawText(text, g_fmtUiTiny, g_theme.sideBarTitleForeground,
              static_cast<float>(title.left + S(g_theme.partTitlePaddingX) +
                                 S(g_theme.partTitleLabelPadX)),
@@ -5274,7 +5278,7 @@ void replaceInSearchFile(const SearchRow &entry) {
     request.query = g_searchQuery.text;
     std::vector<std::pair<size_t, size_t>> hits;
     if (!nc::findMatchesInBuffer(request, data.data(), data.size(), &hits)) {
-        g_statusMessage = nc::isChinese() ? L"正则表达式无效" : L"Invalid regular expression";
+        g_statusMessage = nc::T(nc::Str::InvalidRegex);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -5353,7 +5357,7 @@ void paintExplorerTree(const Layout &l, int top) {
         y += row;
     }
     if (g_treeRows.empty() && !g_rootDir.empty()) {
-        drawText(L"(empty folder)", g_fmtUi, g_theme.descriptionForeground,
+        drawText(nc::T(nc::Str::EmptyFolder), g_fmtUi, g_theme.descriptionForeground,
                  static_cast<float>(l.sidebar.left + S(g_theme.searchMessagePadX)),
                  static_cast<float>(y), static_cast<float>(row),
                  static_cast<float>(l.sidebar.right - l.sidebar.left -
@@ -6032,8 +6036,7 @@ void scmPush() {
     // "Publish" when the branch has no upstream yet, like VS Code's Publish Branch.
     const bool needsUpstream = nc::gitRun(root, {L"rev-parse", L"--abbrev-ref",
                                                  L"@{upstream}"}, 10000).ok == false;
-    scmRunAndReload(nc::gitPush(root, needsUpstream),
-                    nc::isChinese() ? L"已推送" : L"Pushed");
+    scmRunAndReload(nc::gitPush(root, needsUpstream), nc::T(nc::Str::Pushed));
     (void)branch;
 }
 
@@ -6042,7 +6045,7 @@ void scmPush() {
 void scmPublish() {
     const std::wstring root = g_scm.repository();
     if (root.empty()) return;
-    scmRunAndReload(nc::gitPush(root, true), nc::isChinese() ? L"已发布分支" : L"Branch published");
+    scmRunAndReload(nc::gitPush(root, true), nc::T(nc::Str::BranchPublished));
 }
 
 // "Sync Changes": pull then push, which is what `git.sync` does
@@ -6057,14 +6060,13 @@ void scmSync() {
             return;
         }
     }
-    scmRunAndReload(nc::gitPush(root, !g_scmBranch.hasUpstream),
-                    nc::isChinese() ? L"已同步" : L"Synced");
+    scmRunAndReload(nc::gitPush(root, !g_scmBranch.hasUpstream), nc::T(nc::Str::Synced));
 }
 
 void scmPull() {
     const std::wstring root = g_scm.repository();
     if (root.empty()) return;
-    scmRunAndReload(nc::gitPull(root), nc::isChinese() ? L"已拉取" : L"Pulled");
+    scmRunAndReload(nc::gitPull(root), nc::T(nc::Str::Pulled));
 }
 
 void scmShowBranchMenu() {
@@ -6154,7 +6156,7 @@ void paintViewPaneHeader(const RECT &header, const RECT &pane, const std::wstrin
     drawIconVariant("chevron-down", twisty, "normal", 16);
 
     std::wstring text = title;
-    if (!nc::isChinese()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    if (!nc::isCjk()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
     drawText(text, g_fmtUiTinyBold, g_theme.sideBarTitleForeground,
              static_cast<float>(header.left + S(g_theme.graphHeaderTitleInset)),
              static_cast<float>(header.top),
@@ -7046,7 +7048,7 @@ void paintExtensionSectionHeader(const RECT &header, const nc::ExtensionRow &row
     drawIconVariant(row.collapsed ? "chevron-right" : "chevron-down", twisty, "normal", 16);
 
     std::wstring text = row.label;
-    if (!nc::isChinese()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    if (!nc::isCjk()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
     const int labelLeft = header.left + S(g_theme.graphHeaderTitleInset);
     drawText(text, g_fmtUiTinyBold, g_theme.sideBarTitleForeground,
              static_cast<float>(labelLeft), static_cast<float>(header.top),
@@ -8227,9 +8229,9 @@ void paintStatusBar(const Layout &l) {
         const bool insertSpaces = activeTab ? activeTab->insertSpaces : g_settings.editor.insertSpaces;
         wchar_t indentLabel[64]{};
         if (insertSpaces) {
-            swprintf_s(indentLabel, L"Spaces: %d", tabSize);
+            swprintf_s(indentLabel, nc::T(nc::Str::SpacesCount), tabSize);
         } else {
-            swprintf_s(indentLabel, L"Tab Size: %d", tabSize);
+            swprintf_s(indentLabel, nc::T(nc::Str::TabSizeCount), tabSize);
         }
         items.push_back({indentLabel, 3});
         items.push_back({encodingName(activeTab ? activeTab->encoding : 0), 1});
@@ -8238,11 +8240,11 @@ void paintStatusBar(const Layout &l) {
     // VS Code shows the active language mode; untitled buffers are Plain Text.
     const nc::LanguageDef &activeDef = nc::language(activeLanguage());
     std::wstring languageLabel = activeDef.display;
-    if (activeDef.id == nc::LanguageId::PlainText && nc::isChinese()) languageLabel = L"纯文本";
+    if (activeDef.id == nc::LanguageId::PlainText) languageLabel = nc::T(nc::Str::PlainText);
     if (activeEditorMode() == EditorHex) {
         languageLabel = L"Hex";
     } else if (activeEditorMode() == EditorImage) {
-        languageLabel = nc::isChinese() ? L"图片" : L"Image";
+        languageLabel = nc::T(nc::Str::ImageMode);
     }
     items.push_back({languageLabel, 0});
 
@@ -9034,7 +9036,7 @@ void writeUiCheck() {
     // The message must not hide the right group any more: with a message set, the
     // encoding / EOL / indent hit boxes are still painted.
     const std::wstring savedMessage = g_statusMessage;
-    g_statusMessage = L"Saved";
+    g_statusMessage = nc::T(nc::Str::FileSaved);
     InvalidateRect(g_main, nullptr, TRUE);
     UpdateWindow(g_main);
     fwprintf(file, L"statusMessage encoding=%ld,%ld,%ld,%ld eol=%ld,%ld,%ld,%ld indent=%ld,%ld\n",
@@ -9575,9 +9577,7 @@ bool resolveLspCommand(const char *command, std::wstring *serverPath,
 bool ensureLspFor(nc::LanguageId language) {
     const nc::LanguageDef &def = nc::language(language);
     if (!def.lspCommand) {
-        g_statusMessage = nc::isChinese()
-                              ? L"该语言没有配置语言服务器"
-                              : L"No language server configured for this language";
+        g_statusMessage = nc::T(nc::Str::NoLanguageServerConfigured);
         return false;
     }
     const std::string command = def.lspCommand;
@@ -9627,9 +9627,9 @@ bool ensureLspFor(nc::LanguageId language) {
         // server afterwards had no effect until NightCode restarted. The status
         // message carries the retry hint instead, and g_lspMissingCommand remembers
         // which command failed so a later attempt is cheap to reason about.
-        g_statusMessage = (nc::isChinese() ? L"未找到语言服务器: " : L"Language server not found: ") +
-                          widen(def.lspCommand) +
-                          (nc::isChinese() ? L"（安装后重新打开文件）" : L" (install it, then reopen the file)");
+        wchar_t missing[1024]{};
+        swprintf_s(missing, nc::T(nc::Str::LspNotFound), widen(def.lspCommand).c_str());
+        g_statusMessage = missing;
         g_lspMissingCommand = command;
         const RECT missingStatus = computeLayout(g_main).statusBar;
         InvalidateRect(g_main, &missingStatus, FALSE);
@@ -9647,8 +9647,9 @@ bool ensureLspFor(nc::LanguageId language) {
     g_lspServer = server;
     g_lspCommand = command;
     if (!g_lsp.start(root, commandLine)) {
-        g_statusMessage = std::wstring(nc::isChinese() ? L"无法启动 " : L"Failed to start ") +
-                          def.display;
+        wchar_t failed[512]{};
+        swprintf_s(failed, nc::T(nc::Str::LspStartFailed), def.display);
+        g_statusMessage = failed;
         return false;
     }
     g_lspStarted = true;
@@ -9996,9 +9997,10 @@ void lspPump() {
         KillTimer(g_main, 9);
         g_lspStarted = false;
         g_lspLastError = widen(events.initializeError);
-        g_statusMessage = (nc::isChinese() ? L"语言服务器初始化失败: "
-                                           : L"Language server failed to initialize: ") +
-                          widen(events.initializeError);
+        wchar_t initFailed[1024]{};
+        swprintf_s(initFailed, nc::T(nc::Str::LspInitFailed),
+                   widen(events.initializeError).c_str());
+        g_statusMessage = initFailed;
         const RECT initStatus = computeLayout(g_main).statusBar;
         InvalidateRect(g_main, &initStatus, FALSE);
         return;
@@ -10587,7 +10589,7 @@ void toggleLineComment() {
     // null pointer crashed inside ucrtbase; check the pointer first.
     const char *tokenText = nc::lineCommentToken(activeLanguage());
     if (!tokenText || !*tokenText) {
-        g_statusMessage = nc::isChinese() ? L"该语言没有行注释" : L"No line comment for this language";
+        g_statusMessage = nc::T(nc::Str::NoLineComment);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -10666,7 +10668,7 @@ void toggleBlockComment() {
     const char *openText = nc::blockCommentOpen(activeLanguage());
     const char *closeText = nc::blockCommentClose(activeLanguage());
     if (!openText || !closeText || !*openText || !*closeText) {
-        g_statusMessage = nc::isChinese() ? L"该语言没有块注释" : L"No block comment for this language";
+        g_statusMessage = nc::T(nc::Str::NoBlockComment);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -10797,7 +10799,7 @@ void formatSelection() {
         static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
     if (start == end) {
         // No selection: VS Code reports that it needs one.
-        g_statusMessage = nc::isChinese() ? L"请先选择要格式化的内容" : L"Select something to format";
+        g_statusMessage = nc::T(nc::Str::SelectSomethingToFormat);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -10852,7 +10854,7 @@ void openRecentFolder() {
         InvalidateRect(g_main, nullptr, TRUE);
         return;
     }
-    g_statusMessage = nc::isChinese() ? L"没有可打开的近期文件夹" : L"No recent folder to open";
+    g_statusMessage = nc::T(nc::Str::NoRecentFolderToOpen);
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -10867,8 +10869,7 @@ void requestSymbolNavigation(nc::LspNavigationKind kind) {
     if (!def.lspCommand) return;
     ensureLspFor(activeLanguage());
     if (!g_lsp.running() || !g_lspReady) {
-        g_statusMessage = g_lspStarted ? (nc::isChinese() ? L"语言服务器不可用" : L"Language server unavailable")
-                                       : std::wstring(nc::T(nc::Str::NoFormatter));
+        g_statusMessage = nc::T(nc::Str::LanguageServerUnavailable);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -10962,7 +10963,9 @@ void changeAllOccurrences() {
     SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
     const int selectionCount =
         static_cast<int>(SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
-    g_statusMessage = std::to_wstring(selectionCount) + L" occurrences";
+    wchar_t occurrences[64]{};
+    swprintf_s(occurrences, nc::T(nc::Str::OccurrencesCount), selectionCount);
+    g_statusMessage = occurrences;
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -10991,8 +10994,10 @@ void applySymbolNavigation(const nc::LspEvents &events) {
     const nc::LspLocation &target = events.locations.front();
     jumpToLocation(target.path, target.line, target.character);
     if (events.navigationKind == nc::kLspReferences) {
-        g_statusMessage = std::to_wstring(events.locations.size()) +
-                          (nc::isChinese() ? L" 处引用" : L" references");
+        wchar_t referenceCount[64]{};
+        swprintf_s(referenceCount, nc::T(nc::Str::LspReferences),
+                   static_cast<int>(events.locations.size()));
+        g_statusMessage = referenceCount;
         InvalidateRect(g_main, nullptr, FALSE);
     }
 }
@@ -11242,7 +11247,7 @@ void openViewerTab(const std::wstring &path, int mode) {
     HWND editor = createTabEditor();
     if (!editor) return;
     const wchar_t *base = PathFindFileNameW(path.c_str());
-    const std::wstring title = base ? base : L"untitled";
+    const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
     g_tabs.push_back({editor, path, title, false, g_activeGroup, mode,
                       nc::languageIdForPath(path)});
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
@@ -11292,7 +11297,7 @@ void openFile(const std::wstring &path) {
         const wchar_t *base = PathFindFileNameW(path.c_str());
         HWND editor = createTabEditor();
         if (!editor) return;
-        const std::wstring title = base ? base : L"untitled";
+        const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
         g_tabs.push_back({editor, path, title, false, g_activeGroup});
         g_activeTab = static_cast<int>(g_tabs.size()) - 1;
         g_groupActive[g_activeGroup] = g_activeTab;
@@ -11366,7 +11371,7 @@ void openFile(const std::wstring &path) {
     }
 
     const wchar_t *base = PathFindFileNameW(path.c_str());
-    const std::wstring title = base ? base : L"untitled";
+    const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
     const nc::LanguageId language = nc::languageIdForPath(path);
     g_tabs.push_back({editor, path, title, false, g_activeGroup, EditorText, language});
     g_tabs.back().encoding = encoding;
@@ -11648,20 +11653,20 @@ void reportSaveFailure(const std::wstring &path, DWORD error) {
     std::wstring reason;
     switch (error) {
         case ERROR_ACCESS_DENIED:
-            reason = nc::isChinese() ? L"拒绝访问" : L"Access is denied";
+            reason = nc::T(nc::Str::AccessDenied);
             break;
         case ERROR_SHARING_VIOLATION:
-            reason = nc::isChinese() ? L"文件被其他程序占用" : L"The file is in use";
+            reason = nc::T(nc::Str::FileInUse);
             break;
         case ERROR_DISK_FULL:
-            reason = nc::isChinese() ? L"磁盘空间不足" : L"There is not enough space";
+            reason = nc::T(nc::Str::NotEnoughSpace);
             break;
         case ERROR_PATH_NOT_FOUND:
         case ERROR_INVALID_NAME:
-            reason = nc::isChinese() ? L"路径不存在" : L"The path does not exist";
+            reason = nc::T(nc::Str::PathDoesNotExist);
             break;
         case ERROR_WRITE_PROTECT:
-            reason = nc::isChinese() ? L"磁盘为写保护" : L"The disk is write-protected";
+            reason = nc::T(nc::Str::DiskWriteProtected);
             break;
         default: {
             wchar_t buffer[256]{};
@@ -11676,12 +11681,12 @@ void reportSaveFailure(const std::wstring &path, DWORD error) {
                 }
                 reason = text;
             } else {
-                reason = nc::isChinese() ? L"未知错误" : L"Unknown error";
+                reason = nc::T(nc::Str::UnknownError);
             }
             break;
         }
     }
-    std::wstring message = nc::isChinese() ? L"保存失败" : L"Failed to save";
+    std::wstring message = nc::T(nc::Str::SaveFailed);
     message += L" '";
     message += base ? base : path;
     message += L"': ";
@@ -11806,6 +11811,28 @@ void runOnSaveEdits(HWND editor) {
     finishFinalNewline(editor);
 }
 
+// OPENFILENAME's filter is a sequence of NUL-terminated label/mask pairs ending
+// in a double NUL. Building it from the string table keeps the labels localised.
+std::wstring documentDialogFilter(bool includeText) {
+    std::wstring filter;
+    filter += nc::T(nc::Str::DialogAllFiles);
+    filter += L'\0';
+    filter += L"*.*";
+    filter += L'\0';
+    filter += nc::T(nc::Str::DialogCppSource);
+    filter += L'\0';
+    filter += L"*.cpp;*.h;*.hpp";
+    filter += L'\0';
+    if (includeText) {
+        filter += nc::T(nc::Str::DialogTextFiles);
+        filter += L'\0';
+        filter += L"*.txt";
+        filter += L'\0';
+    }
+    filter += L'\0';
+    return filter;
+}
+
 // Writes without consulting settings; the public saveTab() wraps it with the
 // on-save participants. `deferredFormat` is set when format-on-save already ran.
 bool saveTabNow(int index, bool saveAs) {
@@ -11815,7 +11842,7 @@ bool saveTabNow(int index, bool saveAs) {
     // save would overwrite the image/binary with zero bytes.
     if (tab.mode == EditorHex || tab.mode == EditorImage || tab.mode == EditorDiff ||
         isBinaryExtension(tab.path) || isImageViewerPath(tab.path)) {
-        g_statusMessage = nc::isChinese() ? L"查看器为只读" : L"Viewer is read-only";
+        g_statusMessage = nc::T(nc::Str::ViewerReadOnly);
         InvalidateRect(g_main, nullptr, FALSE);
         return false;
     }
@@ -11827,7 +11854,8 @@ bool saveTabNow(int index, bool saveAs) {
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = g_main;
-        ofn.lpstrFilter = L"All Files\0*.*\0C/C++ Source\0*.cpp;*.h;*.hpp\0";
+        const std::wstring filter = documentDialogFilter(false);
+        ofn.lpstrFilter = filter.c_str();
         ofn.lpstrFile = buffer;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
@@ -11841,7 +11869,7 @@ bool saveTabNow(int index, bool saveAs) {
 
     tab.path = target;
     const wchar_t *base = PathFindFileNameW(target.c_str());
-    tab.title = base ? base : L"untitled";
+    tab.title = base ? base : nc::T(nc::Str::Untitled);
     tab.dirty = false;
 
     // "Save As" is how an untitled buffer becomes a real language: re-attach the
@@ -12338,9 +12366,9 @@ void detectIndentationFromContent() {
     bool insertSpaces = tab.insertSpaces;
     if (nc::guessIndentation(documentText(), tabSize, insertSpaces, &tabSize, &insertSpaces)) {
         applyIndentationToActiveTab(tabSize, insertSpaces);
-        g_statusMessage = nc::isChinese() ? L"已从内容检测缩进" : L"Detected indentation from content";
+        g_statusMessage = nc::T(nc::Str::IndentationDetected);
     } else {
-        g_statusMessage = nc::isChinese() ? L"未能检测到缩进" : L"Could not detect indentation";
+        g_statusMessage = nc::T(nc::Str::IndentationNotFound);
     }
 }
 
@@ -12416,7 +12444,8 @@ void openDocumentDialog() {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_main;
-    ofn.lpstrFilter = L"All Files\0*.*\0C/C++ Source\0*.cpp;*.h;*.hpp\0Text\0*.txt\0";
+    const std::wstring filter = documentDialogFilter(true);
+    ofn.lpstrFilter = filter.c_str();
     ofn.lpstrFile = buffer;
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -13618,7 +13647,7 @@ void openFolderDialog() {
             dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
                                FOS_PATHMUSTEXIST);
         }
-        dialog->SetTitle(L"Open Folder");
+        dialog->SetTitle(nc::T(nc::Str::WelcomeOpenFolder));
         if (SUCCEEDED(dialog->Show(g_main))) {
             IShellItem *item = nullptr;
             if (SUCCEEDED(dialog->GetResult(&item)) && item) {
@@ -13971,7 +14000,7 @@ void buildPalette() {
     // and the Ctrl+K M chord, so it is appended here with a literal label.
     nc::PaletteItem changeLanguage;
     changeLanguage.command = CmdChangeLanguage;
-    changeLanguage.text = nc::isChinese() ? L"更改语言模式" : L"Change Language Mode";
+    changeLanguage.text = nc::T(nc::Str::ChangeLanguageMode);
     changeLanguage.shortcut = L"Ctrl+K M";
     items.push_back(changeLanguage);
 
@@ -14198,11 +14227,69 @@ void showEditorModePicker() {
     // Nothing to choose for a plain text tab: say so instead of opening a
     // one-entry list that looks broken.
     if (entries.size() < 2) {
-        g_statusMessage = nc::isChinese() ? L"该文件只有一种编辑器" : L"Only one editor for this file";
+        g_statusMessage = nc::T(nc::Str::OnlyOneEditorForFile);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
     showChoiceQuickPick(nc::T(nc::Str::SwitchEditor), std::move(entries));
+}
+
+// workbench.action.configureLocale: the official command title/placeholder and
+// the four display languages NightCode ships. VS Code's picker lists each
+// language in its own script; the check mark is the current selection.
+void showDisplayLanguagePicker() {
+    struct Choice {
+        nc::Language language;
+        const wchar_t *label;
+    };
+    static const Choice kChoices[] = {
+        {nc::Language::English, L"English (US)"},
+        {nc::Language::SimplifiedChinese, L"简体中文"},
+        {nc::Language::TraditionalChinese, L"繁體中文"},
+        {nc::Language::Japanese, L"日本語"},
+    };
+    std::vector<std::pair<std::wstring, std::function<void()>>> entries;
+    for (const Choice &choice : kChoices) {
+        std::wstring text = choice.label;
+        if (nc::language() == choice.language) text += L"    $(check)";
+        const nc::Language language = choice.language;
+        entries.emplace_back(std::move(text), [language] { applyDisplayLanguage(language); });
+    }
+    showChoiceQuickPick(nc::T(nc::Str::SelectDisplayLanguage), std::move(entries));
+}
+
+// Switches every surface to the selected language without a restart. Widgets
+// that cache fonts, labels or placeholders are rebuilt; T() resolves against the
+// new table immediately for everything painted.
+void applyDisplayLanguage(nc::Language language) {
+    if (nc::language() == language) return;
+    nc::setLanguage(language);
+    nc::saveLanguagePreference(language);
+    g_uiFontFamily.clear();
+    rebuildTextFormats();
+    g_settingsEditor.refreshLanguage();
+    g_chat.setTheme(g_theme);
+    g_inlineChat.setTheme(g_theme);
+    g_terminal.setTheme(g_theme);
+    g_findBar.setTheme(g_theme);
+    g_dialog.setTheme(g_theme);
+    g_infobar.setTheme(g_theme);
+    g_minimap.setTheme(g_theme);
+    g_palette.setTheme(g_theme);
+    g_modelDialog.setTheme(g_theme);
+    g_hover.setTheme(g_theme);
+    g_markdownPreview.setTheme(g_theme);
+    // Open Settings tabs carry a title that was resolved when they were opened.
+    for (Tab &tab : g_tabs) {
+        if (tab.mode == EditorSettings) tab.title = nc::T(nc::Str::SettingsTitle);
+    }
+    if (activeEditorMode() == EditorSettings && g_activeTab >= 0 &&
+        g_activeTab < static_cast<int>(g_tabs.size())) {
+        g_fileName = g_tabs[static_cast<size_t>(g_activeTab)].title;
+    }
+    rebuildTree();
+    updateTitle();
+    InvalidateRect(g_main, nullptr, TRUE);
 }
 
 void openPalette() {
@@ -14355,16 +14442,13 @@ void openCodeActions() {
     if (!g_editor || g_filePath.empty()) return;
     const nc::LanguageDef &def = nc::language(activeLanguage());
     if (!def.lspCommand) {
-        g_statusMessage = nc::isChinese() ? L"没有可用的语言服务器"
-                                          : L"No language server for this file";
+        g_statusMessage = nc::T(nc::Str::NoLanguageServerForFile);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
     ensureLspFor(activeLanguage());
     if (!g_lsp.running() || !g_lspReady) {
-        g_statusMessage = g_lspStarted
-                              ? (nc::isChinese() ? L"语言服务器不可用" : L"Language server unavailable")
-                              : std::wstring(nc::T(nc::Str::NoFormatter));
+        g_statusMessage = nc::T(nc::Str::LanguageServerUnavailable);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -14416,16 +14500,13 @@ void openCodeActions() {
 void openGoToSymbol() {    if (!g_editor || g_filePath.empty()) return;
     const nc::LanguageDef &def = nc::language(activeLanguage());
     if (!def.lspCommand) {
-        g_statusMessage = nc::isChinese() ? L"没有可用的语言服务器"
-                                          : L"No language server for this file";
+        g_statusMessage = nc::T(nc::Str::NoLanguageServerForFile);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
     ensureLspFor(activeLanguage());
     if (!g_lsp.running() || !g_lspReady) {
-        g_statusMessage = g_lspStarted
-                              ? (nc::isChinese() ? L"语言服务器不可用" : L"Language server unavailable")
-                              : std::wstring(nc::T(nc::Str::NoFormatter));
+        g_statusMessage = nc::T(nc::Str::LanguageServerUnavailable);
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -14454,7 +14535,7 @@ void buildLanguagePalette() {
     for (int i = 0; i < static_cast<int>(nc::LanguageId::Count); ++i) {
         const nc::LanguageId id = static_cast<nc::LanguageId>(i);
         std::wstring name = nc::languageDisplayName(id);
-        if (id == nc::LanguageId::PlainText && nc::isChinese()) name = L"纯文本";
+        if (id == nc::LanguageId::PlainText) name = nc::T(nc::Str::PlainText);
         languages.emplace_back(std::move(name), id);
     }
     // VS Code lists languages alphabetically; Plain Text stays at the top because
@@ -14720,9 +14801,7 @@ void executeCommand(int command) {
                 // command, etc.) would need the server's own command handler; this
                 // editor has no client command registry, so say so instead of
                 // pretending the action ran.
-                g_statusMessage = nc::isChinese()
-                                      ? L"该操作由语言服务器命令实现，暂不支持"
-                                      : L"This action runs as a server command (not supported)";
+                g_statusMessage = nc::T(nc::Str::ServerCommandUnsupported);
             }
             InvalidateRect(g_main, nullptr, TRUE);
         }
@@ -14957,7 +15036,7 @@ void executeCommand(int command) {
         case CmdUnfoldAll:
             if (!g_editor) break;
             if (!g_settings.editor.folding) {
-                g_statusMessage = nc::isChinese() ? L"代码折叠已关闭" : L"Folding is disabled";
+                g_statusMessage = nc::T(nc::Str::FoldingDisabled);
                 break;
             }
             if (command == CmdFoldToggle) {
@@ -14979,10 +15058,7 @@ void executeCommand(int command) {
         case CmdFindPrevious: g_findBar.findAgain(false); break;
 
         case CmdToggleLanguage:
-            nc::setLanguage(!nc::isChinese());
-            g_uiFontFamily.clear();
-            rebuildTextFormats();
-            rebuildTree();
+            showDisplayLanguagePicker();
             break;
         case CmdAbout: {
             const std::vector<nc::DialogButton> buttons{
@@ -16774,6 +16850,35 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                              policy.thresholdRatio, policy.headroomTokens, policy.retainRatio,
                              policy.autoCompact ? 1 : 0);
 
+                    // 8b. Prove the three rows that are not just stored fields reach
+                    //     the code that consumes them: font size and tree indent
+                    //     land in the theme, the compaction threshold lands in the
+                    //     AI request config. Restore them before the probe exits.
+                    {
+                        std::string fontBefore;
+                        std::string indentBefore;
+                        std::string thresholdBefore;
+                        nc::settingGet(g_settings, "editor.fontSize", &fontBefore);
+                        nc::settingGet(g_settings, "workbench.tree.indent", &indentBefore);
+                        nc::settingGet(g_settings, "kanadeai.compact.thresholdRatio",
+                                       &thresholdBefore);
+                        nc::settingSet(&g_settings, "editor.fontSize", "18");
+                        nc::settingSet(&g_settings, "workbench.tree.indent", "12");
+                        nc::settingSet(&g_settings, "kanadeai.compact.thresholdRatio", "0.70");
+                        loadTheme();
+                        const nc::AiConfig appliedConfig = nc::loadAiConfig();
+                        fwprintf(file,
+                                 L"applied fontSize=%d themeFont=%d treeIndent=%d "
+                                 L"aiThreshold=%.2f\n",
+                                 g_settings.editor.fontSize, g_theme.editorFontSizePx,
+                                 g_theme.treeIndent, appliedConfig.compact.thresholdRatio);
+                        nc::settingSet(&g_settings, "editor.fontSize", fontBefore);
+                        nc::settingSet(&g_settings, "workbench.tree.indent", indentBefore);
+                        nc::settingSet(&g_settings, "kanadeai.compact.thresholdRatio",
+                                       thresholdBefore);
+                        loadTheme();
+                    }
+
                     // 9. The resolved trigger for the active route, so the numbers
                     //    the status bar shows are traceable.
                     const nc::AiConfig config = nc::loadAiConfig();
@@ -17426,9 +17531,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             case nc::WelcomeAction::GenerateWorkspace:
                                 // These need the git/remote/chat-workspace features this
                                 // build does not have; say so instead of doing nothing.
-                                g_statusMessage = nc::isChinese()
-                                                      ? L"此功能尚未实现"
-                                                      : L"Not implemented yet";
+                                g_statusMessage = nc::T(nc::Str::FeatureNotImplemented);
                                 InvalidateRect(g_main, nullptr, FALSE);
                                 break;
                             default: break;
@@ -17441,8 +17544,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // mirrored from paintWelcome() so the hit box matches the drawn box.
                 const int checkbox = S(18);
                 const int footerY = geometry.footer.top;
-                const int labelWidth =
-                    static_cast<int>(measureText(g_fmtUi, L"Show welcome page on startup"));
+                const int labelWidth = static_cast<int>(
+                    measureText(g_fmtUi, nc::T(nc::Str::ShowWelcomeOnStartup)));
                 const int footerContentWidth = checkbox + S(9) + labelWidth;
                 const int footerX = geometry.footer.left +
                                     (geometry.footer.right - geometry.footer.left -
@@ -17948,7 +18051,7 @@ void openSettingsFile() {
     const std::wstring path = nc::Settings::settingsPath();
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         if (!g_settings.save()) {
-            g_statusMessage = nc::isChinese() ? L"无法创建设置文件" : L"Cannot create settings.json";
+            g_statusMessage = nc::T(nc::Str::SettingsCreateFailed);
             InvalidateRect(g_main, nullptr, TRUE);
             return;
         }
@@ -17974,7 +18077,7 @@ void openSettingsEditor() {
 
     Tab tab;
     tab.editor = editor;
-    tab.title = nc::isChinese() ? L"设置" : L"Settings";
+    tab.title = nc::T(nc::Str::SettingsTitle);
     tab.group = g_activeGroup;
     tab.mode = EditorSettings;
     tab.language = nc::LanguageId::PlainText;
@@ -18002,10 +18105,40 @@ void openSettingsEditor() {
             });
         }
     }
+    // The Settings editor is normally created at startup, so this must run on
+    // every open, not only in the create branch above.
+    g_settingsEditor.setThemeChoices(availableThemeLabels());
     g_settingsEditor.reload();
     layoutChildren();
     updateTitle();
     InvalidateRect(g_main, nullptr, TRUE);
+}
+
+// The labels the Settings editor's workbench.colorTheme dropdown should offer:
+// the bundled themes (read from their JSON `name`) plus installed extension
+// themes. showThemePicker() uses its own parallel list of files; this is the
+// labels-only view used by the settings row.
+std::vector<std::wstring> availableThemeLabels() {
+    std::vector<std::wstring> labels;
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((g_themesDir + L"\\*.json").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L"tokens.json") == 0) continue;
+            const std::wstring path = g_themesDir + L"\\" + data.cFileName;
+            std::vector<char> bytes;
+            if (!readWholeFile(path, &bytes)) continue;
+            const nc::Json parsed = nc::Json::parse(std::string(bytes.begin(), bytes.end()));
+            const nc::Json *name = parsed.find("name");
+            std::wstring label = data.cFileName;
+            label = label.substr(0, label.size() - 5);
+            if (name && name->isString()) label = widen(name->stringValue);
+            labels.push_back(std::move(label));
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    for (const nc::ThemeEntry &entry : g_extensionThemes) labels.push_back(entry.label);
+    return labels;
 }
 
 // "Preferences: Color Theme" (workbench.action.selectTheme). Lists the bundled
@@ -18038,7 +18171,7 @@ void showThemePicker() {
         labels.push_back(entry.label);
     }
     if (files.empty()) {
-        g_statusMessage = nc::isChinese() ? L"未找到主题文件" : L"No theme files found";
+        g_statusMessage = nc::T(nc::Str::NoThemeFiles);
         InvalidateRect(g_main, nullptr, TRUE);
         return;
     }
@@ -18056,7 +18189,7 @@ void showThemePicker() {
     const std::wstring filePath = files[static_cast<size_t>(chosen - 1)];
     std::string error;
     if (!g_theme.loadFromFile(narrow(filePath), &error)) {
-        g_statusMessage = nc::isChinese() ? L"无法加载主题" : L"Cannot load theme";
+        g_statusMessage = nc::T(nc::Str::CannotLoadTheme);
         InvalidateRect(g_main, nullptr, TRUE);
         return;
     }
@@ -18609,8 +18742,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     loadSetiTheme(g_assetDir + L"\\fonts\\vs-seti-icon-theme.json");
     startupTrace("fonts");
 
-    // Follow the Windows UI language: Chinese UI gets Chinese menus.
-    nc::setLanguage((GetUserDefaultUILanguage() & 0x3FF) == 0x04);
+    // Explicit locale.json preference first, then the Windows UI language.
+    nc::setLanguage(nc::detectStartupLanguage());
+    g_fileName = nc::T(nc::Str::Untitled);
 
     // Installed extensions first: their colour themes have to be known before
     // loadTheme() resolves `workbench.colorTheme`, and their languages before the

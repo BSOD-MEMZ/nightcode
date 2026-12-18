@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "context.hpp"
+#include "i18n.hpp"
 
 namespace nc {
 
@@ -108,8 +109,8 @@ bool guessIndentation(const std::string &text, int defaultTabSize, bool defaultI
 struct SettingDescriptor {
     std::string key;                // "editor.tabSize", exactly VS Code's key
     int type = 0;                   // SettingValueType
-    std::wstring label;             // "Tab Size"
-    std::wstring description;       // the row's help text
+    Str label;                      // string-table id: "Tab Size"
+    Str description;                // string-table id: the row's help text
     std::vector<std::wstring> choices;   // Enum only, the labels
     std::vector<std::string> values;     // Enum only, the stored values
     std::string category;           // TOC top level, e.g. "Text Editor"

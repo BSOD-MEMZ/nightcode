@@ -213,7 +213,7 @@ void SettingsEditor::destroyFonts() {
 
 void SettingsEditor::ensureFonts() {
     destroyFonts();
-    const wchar_t *family = isChinese() ? L"Microsoft YaHei UI" : L"Segoe UI";
+    const wchar_t *family = uiFontFamily();
     auto make = [this, family](int sizePx, int weight, const wchar_t *face) {
         return CreateFontW(-MulDiv(sizePx, dpi_, 96), 0, 0, 0, weight, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -261,6 +261,29 @@ void SettingsEditor::bind(Settings *settings, std::function<void()> apply) {
 
 void SettingsEditor::reload() {
     rebuildRows();
+    if (window_) {
+        layout();
+        InvalidateRect(window_, nullptr, TRUE);
+    }
+}
+
+void SettingsEditor::setThemeChoices(std::vector<std::wstring> labels) {
+    themeLabels_ = std::move(labels);
+    if (window_) reload();
+}
+
+void SettingsEditor::refreshLanguage() {
+    rebuildToc();
+    rebuildRows();
+    ensureFonts();
+    if (edit_) {
+        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        SendMessageW(edit_, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(T(Str::SettingsSearchPlaceholder)));
+    }
+    if (valueEdit_) {
+        SendMessageW(valueEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    }
     if (window_) {
         layout();
         InvalidateRect(window_, nullptr, TRUE);
@@ -350,8 +373,8 @@ bool SettingsEditor::matchesQuery(const SettingDescriptor &descriptor) const {
     // filters by setting id. Multiple tokens are ANDed.
     const std::wstring query = lowerCase(query_);
     const std::wstring key = lowerCase(widenUtf8(descriptor.key));
-    const std::wstring label = lowerCase(descriptor.label);
-    const std::wstring description = lowerCase(descriptor.description);
+    const std::wstring label = lowerCase(T(descriptor.label));
+    const std::wstring description = lowerCase(T(descriptor.description));
     size_t start = 0;
     while (start < query.size()) {
         while (start < query.size() && iswspace(query[start])) ++start;
@@ -388,13 +411,27 @@ int SettingsEditor::rebuildRows() {
 
     auto pushSetting = [&](const SettingDescriptor &descriptor) {
         Row row;
-        row.title = descriptor.label;
-        row.description = descriptor.description;
+        row.title = T(descriptor.label);
+        row.description = T(descriptor.description);
         row.key = descriptor.key;
         row.type = descriptor.type;
         row.choices = descriptor.choices;
         row.values = descriptor.values;
         settingGet(*settings_, descriptor.key, &row.value);
+        if (descriptor.key == "workbench.colorTheme") {
+            if (!themeLabels_.empty()) {
+                row.choices = themeLabels_;
+                row.values.clear();
+                for (const std::wstring &label : themeLabels_) row.values.push_back(narrowUtf8(label));
+            }
+            // A theme selected before its extension was installed, or a legacy
+            // base name such as "dark_plus", still has to be representable.
+            if (!row.value.empty() &&
+                std::find(row.values.begin(), row.values.end(), row.value) == row.values.end()) {
+                row.choices.push_back(widenUtf8(row.value));
+                row.values.push_back(row.value);
+            }
+        }
         row.modified = settingModified(*settings_, descriptor.key);
         rows_.push_back(std::move(row));
         ++settingCount_;
