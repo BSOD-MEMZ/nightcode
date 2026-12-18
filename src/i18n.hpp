@@ -365,6 +365,23 @@ enum class Str {
     ExtensionsReloadRequired,
     ExtensionsIndexFailed,
     ExtensionsRefreshing,
+    // Settings editor chrome (VS Code settingsEditor2.ts / settingsSearchMenu.ts).
+    SettingsFoundOne,
+    SettingsFoundMany,
+    SettingsFilterModified,
+    SettingsFilterSettingId,
+    SettingsScopeUser,
+    // Settings TOC groups, verbatim from VS Code's settingsLayout.ts.
+    TocCommonlyUsed,
+    TocTextEditor,
+    TocFont,
+    TocFormatting,
+    TocSuggestions,
+    TocFiles,
+    TocWorkbench,
+    TocAppearance,
+    TocFeatures,
+    TocChat,
     Count
 };
 

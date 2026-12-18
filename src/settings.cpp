@@ -336,6 +336,10 @@ bool Settings::loadFrom(const std::wstring &path, std::string *error) {
         if (error) *error = parseError.empty() ? "settings.json is not an object" : parseError;
         return false;
     }
+    // Keep the original object: saveTo() overlays the keys this build owns on top
+    // of it, so settings that belong to VS Code extensions are not deleted when
+    // the Settings editor writes a value.
+    rawRoot = root.dump();
     // Apply every key the Settings editor exposes, through the same accessor the
     // editor uses, so a value the UI can write is a value the loader reads.
     for (const SettingDescriptor &descriptor : settingDescriptors()) {
@@ -420,8 +424,13 @@ bool Settings::save() const { return saveTo(settingsPath()); }
 bool Settings::saveTo(const std::wstring &path) const {
     // Every key the Settings editor exposes is written through the same accessor
     // the editor reads, so a row the UI can change is a key the file carries.
-    // Unknown/legacy values that no descriptor owns are preserved below.
+    // Start from the object that was loaded so settings this build does not own
+    // are preserved instead of being silently deleted by the save.
     Json root = Json::makeObject();
+    if (!rawRoot.empty()) {
+        Json loaded = Json::parse(rawRoot);
+        if (loaded.isObject()) root = std::move(loaded);
+    }
     for (const SettingDescriptor &descriptor : settingDescriptors()) {
         std::string value;
         if (!settingGet(*this, descriptor.key, &value)) continue;
@@ -554,68 +563,64 @@ std::vector<SettingDescriptor> buildDescriptors() {
 
     const char *const kEditor = "Text Editor";
     const char *const kWorkbench = "Workbench";
-    const char *const kFiles = "Features";
     const char *const kChat = "Features";
 
-    // Text Editor / Font
+    // Text Editor / Font. Labels are the names VS Code's settings model derives
+    // from the key (`wordifyKey`), descriptions come from the settings' own
+    // registration. Keeping the wording upstream is what makes the rows
+    // recognisable and lets the translations come from VS Code's language packs.
     add("editor.fontSize", SettingNumber, L"Font Size",
         L"Controls the font size in pixels.", kEditor, "Font");
     add("editor.tabSize", SettingNumber, L"Tab Size",
-        L"The number of spaces a tab is equal to.", kEditor, "Font");
+        L"The number of spaces a tab is equal to.", kEditor, "");
     add("editor.insertSpaces", SettingBoolean, L"Insert Spaces",
-        L"Insert spaces when pressing Tab.", kEditor, "Font");
+        L"Insert spaces when pressing Tab.", kEditor, "");
     add("editor.detectIndentation", SettingBoolean, L"Detect Indentation",
-        L"Controls whether the editor should automatically detect indentation from the content.",
-        kEditor, "Font");
-    addEnum("editor.renderWhitespace", L"Render Whitespace",
-            L"Controls how the editor should render whitespace characters.", kEditor, "Font",
-            {L"None", L"Boundary", L"Selection", L"Trailing", L"All"},
-            {"none", "boundary", "selection", "trailing", "all"});
+        L"Controls whether Tab Size and Insert Spaces will be automatically detected when a "
+        L"file is opened based on the file contents.",
+        kEditor, "");
     // Text Editor / Formatting
     add("editor.formatOnSave", SettingBoolean, L"Format On Save",
-        L"Format a file on save.", kEditor, "Formatting");
-    add("editor.formatOnType", SettingBoolean, L"Format On Type",
-        L"Format the line after typing.", kEditor, "Formatting");
+        L"Format a file on save. A formatter must be available and the editor must not be "
+        L"shutting down.",
+        kEditor, "Formatting");
     add("editor.trimTrailingWhitespace", SettingBoolean, L"Trim Trailing Whitespace",
-        L"Remove trailing whitespace at the end of a line on save.", kEditor, "Formatting");
+        L"When enabled, will trim trailing whitespace when saving a file.", kEditor, "");
     add("editor.insertFinalNewline", SettingBoolean, L"Insert Final Newline",
-        L"Insert a new line at the end of the file on save.", kEditor, "Formatting");
+        L"When enabled, insert a final new line at the end of the file when saving it.", kEditor,
+        "");
     add("editor.trimFinalNewlines", SettingBoolean, L"Trim Final Newlines",
-        L"Remove all new lines at the end of the file on save.", kEditor, "Formatting");
+        L"When enabled, will trim all new lines after the final new line at the end of the file "
+        L"when saving it.",
+        kEditor, "");
     // Text Editor / Suggestions
     add("editor.suggest.preview", SettingBoolean, L"Preview",
-        L"Render the suggestion preview in the editor.", kEditor, "Suggestions");
-    // Text Editor / Folding (VS Code files this under Text Editor, not a child)
+        L"Controls whether to preview the suggestion outcome in the editor.", kEditor,
+        "Suggestions");
+    // Text Editor (VS Code has no Folding TOC group; its folding settings live
+    // directly under Text Editor, as do trim/newline and indentation))
     add("editor.folding", SettingBoolean, L"Folding",
-        L"Controls whether the editor shows folding controls.", kEditor, "Folding");
-    add("editor.foldingHighlight", SettingBoolean, L"Folding Highlight",
-        L"Enable highlighting of folded regions.", kEditor, "Folding");
-    add("editor.showFoldingControls", SettingBoolean, L"Show Folding Controls On Hover",
-        L"Show the folding controls on mouse over rather than always.", kEditor, "Folding");
-    add("editor.guides.indentation", SettingBoolean, L"Indentation Guides",
-        L"Controls whether the editor should render indent guides.", kEditor, "Folding");
-    add("editor.bracketPairColorization", SettingBoolean, L"Bracket Pair Colorization",
-        L"Controls whether bracket pair colorization is enabled.", kEditor, "Folding");
-    // Workbench
-    add("workbench.colorTheme", SettingText, L"Color Theme",
-        L"Specifies the color theme used in the workbench.", kWorkbench, "Appearance");
-    add("workbench.tree.indent", SettingNumber, L"Tree Indent",
+        L"Controls whether the editor has code folding enabled.", kEditor, "");
+    add("editor.guides.indentation", SettingBoolean, L"Indentation",
+        L"Controls whether the editor should render indent guides.", kEditor, "");
+    // Workbench / Appearance
+    addEnum("workbench.colorTheme", L"Color Theme",
+            L"Specifies the color theme used in the workbench.", kWorkbench, "Appearance",
+            {L"Default Dark+", L"Default Dark Modern", L"Dark (Visual Studio)",
+             L"Dark High Contrast", L"Light High Contrast"},
+            {"Default Dark+", "Default Dark Modern", "Dark (Visual Studio)",
+             "Dark High Contrast", "Light High Contrast"});
+    add("workbench.tree.indent", SettingNumber, L"Indent",
         L"Controls tree indentation in pixels.", kWorkbench, "Appearance");
-    add("workbench.list.scrollbarSize", SettingNumber, L"List Scrollbar Size",
-        L"Controls the width of the list scrollbar in pixels.", kWorkbench, "Appearance");
-    add("workbench.editor.tabSizing", SettingEnum, L"Tab Sizing",
-        L"Controls the size of editor tabs.", kWorkbench, "Editor Management");
-    // Files (Features)
+    // Text Editor / Files (files.* belongs to the Text Editor TOC, not Features)
     addEnum("files.autoSave", L"Auto Save",
-            L"Controls auto save of dirty editors.", kFiles, "Files",
+            L"Controls auto save of editors that have unsaved changes.", kEditor, "Files",
             {L"off", L"afterDelay", L"onFocusChange", L"onWindowChange"},
             {"off", "afterDelay", "onFocusChange", "onWindowChange"});
     add("files.autoSaveDelay", SettingNumber, L"Auto Save Delay",
-        L"Controls the delay in milliseconds after which a dirty editor is saved.", kFiles,
-        "Files");
-    addEnum("files.saveConflictResolution", L"Save Conflict Resolution",
-            L"Controls what to do when a file was changed on disk.", kFiles, "Files",
-            {L"Ask User", L"Overwrite File On Disk"}, {"askUser", "overwriteFileOnDisk"});
+        L"Controls the delay in milliseconds after which an editor with unsaved changes is saved "
+        L"automatically. Only applies when files.autoSave is set to afterDelay.",
+        kEditor, "Files");
     // KanadeAI (Features / Chat)
     add("kanadeai.compact.thresholdRatio", SettingNumber, L"Context Compaction Threshold",
         L"Condense the conversation once this fraction of the model's context window is used.",
@@ -696,12 +701,7 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     if (key == "editor.tabSize") { *value = intString(e.tabSize); return true; }
     if (key == "editor.insertSpaces") { *value = boolString(e.insertSpaces); return true; }
     if (key == "editor.detectIndentation") { *value = boolString(e.detectIndentation); return true; }
-    if (key == "editor.renderWhitespace") {
-        *value = renderWhitespaceToString(e.renderWhitespaceMode);
-        return true;
-    }
     if (key == "editor.formatOnSave") { *value = boolString(e.formatOnSave); return true; }
-    if (key == "editor.formatOnType") { *value = boolString(e.formatOnType); return true; }
     if (key == "editor.trimTrailingWhitespace") {
         *value = boolString(e.trimTrailingWhitespace);
         return true;
@@ -710,31 +710,11 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     if (key == "editor.trimFinalNewlines") { *value = boolString(e.trimFinalNewlines); return true; }
     if (key == "editor.suggest.preview") { *value = boolString(e.suggestPreview); return true; }
     if (key == "editor.folding") { *value = boolString(e.folding); return true; }
-    if (key == "editor.foldingHighlight") { *value = boolString(e.foldingHighlight); return true; }
-    if (key == "editor.showFoldingControls") {
-        *value = boolString(e.showFoldingControlsOnHover);
-        return true;
-    }
     if (key == "editor.guides.indentation") { *value = boolString(e.guidesIndentation); return true; }
-    if (key == "editor.bracketPairColorization") {
-        *value = boolString(e.bracketPairColorization);
-        return true;
-    }
     if (key == "workbench.colorTheme") { *value = settings.colorTheme; return true; }
     if (key == "workbench.tree.indent") { *value = intString(settings.treeIndent); return true; }
-    if (key == "workbench.list.scrollbarSize") {
-        *value = intString(settings.listScrollbarSize);
-        return true;
-    }
-    if (key == "workbench.editor.tabSizing") { *value = settings.tabSizing; return true; }
     if (key == "files.autoSave") { *value = autoSaveToString(settings.autoSave); return true; }
     if (key == "files.autoSaveDelay") { *value = intString(settings.autoSaveDelay); return true; }
-    if (key == "files.saveConflictResolution") {
-        *value = settings.saveConflictResolution == SaveConflictResolution::OverwriteFileOnDisk
-                     ? "overwriteFileOnDisk"
-                     : "askUser";
-        return true;
-    }
     if (key == "kanadeai.compact.thresholdRatio") {
         *value = doubleString(g_compactPolicy.thresholdRatio);
         return true;
@@ -780,23 +760,9 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
         e.detectIndentation = flag;
         return true;
     }
-    if (key == "editor.renderWhitespace") {
-        if (value == "none") { e.renderWhitespace = false; e.renderWhitespaceMode = RenderWhitespace::None; }
-        else if (value == "boundary") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::Boundary; }
-        else if (value == "selection") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::Selection; }
-        else if (value == "trailing") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::Trailing; }
-        else if (value == "all") { e.renderWhitespace = true; e.renderWhitespaceMode = RenderWhitespace::All; }
-        else return false;
-        return true;
-    }
     if (key == "editor.formatOnSave") {
         if (!parseBoolValue(value, &flag)) return false;
         e.formatOnSave = flag;
-        return true;
-    }
-    if (key == "editor.formatOnType") {
-        if (!parseBoolValue(value, &flag)) return false;
-        e.formatOnType = flag;
         return true;
     }
     if (key == "editor.trimTrailingWhitespace") {
@@ -824,24 +790,9 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
         e.folding = flag;
         return true;
     }
-    if (key == "editor.foldingHighlight") {
-        if (!parseBoolValue(value, &flag)) return false;
-        e.foldingHighlight = flag;
-        return true;
-    }
-    if (key == "editor.showFoldingControls") {
-        if (!parseBoolValue(value, &flag)) return false;
-        e.showFoldingControlsOnHover = flag;
-        return true;
-    }
     if (key == "editor.guides.indentation") {
         if (!parseBoolValue(value, &flag)) return false;
         e.guidesIndentation = flag;
-        return true;
-    }
-    if (key == "editor.bracketPairColorization") {
-        if (!parseBoolValue(value, &flag)) return false;
-        e.bracketPairColorization = flag;
         return true;
     }
     if (key == "workbench.colorTheme") {
@@ -851,16 +802,6 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
     if (key == "workbench.tree.indent") {
         if (!parseIntValue(value, &number)) return false;
         settings->treeIndent = std::clamp(number, 4, 40);
-        return true;
-    }
-    if (key == "workbench.list.scrollbarSize") {
-        if (!parseIntValue(value, &number)) return false;
-        settings->listScrollbarSize = std::clamp(number, 6, 30);
-        return true;
-    }
-    if (key == "workbench.editor.tabSizing") {
-        if (value != "fit" && value != "shrink" && value != "fixed") return false;
-        settings->tabSizing = value;
         return true;
     }
     if (key == "files.autoSave") {
@@ -874,16 +815,6 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
     if (key == "files.autoSaveDelay") {
         if (!parseIntValue(value, &number)) return false;
         settings->autoSaveDelay = std::clamp(number, 0, 100000);
-        return true;
-    }
-    if (key == "files.saveConflictResolution") {
-        if (value == "askUser") {
-            settings->saveConflictResolution = SaveConflictResolution::AskUser;
-        } else if (value == "overwriteFileOnDisk") {
-            settings->saveConflictResolution = SaveConflictResolution::OverwriteFileOnDisk;
-        } else {
-            return false;
-        }
         return true;
     }
     if (key == "kanadeai.compact.thresholdRatio") {

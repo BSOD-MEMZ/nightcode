@@ -69,6 +69,10 @@ struct Settings {
     std::map<std::string, EditorSettings> languageOverrides;
     // Raw language-section keys, so an unknown key is kept and not lost on save.
     std::map<std::string, std::map<std::string, std::string>> languageRaw;
+    // The complete JSON object as loaded. saveTo() starts from this and overlays
+    // the keys this build owns, so settings NightCode does not understand (for
+    // example the rest of a user's VS Code settings.json) survive a UI edit.
+    std::string rawRoot;
 
     // Applies the `[languageId]` section, if any. Unset keys keep `editor`.
     EditorSettings forLanguage(const std::string &vscodeLanguageId) const;

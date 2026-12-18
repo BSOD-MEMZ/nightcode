@@ -98,6 +98,84 @@ int main() {
         DeleteFileW(jsoncPath.c_str());
     }
 
+    // Every row the editor exposes must be readable and have a default; those
+    // are the two operations the settings tree uses. Keys that are not wired by
+    // the shell must not be exposed (the Folding/Format-On-Type/tab-sizing class
+    // of rows used to render but do nothing).
+    {
+        const char *const removed[] = {
+            "editor.formatOnType", "editor.foldingHighlight", "editor.showFoldingControls",
+            "editor.bracketPairColorization", "workbench.list.scrollbarSize",
+            "workbench.editor.tabSizing", "files.saveConflictResolution",
+        };
+        for (const char *key : removed) {
+            std::string ignored;
+            check(!nc::settingGet(defaults, key, &ignored), "dead setting is not exposed");
+        }
+        bool allPresent = true;
+        for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
+            std::string value;
+            std::string fallback;
+            if (!nc::settingGet(defaults, descriptor.key, &value) ||
+                !nc::settingDefault(descriptor.key, &fallback) || descriptor.label.empty() ||
+                descriptor.description.empty()) {
+                allPresent = false;
+                std::printf("FAIL: descriptor %s is incomplete\n", descriptor.key.c_str());
+            }
+        }
+        check(allPresent, "every descriptor can be read and has a default");
+        // files.* belongs to Text Editor / Files in VS Code's TOC, not Features.
+        bool filesInTextEditor = false;
+        for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
+            if (descriptor.key == "files.autoSave") {
+                filesInTextEditor = descriptor.category == "Text Editor" &&
+                                    descriptor.subcategory == "Files";
+            }
+        }
+        check(filesInTextEditor, "files.autoSave is under Text Editor / Files");
+    }
+
+    // Unknown VS Code settings survive a Settings editor write. Before rawRoot
+    // was kept, saving dropped every key NightCode did not describe.
+    {
+        const std::wstring mergePath = std::wstring(directory) + L"nightcode-settings-merge.json";
+        {
+            const std::string json = R"({
+                "editor": { "tabSize": 2, "wordWrap": "on" },
+                "ext.example": { "answer": 42, "list": [1, 2, 3] }
+            })";
+            HANDLE file = CreateFileW(mergePath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD written = 0;
+            WriteFile(file, json.data(), static_cast<DWORD>(json.size()), &written, nullptr);
+            CloseHandle(file);
+        }
+        nc::Settings merged;
+        check(merged.loadFrom(mergePath, &error), "settings with unknown keys load");
+        check(merged.editor.tabSize == 2, "known key loads beside unknown keys");
+        check(nc::settingSet(&merged, "editor.formatOnSave", "true"),
+              "known key can be written beside unknown keys");
+        check(merged.saveTo(mergePath), "settings with unknown keys save");
+        std::string saved;
+        {
+            HANDLE file = CreateFileW(mergePath.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            LARGE_INTEGER size{};
+            if (file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &size)) {
+                saved.resize(static_cast<size_t>(size.QuadPart));
+                DWORD read = 0;
+                ReadFile(file, saved.data(), static_cast<DWORD>(saved.size()), &read, nullptr);
+                saved.resize(read);
+            }
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        }
+        check(saved.find("\"wordWrap\"") != std::string::npos,
+              "unknown editor.* setting survives save");
+        check(saved.find("\"ext.example\"") != std::string::npos,
+              "unknown top-level setting survives save");
+        DeleteFileW(mergePath.c_str());
+    }
+
     // Indentation guessing.
     int tabSize = 0;
     bool insertSpaces = false;

@@ -412,6 +412,21 @@ constexpr Entry kStrings[] = {
     {L"Reload NightCode to apply", L"需要重启 NightCode 才能生效"},             // ExtensionsReloadRequired
     {L"Cannot load the extension index: %s", L"无法加载扩展源：%s"},             // ExtensionsIndexFailed
     {L"Refreshing the extension index...", L"正在刷新扩展源..."},               // ExtensionsRefreshing
+    {L"1 Setting Found", L"找到 1 个设置"},                                    // SettingsFoundOne
+    {L"%d Settings Found", L"找到 %d 个设置"},                                 // SettingsFoundMany
+    {L"Modified", L"已修改"},                                                  // SettingsFilterModified
+    {L"Setting ID...", L"设置 ID..."},                                         // SettingsFilterSettingId
+    {L"User", L"用户"},                                                        // SettingsScopeUser
+    {L"Commonly Used", L"常用设置"},                                           // TocCommonlyUsed
+    {L"Text Editor", L"文本编辑器"},                                           // TocTextEditor
+    {L"Font", L"字体"},                                                        // TocFont
+    {L"Formatting", L"格式化"},                                                // TocFormatting
+    {L"Suggestions", L"建议"},                                                 // TocSuggestions
+    {L"Files", L"文件"},                                                       // TocFiles
+    {L"Workbench", L"工作台"},                                                 // TocWorkbench
+    {L"Appearance", L"外观"},                                                  // TocAppearance
+    {L"Features", L"功能"},                                                    // TocFeatures
+    {L"Chat", L"聊天"},                                                        // TocChat
 };
 
 bool g_chinese = false;

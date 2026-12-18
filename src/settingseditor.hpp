@@ -44,12 +44,21 @@ public:
     void selectCategoryForTest(const std::string &category, const std::string &subcategory) {
         selectCategory(category, subcategory);
     }
+    int tocRowAtForTest(POINT point) const { return tocRowAt(point); }
+    int tocHitTestRowForTest(int row) const;
+    void clickTocRowForTest(int row);
+    std::string selectedCategoryForTest() const { return selectedCategory_; }
+    std::string selectedSubcategoryForTest() const { return selectedSubcategory_; }
+    RECT searchBoxForTest() const { return searchBox_; }
+    RECT clearButtonForTest() const { return searchClear_; }
+    RECT filterButtonForTest() const { return searchFilter_; }
     std::wstring diagnostics() const;
 
 private:
     // One row in the settings tree: either a group header or a setting.
     struct Row {
         bool header = false;
+        int headerLevel = 1;         // 1 = category, 2 = subcategory
         std::wstring title;          // header text, or the setting's label
         std::wstring description;    // setting rows only
         std::string key;             // setting rows only
@@ -83,9 +92,12 @@ private:
     void layout();
     void paint(HDC dc);
     void paintHeader(HDC dc);
+    void paintHeaderControls(HDC dc);
     void paintToc(HDC dc);
     void paintRows(HDC dc);
     void paintRow(HDC dc, int index);
+    void paintNoResults(HDC dc);
+    COLORREF settingsBorderColor() const;
 
     // Rebuilds `rows_` from the descriptors, applying the query and the selected
     // TOC category. Returns the number of setting rows (not headers).
@@ -93,6 +105,12 @@ private:
     void rebuildToc();
     void selectCategory(const std::string &category, const std::string &subcategory);
     void setQuery(const std::wstring &query);
+    void applyQueryFromEdit(const std::wstring &query);
+    void toggleQueryToken(const std::wstring &token);
+    void insertQueryText(const std::wstring &text);
+    void showFilterPopup();
+    std::wstring resultCountText() const;
+    bool noResults() const;
     bool matchesQuery(const SettingDescriptor &descriptor) const;
 
     // Writes one value back through settingSet + apply, then reloads the row.
@@ -133,6 +151,8 @@ private:
     int tocScroll_ = 0;
     int hoverRow_ = -1;
     int hoverToc_ = -1;
+    bool hoverSearchClear_ = false;
+    bool hoverSearchFilter_ = false;
     int editingRow_ = -1;
     int settingCount_ = 0;
 
@@ -152,7 +172,14 @@ private:
     int memWidth_ = 0;
     int memHeight_ = 0;
 
-    RECT header_{};
+    RECT pane_{};             // the centred 1200 px Settings pane
+    RECT header_{};           // the header's inner box (24 px side padding applied)
+    RECT headerTabs_{};       // the User tab row under the search box
+    RECT userTab_{};
+    RECT searchBox_{};
+    RECT searchClear_{};
+    RECT searchFilter_{};
+    RECT countBadge_{};
     RECT tocPanel_{};
     RECT listPanel_{};
     RECT divider_{};

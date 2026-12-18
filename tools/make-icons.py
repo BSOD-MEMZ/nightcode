@@ -29,6 +29,8 @@ CODICONS = {
     "folder": 0xEA83,
     "folder-opened": 0xEAF7,
     "search": 0xEA6D,
+    # Settings search filter (codicon.filter, 0xEAF1 in codiconsLibrary.ts).
+    "filter": 0xEAF1,
     "scm": 0xEA68,
     "run": 0xEB2C,
     "settings": 0xEB51,

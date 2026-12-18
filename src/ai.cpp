@@ -28,6 +28,7 @@
 
 #include "i18n.hpp"
 #include "json.hpp"
+#include "settings.hpp"
 #include "applypatch.hpp"
 #include "glob.hpp"
 #include "terminal.hpp"
@@ -3020,6 +3021,11 @@ AiConfig loadAiConfig() {
         config.contextWindow = aiModelContextWindow(config.kind, config.model);
     }
     config.contextWindow = std::clamp(config.contextWindow, 4096, 4194304);
+    // The compaction thresholds are a Settings editor surface. They live in
+    // Settings' process-wide policy (because they apply to every provider), so
+    // the resolved configuration has to read that policy at request time. This
+    // was the missing link: the rows changed a global the backend never read.
+    config.compact = aiCompactPolicy();
     return config;
 }
 

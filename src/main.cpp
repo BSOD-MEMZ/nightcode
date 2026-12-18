@@ -16738,6 +16738,34 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     fwprintf(file, L"tocCommon %ls\n", g_settingsEditor.diagnostics().c_str());
                     g_settingsEditor.selectCategoryForTest("Text Editor", "");
 
+                    // 7b. The painted TOC row and the hit test must use one
+                    //     coordinate space. Before the fix every row reported -1
+                    //     for a click on its own center and clicks selected a row
+                    //     roughly toc.top pixels lower.
+                    const int tocHits[] = {g_settingsEditor.tocHitTestRowForTest(0),
+                                           g_settingsEditor.tocHitTestRowForTest(1),
+                                           g_settingsEditor.tocHitTestRowForTest(9)};
+                    fwprintf(file, L"tocHit row0=%d row1=%d row9=%d\n", tocHits[0], tocHits[1],
+                             tocHits[2]);
+                    g_settingsEditor.clickTocRowForTest(9);
+                    fwprintf(file, L"tocClickChat selected=[%hs/%hs]\n",
+                             g_settingsEditor.selectedCategoryForTest().c_str(),
+                             g_settingsEditor.selectedSubcategoryForTest().c_str());
+                    g_settingsEditor.clickTocRowForTest(2);
+                    fwprintf(file, L"tocClickFont selected=[%hs/%hs]\n",
+                             g_settingsEditor.selectedCategoryForTest().c_str(),
+                             g_settingsEditor.selectedSubcategoryForTest().c_str());
+                    g_settingsEditor.clickTocRowForTest(0);
+                    fwprintf(file, L"tocClickCommon selected=[%hs/%hs]\n",
+                             g_settingsEditor.selectedCategoryForTest().c_str(),
+                             g_settingsEditor.selectedSubcategoryForTest().c_str());
+                    // The @id: filter is one of the two entries in the filter
+                    // dropdown (settingsSearchMenu.ts); prove it is parsed.
+                    g_settingsEditor.setQueryForTest(L"@id:editor.format");
+                    fwprintf(file, L"searchId %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.setQueryForTest(L"");
+                    g_settingsEditor.selectCategoryForTest("Text Editor", "");
+
                     // 8. The compaction policy the editor exposes is the one the
                     //    backend reads.
                     const nc::CompactPolicy policy = nc::aiCompactPolicy();
@@ -17785,6 +17813,15 @@ std::wstring g_startupTheme;
 // The theme file the last loadTheme() resolved, reported by --diag.
 std::wstring g_loadedThemeFile;
 
+// Settings that override a theme/token metric. VS Code treats editor.fontSize
+// and workbench.tree.indent as user settings even though the theme layer also
+// carries defaults, so they are applied to the in-memory theme after every load.
+// Without this, both rows in the Settings editor were read-only decoration.
+void applySettingsToTheme() {
+    g_theme.editorFontSizePx = std::clamp(g_settings.editor.fontSize, 6, 100);
+    g_theme.treeIndent = std::clamp(g_settings.treeIndent, 4, 40);
+}
+
 void loadTheme() {
     wchar_t exePath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
@@ -17862,6 +17899,7 @@ void loadTheme() {
             OutputDebugStringA("\n");
         }
     }
+    applySettingsToTheme();
 }
 
 // Re-applies the theme to every surface: Scintilla styles per tab, the shell's

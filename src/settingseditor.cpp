@@ -6,10 +6,12 @@
 #include "settingseditor.hpp"
 
 #include <windowsx.h>
+#include <commctrl.h>
 #include <shlwapi.h>
 
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include "gdih.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
@@ -27,8 +29,14 @@ constexpr wchar_t kClassName[] = L"NC_SettingsEditor";
 constexpr int kMaxWidth = 1200;            // settingsEditor2.css:13 max-width
 constexpr int kHeaderMarginTop = 11;       // :26
 constexpr int kHeaderPaddingTop = 3;       // :27
+constexpr int kHeaderPaddingX = 24;        // :28-29
 constexpr int kHeaderHeight = 72;          // settingsEditor2.ts:2040
 constexpr int kBodyMarginTop = 14;         // :171-173
+constexpr int kHeaderTabsGap = 10;         // :71-76 .settings-header-controls margin-top
+constexpr int kTabPaddingX = 8;            // settings-tabs-widget .action-label padding: 7px 8px 6.5px
+constexpr int kActionLabelSize = 22;       // actionbar.css:41-53 16 px glyph + 2 * 3 px padding
+constexpr int kCountPaddingX = 3;          // countBadge.css .long padding: 2px 3px
+constexpr int kNoResultsMarginTop = 20;    // settingsEditor2.css:205-207 no-results margin-top
 constexpr int kTocWidth = 200;             // settingsEditor2.ts:116
 constexpr int kTocMinWidth = 100;          // :115
 constexpr int kEditorMinWidth = 500;       // :117
@@ -60,6 +68,42 @@ constexpr int kDropdownPaddingX = 6;       // :663-672
 constexpr int kSearchHeight = 26;          // suggestEnabledInput.css:6-9
 constexpr int kSearchPaddingX = 6;         // :6-9
 constexpr int kTitleBottomPadding = 2;     // :397
+
+// The curated "Commonly Used" list (settingsLayout.ts:19-31), filtered to the
+// settings this build exposes. It is the one TOC entry VS Code synthesises.
+const char *const kCommonlyUsedKeys[] = {
+    "editor.fontSize", "editor.formatOnSave", "files.autoSave", "editor.tabSize",
+    "workbench.colorTheme",
+};
+
+// settingsLayout.ts:41-303, in TOC order. The category/subcategory strings are
+// stable logical ids; labels come from the string table (the exact VS Code
+// labels from settingsLayout.ts).
+struct TocGroupDef {
+    const char *category;
+    const char *subcategory;
+    Str label;
+    int level;
+};
+constexpr TocGroupDef kTocGroups[] = {
+    {"Commonly Used", "", Str::TocCommonlyUsed, 1},
+    {"Text Editor", "", Str::TocTextEditor, 1},
+    {"Text Editor", "Font", Str::TocFont, 2},
+    {"Text Editor", "Formatting", Str::TocFormatting, 2},
+    {"Text Editor", "Suggestions", Str::TocSuggestions, 2},
+    {"Text Editor", "Files", Str::TocFiles, 2},
+    {"Workbench", "", Str::TocWorkbench, 1},
+    {"Workbench", "Appearance", Str::TocAppearance, 2},
+    {"Features", "", Str::TocFeatures, 1},
+    {"Features", "Chat", Str::TocChat, 2},
+};
+
+const TocGroupDef *tocGroupFor(const std::string &category, const std::string &subcategory) {
+    for (const TocGroupDef &group : kTocGroups) {
+        if (category == group.category && subcategory == group.subcategory) return &group;
+    }
+    return nullptr;
+}
 
 // The search box is a real EDIT so typing works without a custom key handler.
 
@@ -130,12 +174,16 @@ bool SettingsEditor::create(HWND owner, const std::wstring &assetDir) {
     // EDIT with the same metrics behaves identically for one line of text and
     // keeps IME/composition support without a custom key handler.
     edit_ = CreateWindowExW(0, L"EDIT", L"",
-                            WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL | ES_MULTILINE,
-                            0, 0, 0, 0, window_, reinterpret_cast<HMENU>(1),
-                            GetModuleHandleW(nullptr), nullptr);
+                            WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL, 0, 0, 0, 0,
+                            window_, reinterpret_cast<HMENU>(1), GetModuleHandleW(nullptr),
+                            nullptr);
     if (edit_) {
         SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                      MAKELPARAM(S(kSearchPaddingX), S(kSearchPaddingX)));
+        // SuggestEnabledInput's placeholder (suggestEnabledInput.css:17-25): the
+        // EDIT's own cue banner keeps it crisp and IME-safe.
+        SendMessageW(edit_, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(T(Str::SettingsSearchPlaceholder)));
     }
 
     ensureFonts();
@@ -242,43 +290,36 @@ void SettingsEditor::rebuildToc() {
     toc_.clear();
     // settingsLayout.ts:41-303, filtered to the categories this build has rows in
     // (empty groups are pruned: settingsTree.ts:572-576).
-    static const struct {
-        const char *category;
-        const char *subcategory;
-    } kOrder[] = {
-        {"Commonly Used", ""},
-        {"Text Editor", ""},
-        {"Text Editor", "Font"},
-        {"Text Editor", "Formatting"},
-        {"Text Editor", "Suggestions"},
-        {"Text Editor", "Folding"},
-        {"Workbench", ""},
-        {"Workbench", "Appearance"},
-        {"Workbench", "Editor Management"},
-        {"Features", ""},
-        {"Features", "Files"},
-        {"Features", "Chat"},
-    };
-    for (const auto &entry : kOrder) {
+    for (const TocGroupDef &entry : kTocGroups) {
         bool present = false;
         if (std::strcmp(entry.category, "Commonly Used") == 0) {
-            // "Commonly Used" is synthesized, not a category any descriptor
-            // declares (settingsLayout.ts:19-39), so it is present whenever the
-            // curated keys exist at all.
-            present = true;
-        }
-        for (const SettingDescriptor &descriptor : settingDescriptors()) {
-            if (present) break;
-            if (descriptor.category != entry.category) continue;
-            if (entry.subcategory[0] != '\0' && descriptor.subcategory != entry.subcategory) {
-                continue;
+            for (const char *key : kCommonlyUsedKeys) {
+                for (const SettingDescriptor &descriptor : settingDescriptors()) {
+                    if (descriptor.key == key) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (present) break;
             }
-            present = true;
-            break;
+        }
+        if (!present) {
+            for (const SettingDescriptor &descriptor : settingDescriptors()) {
+                if (descriptor.category != entry.category) continue;
+                // A top-level TOC entry must stay when only its children have
+                // settings: Workbench has no direct rows but owns Appearance,
+                // and Features owns Chat. Checking the subcategory here pruned
+                // the parent and left its children looking orphaned.
+                if (entry.subcategory[0] != '\0' && descriptor.subcategory != entry.subcategory) {
+                    continue;
+                }
+                present = true;
+                break;
+            }
         }
         if (!present) continue;
         TocRow row;
-        row.label = widenUtf8(entry.subcategory[0] == '\0' ? entry.category : entry.subcategory);
+        row.label = T(entry.label);
         row.depth = entry.subcategory[0] == '\0' ? 0 : 1;
         row.category = entry.category;
         row.subcategory = entry.subcategory;
@@ -305,16 +346,34 @@ void SettingsEditor::selectCategory(const std::string &category,
 bool SettingsEditor::matchesQuery(const SettingDescriptor &descriptor) const {
     if (query_.empty()) return true;
     // settingsEditor2's query language: a bare term matches the key, label or
-    // description; `@modified` filters to changed settings.
-    const std::wstring needle = lowerCase(query_);
-    if (needle == L"@modified") return settingModified(*settings_, descriptor.key);
+    // description; `@modified` filters to changed settings and `@id:<text>`
+    // filters by setting id. Multiple tokens are ANDed.
+    const std::wstring query = lowerCase(query_);
     const std::wstring key = lowerCase(widenUtf8(descriptor.key));
     const std::wstring label = lowerCase(descriptor.label);
     const std::wstring description = lowerCase(descriptor.description);
-    if (key.find(needle) != std::wstring::npos) return true;
-    if (label.find(needle) != std::wstring::npos) return true;
-    if (description.find(needle) != std::wstring::npos) return true;
-    return false;
+    size_t start = 0;
+    while (start < query.size()) {
+        while (start < query.size() && iswspace(query[start])) ++start;
+        if (start >= query.size()) break;
+        size_t end = start;
+        while (end < query.size() && !iswspace(query[end])) ++end;
+        const std::wstring token = query.substr(start, end - start);
+        if (token == L"@modified") {
+            if (!settingModified(*settings_, descriptor.key)) return false;
+        } else if (token.rfind(L"@id:", 0) == 0) {
+            if (key.find(token.substr(4)) == std::wstring::npos) return false;
+        } else if (!token.empty() && token[0] == L'@') {
+            return false;
+        } else {
+            if (key.find(token) == std::wstring::npos && label.find(token) == std::wstring::npos &&
+                description.find(token) == std::wstring::npos) {
+                return false;
+            }
+        }
+        start = end;
+    }
+    return true;
 }
 
 int SettingsEditor::rebuildRows() {
@@ -322,34 +381,10 @@ int SettingsEditor::rebuildRows() {
     settingCount_ = 0;
     if (!settings_) return 0;
 
-    // "Commonly Used" is the curated list VS Code unshifts to the front
-    // (settingsLayout.ts:19-39).
-    static const char *const kCommonlyUsed[] = {
-        "editor.fontSize", "editor.formatOnSave", "files.autoSave", "editor.tabSize",
-        "workbench.colorTheme"};
-
     // With a query, the TOC filter is ignored and every matching setting is
-    // listed under its own category header (settingsSearchTocBehavior 'filter').
+    // listed under its TOC group (settingsSearchTocBehavior 'filter'). The
+    // synthesized "Commonly Used" entry is not repeated in search results.
     const bool searching = !query_.empty();
-
-    std::vector<std::string> groups;
-    auto addGroup = [&groups](const std::string &name) {
-        if (std::find(groups.begin(), groups.end(), name) == groups.end()) groups.push_back(name);
-    };
-    if (searching) {
-        for (const SettingDescriptor &descriptor : settingDescriptors()) {
-            if (!matchesQuery(descriptor)) continue;
-            addGroup(descriptor.subcategory.empty()
-                         ? descriptor.category
-                         : descriptor.category + " / " + descriptor.subcategory);
-        }
-    } else if (selectedCategory_ == "Commonly Used") {
-        groups.push_back("Commonly Used");
-    } else {
-        groups.push_back(selectedSubcategory_.empty()
-                             ? selectedCategory_
-                             : selectedCategory_ + " / " + selectedSubcategory_);
-    }
 
     auto pushSetting = [&](const SettingDescriptor &descriptor) {
         Row row;
@@ -365,42 +400,45 @@ int SettingsEditor::rebuildRows() {
         ++settingCount_;
     };
 
-    for (const std::string &group : groups) {
-        Row header;
-        header.header = true;
-        header.title = widenUtf8(group);
-        rows_.push_back(std::move(header));
-
-        if (searching) {
-            for (const SettingDescriptor &descriptor : settingDescriptors()) {
-                if (!matchesQuery(descriptor)) continue;
-                const std::string name =
-                    descriptor.subcategory.empty()
-                        ? descriptor.category
-                        : descriptor.category + " / " + descriptor.subcategory;
-                if (name != group) continue;
-                pushSetting(descriptor);
+    for (const TocGroupDef &group : kTocGroups) {
+        if (std::strcmp(group.category, "Commonly Used") == 0) {
+            if (searching) continue;
+            if (selectedCategory_ != "Commonly Used") continue;
+        } else if (!searching) {
+            // Selecting a category shows its direct settings and all of its TOC
+            // children; selecting a child shows only that child.
+            if (selectedCategory_ != group.category) continue;
+            if (!selectedSubcategory_.empty() && selectedSubcategory_ != group.subcategory) {
+                continue;
             }
-            continue;
         }
-        if (selectedCategory_ == "Commonly Used") {
-            for (const char *key : kCommonlyUsed) {
+
+        std::vector<const SettingDescriptor *> matches;
+        if (std::strcmp(group.category, "Commonly Used") == 0) {
+            for (const char *key : kCommonlyUsedKeys) {
                 for (const SettingDescriptor &descriptor : settingDescriptors()) {
                     if (descriptor.key == key) {
-                        pushSetting(descriptor);
+                        matches.push_back(&descriptor);
                         break;
                     }
                 }
             }
-            continue;
-        }
-        for (const SettingDescriptor &descriptor : settingDescriptors()) {
-            if (descriptor.category != selectedCategory_) continue;
-            if (!selectedSubcategory_.empty() && descriptor.subcategory != selectedSubcategory_) {
-                continue;
+        } else {
+            for (const SettingDescriptor &descriptor : settingDescriptors()) {
+                if (descriptor.category != group.category) continue;
+                if (std::strcmp(descriptor.subcategory.c_str(), group.subcategory) != 0) continue;
+                if (searching && !matchesQuery(descriptor)) continue;
+                matches.push_back(&descriptor);
             }
-            pushSetting(descriptor);
         }
+        if (matches.empty()) continue;
+
+        Row header;
+        header.header = true;
+        header.headerLevel = group.level;
+        header.title = T(group.label);
+        rows_.push_back(std::move(header));
+        for (const SettingDescriptor *descriptor : matches) pushSetting(*descriptor);
     }
     return settingCount_;
 }
@@ -410,8 +448,85 @@ void SettingsEditor::setQuery(const std::wstring &query) {
     scroll_ = 0;
     rebuildRows();
     layout();
-    InvalidateRect(window_, nullptr, TRUE);
+    if (window_) InvalidateRect(window_, nullptr, TRUE);
 }
+
+void SettingsEditor::applyQueryFromEdit(const std::wstring &query) {
+    if (edit_) {
+        SetWindowTextW(edit_, query.c_str());
+        SendMessageW(edit_, EM_SETSEL, static_cast<WPARAM>(query.size()),
+                     static_cast<LPARAM>(query.size()));
+    }
+    setQuery(query);
+}
+
+void SettingsEditor::toggleQueryToken(const std::wstring &token) {
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    while (start <= query_.size()) {
+        while (start < query_.size() && iswspace(query_[start])) ++start;
+        if (start >= query_.size()) break;
+        size_t end = start;
+        while (end < query_.size() && !iswspace(query_[end])) ++end;
+        parts.push_back(query_.substr(start, end - start));
+        start = end;
+    }
+    bool removed = false;
+    for (auto it = parts.begin(); it != parts.end();) {
+        if (*it == token) {
+            it = parts.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (!removed) parts.push_back(token);
+    std::wstring joined;
+    for (const std::wstring &part : parts) {
+        if (!joined.empty()) joined += L' ';
+        joined += part;
+    }
+    applyQueryFromEdit(joined);
+}
+
+void SettingsEditor::insertQueryText(const std::wstring &text) {
+    std::wstring next = query_;
+    if (!next.empty() && !iswspace(next.back())) next += L' ';
+    next += text;
+    applyQueryFromEdit(next);
+    if (edit_) {
+        SetFocus(edit_);
+        const int length = GetWindowTextLengthW(edit_);
+        SendMessageW(edit_, EM_SETSEL, static_cast<WPARAM>(length), static_cast<LPARAM>(length));
+    }
+}
+
+void SettingsEditor::showFilterPopup() {
+    std::vector<MenuItem> items{
+        {1, T(Str::SettingsFilterModified), L""},
+        {2, T(Str::SettingsFilterSettingId), L""},
+    };
+    POINT anchor{searchFilter_.left, searchFilter_.bottom + 2};
+    ClientToScreen(window_, &anchor);
+    const int chosen = showMenuPopup(window_, anchor.x, anchor.y, items.data(),
+                                     static_cast<int>(items.size()), theme_);
+    if (chosen == 1) {
+        toggleQueryToken(L"@modified");
+    } else if (chosen == 2) {
+        insertQueryText(L"@id:");
+    }
+}
+
+std::wstring SettingsEditor::resultCountText() const {
+    if (query_.empty()) return {};
+    if (settingCount_ <= 0) return T(Str::SettingsNoResults);
+    if (settingCount_ == 1) return T(Str::SettingsFoundOne);
+    wchar_t buffer[128];
+    swprintf_s(buffer, T(Str::SettingsFoundMany), settingCount_);
+    return buffer;
+}
+
+bool SettingsEditor::noResults() const { return !query_.empty() && settingCount_ == 0; }
 
 void SettingsEditor::setQueryForTest(const std::wstring &query) {
     if (edit_) SetWindowTextW(edit_, query.c_str());
@@ -420,11 +535,7 @@ void SettingsEditor::setQueryForTest(const std::wstring &query) {
 
 // ---------------------------------------------------------------- layout
 
-RECT SettingsEditor::searchRect() const {
-    return RECT{header_.left, header_.top + S(kHeaderMarginTop) + S(kHeaderPaddingTop),
-                header_.right, header_.top + S(kHeaderMarginTop) + S(kHeaderPaddingTop) +
-                                   S(kSearchHeight)};
-}
+RECT SettingsEditor::searchRect() const { return searchBox_; }
 
 RECT SettingsEditor::tocRect() const { return tocPanel_; }
 RECT SettingsEditor::listRect() const { return listPanel_; }
@@ -455,15 +566,18 @@ void SettingsEditor::layout() {
     const int height = client.bottom;
     if (width <= 0 || height <= 0) return;
 
-    // settingsEditor2.css:13-14: max-width 1200, centred.
+    // settingsEditor2.css:13-14: max-width 1200, centred. The header carries its
+    // own 24 px side padding (:28-29) and 11 px top margin (:26), and the split
+    // view starts 14 px below the 72 px header (:171-173).
     const int paneWidth = std::min(width, S(kMaxWidth));
     const int paneLeft = (width - paneWidth) / 2;
-
-    header_ = {paneLeft, 0, paneLeft + paneWidth, S(kHeaderHeight)};
-
-    // settingsEditor2.css:171-173: the split view starts 14 px below the header.
+    pane_ = {paneLeft, 0, paneLeft + paneWidth, height};
+    header_ = {paneLeft + S(kHeaderPaddingX), S(kHeaderMarginTop),
+               paneLeft + paneWidth - S(kHeaderPaddingX),
+               S(kHeaderMarginTop) + S(kHeaderHeight)};
     const int bodyTop = header_.bottom + S(kBodyMarginTop);
     const int bodyBottom = height;
+
     const bool narrow = width < S(kNarrowThreshold);
     const int tocWidth = narrow ? 0 : std::clamp(S(kTocWidth), S(kTocMinWidth),
                                                  std::max<int>(S(kTocMinWidth),
@@ -473,13 +587,64 @@ void SettingsEditor::layout() {
     listPanel_ = {divider_.right, bodyTop, paneLeft + paneWidth, bodyBottom};
 
     // Row geometry: a group header is a fixed 42 px, a setting row is measured
-    // from its text and control (settingsTree.ts:2493-2502).
+    // from its text and control (settingsTree.ts:2493-2502). The search widgets
+    // are measured in the same DC: the count badge's width changes the search
+    // field's width (settingsEditor2.ts:562-565).
     const RECT list = listRect();
     const int contentWidth = list.right - list.left;
     const int textWidth = std::max<int>(S(80), contentWidth - 2 * S(kRowPaddingX) -
                                                      S(kModifiedBarBox) * 2);
     HDC dc = GetDC(window_);
     HGDIOBJ old = SelectObject(dc, uiFont_);
+
+    const std::wstring countText = resultCountText();
+    int badgeTextWidth = 0;
+    if (!countText.empty()) {
+        SelectObject(dc, smallFont_);
+        RECT measure{0, 0, 0, 0};
+        DrawTextW(dc, countText.c_str(), -1, &measure,
+                  DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        badgeTextWidth = measure.right;
+    }
+    const int searchTop = header_.top + S(kHeaderPaddingTop);
+    const int searchHeight = S(kSearchHeight);
+    const int actionSize = S(kActionLabelSize);
+    const int controlsWidth = actionSize * 2;
+    const int buttonTop = searchTop + (searchHeight - actionSize) / 2;
+    searchFilter_ = {header_.right - S(1) - actionSize, buttonTop, header_.right - S(1),
+                     buttonTop + actionSize};
+    searchClear_ = {searchFilter_.left - actionSize, buttonTop, searchFilter_.left,
+                    buttonTop + actionSize};
+    const int countWidth = countText.empty() ? 0 : badgeTextWidth + 2 * S(kCountPaddingX) + S(3);
+    const int innerWidth = std::max<int>(0, header_.right - header_.left);
+    int searchWidth = innerWidth - S(10) - countWidth - controlsWidth - S(12);
+    searchWidth = std::max(1, searchWidth);
+    searchBox_ = {header_.left, searchTop, header_.left + searchWidth, searchTop + searchHeight};
+    countBadge_ = {};
+    if (!countText.empty()) {
+        const int badgeWidth = badgeTextWidth + 2 * S(kCountPaddingX);
+        countBadge_ = {searchClear_.left - S(3) - badgeWidth,
+                       searchTop + (searchHeight - S(18)) / 2,
+                       searchClear_.left - S(3),
+                       searchTop + (searchHeight + S(18)) / 2};
+    }
+
+    // Settings header controls: one "User" scope tab, the same 32-ish pixel row
+    // VS Code builds with padding 7px 8px 6.5px and a 13 px label.
+    const int tabsTop = searchBox_.bottom + S(kHeaderTabsGap);
+    headerTabs_ = {header_.left, tabsTop, header_.right, header_.bottom - 1};
+    userTab_ = {};
+    if (headerTabs_.bottom > headerTabs_.top) {
+        SelectObject(dc, uiFont_);
+        RECT tabMeasure{0, 0, 0, 0};
+        const std::wstring tabLabel = T(Str::SettingsScopeUser);
+        DrawTextW(dc, tabLabel.c_str(), -1, &tabMeasure,
+                  DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        userTab_ = {header_.left, tabsTop, header_.left + tabMeasure.right + 2 * S(kTabPaddingX),
+                    header_.bottom - 1};
+    }
+
+    SelectObject(dc, uiFont_);
     int y = 0;
     for (Row &row : rows_) {
         row.top = y;
@@ -490,9 +655,11 @@ void SettingsEditor::layout() {
             continue;
         }
         // Label: one line, then the description wrapped under it.
+        SelectObject(dc, boldFont_);
         RECT measure{0, 0, textWidth, 0};
         DrawTextW(dc, row.title.c_str(), -1, &measure, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         const int labelHeight = measure.bottom;
+        SelectObject(dc, uiFont_);
         RECT descMeasure{0, 0, textWidth, 0};
         DrawTextW(dc, row.description.c_str(), -1, &descMeasure,
                   DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
@@ -535,10 +702,14 @@ void SettingsEditor::layout() {
 
     clampScroll();
     if (edit_) {
-        const RECT search = searchRect();
-        SetWindowPos(edit_, HWND_TOP, search.left + S(kSearchPaddingX), search.top + S(2),
-                     std::max<int>(1, (search.right - search.left) - 2 * S(kSearchPaddingX)),
-                     std::max<int>(1, S(kSearchHeight) - S(4)), SWP_NOACTIVATE);
+        // The EDIT lives inside the 1 px border. Its 6 px horizontal margins are
+        // the input's padding (inputBox.css:17-22); letting the child own the
+        // border would erase it and make the box look like a bare grey bar.
+        const RECT search = searchBox_;
+        SetWindowPos(edit_, HWND_TOP, search.left + S(1), search.top + S(1),
+                     std::max<int>(1, (search.right - search.left) - 2 * S(1)),
+                     std::max<int>(1, (search.bottom - search.top) - 2 * S(1)),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -573,6 +744,22 @@ int SettingsEditor::tocRowAt(POINT point) const {
         if (y >= toc_[i].top && y < toc_[i].top + toc_[i].height) return static_cast<int>(i);
     }
     return -1;
+}
+
+int SettingsEditor::tocHitTestRowForTest(int row) const {
+    if (row < 0 || row >= static_cast<int>(toc_.size())) return -1;
+    const RECT toc = tocRect();
+    POINT point{toc.left + S(kTocIndent), toc.top + row * S(kTocRowHeight) + S(kTocRowHeight) / 2};
+    return tocRowAt(point);
+}
+
+void SettingsEditor::clickTocRowForTest(int row) {
+    if (row < 0 || row >= static_cast<int>(toc_.size())) return;
+    const RECT toc = tocRect();
+    const int x = toc.left + S(kTocIndent);
+    const int y = toc.top + row * S(kTocRowHeight) + S(kTocRowHeight) / 2;
+    SendMessageW(window_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    SendMessageW(window_, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
 }
 
 // ---------------------------------------------------------------- commit
@@ -694,61 +881,135 @@ void SettingsEditor::paint(HDC dc) {
 
     gdi::fillSolid(target, client, toColor(theme_.editorBackground));
     paintHeader(target);
-    paintToc(target);
-    paintRows(target);
+    if (noResults()) {
+        paintNoResults(target);
+    } else {
+        paintToc(target);
+        paintRows(target);
+    }
 
     if (target != dc) BitBlt(dc, 0, 0, width, height, target, 0, 0, SRCCOPY);
 }
 
+COLORREF SettingsEditor::settingsBorderColor() const {
+    // settingsEditorColorRegistry.ts:20 registers settings.headerBorder as
+    // PANEL_BORDER, which theme.ts:482-487 defines as #808080 at 35 %.
+    return gdi::blend(Rgba{0x80, 0x80, 0x80, 89}, theme_.editorBackground);
+}
+
 void SettingsEditor::paintHeader(HDC dc) {
     SetBkMode(dc, TRANSPARENT);
-    // The search box is the only header control this build renders; VS Code also
-    // shows the clear/filter/sort action bar and the "N Settings Found" badge,
-    // drawn here as a plain count so the row reads the same.
-    const RECT search = searchRect();
+    HGDIOBJ oldFont = SelectObject(dc, uiFont_);
+
+    // Search box: 1 px border, 2 px radius (inputBox.css:11), input colours.
+    const RECT search = searchBox_;
     gdi::fillSolid(dc, search, toColor(theme_.inputBackground));
     gdi::frameRounded(dc, search, toColor(theme_.inputBorder), S(2));
-
     if (edit_ && GetFocus() == edit_) {
         gdi::frameRounded(dc, search, toColor(theme_.focusBorder), S(2));
     }
 
-    HGDIOBJ old = SelectObject(dc, smallFont_);
-    SetTextColor(dc, toColor(theme_.descriptionForeground));
-    wchar_t count[64];
-    swprintf_s(count, L"%d", settingCount_);
-    RECT badge{search.right - S(40), search.top, search.right - S(4), search.bottom};
-    DrawTextW(dc, count, -1, &badge,
-              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, old);
+    // "N Settings Found" badge, present only while a search is active. The long
+    // badge uses padding 2px 3px and radius 2px (countBadge.css:6-24).
+    if (countBadge_.right > countBadge_.left && countBadge_.bottom > countBadge_.top) {
+        gdi::fillRounded(dc, countBadge_, toColor(theme_.badgeBackground), S(2));
+        SelectObject(dc, smallFont_);
+        SetTextColor(dc, toColor(theme_.badgeForeground));
+        RECT text = countBadge_;
+        InflateRect(&text, -S(kCountPaddingX), 0);
+        DrawTextW(dc, resultCountText().c_str(), -1, &text,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    // Action bar: clear search then filter dropdown (settingsEditor2.ts:763-777
+    // pushes clearInputAction followed by filterAction, label:false icon:true).
+    auto paintAction = [&](const RECT &button, bool hovered, bool enabled, const char *icon) {
+        if (hovered && enabled) {
+            gdi::fillRounded(dc, button, toColor(theme_.toolbarHoverBackground), S(5));
+        }
+        RECT glyph{button.left + (button.right - button.left - S(16)) / 2,
+                   button.top + (button.bottom - button.top - S(16)) / 2,
+                   button.left + (button.right - button.left + S(16)) / 2,
+                   button.top + (button.bottom - button.top + S(16)) / 2};
+        drawAssetIcon(dc, assetDir_, icon, enabled ? "normal" : "muted", glyph, 16, dpi_);
+    };
+    paintAction(searchClear_, hoverSearchClear_, !query_.empty(), "clear-all");
+    paintAction(searchFilter_, hoverSearchFilter_, true, "filter");
+
+    paintHeaderControls(dc);
+    SelectObject(dc, oldFont);
+}
+
+void SettingsEditor::paintHeaderControls(HDC dc) {
+    if (headerTabs_.bottom <= headerTabs_.top) return;
+    const int borderY = header_.bottom - 1;
+    // settingsEditor2.css:71-76: a 1 px rule under the User/Workspace switcher.
+    gdi::fillSolid(dc, RECT{headerTabs_.left, borderY, headerTabs_.right, borderY + 1},
+                   settingsBorderColor());
+    if (userTab_.right <= userTab_.left) return;
+    SelectObject(dc, uiFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kSettingsHeaderForeground);
+    RECT label{userTab_.left + S(kTabPaddingX), userTab_.top, userTab_.right - S(kTabPaddingX),
+               borderY};
+    DrawTextW(dc, T(Str::SettingsScopeUser), -1, &label,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    // settings-tabs-widget .action-label.checked has a 1 px bottom border in
+    // settings.headerForeground; it sits on top of the header rule.
+    gdi::fillSolid(dc, RECT{userTab_.left, borderY, userTab_.right, borderY + 1},
+                   kSettingsHeaderForeground);
+}
+
+void SettingsEditor::paintNoResults(HDC dc) {
+    // settingsEditor2.css:200-207: hidden except under `.no-results`, then a
+    // normal-weight message 20 px below the header, 24 px from the pane edge.
+    RECT message{header_.left, listPanel_.top + S(kNoResultsMarginTop), header_.right,
+                 listPanel_.top + S(kNoResultsMarginTop) + S(24)};
+    SelectObject(dc, uiFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, toColor(theme_.editorForeground));
+    DrawTextW(dc, T(Str::SettingsNoResults), -1, &message,
+              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 void SettingsEditor::paintToc(HDC dc) {
     if (tocPanel_.right <= tocPanel_.left) return;
     const RECT toc = tocPanel_;
     gdi::fillSolid(dc, toc, toColor(theme_.editorBackground));
-    // splitview.css:56-72: a 1 px separator between the two panes.
+    // splitview.css:56-72: a 1 px separator between the two panes, coloured
+    // settings.sashBorder (the same #808080 @ 35 % as the header rule).
     if (divider_.right > divider_.left) {
-        gdi::fillSolid(dc, divider_, toColor(theme_.editorBackground));
+        gdi::fillSolid(dc, divider_, settingsBorderColor());
     }
 
     HGDIOBJ old = SelectObject(dc, uiFont_);
     SetBkMode(dc, TRANSPARENT);
-    int y = toc.top - tocScroll_;
+    // TOC rows are stored content-relative. The old code stored toc.top + y here
+    // while tocRowAt() compared against a toc.top-relative click, which made
+    // clicks land tens of pixels below the visible row.
+    int y = 0;
     for (size_t i = 0; i < toc_.size(); ++i) {
         TocRow &row = toc_[i];
         row.top = y;
         row.height = S(kTocRowHeight);
         y += row.height;
-        if (row.top + row.height < toc.top || row.top > toc.bottom) continue;
+        const int screenTop = toc.top + row.top - tocScroll_;
+        if (screenTop + row.height < toc.top || screenTop > toc.bottom) continue;
         const bool selected = row.category == selectedCategory_ &&
                               row.subcategory == selectedSubcategory_ && query_.empty();
         // tocTree.ts:251-260: the selection is bold text, not a filled bar, and
-        // the background stays editor.background in every state.
+        // the background stays editor.background in every state. Non-selected
+        // entries use foreground at 90 % (settingsEditor2.css:298-301).
         SelectObject(dc, selected ? boldFont_ : uiFont_);
-        SetTextColor(dc, selected ? kSettingsHeaderForeground : toColor(theme_.foreground));
+        if (selected) {
+            SetTextColor(dc, kSettingsHeaderForeground);
+        } else {
+            Rgba textColour = theme_.foreground;
+            textColour.a = 230;
+            SetTextColor(dc, gdi::blend(textColour, theme_.editorBackground));
+        }
         RECT text{toc.left + S(kTocIndent) + S(row.depth) * S(kTocIndent) + S(kTocIndent),
-                  row.top, toc.right - S(4), row.top + row.height};
+                  screenTop, toc.right - S(4), screenTop + row.height};
         DrawTextW(dc, row.label.c_str(), -1, &text,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
@@ -792,7 +1053,7 @@ void SettingsEditor::paintRow(HDC dc, int index) {
     if (row.header) {
         // settingsEditor2.css:713-731: 26 px at level 1, 22 px at level 2, weight
         // 600, padding 10 px with a 15 px left inset.
-        SelectObject(dc, groupFont1_);
+        SelectObject(dc, row.headerLevel >= 2 ? groupFont2_ : groupFont1_);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, kSettingsHeaderForeground);
         RECT text{left + S(kGroupPaddingLeft), top + S(kGroupPadding),
@@ -803,11 +1064,10 @@ void SettingsEditor::paintRow(HDC dc, int index) {
     }
 
     const bool hovered = hoverRow_ == index;
-    const bool focused = edit_ && GetFocus() == edit_ && hovered;
     if (hovered) {
-        // settingsEditorColorRegistry.ts:51-56 / :44-49: 30 % / 60 % of #2A2D2E.
-        const Rgba over = hovered && !focused ? Rgba{0x2A, 0x2D, 0x2E, 77}
-                                              : Rgba{0x2A, 0x2D, 0x2E, 153};
+        // settingsEditorColorRegistry.ts:51-56 / :44-49: settings.rowHoverBackground
+        // = #2A2D2E at 30 % for a hovered row in the settings tree.
+        const Rgba over{0x2A, 0x2D, 0x2E, 77};
         gdi::fillSolid(dc, RECT{left, top, right, top + row.height},
                        gdi::blend(over, theme_.editorBackground));
     }
@@ -825,7 +1085,9 @@ void SettingsEditor::paintRow(HDC dc, int index) {
     const int textLeft = left + S(kRowPaddingX) + S(kModifiedBarBox);
     const int textRight = right - S(kRowPaddingX);
     SelectObject(dc, boldFont_);
-    SetTextColor(dc, toColor(theme_.foreground));
+    // settingsEditor2.css:184-187 / settingsTree.ts:966: label text is
+    // settings.headerForeground, not the general workbench foreground.
+    SetTextColor(dc, kSettingsHeaderForeground);
     RECT label{textLeft, top + S(kRowPaddingTop), textRight, top + S(kRowPaddingTop) + S(18)};
     DrawTextW(dc, row.title.c_str(), -1, &label,
               DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -849,11 +1111,14 @@ void SettingsEditor::paintRow(HDC dc, int index) {
         gdi::fillRounded(dc, control, toColor(theme_.inputBackground), S(kCheckboxRadius));
         gdi::frameRounded(dc, control, RGB(0x6B, 0x6B, 0x6B), S(kCheckboxRadius));
         if (on) {
-            SelectObject(dc, uiFont_);
-            SetTextColor(dc, RGB(0xF0, 0xF0, 0xF0));
-            RECT glyph = control;
-            DrawTextW(dc, L"\u2713", -1, &glyph,
-                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            // toggle.css:49: the check glyph is a 16 px codicon inside the 18 px
+            // box; the font raster is the same 4x-rendered one as the other
+            // chrome, never a text checkmark substituted from a UI font.
+            RECT glyph{control.left + (control.right - control.left - S(16)) / 2,
+                       control.top + (control.bottom - control.top - S(16)) / 2,
+                       control.left + (control.right - control.left + S(16)) / 2,
+                       control.top + (control.bottom - control.top + S(16)) / 2};
+            drawAssetIcon(dc, assetDir_, "check", "normal", glyph, 16, dpi_);
         }
     } else if (row.type == SettingEnum) {
         gdi::fillSolid(dc, control, toColor(theme_.inputBackground));
@@ -987,9 +1252,15 @@ LRESULT SettingsEditor::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const int row = rowAt(point);
             const int toc = tocRowAt(point);
-            if (row != hoverRow_ || toc != hoverToc_) {
+            const bool overClear =
+                !query_.empty() && gdi::contains(searchClear_, point);
+            const bool overFilter = gdi::contains(searchFilter_, point);
+            if (row != hoverRow_ || toc != hoverToc_ || overClear != hoverSearchClear_ ||
+                overFilter != hoverSearchFilter_) {
                 hoverRow_ = row;
                 hoverToc_ = toc;
+                hoverSearchClear_ = overClear;
+                hoverSearchFilter_ = overFilter;
                 InvalidateRect(window_, nullptr, FALSE);
             }
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
@@ -997,15 +1268,25 @@ LRESULT SettingsEditor::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (hoverRow_ != -1 || hoverToc_ != -1) {
+            if (hoverRow_ != -1 || hoverToc_ != -1 || hoverSearchClear_ || hoverSearchFilter_) {
                 hoverRow_ = -1;
                 hoverToc_ = -1;
+                hoverSearchClear_ = false;
+                hoverSearchFilter_ = false;
                 InvalidateRect(window_, nullptr, FALSE);
             }
             return 0;
         case WM_LBUTTONDOWN: {
             SetFocus(window_);
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (gdi::contains(searchClear_, point)) {
+                if (!query_.empty()) applyQueryFromEdit(L"");
+                return 0;
+            }
+            if (gdi::contains(searchFilter_, point)) {
+                showFilterPopup();
+                return 0;
+            }
             const int toc = tocRowAt(point);
             if (toc >= 0) {
                 selectCategory(toc_[static_cast<size_t>(toc)].category,
@@ -1061,11 +1342,12 @@ std::wstring SettingsEditor::diagnostics() const {
     swprintf_s(buffer,
                L"settings-ui client=%ldx%ld visible=%d query=[%ls] toc=%ldx%ld tocRows=%d "
                L"list=%ld,%ld settings=%d rows=%d scroll=%d header=%ld "
-               L"search=%ld,%ld,%ld,%ld",
+               L"search=%ld,%ld,%ld,%ld selected=[%hs/%hs] noResults=%d",
                client.right, client.bottom, visible() ? 1 : 0, query_.c_str(),
                toc.right - toc.left, toc.bottom - toc.top, static_cast<int>(toc_.size()),
                list.left, list.top, settingCount_, static_cast<int>(rows_.size()), scroll_,
-               header_.bottom, search.left, search.top, search.right, search.bottom);
+               header_.bottom, search.left, search.top, search.right, search.bottom,
+               selectedCategory_.c_str(), selectedSubcategory_.c_str(), noResults() ? 1 : 0);
     std::wstring out = buffer;
     for (size_t i = 0; i < rows_.size() && i < 6; ++i) {
         out += L" | ";
