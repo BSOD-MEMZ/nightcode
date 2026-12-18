@@ -1561,18 +1561,20 @@ constexpr Entry kStrings[] = {
      L"制表符大小",
      L"Tab 大小",
      L"タブ サイズ"}, // SettingTabSizeLabel
-    {L"The number of spaces a tab is equal to.",
-     L"一个制表符等于的空格数。",
-     L"與 Tab 相等的空格數量。",
-     L"1 つのタブに相当するスペースの数。"}, // SettingTabSizeDescription
+    {L"The number of spaces a tab is equal to. This setting is overridden based on the file contents "
+     L"when editor.detectIndentation is on.",
+     L"一个制表符等于的空格数。当 editor.detectIndentation 打开时，将根据文件内容替代此设置。",
+     L"與 Tab 相等的空格數量。當 editor.detectIndentation 開啟時，會根據檔案內容覆寫此設定。",
+     L"1 つのタブに相当するスペースの数。editor.detectIndentation がオンの場合、この設定はファイル コンテンツに基づいて上書きされます。"}, // SettingTabSizeDescription
     {L"Insert Spaces",
      L"插入空格",
      L"插入空格",
      L"スペースを挿入"}, // SettingInsertSpacesLabel
-    {L"Insert spaces when pressing Tab.",
-     L"按 Tab 时插入空格。",
-     L"在按 Tab 時插入空格。",
-     L"Tab キーを押すとスペースが挿入されます。"}, // SettingInsertSpacesDescription
+    {L"Insert spaces when pressing Tab. This setting is overridden based on the file contents when "
+     L"editor.detectIndentation is on.",
+     L"按 Tab 时插入空格。当 editor.detectIndentation 打开时，将根据文件内容替代此设置。",
+     L"在按 Tab 時插入空格。當 editor.detectIndentation 開啟時，會根據檔案內容覆寫此設定。",
+     L"Tab キーを押すとスペースが挿入されます。editor.detectIndentation がオンの場合、この設定はファイル コンテンツに基づいて上書きされます。"}, // SettingInsertSpacesDescription
     {L"Detect Indentation",
      L"检测缩进",
      L"偵測縮排",
