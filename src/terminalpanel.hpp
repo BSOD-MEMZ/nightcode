@@ -14,15 +14,12 @@
 
 #include <cstdint>
 #include <functional>
-#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "terminal.hpp"
 #include "theme.hpp"
-
-struct IWICImagingFactory;
 
 namespace nc {
 
@@ -211,7 +208,6 @@ private:
     void paintFind(HDC dc, const Bounds &bounds);
     void paintScrollbar(HDC dc, const Bounds &bounds);
     void drawIcon(HDC dc, const char *name, const char *variant, const RECT &box, int size);
-    HBITMAP loadIcon(const std::string &name, const char *variant, int size);
     HBITMAP memoryBitmap(HDC dc, int width, int height);
 
     void ensureSession();
@@ -311,13 +307,11 @@ private:
     HFONT countFont_ = nullptr;
     HFONT monoFont_ = nullptr;
     HFONT boldMonoFont_ = nullptr;
-    std::map<std::string, HBITMAP> iconCache_;
     HDC memDC_ = nullptr;
     HBITMAP memBitmap_ = nullptr;
     HGDIOBJ memOld_ = nullptr;
     int memWidth_ = 0;
     int memHeight_ = 0;
-    IWICImagingFactory *wic_ = nullptr;
     wchar_t pendingHighSurrogate_ = 0;
 };
 

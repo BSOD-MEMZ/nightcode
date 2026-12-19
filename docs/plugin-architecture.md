@@ -252,7 +252,7 @@ struct IChatBackend {
 
 - **主题**：`nc::Theme` 有 `std::string`/`std::vector`，不能跨 ABI。新增扁平 `NcTheme { uint32_t color[NC_COLOR_COUNT]; int32_t metric[NC_METRIC_COUNT]; char uiFont[64]; int32_t uiFontSizePx; int32_t dpi; }`（颜色 ARGB）；插件用 `nc.ui.theme()`，变更推 `NC_EVENT_THEME`。
 - **布局**：不给插件 `computeLayout()`。新增 `nc.ui.register_sidebar_view(id, title, create_fn, width_logical)`，host 在 `computeLayout()` 里把 `l.chat` 改成按注册宽度分配，再发 `NC_EVENT_RESIZE`；1:1 的边界仍由 `tokens.json` 决定。
-- **图标/字符串**：图标走 `nc.ui.draw_icon("chat-sparkle", "muted", rect)`（host 的 `assets/icons/`，近千个 PNG）；字符串走插件 `l10n/en.json`/`l10n/zh-CN.json`，`nc.i18n.locale()` 返回 `"zh-CN"`/`"en"`。绝不动 `kStrings`。
+- **图标/字符串**：图标走 `nc.ui.draw_icon("chat-sparkle", "muted", rect)`（host 的 `src/icons.cpp` 从 `assets/fonts/` 的 codicon/Seti 字体栅格化，无 PNG）；字符串走插件 `l10n/en.json`/`l10n/zh-CN.json`，`nc.i18n.locale()` 返回 `"zh-CN"`/`"en"`。绝不动 `kStrings`。
 - `ChatPanel::window_` 变成插件自己的 `WS_CHILD`，父窗口由 `create_fn` 参数给定（`SetParent` 到 `g_main` 会让 `clip` 排除算错）。验收：`--demo-chat` 仍能复现；插件禁用时 `Ctrl+Alt+I` 显示"AI 功能未安装"而非空面板。
 
 ### 7.4 (d) helper 进程
@@ -356,7 +356,7 @@ typedef struct NcChatProviderV1 {
 
 `GitHub Copilot` / `Copilot` 是 GitHub（Microsoft）的商标，在开发工具语境里已强绑定该产品，其商标指南禁止暗示背书。
 
-**本仓库已有一个具体风险**：`assets/icons/copilot-*.png` 由 `tools/make-icons.py` 从 codicon `U+EC1E`（`copilot`）与 `U+EC3A`（`copilot-large`）栅格化而来。codicon **字体**是 MIT，但那个 glyph 画的是 Copilot 品牌标识；在发布版 UI/安装包里当品牌用，风险高于收益。发布前：
+**此风险已经取消**：旧的 `assets/icons/copilot-*.png` 已删除，图标不再预烘成 PNG；代码中 Copilot 品牌的旧 codicon（`U+EC1E` / `U+EC3A`）也不要再加入 `src/iconglyphs.inc`。codicon 字体本身是 MIT，但那个 glyph 画的是 Copilot 品牌标识；发布前：
 
 - 名字：**NightCode Assist**（`nightcode.assist`）；备选 `NightCode AI`、`Inline Assist`。
 - 图标换 `sparkle`（`U+EC10`）或自有标记，不再生成 `copilot`/`copilot-large` 的产物。

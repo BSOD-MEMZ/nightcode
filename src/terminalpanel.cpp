@@ -2,14 +2,11 @@
 //
 // Painting is pure GDI into an offscreen bitmap (one BitBlt per frame, no
 // flicker); the terminal grid is a monospace cell grid, so DirectWrite would
-// only cost memory. Icons are the upstream codicon PNGs rasterised by
-// tools/make-icons.py and alpha-blended where they are needed.
+// only cost memory. Icons are codicon.ttf glyphs painted by src/icons.cpp.
 #include "terminalpanel.hpp"
 
 #include <commctrl.h>
-#include <objbase.h>
 #include <shlwapi.h>
-#include <wincodec.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -18,10 +15,10 @@
 #include <cstring>
 #include <cwctype>
 #include <iterator>
-#include <map>
 #include <regex>
 
 #include "i18n.hpp"
+#include "icons.hpp"
 #include "menupopup.hpp"
 
 namespace nc {
@@ -223,10 +220,6 @@ TerminalPanel::~TerminalPanel() {
         DeleteDC(memDC_);
     }
     if (memBitmap_) DeleteObject(memBitmap_);
-    for (auto &entry : iconCache_) {
-        if (entry.second) DeleteObject(entry.second);
-    }
-    if (wic_) wic_->Release();
 }
 
 int TerminalPanel::px(int logical) const { return MulDiv(logical, dpi_ > 0 ? dpi_ : 96, 96); }
@@ -1023,75 +1016,11 @@ const wchar_t *TerminalPanel::viewName() const {
 
 // ----------------------------------------------------------------- painting
 
-HBITMAP TerminalPanel::loadIcon(const std::string &name, const char *variant, int size) {
-    const std::wstring wide = utf8ToWide(name);
-    const std::string key = name + "-" + variant + "-" + std::to_string(size);
-    auto found = iconCache_.find(key);
-    if (found != iconCache_.end()) return found->second;
-
-    if (!wic_) {
-        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                         IID_PPV_ARGS(&wic_));
-        if (!wic_) {
-            iconCache_[key] = nullptr;
-            return nullptr;
-        }
-    }
-    const std::wstring path = assetDir_ + L"\\icons\\" + wide + L"-" + utf8ToWide(variant) +
-                              L"-" + std::to_wstring(size) + L".png";
-
-    HBITMAP bitmap = nullptr;
-    IWICBitmapDecoder *decoder = nullptr;
-    if (SUCCEEDED(wic_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                  WICDecodeMetadataCacheOnDemand, &decoder))) {
-        IWICBitmapFrameDecode *frame = nullptr;
-        decoder->GetFrame(0, &frame);
-        IWICFormatConverter *converter = nullptr;
-        if (frame && SUCCEEDED(wic_->CreateFormatConverter(&converter))) {
-            if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
-                                                WICBitmapDitherTypeNone, nullptr, 0.0,
-                                                WICBitmapPaletteTypeCustom))) {
-                BITMAPINFO info{};
-                info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                info.bmiHeader.biWidth = size;
-                info.bmiHeader.biHeight = -size;  // top-down
-                info.bmiHeader.biPlanes = 1;
-                info.bmiHeader.biBitCount = 32;
-                info.bmiHeader.biCompression = BI_RGB;
-                void *bits = nullptr;
-                bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-                if (bitmap && bits) {
-                    const UINT stride = static_cast<UINT>(size) * 4;
-                    if (FAILED(converter->CopyPixels(nullptr, stride, stride * size,
-                                                     static_cast<BYTE *>(bits)))) {
-                        DeleteObject(bitmap);
-                        bitmap = nullptr;
-                    }
-                }
-            }
-            converter->Release();
-        }
-        if (frame) frame->Release();
-        decoder->Release();
-    }
-    iconCache_[key] = bitmap;
-    return bitmap;
-}
-
 void TerminalPanel::drawIcon(HDC dc, const char *name, const char *variant, const RECT &box,
                              int sizePx) {
-    const int size = px(sizePx);
-    const int pref = size >= px(24) ? 32 : 16;    HBITMAP bitmap = loadIcon(name, variant, pref);
-    if (!bitmap) return;
-    HDC source = CreateCompatibleDC(dc);
-    if (!source) return;
-    HGDIOBJ previous = SelectObject(source, bitmap);
-    const int x = box.left + ((box.right - box.left) - size) / 2;
-    const int y = box.top + ((box.bottom - box.top) - size) / 2;
-    BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    AlphaBlend(dc, x, y, size, size, source, 0, 0, pref, pref, blend);
-    SelectObject(source, previous);
-    DeleteDC(source);
+    // Font glyph, rasterised at the exact pixel size by src/icons.cpp (4x
+    // supersampled). There are no per-variant PNGs any more.
+    nc::drawAssetIcon(dc, assetDir_, name, variant, box, sizePx, dpi_);
 }
 
 HBITMAP TerminalPanel::memoryBitmap(HDC dc, int width, int height) {

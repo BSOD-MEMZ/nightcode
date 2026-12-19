@@ -1886,6 +1886,9 @@ bool loadSetiTheme(const std::wstring &path) {
     if (file && file->isString()) g_setiFileDefinition = file->stringValue;
     const nc::Json *folder = root.find("folder");
     if (folder && folder->isString()) g_setiFolderDefinition = folder->stringValue;
+    // The definitions' glyphs and colours are also read by src/icons.cpp, which
+    // rasterises the vector icons at the requested size.
+    nc::loadSetiGlyphs(path);
     return true;
 }
 
@@ -1943,42 +1946,51 @@ ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &v
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
 
-    if (!g_wic) {
-        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                         IID_PPV_ARGS(&g_wic));
-        if (!g_wic) return nullptr;
-    }
-
-    std::wstring path = g_assetDir + L"\\icons\\" + wide + L"-" + variantWide + L"-" +
-                        std::to_wstring(pref) + L".png";
-    // Seti file-type icons are generated in the `normal` variant only: VS Code
-    // paints them in the icon theme's own fontColor and never recolours them for
-    // hover/selection, so asking for `active` (which is what a selected row does)
-    // must fall back instead of returning null and drawing nothing.
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
-        variantWide != L"normal") {
-        path = g_assetDir + L"\\icons\\" + wide + L"-normal-" + std::to_wstring(pref) + L".png";
-    }
     ID2D1Bitmap *bitmap = nullptr;
-    IWICBitmapDecoder *decoder = nullptr;
-    if (SUCCEEDED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                   WICDecodeMetadataCacheOnDemand, &decoder))) {
-        IWICBitmapFrameDecode *frame = nullptr;
-        decoder->GetFrame(0, &frame);
-
-        IWICFormatConverter *converter = nullptr;
-        if (frame && SUCCEEDED(g_wic->CreateFormatConverter(&converter))) {
-            if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
-                                                WICBitmapDitherTypeNone, nullptr, 0.0,
-                                                WICBitmapPaletteTypeCustom))) {
-                g_renderTarget->CreateBitmapFromWicBitmap(converter, nullptr, &bitmap);
-            }
-            converter->Release();
+    if (name.rfind("letterpress", 0) == 0) {
+        // The empty-editor letterpress graphic is an image, not a glyph in the
+        // icon fonts; keep loading it from its PNG.
+        if (!g_wic) {
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(&g_wic));
         }
-        if (frame) frame->Release();
-        decoder->Release();
+        IWICBitmapDecoder *decoder = nullptr;
+        if (g_wic &&
+            SUCCEEDED(g_wic->CreateDecoderFromFilename(
+                (g_assetDir + L"\\icons\\" + wide + L"-" + variantWide + L"-" +
+                 std::to_wstring(pref) + L".png").c_str(), nullptr, GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand, &decoder))) {
+            IWICBitmapFrameDecode *frame = nullptr;
+            decoder->GetFrame(0, &frame);
+            IWICFormatConverter *converter = nullptr;
+            if (frame && SUCCEEDED(g_wic->CreateFormatConverter(&converter))) {
+                if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
+                                                    WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                    WICBitmapPaletteTypeCustom))) {
+                    g_renderTarget->CreateBitmapFromWicBitmap(converter, nullptr, &bitmap);
+                }
+                converter->Release();
+            }
+            if (frame) frame->Release();
+            decoder->Release();
+        }
+    } else {
+        // VS Code's own codicon.ttf / seti.ttf, rasterised at `pref` pixels by
+        // src/icons.cpp (4x supersampled). The bitmap is still 96 DPI so the
+        // existing DIP geometry in drawIconVariant is unchanged.
+        int width = 0;
+        int height = 0;
+        const unsigned char *pixels = nc::loadIconPremultiplied(
+            g_assetDir, name.c_str(), variant.c_str(), pref, &width, &height);
+        if (pixels && width > 0 && height > 0) {
+            const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f);
+            g_renderTarget->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height)), pixels,
+                static_cast<UINT32>(width) * 4, &props, &bitmap);
+        }
     }
-
     g_iconCache[key] = bitmap;
     return bitmap;
 }
@@ -2039,6 +2051,12 @@ void discardRenderTarget() {
         g_brush->Release();
         g_brush = nullptr;
     }
+    // Bitmaps were created by the render target, so they go with it. Keeping
+    // them would hand the next target bitmaps owned by the discarded one.
+    for (auto &entry : g_iconCache) {
+        if (entry.second) entry.second->Release();
+    }
+    g_iconCache.clear();
     if (g_renderTarget) {
         g_renderTarget->Release();
         g_renderTarget = nullptr;

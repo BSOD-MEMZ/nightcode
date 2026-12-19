@@ -216,7 +216,7 @@ src/fileassociation.* Per-user file associations and file-type icons
 src/inlinechat.*    Ctrl+I inline chat popup (real backend, tools off)
 src/ghosttext.*     Layered ghost-text preview at the caret
 src/menupopup.*     Themed popup menu
-src/icons.*         PNG icon blitting for GDI windows
+src/icons.*         Runtime codicon/Seti vector icon rasteriser (no baked PNGs)
 src/search.*        Multithreaded find-in-files engine
 src/terminal.*      VT interpreter (scrollback, OSC titles) + ConPTY process
 src/terminalpanel.* Bottom panel: title bar, sessions, terminal grid, find widget
@@ -230,7 +230,7 @@ src/json.hpp        Minimal JSON parser
 tests/              Standalone test programs + runner, plus ConPTY probes
 themes/             dark_plus.json (VS Code theme), tokens.json (design tokens)
 assets/fonts/       codicon.ttf, seti.ttf (converted from seti.woff), vs-seti-icon-theme.json
-assets/icons/       generated PNGs, 16 and 32 px
+assets/icons/       letterpress image only (icons come from the fonts at runtime)
 docs/               Design notes, measurements, feature specs
 ```
 

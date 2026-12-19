@@ -641,7 +641,7 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Theme + token loading | `src/theme.cpp`, `themes/tokens.json` |
 | Touch gestures (tap / hold / pan / pinch / inertia) | `src/touch.cpp`, wired in `src/main.cpp` (`dispatchTouch`, `editorTouchScroll`, `shellTouchTap`) |
 | Strings | `src/i18n.cpp` (positional table, static_assert) |
-| Icon rasteriser | `tools/make-icons.py` (codicon + seti, 6 colour variants) |
+| Icon rasteriser | `src/icons.cpp` (codicon.ttf + seti.ttf at runtime, 4x supersampled, cached); `tools/make-icons.py` only regenerates `src/iconglyphs.inc` |
 
 ## Design notes from this round
 
@@ -653,9 +653,11 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 - **Terminal find metrics**: 419 px wide, 4 px padding, 20×20 buttons with 3 px gaps, 73 px
   result column, 13 px input font, placeholder "Find". Enter = previous, Shift+Enter = next
   (VS Code's inverted binding for the terminal).
-- **Icons** are still baked PNGs because DirectWrite cannot see `AddFontMemResourceEx`
-  fonts. `make-icons.py` now emits `normal`, `muted`, `active`, `red`, `yellow`, `blue`
-  variants so the Problems list can use the real severity colours without hand-drawing.
+- **Icons are vector fonts now, not baked PNGs.** `src/icons.cpp` renders `codicon.ttf`
+  and `seti.ttf` at the requested pixel size (4x supersampled, tinted, cached); Seti colours
+  come from `vs-seti-icon-theme.json`. The 1 976 icon PNGs (1.82 MB) were deleted and
+  `assets/icons/` keeps only the letterpress image. Measured by `tests/icons_test.cpp`;
+  the D2D shell reads premultiplied BGRA via `loadIconPremultiplied()`.
 
 ## Suggested next steps
 

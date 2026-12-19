@@ -112,8 +112,9 @@ src/vcdialog.*        VS Code modal dialog widget (scrim + 48 px codicon + text 
                       replaces MessageBoxW for every prompt
 src/infobar.*         VS Code notification toast, bottom-right, auto-dismiss 10/12/15 s
 src/minimap.*         Editor minimap: minimap.ts layout math + 1x2 px character atlas
-src/icons.*           Asset PNG alpha-blitting for GDI windows (shared icon cache) plus
-                      drawCodiconGlyph(), which draws codicon.ttf at any pixel size
+src/icons.*           Runtime vector icon rasteriser: codicon.ttf and seti.ttf glyphs
+                      are rendered at the requested pixel size (4x supersampled), tinted
+                      and cached; no baked PNG icons. Also draws Scintilla RGBA markers
 src/touch.*           Touch gesture model: VS Code's Gesture thresholds (tap / hold /
                       pan / pinch) plus release inertia; no Win32 (unit tested)
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
@@ -136,7 +137,7 @@ themes/               dark_plus.json / dark_vs.json / dark_modern.json, the two 
                       tokens.json (design tokens)
 prompts/              Runtime system prompts; kanade.md is the editable persona
 docs/                 Design notes; see "Where to look first"
-tools/make-icons.py   Rasterises codicon.ttf and seti.ttf into assets/icons
+tools/make-icons.py   Writes src/iconglyphs.inc (codicon name -> codepoint table)
 ```
 
 Two seams matter more than anything else:
@@ -347,11 +348,14 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   once truncated `README.md` to 0 bytes (because the read returned empty and the write
   persisted it). Use the `edit` tool, which errors when the old text is absent. After any
   scripted write, check the file size.
-- **Run `python tools/make-icons.py` after adding a codicon, and check `git status assets/`.**
-  The generator only writes `<name>-<variant>-<size>.png`; a handful of legacy variant-less
-  files (`caption-close-16.png`, `letterpress-dark-normal-260.png`) exist in git from an older
-  layout and are **not** produced by it, so a regeneration deletes them. Restore them with
-  `git checkout -- assets/icons/caption-*.png assets/icons/letterpress-*.png`.
+- **Icons are vector fonts, not baked PNGs.** `assets/icons/` holds only the
+  letterpress image; chrome and file icons are rasterised at runtime by `src/icons.cpp`
+  from `assets/fonts/codicon.ttf` and `seti.ttf`. Adding a codicon means editing the
+  `CODICONS` table in `tools/make-icons.py` and running `python tools/make-icons.py`,
+  which regenerates `src/iconglyphs.inc` (name -> codepoint; checked in). There is no
+  PNG regeneration step any more. A name missing from the table is a silent no-icon, not
+  a build error, and a Seti name is valid only after `loadSetiGlyphs()` has parsed the
+  theme JSON (`loadSetiTheme()` does this at startup).
 
 **Git / Source Control**
 - **The SCM action button is not "always Commit".** `scmButtonModel()` reproduces
@@ -457,10 +461,9 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   pins it. The `--ext-check` dump widens too (`%ls`, not `%hs`, which double-encodes under
   the C locale).
 - **The generic row icon is VS Code's, not an invention.** An extension without an image
-  gets `Codicon.extensionsLarge` (0xEC48, `extensionsIcons.ts:10`) rasterised at 42 px
-  (`extensionsWidgets.css:7-10`); a disabled row draws it at 0.5 opacity. Regenerate with
-  `python tools/make-icons.py` (the 42 px `extensions-large-*` set is emitted separately
-  because 42 is not in `SIZES`).
+  gets `Codicon.extensionsLarge` (0xEC48, `extensionsIcons.ts:10`) at 42 px
+  (`extensionsWidgets.css:7-10`); a disabled row draws it at 0.5 opacity. `extensions-large`
+  is in the codicon table; the 42 px size comes from `g_theme.extensionsIconSize`.
 - **The market shows VS Code's indeterminate bar while it loads.** Fetching `index.json`
   or installing sets `setExtensionBusy(true)`; `paintExtensionProgressBar` reproduces
   `progressbar.css` (2 px container, 2 % bit, `#0E70C0` from `progressbar.ts:79`, 4 s
@@ -509,18 +512,30 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **Use `T(nc::Str::...)` for every user-visible string.** The palette matches both the
   localised and English label (`TEnglish`), so an ASCII query still finds 保存.
 - **Never draw an icon by hand.** Chrome glyphs come from codicon.ttf, file types from Seti +
-  `vs-seti-icon-theme.json`, rasterised by `tools/make-icons.py`.
-- **Rasterise at 4x and downsample; never draw a codicon at 16 px directly.** FreeType
-  hinting at 16 px shrank glyphs to 9–10 px (small close/plus/Aa) and clipped replace and
-  replace-all, whose ink is wider than the em box. The generator now centres the 4x ink with
-  a 1 px guard and clamps oversized glyphs. Seti ink is scaled to fill the row (`fit=True`).
+  `vs-seti-icon-theme.json`. `src/icons.cpp` resolves names (`close`, `layout-panel`, or
+  `seti-_cpp`), renders the glyph at the exact requested pixel size, and caches it.
+- **Rasterise at 4x and downsample; never draw a codicon at 16 px directly.** Direct 16 px
+  hinting shrank glyphs to 9–10 px and clipped replace and replace-all, whose ink is wider
+  than the em box. `renderGlyphMask()` draws at 4x into a grayscale DIB, crops the ink,
+  clamps it to `(size - 2) * 4`, centres it, and box-filters to the output size. Seti ink is
+  scaled to fill the row (`fit=true`); codicon keeps its designed size unless it would be
+  clipped. Do not replace this with `TextOutW` at the target size.
+- **Codicon names come from `src/iconglyphs.inc`, generated from `tools/make-icons.py`; Seti
+  glyphs and colours are loaded from the theme JSON at startup** (`loadSetiGlyphs`,
+  `fontCharacter` + `fontColor`). A `seti-<definition>` name is valid only after that load,
+  which `loadSetiTheme()` does. Unknown names return null; never guess a glyph.
+- **The D2D shell gets premultiplied BGRA from `loadIconPremultiplied()`** and creates its
+  bitmap at 96 DPI with the same `pref` (16/32/42/260) sizing as before, so DIP geometry is
+  unchanged. Bitmaps belong to the render target: `discardRenderTarget()` releases
+  `g_iconCache`. The letterpress graphic is the one image still loaded from a PNG.
 - **Seti resolution is extension → language id → icon.** `cpp` is only listed under the
   theme's `languageIds`; reading just `fileExtensions` gave every `.cpp` the `_default`
   icon. Folders have no Seti definition in this theme; they use codicon `folder` /
   `folder-opened`.
-- **`loadIconBitmap` must pick the asset by requested size, not DPI.** 24 px activity-bar
-  icons were loading the 16 px PNG and stretching it (`pref` was DPI-only), which is why they
-  looked soft and small. It now uses 32 px for `sizeDip >= 24` and caches by size.
+- **`loadIconBitmap` picks the raster size by requested size, not DPI.** 24 px activity-bar
+  icons were loading a 16 px asset and stretching it, which looked soft and small. It still
+  picks 32 px for `sizeDip >= 24` (and 42/260 where the scale needs it); the vector source
+  is rasterised at that size instead of read from a PNG. The cache key is name-variant-pref.
 - **CJK text breaks between characters, not at spaces.** `wrapRuns` (chatmarkdown.cpp) used to
   treat a whitespace-delimited run as one word, so a Chinese sentence was a single token: the
   line ended early at the previous Latin word ("现在是 23") and the sentence could only be
@@ -544,7 +559,7 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   (SC_AUTOCOMPLETE_FIXED_SIZE)` in `configureEditor()` switches it to `WS_BORDER`;
   `src/suggestlist.cpp` then subclasses the HWND (owner = the editor, class `ListBoxX`, found
   with `EnumThreadWindows`), paints the 1 px `editorSuggestWidget.border`, the kind icon
-  (codicon glyph, or the Seti PNG for path entries), the label with the prefix in
+  (codicon glyph, or the Seti glyph for path entries), the label with the prefix in
   `editorSuggestWidget.highlightForeground`, the dimmed `detail` column and the
   `list.activeSelectionBackground` bar. Row height is Scintilla's line height, which is also
   VS Code's suggest itemHeight. High contrast doubles the frame to 2 px and draws the focused
