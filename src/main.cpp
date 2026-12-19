@@ -25,7 +25,6 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
-#include <wincodec.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <versionhelpers.h>
@@ -131,7 +130,6 @@ IDWriteTextFormat *g_fmtIcons = nullptr;
 IDWriteTextFormat *g_fmtCodicon = nullptr;
 IDWriteTextFormat *g_fmtSeti = nullptr;
 std::wstring g_assetDir;
-IWICImagingFactory *g_wic = nullptr;
 std::map<std::wstring, ID2D1Bitmap *> g_iconCache;
 std::wstring g_uiFontFamily;
 
@@ -1937,59 +1935,38 @@ ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &v
                                    int sizeDip) {
     const std::wstring wide = widen(name);
     const std::wstring variantWide = widen(variant);
-    // Pick the smallest asset that is not upscaled: 24 px activity-bar icons need
-    // the 32 px PNG, otherwise the 16 px one is stretched and looks blurry/small.
-    // Sizes above 32 px get their own asset (the empty-group letterpress is 260 px);
-    // stretching a 32 px bitmap that far would be visibly soft.
-    const int pref = sizeDip > 32 ? sizeDip : ((sizeDip >= 24 || g_dpi >= 144) ? 32 : 16);
-    const std::wstring key = wide + L"-" + variantWide + L"-" + std::to_wstring(pref);
+    // Every icon is vector now, so rasterise at the exact size it is drawn at.
+    // The old fixed 16/32 PNG picks were why the 20 px welcome rows and 24 px
+    // activity icons were resampled (soft), and why a 24 px icon at 150% was
+    // still only 24 device pixels rather than crisp at its final size.
+    const int rasterSize = std::max(1, sizeDip);
+    const std::wstring key = wide + L"-" + variantWide + L"-" + std::to_wstring(rasterSize);
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
 
     ID2D1Bitmap *bitmap = nullptr;
-    if (name.rfind("letterpress", 0) == 0) {
-        // The empty-editor letterpress graphic is an image, not a glyph in the
-        // icon fonts; keep loading it from its PNG.
-        if (!g_wic) {
-            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                             IID_PPV_ARGS(&g_wic));
-        }
-        IWICBitmapDecoder *decoder = nullptr;
-        if (g_wic &&
-            SUCCEEDED(g_wic->CreateDecoderFromFilename(
-                (g_assetDir + L"\\icons\\" + wide + L"-" + variantWide + L"-" +
-                 std::to_wstring(pref) + L".png").c_str(), nullptr, GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand, &decoder))) {
-            IWICBitmapFrameDecode *frame = nullptr;
-            decoder->GetFrame(0, &frame);
-            IWICFormatConverter *converter = nullptr;
-            if (frame && SUCCEEDED(g_wic->CreateFormatConverter(&converter))) {
-                if (SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
-                                                    WICBitmapDitherTypeNone, nullptr, 0.0,
-                                                    WICBitmapPaletteTypeCustom))) {
-                    g_renderTarget->CreateBitmapFromWicBitmap(converter, nullptr, &bitmap);
-                }
-                converter->Release();
-            }
-            if (frame) frame->Release();
-            decoder->Release();
-        }
+    int width = 0;
+    int height = 0;
+    const unsigned char *pixels = nullptr;
+    if (name == "logo") {
+        // The empty-editor graphic is assets/svg/logo.svg, filled with the old
+        // letterpress image's colour (black at 30% opacity).
+        pixels = nc::loadMonochromeSvgPremultiplied(g_assetDir, "\\svg\\logo.svg", rasterSize,
+                                                    nc::Rgba{0, 0, 0, 255}, 0.30f, &width,
+                                                    &height);
     } else {
-        // VS Code's own codicon.ttf / seti.ttf, rasterised at `pref` pixels by
-        // src/icons.cpp (4x supersampled). The bitmap is still 96 DPI so the
-        // existing DIP geometry in drawIconVariant is unchanged.
-        int width = 0;
-        int height = 0;
-        const unsigned char *pixels = nc::loadIconPremultiplied(
-            g_assetDir, name.c_str(), variant.c_str(), pref, &width, &height);
-        if (pixels && width > 0 && height > 0) {
-            const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-                96.0f, 96.0f);
-            g_renderTarget->CreateBitmap(
-                D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height)), pixels,
-                static_cast<UINT32>(width) * 4, &props, &bitmap);
-        }
+        pixels = nc::loadIconPremultiplied(g_assetDir, name.c_str(), variant.c_str(),
+                                           rasterSize, &width, &height);
+    }
+    if (pixels && width > 0 && height > 0) {
+        // 96 DPI bitmap metadata: drawIconVariant's D() scaling then maps the
+        // pixel buffer 1:1 onto the device pixels of the icon box.
+        const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
+            96.0f);
+        g_renderTarget->CreateBitmap(
+            D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height)), pixels,
+            static_cast<UINT32>(width) * 4, &props, &bitmap);
     }
     g_iconCache[key] = bitmap;
     return bitmap;
@@ -3865,14 +3842,15 @@ void paintWelcome(const Layout &l) {
              static_cast<float>(S(24)));
 }
 
-// The empty editor group: VS Code shows the letterpress graphic and, below it, a
+// The empty editor group: the NightCode logo watermark and, below it, a
 // two-column table of command names and keybindings.
 //   editorgroupview.css:32-40  .editor-group-watermark { max-width: 290px; margin:auto }
 //   :80-84                     .watermark-box { border-spacing: 11px 17px }
 //   :86-91                     dl { opacity: .8; color: editorWatermark.foreground }
 //   :93-96                     dt { text-align: right; letter-spacing: 0.04em }
-// The graphic itself is VS Code's letterpress-dark.svg, rendered at 4x and
-// downsampled by the icon pipeline; a hand-drawn copy would be an invented asset.
+// The graphic is assets/svg/logo.svg, rasterised by src/icons.cpp (4x
+// supersampled) and recoloured to the old letterpress image's black-at-30%
+// watermark tone; the SVG stays the only source.
 void paintEmptyEditorGroup(const Layout &l) {
     fillRect(l.editor, g_theme.editorBackground);
     const std::vector<nc::EmptyGroupRow> rows = nc::emptyGroupRows(g_rootDir.empty());
@@ -3889,10 +3867,10 @@ void paintEmptyEditorGroup(const Layout &l) {
     int y = centerY - totalHeight / 2;
     if (y < l.editor.top) y = l.editor.top;
 
-    // editorWatermark.foreground = transparent(editorForeground, 0.6) in dark
-    // (editorGroupWatermark.ts:193); the SVG carries its own 0.3 opacity.
+    // The logo keeps the old letterpress watermark's colour: black at 30%
+    // opacity (logo.svg's own #884499 is recoloured by the rasteriser).
     const int artLeft = centerX - artSize / 2;
-    ID2D1Bitmap *bitmap = loadIconBitmap("letterpress-dark", false, 260);
+    ID2D1Bitmap *bitmap = loadIconBitmap("logo", false, 260);
     if (bitmap) {
         g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(static_cast<float>(artLeft),
                                                        static_cast<float>(y),

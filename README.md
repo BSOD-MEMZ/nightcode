@@ -31,7 +31,7 @@ primary development machine has 4 GB of RAM.
 | Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, all-match highlighting, `1 of N` counts, replace one/all, wrap-around | ✅ |
 | Find in files (`Ctrl+Shift+F`): workspace-scoped, 8-thread engine, mmap; results are a file → match tree with the matched span highlighted and the `N results in M files` summary | ✅ |
 | Commit graph (Source Control activity item / `Ctrl+Shift+G`): parents, lanes coloured with VS Code's `charts.*`, refs, short hash and author, click + wheel/arrow navigation | ✅ read-only |
-| Welcome page matching VS Code 1.104.0's getting-started index (1200 px grid, Start list, Recent, "Show welcome page on startup"); closing the last tab leaves the empty editor group with the letterpress watermark | ✅ |
+| Welcome page matching VS Code 1.104.0's getting-started index (1200 px grid, Start list, Recent, "Show welcome page on startup"); closing the last tab leaves the empty editor group with the NightCode logo watermark (assets/svg/logo.svg, same black-at-30% tone as the old letterpress image) | ✅ |
 | Languages: 30 Lexilla modes + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake), status-bar mode, Ctrl+K M picker | ✅ |
 | LSP client: per-language server discovery and start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua, Ruby, PHP, CMake, TOML, HTML/CSS/JSON/YAML servers); diagnostics, Ctrl+Space semantic completion, F12 definition, `Shift+Alt+F` formatting | ✅ when the server is installed |
 | Format Document (`Shift+Alt+F`) through the active language server's `textDocument/formatting`, one undo step | ✅ |
@@ -39,7 +39,7 @@ primary development machine has 4 GB of RAM.
 | Undo / redo, cut/copy/paste, select-all (Scintilla native bindings) | ✅ |
 | Open Folder + explorable file tree (chevrons, MDL2 icons, click to open) | ✅ |
 | Menu bar: VS Code 1.104 order (File / Edit / Selection / View / Go / Terminal / Help), Chinese mnemonics `文件(F)`, 35 px title-bar row, command centre | ✅ |
-| Welcome page and empty-editor-group layout follow VS Code 1.104.0 CSS (`gettingStarted.css`, `editorgroupview.css`); the letterpress art is the upstream SVG | ✅ |
+| Welcome page and empty-editor-group layout follow VS Code 1.104.0 CSS (`gettingStarted.css`, `editorgroupview.css`); the empty-group art is the NightCode `assets/svg/logo.svg` watermark | ✅ |
 | Large files (>20 MB): document created with `SC_DOCUMENTOPTION_STYLES_NONE`, no style array | ✅ |
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
@@ -230,7 +230,8 @@ src/json.hpp        Minimal JSON parser
 tests/              Standalone test programs + runner, plus ConPTY probes
 themes/             dark_plus.json (VS Code theme), tokens.json (design tokens)
 assets/fonts/       codicon.ttf, seti.ttf (converted from seti.woff), vs-seti-icon-theme.json
-assets/icons/       letterpress image only (icons come from the fonts at runtime)
+assets/icons/       no icon PNGs: chrome and file types come from fonts at runtime
+assets/svg/         logo.svg (empty-editor watermark, rasterised at runtime)
 docs/               Design notes, measurements, feature specs
 ```
 

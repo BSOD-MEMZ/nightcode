@@ -41,6 +41,15 @@ const unsigned char *loadIconPremultiplied(const std::wstring &assetDir, const c
                                            const char *variant, int pixelSize, int *width,
                                            int *height);
 
+// Premultiplied BGRA pixels for the empty-editor logo, rasterised from a
+// monochrome SVG (the one-path M/L/Z even-odd artwork in assets/svg) at
+// `pixelSize` square and tinted with `colour` at `opacity`. The SVG itself is
+// the source; no PNG is baked.
+const unsigned char *loadMonochromeSvgPremultiplied(const std::wstring &assetDir,
+                                                    const char *relativePath, int pixelSize,
+                                                    Rgba colour, float opacity, int *width,
+                                                    int *height);
+
 // Reads the icon definitions of VS Code's vs-seti-icon-theme.json: each
 // definition's fontCharacter and fontColor. Call once at startup.
 bool loadSetiGlyphs(const std::wstring &themeJsonPath);

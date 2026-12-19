@@ -96,6 +96,27 @@ int main() {
         check(muted, "muted variant is #CCCCCC");
     }
 
+    // --- activity-bar glyphs: the bottom of the em box must not be cut ------
+    const char *activityGlyphs[] = {"files", "search", "scm", "run", "extensions"};
+    const int activitySizes[] = {24, 32};
+    for (const char *name : activityGlyphs) {
+        for (int size : activitySizes) {
+            const unsigned char *pixels =
+                nc::loadIconPremultiplied(L"assets", name, "normal", size, &width, &height);
+            int x0, y0, x1, y1, covered;
+            if (pixels) {
+                alphaBounds(pixels, width, height, 4, 3, &x0, &y0, &x1, &y1, &covered);
+            } else {
+                x0 = y0 = x1 = y1 = covered = 0;
+            }
+            char label[80];
+            std::snprintf(label, sizeof(label), "%s at %d px keeps a bottom margin", name, size);
+            std::printf("     %-10s %2d bbox=%d,%d..%d,%d ink=%dx%d\n", name, size, x0, y0, x1,
+                        y1, pixels ? x1 - x0 + 1 : 0, pixels ? y1 - y0 + 1 : 0);
+            check(pixels != nullptr && covered > 0 && y1 <= size - 2 && x1 <= size - 2, label);
+        }
+    }
+
     // --- arbitrary pixel size: no fixed 16/32 asset any more ----------------
     const unsigned char *close24 =
         nc::loadIconPremultiplied(L"assets", "close", "active", 24, &width, &height);
@@ -148,6 +169,40 @@ int main() {
             }
         }
         check(straight, "RGBA pixels are straight (not premultiplied) for Scintilla");
+    }
+
+    // --- welcome-page size: exactly 20 px, not a 16 px bitmap stretched ------
+    const unsigned char *welcome =
+        nc::loadIconPremultiplied(L"assets", "file-add", "normal", 20, &width, &height);
+    check(welcome != nullptr && width == 20 && height == 20,
+          "welcome icon rasterises at the requested 20 px");
+
+    // --- empty-editor logo: assets/svg/logo.svg at letterpress's colour -----
+    int logoWidth = 0, logoHeight = 0;
+    const unsigned char *logo = nc::loadMonochromeSvgPremultiplied(
+        L"assets", "\\svg\\logo.svg", 260, nc::Rgba{0, 0, 0, 255}, 0.30f, &logoWidth,
+        &logoHeight);
+    check(logo != nullptr && logoWidth == 260 && logoHeight == 260,
+          "logo.svg rasterises to a 260 px bitmap");
+    if (logo) {
+        int x0, y0, x1, y1, covered;
+        alphaBounds(logo, logoWidth, logoHeight, 4, 3, &x0, &y0, &x1, &y1, &covered);
+        int maxAlpha = 0;
+        int solidAlpha = 0;
+        bool black = true;
+        for (int i = 0; i < logoWidth * logoHeight; ++i) {
+            const int a = logo[i * 4 + 3];
+            if (a > maxAlpha) maxAlpha = a;
+            if (a >= 70) ++solidAlpha;
+            if (a > 0 && logo[i * 4 + 0] + logo[i * 4 + 1] + logo[i * 4 + 2] != 0) black = false;
+        }
+        std::printf("     logo bbox=%d,%d..%d,%d covered=%d maxAlpha=%d solid=%d\n", x0, y0, x1,
+                    y1, covered, maxAlpha, solidAlpha);
+        check(covered > 10000 && x0 >= 0 && y0 >= 0 && x1 <= 259 && y1 <= 259,
+              "logo fills the square without touching the box edge");
+        check(black, "logo is recoloured black (old letterpress colour)");
+        check(maxAlpha >= 70 && maxAlpha <= 90 && solidAlpha > 5000,
+              "logo solid fill is black at 30% opacity (~77 alpha)");
     }
 
     // --- GDI blend path used by the dialog, toast and suggestion list ------

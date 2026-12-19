@@ -348,14 +348,15 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   once truncated `README.md` to 0 bytes (because the read returned empty and the write
   persisted it). Use the `edit` tool, which errors when the old text is absent. After any
   scripted write, check the file size.
-- **Icons are vector fonts, not baked PNGs.** `assets/icons/` holds only the
-  letterpress image; chrome and file icons are rasterised at runtime by `src/icons.cpp`
+- **Icons are vector fonts, not baked PNGs.** `assets/icons/` holds only the KanadeAI
+  avatar images; chrome and file icons are rasterised at runtime by `src/icons.cpp`
   from `assets/fonts/codicon.ttf` and `seti.ttf`. Adding a codicon means editing the
   `CODICONS` table in `tools/make-icons.py` and running `python tools/make-icons.py`,
   which regenerates `src/iconglyphs.inc` (name -> codepoint; checked in). There is no
   PNG regeneration step any more. A name missing from the table is a silent no-icon, not
   a build error, and a Seti name is valid only after `loadSetiGlyphs()` has parsed the
-  theme JSON (`loadSetiTheme()` does this at startup).
+  theme JSON (`loadSetiTheme()` does this at startup). The empty-editor graphic is
+  `assets/svg/logo.svg`, rasterised by the same module (it is not a font glyph).
 
 **Git / Source Control**
 - **The SCM action button is not "always Commit".** `scmButtonModel()` reproduces
@@ -520,22 +521,39 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   clamps it to `(size - 2) * 4`, centres it, and box-filters to the output size. Seti ink is
   scaled to fill the row (`fit=true`); codicon keeps its designed size unless it would be
   clipped. Do not replace this with `TextOutW` at the target size.
+- **The GDI glyph canvas must be 3× the work size, not 2×.** `TextOutW`'s cell is
+  `tmHeight` ≈ 1.05–1.1 em, and codicon glyphs reach the em bottom (`files`, `scm`). With
+  the text origin at `(work, work)` a 2× canvas cut the bottom rows off those icons (the
+  "图标底边被裁切" report). `tests/icons_test.cpp` asserts a bottom margin for all five
+  activity-bar glyphs at 24 and 32 px.
+- **The D2D shell rasterises each icon at exactly `sizeDip`, not at a 16/32 bucket.** Fixed
+  buckets resampled 20 px welcome icons (16→20) and 24 px activity icons (32→24), which is
+  why the welcome Start rows stayed blurry after the first vector pass. `rasterSize =
+  sizeDip` and a 96 DPI bitmap mean `drawIconVariant`'s `D()` scaling maps the buffer 1:1
+  onto device pixels.
 - **Codicon names come from `src/iconglyphs.inc`, generated from `tools/make-icons.py`; Seti
   glyphs and colours are loaded from the theme JSON at startup** (`loadSetiGlyphs`,
   `fontCharacter` + `fontColor`). A `seti-<definition>` name is valid only after that load,
   which `loadSetiTheme()` does. Unknown names return null; never guess a glyph.
-- **The D2D shell gets premultiplied BGRA from `loadIconPremultiplied()`** and creates its
-  bitmap at 96 DPI with the same `pref` (16/32/42/260) sizing as before, so DIP geometry is
-  unchanged. Bitmaps belong to the render target: `discardRenderTarget()` releases
-  `g_iconCache`. The letterpress graphic is the one image still loaded from a PNG.
+- **The D2D shell gets premultiplied BGRA from `loadIconPremultiplied()`** (or
+  `loadMonochromeSvgPremultiplied()` for the logo) and creates its bitmap at 96 DPI, sized
+  exactly `sizeDip`. Bitmaps belong to the render target: `discardRenderTarget()` releases
+  `g_iconCache`. No icons are loaded from PNGs; the only image assets in `assets/icons/`
+  are the KanadeAI avatars.
+- **`assets/svg/logo.svg` is the empty-editor graphic, recoloured at raster time.** The SVG
+  has one even-odd path of only M/L/Z segments with its own `#884499` fill; `src/icons.cpp`
+  (`ensureSvgLogo`) scanline-fills the path at 4x, then tints it black at 30% opacity
+  (alpha 77), the same watermark tone the old `letterpress-dark-normal-260.png` had. The
+  caller is `loadIconBitmap("logo", false, 260)` in `paintEmptyEditorGroup`. Keep the SVG
+  as the source; do not bake a PNG back.
 - **Seti resolution is extension → language id → icon.** `cpp` is only listed under the
   theme's `languageIds`; reading just `fileExtensions` gave every `.cpp` the `_default`
   icon. Folders have no Seti definition in this theme; they use codicon `folder` /
   `folder-opened`.
-- **`loadIconBitmap` picks the raster size by requested size, not DPI.** 24 px activity-bar
-  icons were loading a 16 px asset and stretching it, which looked soft and small. It still
-  picks 32 px for `sizeDip >= 24` (and 42/260 where the scale needs it); the vector source
-  is rasterised at that size instead of read from a PNG. The cache key is name-variant-pref.
+- **`loadIconBitmap` uses the requested size directly.** The old 16/32 PNG buckets were
+  removed: a 24 px activity icon, 20 px welcome icon or 42 px extensions icon is rasterised
+  at exactly that many pixels and scaled 1:1 by `D()`. The cache key is name-variant-size;
+  do not reintroduce `pref` bucketing for vector icons.
 - **CJK text breaks between characters, not at spaces.** `wrapRuns` (chatmarkdown.cpp) used to
   treat a whitespace-delimited run as one word, so a Chinese sentence was a single token: the
   line ended early at the previous Latin word ("现在是 23") and the sentence could only be

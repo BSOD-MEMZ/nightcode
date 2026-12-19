@@ -40,7 +40,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
 | Frameless window: client covers the whole window, maximised client == work area, 16 px caption glyphs | ✅ | measured: normal client 944×648 == window rect; maximised client 1024×728 == work area |
 | Welcome page (VS Code 1.104 getting-started index): 1200 px grid, Start/Recent, footer checkbox | ✅ | `tests/welcomepage_test.cpp`; screenshot |
-| Empty editor group when the last tab closes: letterpress + command/keybinding table | ✅ | `--demo-empty` (tabs=0, watermark rows); screenshot |
+| Empty editor group when the last tab closes: NightCode `assets/svg/logo.svg` watermark (black at 30% opacity) + command/keybinding table | ✅ | `--demo-empty` (tabs=0, watermark rows); screenshot |
 | Scintilla editor, Lexilla highlighting for 30 languages + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake) | ✅ | `--diag` style dump; `--language python` proves the per-tab lexer switch; `tests/languages_test.cpp` |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
 | Design tokens from VS Code 1.104.0 + 1.148.0 search/SCM/chat/welcome overrides (`themes/tokens.json`) | ✅ 237 metrics / 118 colours | `python -c json.load` |
@@ -656,8 +656,10 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 - **Icons are vector fonts now, not baked PNGs.** `src/icons.cpp` renders `codicon.ttf`
   and `seti.ttf` at the requested pixel size (4x supersampled, tinted, cached); Seti colours
   come from `vs-seti-icon-theme.json`. The 1 976 icon PNGs (1.82 MB) were deleted and
-  `assets/icons/` keeps only the letterpress image. Measured by `tests/icons_test.cpp`;
-  the D2D shell reads premultiplied BGRA via `loadIconPremultiplied()`.
+  `assets/icons/` has no icon PNGs left. The empty-editor watermark is `assets/svg/logo.svg`
+  rasterised at runtime and recoloured black at 30% opacity (the old letterpress tone).
+  Measured by `tests/icons_test.cpp`; exact `sizeDip` rasterisation fixed the blurry 20 px
+  welcome icons and the 3x glyph canvas removed the bottom-edge clipping on activity icons.
 
 ## Suggested next steps
 

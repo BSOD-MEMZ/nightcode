@@ -189,7 +189,10 @@ bool renderGlyphMask(const std::wstring &assetDir, int fontIndex, unsigned codep
     if (!ensureGlyphFont(assetDir, fontIndex)) return false;
 
     const int work = size * 4;
-    const int canvasSize = work * 2;
+    // GDI's TextOut cell is about 1.05–1.1 em tall (`tmHeight`), and codicon ink
+    // reaches the bottom of the em box (files, scm). A 2x canvas with the text
+    // origin at (work, work) cut those glyphs' bottom rows off; 3x leaves room.
+    const int canvasSize = work * 3;
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = canvasSize;
@@ -303,25 +306,14 @@ bool renderGlyphMask(const std::wstring &assetDir, int fontIndex, unsigned codep
     return true;
 }
 
-const GlyphBitmap *ensureGlyph(const std::wstring &assetDir, int fontIndex, unsigned codepoint,
-                               int size, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    const std::string key = std::to_string(fontIndex) + "|" + std::to_string(codepoint) + "|" +
-                            std::to_string(size) + "|" + std::to_string(r) + "," +
-                            std::to_string(g) + "," + std::to_string(b) + "," +
-                            std::to_string(a);
-    auto found = g_glyphCache.find(key);
-    if (found != g_glyphCache.end()) return &found->second;
-
-    std::vector<unsigned char> mask;
-    if (!renderGlyphMask(assetDir, fontIndex, codepoint, size, fontIndex != 0, mask)) {
-        return nullptr;
-    }
+GlyphBitmap buildGlyphBitmap(const std::vector<unsigned char> &mask, int size, uint8_t r,
+                             uint8_t g, uint8_t b, uint8_t a) {
     GlyphBitmap glyph;
     glyph.width = size;
     glyph.height = size;
     glyph.premul.resize(static_cast<size_t>(size) * size * 4);
     glyph.rgba.resize(static_cast<size_t>(size) * size * 4);
-    for (size_t i = 0; i < mask.size(); ++i) {
+    for (size_t i = 0; i < mask.size() && i < static_cast<size_t>(size) * size; ++i) {
         const int alpha = (mask[i] * a + 127) / 255;
         glyph.premul[i * 4 + 0] = static_cast<unsigned char>((b * alpha + 127) / 255);
         glyph.premul[i * 4 + 1] = static_cast<unsigned char>((g * alpha + 127) / 255);
@@ -347,7 +339,219 @@ const GlyphBitmap *ensureGlyph(const std::wstring &assetDir, int fontIndex, unsi
         if (glyph.bitmap) DeleteObject(glyph.bitmap);
         glyph.bitmap = nullptr;
     }
-    auto inserted = g_glyphCache.emplace(key, std::move(glyph));
+    return glyph;
+}
+
+const GlyphBitmap *ensureGlyph(const std::wstring &assetDir, int fontIndex, unsigned codepoint,
+                               int size, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const std::string key = std::to_string(fontIndex) + "|" + std::to_string(codepoint) + "|" +
+                            std::to_string(size) + "|" + std::to_string(r) + "," +
+                            std::to_string(g) + "," + std::to_string(b) + "," +
+                            std::to_string(a);
+    auto found = g_glyphCache.find(key);
+    if (found != g_glyphCache.end()) return &found->second;
+
+    std::vector<unsigned char> mask;
+    if (!renderGlyphMask(assetDir, fontIndex, codepoint, size, fontIndex != 0, mask)) {
+        return nullptr;
+    }
+    auto inserted = g_glyphCache.emplace(key, buildGlyphBitmap(mask, size, r, g, b, a));
+    return &inserted.first->second;
+}
+
+// ------------------------------------------------------- monochrome SVG logo
+//
+// The empty-editor graphic is assets/svg/logo.svg: one even-odd path made only
+// of M/L/Z segments (M with implicit line-to). That is small enough for a
+// rasteriser of its own, so the SVG stays the source and no PNG needs to be
+// baked. The path is filled black at 30% opacity, the colour the old
+// letterpress-dark-normal-260.png carried (its pixels were black, alpha ~77).
+struct SvgPoint {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+struct SvgShape {
+    float viewX = 0.0f;
+    float viewY = 0.0f;
+    float viewW = 256.0f;
+    float viewH = 256.0f;
+    std::vector<std::vector<SvgPoint>> polygons;
+};
+
+bool parseSvgNumber(const char *&p, float &value) {
+    while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+    if (!*p) return false;
+    char *end = nullptr;
+    value = std::strtof(p, &end);
+    if (end == p) return false;
+    p = end;
+    return true;
+}
+
+bool parseSvgPath(const std::string &data, std::vector<std::vector<SvgPoint>> &polygons) {
+    const char *p = data.c_str();
+    char command = 0;
+    float curX = 0.0f, curY = 0.0f, startX = 0.0f, startY = 0.0f;
+    std::vector<SvgPoint> current;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+        if (!*p) break;
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) {
+            command = *p++;
+        } else if (!command) {
+            return false;
+        }
+        bool ok = true;
+        if (command == 'M' || command == 'm') {
+            float x = 0.0f, y = 0.0f;
+            ok = parseSvgNumber(p, x) && parseSvgNumber(p, y);
+            if (ok) {
+                if (command == 'm') {
+                    x += curX;
+                    y += curY;
+                }
+                if (!current.empty()) polygons.push_back(current);
+                current.clear();
+                current.push_back({x, y});
+                curX = startX = x;
+                curY = startY = y;
+                command = command == 'M' ? 'L' : 'l';
+            }
+        } else if (command == 'L' || command == 'l') {
+            float x = 0.0f, y = 0.0f;
+            ok = parseSvgNumber(p, x) && parseSvgNumber(p, y);
+            if (ok) {
+                if (command == 'l') {
+                    x += curX;
+                    y += curY;
+                }
+                current.push_back({x, y});
+                curX = x;
+                curY = y;
+            }
+        } else if (command == 'H' || command == 'h') {
+            float x = 0.0f;
+            ok = parseSvgNumber(p, x);
+            if (ok) {
+                curX = command == 'h' ? curX + x : x;
+                current.push_back({curX, curY});
+            }
+        } else if (command == 'V' || command == 'v') {
+            float y = 0.0f;
+            ok = parseSvgNumber(p, y);
+            if (ok) {
+                curY = command == 'v' ? curY + y : y;
+                current.push_back({curX, curY});
+            }
+        } else if (command == 'Z' || command == 'z') {
+            if (!current.empty()) {
+                current.push_back({startX, startY});
+                polygons.push_back(current);
+                current.clear();
+            }
+            curX = startX;
+            curY = startY;
+            command = 0;
+        } else {
+            return false;  // unsupported command: refuse rather than draw wrong
+        }
+        if (!ok) return false;
+    }
+    if (!current.empty()) polygons.push_back(current);
+    return !polygons.empty();
+}
+
+bool loadSvgShape(const std::wstring &assetDir, const char *relativePath, SvgShape &shape) {
+    const std::string text =
+        readTextFile(assetDir + widenUtf8(relativePath ? relativePath : ""));
+    if (text.empty()) return false;
+
+    const size_t viewBox = text.find("viewBox=");
+    if (viewBox != std::string::npos) {
+        const size_t quote = text.find_first_of("\"'", viewBox);
+        if (quote != std::string::npos) {
+            const char q = text[quote];
+            const size_t end = text.find(q, quote + 1);
+            if (end != std::string::npos) {
+                const char *p = text.c_str() + quote + 1;
+                float values[4] = {0.0f, 0.0f, 256.0f, 256.0f};
+                bool ok = true;
+                for (float &value : values) ok = ok && parseSvgNumber(p, value);
+                if (ok && values[2] > 0.0f && values[3] > 0.0f) {
+                    shape.viewX = values[0];
+                    shape.viewY = values[1];
+                    shape.viewW = values[2];
+                    shape.viewH = values[3];
+                }
+            }
+        }
+    }
+
+    size_t d = text.find(" d=\"");
+    char quote = '"';
+    if (d == std::string::npos) {
+        d = text.find(" d='");
+        quote = '\'';
+    }
+    if (d == std::string::npos) return false;
+    const size_t start = d + 4;
+    const size_t end = text.find(quote, start);
+    if (end == std::string::npos) return false;
+    return parseSvgPath(text.substr(start, end - start), shape.polygons);
+}
+
+const GlyphBitmap *ensureSvgLogo(const std::wstring &assetDir, const char *relativePath,
+                                 int size, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const std::string key = std::string("svg|") + (relativePath ? relativePath : "") + "|" +
+                            std::to_string(size) + "|" + std::to_string(r) + "," +
+                            std::to_string(g) + "," + std::to_string(b) + "," +
+                            std::to_string(a);
+    auto found = g_glyphCache.find(key);
+    if (found != g_glyphCache.end()) return &found->second;
+
+    SvgShape shape;
+    if (!loadSvgShape(assetDir, relativePath, shape) || size <= 0) return nullptr;
+
+    // 4x supersampled scanline fill (even-odd): scanlines cross every edge and
+    // alternate inside/outside; that handles the three subpaths of logo.svg.
+    const int scale = 4;
+    const int work = size * scale;
+    const float sx = static_cast<float>(work) / shape.viewW;
+    const float sy = static_cast<float>(work) / shape.viewH;
+    std::vector<unsigned char> workMask(static_cast<size_t>(work) * work, 0);
+    std::vector<float> crossings;
+    for (int y = 0; y < work; ++y) {
+        const float py = static_cast<float>(y) + 0.5f;
+        crossings.clear();
+        for (const auto &polygon : shape.polygons) {
+            const size_t count = polygon.size();
+            for (size_t i = 0; i < count; ++i) {
+                const SvgPoint &p0 = polygon[i];
+                const SvgPoint &p1 = polygon[(i + 1) % count];
+                const float x0 = (p0.x - shape.viewX) * sx;
+                const float y0 = (p0.y - shape.viewY) * sy;
+                const float x1 = (p1.x - shape.viewX) * sx;
+                const float y1 = (p1.y - shape.viewY) * sy;
+                if ((y0 <= py && y1 > py) || (y1 <= py && y0 > py)) {
+                    crossings.push_back(x0 + (py - y0) * (x1 - x0) / (y1 - y0));
+                }
+            }
+        }
+        std::sort(crossings.begin(), crossings.end());
+        for (size_t i = 0; i + 1 < crossings.size(); i += 2) {
+            const int x0 = std::max(0, std::min(work - 1,
+                static_cast<int>(std::ceil(crossings[i] - 0.5f))));
+            const int x1 = std::max(0, std::min(work - 1,
+                static_cast<int>(std::ceil(crossings[i + 1] - 0.5f)) - 1));
+            if (x1 >= x0) {
+                std::memset(&workMask[static_cast<size_t>(y) * work + x0], 255,
+                            static_cast<size_t>(x1 - x0 + 1));
+            }
+        }
+    }
+    const std::vector<unsigned char> mask = resampleMask(workMask, work, work, size, size);
+    auto inserted = g_glyphCache.emplace(key, buildGlyphBitmap(mask, size, r, g, b, a));
     return &inserted.first->second;
 }
 
@@ -473,6 +677,24 @@ const unsigned char *loadIconPremultiplied(const std::wstring &assetDir, const c
     }
     const GlyphBitmap *glyph =
         ensureGlyph(assetDir, fontIndex, codepoint, pixelSize, r, g, b, 255);
+    if (!glyph) return nullptr;
+    if (width) *width = glyph->width;
+    if (height) *height = glyph->height;
+    return glyph->premul.data();
+}
+
+const unsigned char *loadMonochromeSvgPremultiplied(const std::wstring &assetDir,
+                                                    const char *relativePath, int pixelSize,
+                                                    Rgba colour, float opacity, int *width,
+                                                    int *height) {
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (!relativePath || pixelSize <= 0) return nullptr;
+    const int alpha = std::clamp(static_cast<int>(std::lround(colour.a * opacity)), 0, 255);
+    if (alpha <= 0) return nullptr;
+    const GlyphBitmap *glyph =
+        ensureSvgLogo(assetDir, relativePath, pixelSize, colour.r, colour.g, colour.b,
+                      static_cast<uint8_t>(alpha));
     if (!glyph) return nullptr;
     if (width) *width = glyph->width;
     if (height) *height = glyph->height;

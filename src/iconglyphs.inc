@@ -87,6 +87,7 @@ static const CodiconEntry kCodiconTable[] = {
     {"search-stop", 0xEB4Eu},
     {"send", 0xEC0Fu},
     {"settings", 0xEB51u},
+    {"source-control", 0xEA68u},
     {"sparkle", 0xEC10u},
     {"split-horizontal", 0xEB56u},
     {"stop-circle", 0xEBA5u},

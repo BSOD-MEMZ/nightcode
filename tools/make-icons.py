@@ -26,6 +26,8 @@ CODICONS = {
     # Settings search filter (codicon.filter, 0xEAF1 in codiconsLibrary.ts).
     "filter": 0xEAF1,
     "scm": 0xEA68,
+    # Welcome page "Clone Repository" row uses the codicon's own name.
+    "source-control": 0xEA68,
     "run": 0xEB2C,
     "settings": 0xEB51,
     # Activity bar: the Extensions container (codicon.css `codicon-extensions`).
