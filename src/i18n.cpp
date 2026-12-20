@@ -2399,6 +2399,22 @@ constexpr Entry kStrings[] = {
     {L"This action is irreversible!", L"此操作不可撤销！", L"此操作無法復原！",
      L"この操作は元に戻せません。"},
     {L"Delete Permanently", L"永久删除", L"永久刪除", L"完全に削除"},
+    {L"Outline", L"大纲", L"大綱", L"アウトライン"},
+    {L"KanadeAI proposed changes", L"KanadeAI 提议的更改", L"KanadeAI 提議的變更",
+     L"KanadeAI が提案した変更"},
+    {L"Keep", L"保留", L"保留", L"保持"},
+    {L"Undo All Edits", L"撤销所有编辑", L"復原所有編輯", L"すべての編集を元に戻す"},
+    {L"Change %d", L"更改 %d", L"變更 %d", L"変更 %d"},
+    {L"New file", L"新文件", L"新檔案", L"新しいファイル"},
+    {L"Delete file", L"删除文件", L"刪除檔案", L"ファイルを削除"},
+    {L"Binary file", L"二进制文件", L"二進位檔案", L"バイナリ ファイル"},
+    {L"Undo Last AI Edit", L"撤销上一次 AI 编辑", L"復原上一次 AI 編輯",
+     L"最後の AI 編集を元に戻す"},
+    {L"There is no AI edit to undo.", L"没有可撤销的 AI 编辑。", L"沒有可復原的 AI 編輯。",
+     L"元に戻せる AI 編集はありません。"},
+    {L"AI edit undone.", L"已撤销 AI 编辑。", L"已復原 AI 編輯。", L"AI 編集を元に戻しました。"},
+    {L"Could not undo AI edit: %s", L"无法撤销 AI 编辑：%s", L"無法復原 AI 編輯：%s",
+     L"AI 編集を元に戻せませんでした: %s"},
 };
 
 Language g_language = Language::English;

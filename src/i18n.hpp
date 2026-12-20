@@ -602,6 +602,18 @@ enum class Str {
     ExplorerDeleteConfirmPermanentFolder,
     ExplorerDeleteIrreversible,
     ExplorerDeletePermanently,
+    Outline,
+    AiReviewTitle,
+    AiKeep,
+    AiUndoAllEdits,
+    AiChange,
+    AiNewFile,
+    AiDeleteFile,
+    AiBinaryFile,
+    AiUndoLastEdit,
+    AiUndoUnavailable,
+    AiCheckpointRestored,
+    AiUndoFailed,
     Count
 };
 
