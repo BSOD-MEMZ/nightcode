@@ -147,6 +147,33 @@ CODICONS = {
     "circle": 0xEABC,
     # Editor tabs and breadcrumbs.
     "symbol-file": 0xEB60,
+    # Outline DocumentSymbol kinds (SymbolKinds.toIcon, languages.ts:1565-1604;
+    # codepoints from codiconsLibrary.ts).
+    "symbol-module": 0xEA8B,
+    "symbol-namespace": 0xEA8B,
+    "symbol-package": 0xEA8B,
+    "symbol-class": 0xEB5B,
+    "symbol-method": 0xEA8C,
+    "symbol-property": 0xEB65,
+    "symbol-field": 0xEB5F,
+    "symbol-constructor": 0xEA8C,
+    "symbol-enum": 0xEA95,
+    "symbol-interface": 0xEB61,
+    "symbol-function": 0xEA8C,
+    "symbol-variable": 0xEA88,
+    "symbol-constant": 0xEB5D,
+    "symbol-string": 0xEB8D,
+    "symbol-number": 0xEA90,
+    "symbol-boolean": 0xEA8F,
+    "symbol-array": 0xEA8A,
+    "symbol-object": 0xEA8B,
+    "symbol-key": 0xEA93,
+    "symbol-null": 0xEA8F,
+    "symbol-enum-member": 0xEB5E,
+    "symbol-struct": 0xEA91,
+    "symbol-event": 0xEA86,
+    "symbol-operator": 0xEB64,
+    "symbol-type-parameter": 0xEA92,
     "fold-down": 0xEAF3,
 }
 
@@ -166,6 +193,11 @@ CODICON_VARIANTS = {
     # (chat.css:1957, baseColors.ts:21-23).
     "green": (137, 209, 133),
     "error": (244, 135, 113),
+    # Outline symbol icons: suggestlist.cpp's symbol colours (symbolIcons.ts dark
+    # registry values, also used by the suggest widget and symbol picker).
+    "symbol-purple": (177, 128, 215),
+    "symbol-blue": (117, 190, 255),
+    "symbol-orange": (238, 157, 40),
 }
 
 
