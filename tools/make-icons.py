@@ -53,6 +53,9 @@ CODICONS = {
     "info": 0xEA74,
     "plug": 0xEB2D,
     "plus": 0xEA60,
+    # Explorer view title actions: codiconsLibrary.ts newFile 0xea7f, newFolder 0xea80.
+    "new-file": 0xEA7F,
+    "new-folder": 0xEA80,
     "split-horizontal": 0xEB56,
     "trash": 0xEA81,
     "clear-all": 0xEABF,

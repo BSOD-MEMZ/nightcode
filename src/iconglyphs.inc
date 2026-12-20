@@ -66,6 +66,8 @@ static const CodiconEntry kCodiconTable[] = {
     {"list-tree", 0xEB86u},
     {"loading", 0xEABEu},
     {"more", 0xEA7Cu},
+    {"new-file", 0xEA7Fu},
+    {"new-folder", 0xEA80u},
     {"output", 0xEB9Du},
     {"pinned", 0xEBA0u},
     {"pinned-dirty", 0xEBB2u},

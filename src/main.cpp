@@ -69,6 +69,7 @@
 #include "extensions.hpp"
 #include "extensionsview.hpp"
 #include "editorstate.hpp"
+#include "explorerops.hpp"
 #include "httpget.hpp"
 #include "links.hpp"
 #include "menupopup.hpp"
@@ -159,6 +160,10 @@ bool g_sessionCheck = false;
 // Set when the command line carries a demo/probe flag. Writing the real
 // workspace-state file from a probe would restore demo tabs on the next launch.
 bool g_sessionDisabled = false;
+// --explorer-check: drives Explorer new/rename/delete against build\explorer-check
+// and writes build\explorer-check.txt.
+bool g_explorerCheck = false;
+bool g_explorerAutoConfirm = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
@@ -598,6 +603,19 @@ bool confirmCloseTab(int index);
 void saveEditorSession(bool closing);
 void restoreEditorSession();
 void sessionCheckProbe();
+void explorerCheckProbe();
+void explorerBeginNew(bool folder);
+void explorerBeginRename(int row);
+bool explorerCommitEdit(bool fromBlur);
+void explorerCancelEdit();
+void showExplorerContextMenu(int row, POINT screen);
+void explorerDeleteAt(int row, bool permanent);
+void explorerNewFile();
+void explorerNewFolder();
+void explorerPositionEdit();
+
+constexpr UINT kExplorerEditCommitMessage = WM_APP + 0x340;
+constexpr UINT kExplorerEditCancelMessage = WM_APP + 0x341;
 
 enum EditorMode {
     EditorText = 0,
@@ -1223,6 +1241,32 @@ struct TreeItem {
 std::vector<TreeItem> g_treeRows;
 std::wstring g_rootDir;
 std::set<std::wstring> g_expanded;
+
+// Inline explorer name editor (VS Code renderer's label input, explorerViewer.ts:
+// 1048-1184). New File/New Folder insert a phantom row; Rename replaces the label
+// of the existing row. `row` indexes g_treeRows while the editor is open.
+enum ExplorerEditKind {
+    ExplorerEditNone = 0,
+    ExplorerEditNewFile,
+    ExplorerEditNewFolder,
+    ExplorerEditRename,
+};
+struct ExplorerEditState {
+    int kind = ExplorerEditNone;
+    std::wstring parentDir;
+    std::wstring targetPath;   // rename only
+    std::wstring originalName;
+    int row = -1;
+    int depth = 0;
+    bool isDirectory = false;
+    bool synthetic = false;
+};
+ExplorerEditState g_explorerEdit;
+HWND g_explorerEditHwnd = nullptr;
+WNDPROC g_explorerEditProc = nullptr;
+RECT g_explorerEditRect{};
+bool g_explorerEditClosing = false;
+int g_explorerHoverAction = -1;  // reserved for row hover actions
 bool g_showWelcome = true;
 // The footer checkbox's state ("Show welcome page on startup"). VS Code persists
 // workbench.startupEditor as "welcomePage"/"none"; the same two states are kept in
@@ -1392,6 +1436,12 @@ enum Command {
     CmdScmPublish = 129,          // git.publish (SCM action button)
     CmdScmSync = 130,             // git.sync (SCM action button)
     CmdOpenSettingsUI = 131,      // workbench.action.openSettings (the Settings editor)
+    CmdExplorerNewFile = 132,     // explorer.newFile
+    CmdExplorerNewFolder = 133,   // explorer.newFolder
+    CmdExplorerRename = 134,      // renameFile
+    CmdExplorerDelete = 135,      // moveFileToTrash
+    CmdExplorerDeletePermanent = 136,  // deleteFile (Shift+Delete)
+    CmdExplorerReveal = 137,      // revealFileInOS from the Explorer context menu
 };
 
 struct MenuEntry {
@@ -5363,8 +5413,13 @@ void paintExplorerTree(const Layout &l, int top) {
             drawIconBitmap("seti-" + setiDefinitionFor(node.name), icon, selected || hovered);
         }
         const int labelLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
-        drawText(node.name, g_fmtUi, color, static_cast<float>(labelLeft), static_cast<float>(y),
-                 static_cast<float>(l.sidebar.right - labelLeft), static_cast<float>(row));
+        const bool editing =
+            g_explorerEdit.kind != ExplorerEditNone && static_cast<int>(k) == g_explorerEdit.row;
+        if (!editing) {
+            drawText(node.name, g_fmtUi, color, static_cast<float>(labelLeft),
+                     static_cast<float>(y), static_cast<float>(l.sidebar.right - labelLeft),
+                     static_cast<float>(row));
+        }
         y += row;
     }
     if (g_treeRows.empty() && !g_rootDir.empty()) {
@@ -7455,6 +7510,7 @@ void paintSidebar(const Layout &l) {    if (!g_sidebarVisible) {
     if (g_activityIndex == 4) {
         paintExtensionsSidebar(l);
         searchHideEdits();
+        if (g_explorerEditHwnd) ShowWindow(g_explorerEditHwnd, SW_HIDE);
         return;
     }
     if (g_extensionSearchEdit) ShowWindow(g_extensionSearchEdit, SW_HIDE);
@@ -7464,6 +7520,7 @@ void paintSidebar(const Layout &l) {    if (!g_sidebarVisible) {
         RECT sep = {l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
         fillRect(sep, g_theme.border);
         searchHideEdits();
+        if (g_explorerEditHwnd) ShowWindow(g_explorerEditHwnd, SW_HIDE);
         return;
     }
     // The SCM message input is a child EDIT; keep it hidden outside the SCM view.
@@ -7478,9 +7535,11 @@ void paintSidebar(const Layout &l) {    if (!g_sidebarVisible) {
         paintSearchInputs(l, contentTop);
         paintSearchRows(l);
     } else {
-        paintSidebarTitle(l, nc::T(nc::Str::Explorer), {"refresh", "collapse-all"});
+        paintSidebarTitle(l, nc::T(nc::Str::Explorer),
+                          {"new-file", "new-folder", "refresh", "collapse-all"});
         searchHideEdits();
         paintExplorerTree(l, contentTop);
+        explorerPositionEdit();
     }
 
     RECT sep = {l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
@@ -12810,6 +12869,610 @@ void sessionCheckProbe() {
     PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+// ---------------------------------------------------------------- explorer file operations
+//
+// VS Code's Explorer creates/renames/deletes through the file service and an
+// inline label input (explorerViewer.ts:1048-1184). The filesystem half lives in
+// src/explorerops.*; this layer owns the phantom tree row, the child EDIT, the
+// context menu and the update of already-open tabs.
+
+std::wstring explorerParentName(const std::wstring &path) {
+    return std::filesystem::path(path).parent_path().wstring();
+}
+
+std::wstring explorerBaseName(const std::wstring &path) {
+    return std::filesystem::path(path).filename().wstring();
+}
+
+int explorerRowForPath(const std::wstring &path) {
+    for (size_t i = 0; i < g_treeRows.size(); ++i) {
+        if (_wcsicmp(g_treeRows[i].path.c_str(), path.c_str()) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void explorerRevealRow(int row) {
+    if (row < 0 || row >= static_cast<int>(g_treeRows.size())) return;
+    const Layout layout = computeLayout(g_main);
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int top = sidebarRowsTop(layout);
+    const int available = std::max(1, static_cast<int>(layout.sidebar.bottom) - top);
+    const int rowTop = row * rowHeight;
+    if (rowTop < g_listScroll) g_listScroll = rowTop;
+    else if (rowTop + rowHeight > g_listScroll + available) {
+        g_listScroll = rowTop + rowHeight - available;
+    }
+    g_listScroll = std::max(0, g_listScroll);
+}
+
+void explorerEditWindow() {
+    if (g_explorerEditHwnd) return;
+    g_explorerEditHwnd = CreateWindowExW(
+        0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, g_main, nullptr,
+        g_instance, nullptr);
+    if (!g_explorerEditHwnd) return;
+    SendMessageW(g_explorerEditHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+    g_explorerEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        g_explorerEditHwnd, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+            if (msg == WM_KEYDOWN) {
+                if (wParam == VK_RETURN) {
+                    explorerCommitEdit(false);
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE) {
+                    explorerCancelEdit();
+                    return 0;
+                }
+                if (wParam == VK_F2) {
+                    // explorerViewer.ts:1133-1148: F2 cycles prefix -> all -> suffix
+                    // while editing a file name.
+                    const int length = GetWindowTextLengthW(hwnd);
+                    DWORD start = 0, end = 0;
+                    SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
+                                 reinterpret_cast<LPARAM>(&end));
+                    wchar_t text[1024]{};
+                    GetWindowTextW(hwnd, text, static_cast<int>(std::size(text)));
+                    int dot = -1;
+                    for (int i = length - 1; i > 0; --i) {
+                        if (text[i] == L'.') {
+                            dot = i;
+                            break;
+                        }
+                    }
+                    if (dot > 0) {
+                        if (start == 0 && end == static_cast<DWORD>(dot)) {
+                            SendMessageW(hwnd, EM_SETSEL, 0, length);
+                        } else if (start == 0 && end == static_cast<DWORD>(length)) {
+                            SendMessageW(hwnd, EM_SETSEL, dot, length);
+                        } else {
+                            SendMessageW(hwnd, EM_SETSEL, 0, dot);
+                        }
+                    }
+                    return 0;
+                }
+            }
+            if (msg == WM_CHAR && (wParam == L'\r' || wParam == L'\n' || wParam == 27)) return 0;
+            if (msg == WM_KILLFOCUS && !g_explorerEditClosing) {
+                PostMessageW(g_main, kExplorerEditCommitMessage, 0, 0);
+            }
+            return CallWindowProcW(g_explorerEditProc, hwnd, msg, wParam, lParam);
+        })));
+    ShowWindow(g_explorerEditHwnd, SW_HIDE);
+}
+
+void explorerHideEditWindow() {
+    if (g_explorerEditHwnd) ShowWindow(g_explorerEditHwnd, SW_HIDE);
+}
+
+RECT explorerEditRect(const Layout &layout) {
+    RECT result{};
+    if (g_explorerEdit.row < 0 || g_explorerEdit.row >= static_cast<int>(g_treeRows.size())) {
+        return result;
+    }
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int y = sidebarRowsTop(layout) + g_explorerEdit.row * rowHeight - g_listScroll;
+    const int indent = S(g_theme.treeIndent) * (g_explorerEdit.depth + 1);
+    const int labelLeft = layout.sidebar.left + indent + S(g_theme.listTwistySize) +
+                          S(g_theme.listTwistyPadRight) + S(g_theme.listIconSize) +
+                          S(g_theme.listIconGap);
+    const int right = layout.sidebar.right - S(g_theme.spacingUnit) * 2;
+    result = RECT{labelLeft, y + 1, std::max<int>(labelLeft + 1, right), y + rowHeight - 1};
+    return result;
+}
+
+void explorerPositionEdit() {
+    if (g_explorerEdit.kind == ExplorerEditNone) {
+        explorerHideEditWindow();
+        return;
+    }
+    explorerEditWindow();
+    if (!g_explorerEditHwnd) return;
+    const Layout layout = computeLayout(g_main);
+    const bool visible = g_sidebarVisible && g_activityIndex == 0 && !g_showingResults &&
+                         g_explorerEdit.row >= 0 &&
+                         g_explorerEdit.row < static_cast<int>(g_treeRows.size());
+    if (!visible) {
+        ShowWindow(g_explorerEditHwnd, SW_HIDE);
+        return;
+    }
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int top = sidebarRowsTop(layout);
+    const int y = top + g_explorerEdit.row * rowHeight - g_listScroll;
+    if (y + rowHeight <= top || y >= layout.sidebar.bottom) {
+        // explorerViewer.ts:1133-1177: scrolling the edited row out of view
+        // cancels the edit.
+        ShowWindow(g_explorerEditHwnd, SW_HIDE);
+        PostMessageW(g_main, kExplorerEditCancelMessage, 0, 0);
+        return;
+    }
+    const RECT where = explorerEditRect(layout);
+    if (where.right > where.left) placeChild(g_explorerEditHwnd, where, true);
+}
+
+void explorerCloseEdit() {
+    g_explorerEditClosing = true;
+    explorerHideEditWindow();
+    g_explorerEdit = ExplorerEditState{};
+    focusShellForGraph();
+    g_explorerEditClosing = false;
+}
+
+void explorerRewriteExpandedPaths(const std::wstring &oldPath, const std::wstring &newPath) {
+    std::set<std::wstring> rewritten;
+    const std::wstring prefix = oldPath + L"\\";
+    for (const std::wstring &path : g_expanded) {
+        if (_wcsicmp(path.c_str(), oldPath.c_str()) == 0) {
+            rewritten.insert(newPath);
+        } else if (path.size() > prefix.size() &&
+                   _wcsnicmp(path.c_str(), prefix.c_str(), prefix.size()) == 0) {
+            rewritten.insert(newPath + path.substr(oldPath.size()));
+        } else {
+            rewritten.insert(path);
+        }
+    }
+    g_expanded = std::move(rewritten);
+}
+
+void explorerUpdateOpenTabs(const std::wstring &oldPath, const std::wstring &newPath) {
+    const std::wstring prefix = oldPath + L"\\";
+    for (Tab &tab : g_tabs) {
+        if (tab.path.empty()) continue;
+        std::wstring updated;
+        if (_wcsicmp(tab.path.c_str(), oldPath.c_str()) == 0) {
+            updated = newPath;
+        } else if (tab.path.size() > prefix.size() &&
+                   _wcsnicmp(tab.path.c_str(), prefix.c_str(), prefix.size()) == 0) {
+            updated = newPath + tab.path.substr(oldPath.size());
+        } else {
+            continue;
+        }
+        tab.path = updated;
+        const std::wstring name = explorerBaseName(updated);
+        if (!name.empty()) tab.title = name;
+        recordDiskState(tab);
+    }
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        if (i == g_activeTab) {
+            g_filePath = g_tabs[static_cast<size_t>(i)].path;
+            g_fileName = g_tabs[static_cast<size_t>(i)].title;
+        }
+    }
+    updateTitle();
+    updateWindowIcon();
+}
+
+void explorerNotifyNameProblem(nc::ExplorerNameStatus status, const std::wstring &name) {
+    wchar_t message[1200]{};
+    switch (status) {
+        case nc::ExplorerNameStatus::Empty:
+            notify(nc::InfobarSeverity::Error, nc::T(nc::Str::ExplorerNameEmpty));
+            break;
+        case nc::ExplorerNameStatus::StartsWithSlash:
+            notify(nc::InfobarSeverity::Error, nc::T(nc::Str::ExplorerNameStartsWithSlash));
+            break;
+        case nc::ExplorerNameStatus::Exists:
+            swprintf_s(message, nc::T(nc::Str::ExplorerNameExists), name.c_str());
+            notify(nc::InfobarSeverity::Error, message);
+            break;
+        case nc::ExplorerNameStatus::Invalid:
+            swprintf_s(message, nc::T(nc::Str::ExplorerNameInvalid), name.c_str());
+            notify(nc::InfobarSeverity::Error, message);
+            break;
+        default:
+            break;
+    }
+}
+
+void explorerSelectPathAfterRebuild(const std::wstring &path) {
+    rebuildTree();
+    const int row = explorerRowForPath(path);
+    if (row >= 0) {
+        g_selectedTreeRow = row;
+        explorerRevealRow(row);
+    }
+}
+
+void explorerPrepareEdit(bool synthetic) {
+    explorerEditWindow();
+    if (!g_explorerEditHwnd) return;
+    g_explorerEdit.synthetic = synthetic;
+    g_selectedTreeRow = g_explorerEdit.row;
+    explorerRevealRow(g_explorerEdit.row);
+    SendMessageW(g_explorerEditHwnd, WM_SETTEXT, 0,
+                 reinterpret_cast<LPARAM>(g_explorerEdit.kind == ExplorerEditRename
+                                              ? g_explorerEdit.originalName.c_str()
+                                              : L""));
+    if (g_explorerEdit.kind == ExplorerEditRename) {
+        const int length = static_cast<int>(g_explorerEdit.originalName.size());
+        int dot = -1;
+        if (!g_explorerEdit.isDirectory) {
+            for (int i = length - 1; i > 0; --i) {
+                if (g_explorerEdit.originalName[static_cast<size_t>(i)] == L'.') {
+                    dot = i;
+                    break;
+                }
+            }
+        }
+        SendMessageW(g_explorerEditHwnd, EM_SETSEL, 0, dot > 0 ? dot : length);
+    }
+    explorerPositionEdit();
+    if (g_explorerEditHwnd) SetFocus(g_explorerEditHwnd);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void explorerBeginNew(bool folder) {
+    if (g_rootDir.empty()) {
+        g_statusMessage = nc::T(nc::Str::OpenFolderFirst);
+        return;
+    }
+    if (g_explorerEdit.kind != ExplorerEditNone) return;
+    if (g_showingResults || g_activityIndex != 0) {
+        g_activityIndex = 0;
+        g_showingResults = false;
+    }
+    std::wstring parentDir = g_rootDir;
+    int depth = 0;
+    int insertAt = 0;
+    if (g_selectedTreeRow >= 0 && g_selectedTreeRow < static_cast<int>(g_treeRows.size())) {
+        TreeItem node = g_treeRows[static_cast<size_t>(g_selectedTreeRow)];
+        if (node.isDirectory) {
+            parentDir = node.path;
+            depth = node.depth + 1;
+            g_expanded.insert(node.path);
+            rebuildTree();
+            const int parentRow = explorerRowForPath(node.path);
+            insertAt = parentRow >= 0 ? parentRow + 1 : 0;
+        } else {
+            parentDir = explorerParentName(node.path);
+            depth = node.depth;
+            insertAt = g_selectedTreeRow + 1;
+        }
+    }
+    TreeItem phantom;
+    phantom.name.clear();
+    phantom.path = parentDir;
+    phantom.depth = depth;
+    phantom.isDirectory = folder;
+    g_treeRows.insert(g_treeRows.begin() + std::clamp(insertAt, 0, static_cast<int>(g_treeRows.size())),
+                      phantom);
+    g_explorerEdit = ExplorerEditState{};
+    g_explorerEdit.kind = folder ? ExplorerEditNewFolder : ExplorerEditNewFile;
+    g_explorerEdit.parentDir = parentDir;
+    g_explorerEdit.row = insertAt;
+    g_explorerEdit.depth = depth;
+    g_explorerEdit.isDirectory = folder;
+    explorerPrepareEdit(true);
+}
+
+void explorerBeginRename(int row) {
+    if (row < 0 || row >= static_cast<int>(g_treeRows.size())) return;
+    if (g_explorerEdit.kind != ExplorerEditNone) return;
+    const TreeItem node = g_treeRows[static_cast<size_t>(row)];
+    if (node.path.empty() || _wcsicmp(node.path.c_str(), g_rootDir.c_str()) == 0) return;
+    g_explorerEdit = ExplorerEditState{};
+    g_explorerEdit.kind = ExplorerEditRename;
+    g_explorerEdit.parentDir = explorerParentName(node.path);
+    g_explorerEdit.targetPath = node.path;
+    g_explorerEdit.originalName = node.name;
+    g_explorerEdit.row = row;
+    g_explorerEdit.depth = node.depth;
+    g_explorerEdit.isDirectory = node.isDirectory;
+    explorerPrepareEdit(false);
+}
+
+void explorerCloseCleanTabsUnder(const std::wstring &path) {
+    const std::wstring prefix = path + L"\\";
+    for (int i = static_cast<int>(g_tabs.size()) - 1; i >= 0; --i) {
+        const Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.path.empty()) continue;
+        if (_wcsicmp(tab.path.c_str(), path.c_str()) != 0 &&
+            !(tab.path.size() > prefix.size() &&
+              _wcsnicmp(tab.path.c_str(), prefix.c_str(), prefix.size()) == 0)) {
+            continue;
+        }
+        if (!tab.dirty) closeTab(i);
+    }
+}
+
+void explorerRemoveExpandedUnder(const std::wstring &path) {
+    const std::wstring prefix = path + L"\\";
+    for (auto it = g_expanded.begin(); it != g_expanded.end();) {
+        if (_wcsicmp(it->c_str(), path.c_str()) == 0 ||
+            (it->size() > prefix.size() &&
+             _wcsnicmp(it->c_str(), prefix.c_str(), prefix.size()) == 0)) {
+            it = g_expanded.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void explorerDeleteAt(int row, bool permanent) {
+    if (row < 0 || row >= static_cast<int>(g_treeRows.size())) return;
+    const TreeItem node = g_treeRows[static_cast<size_t>(row)];
+    if (node.path.empty() || _wcsicmp(node.path.c_str(), g_rootDir.c_str()) == 0) return;
+    if (g_explorerEdit.kind != ExplorerEditNone) {
+        explorerCancelEdit();
+        return;
+    }
+    wchar_t message[1200]{};
+    if (permanent) {
+        swprintf_s(message,
+                   nc::T(node.isDirectory ? nc::Str::ExplorerDeleteConfirmPermanentFolder
+                                          : nc::Str::ExplorerDeleteConfirmPermanentFile),
+                   node.name.c_str());
+    } else {
+        swprintf_s(message,
+                   nc::T(node.isDirectory ? nc::Str::ExplorerDeleteConfirmFolder
+                                          : nc::Str::ExplorerDeleteConfirmFile),
+                   node.name.c_str());
+    }
+    const std::wstring detail = nc::T(permanent
+                                          ? nc::Str::ExplorerDeleteIrreversible
+                                          : (node.isDirectory ? nc::Str::ExplorerRestoreHintFolder
+                                                              : nc::Str::ExplorerRestoreHintFile));
+    const std::vector<nc::DialogButton> buttons{
+        {nc::T(permanent ? nc::Str::ExplorerDeletePermanently : nc::Str::ExplorerMoveToRecycleBin),
+         IDYES, true, false},
+        {nc::T(nc::Str::Cancel), IDCANCEL, false, true},
+    };
+    if (!g_explorerAutoConfirm &&
+        showDialog(message, detail, permanent ? nc::DialogIcon::Warning : nc::DialogIcon::Info,
+                   buttons, IDCANCEL, IDCANCEL) != IDYES) {
+        return;
+    }
+    std::wstring error;
+    bool ok = false;
+    if (permanent) {
+        ok = nc::deleteExplorerItem(node.path, error);
+    } else {
+        // Windows Recycle Bin: VS Code uses the OS trash when files.enableTrash is
+        // true (files.contribution.ts:232-235). SHFileOperationW is the shell's
+        // recycle-bin path.
+        std::wstring from = node.path;
+        from.push_back(L'\0');
+        from.push_back(L'\0');
+        SHFILEOPSTRUCTW op{};
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.c_str();
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+        const int result = SHFileOperationW(&op);
+        ok = result == 0 && !op.fAnyOperationsAborted;
+        if (!ok) error = L"Recycle Bin";
+    }
+    if (!ok) {
+        swprintf_s(message, nc::T(nc::Str::ExplorerDeleteFailed), node.name.c_str(),
+                   error.c_str());
+        notify(nc::InfobarSeverity::Error, message);
+        return;
+    }
+    explorerRemoveExpandedUnder(node.path);
+    explorerCloseCleanTabsUnder(node.path);
+    rebuildTree();
+    g_selectedTreeRow = std::clamp(row, 0, std::max(0, static_cast<int>(g_treeRows.size()) - 1));
+    focusShellForGraph();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+bool explorerCommitEdit(bool fromBlur) {
+    if (g_explorerEdit.kind == ExplorerEditNone) return true;
+    if (!g_explorerEditHwnd) {
+        explorerCloseEdit();
+        return true;
+    }
+    const std::wstring raw = searchEditText(g_explorerEditHwnd);
+    std::wstring normalized;
+    const ExplorerEditState edit = g_explorerEdit;
+    const nc::ExplorerNameStatus status =
+        nc::validateExplorerName(raw, edit.parentDir, edit.targetPath, &normalized);
+    if (status != nc::ExplorerNameStatus::Ok &&
+        status != nc::ExplorerNameStatus::WarningWhitespace) {
+        explorerNotifyNameProblem(status, raw);
+        if (fromBlur) explorerCancelEdit();
+        return false;
+    }
+    wchar_t message[1200]{};
+    if (edit.kind == ExplorerEditNewFile || edit.kind == ExplorerEditNewFolder) {
+        std::wstring path;
+        std::wstring error;
+        const bool folder = edit.kind == ExplorerEditNewFolder;
+        if (!nc::createExplorerItem(edit.parentDir, raw, folder, path, error)) {
+            swprintf_s(message, nc::T(nc::Str::ExplorerCreateFailed), raw.c_str(),
+                       error.c_str());
+            notify(nc::InfobarSeverity::Error, message);
+            if (fromBlur) explorerCancelEdit();
+            return false;
+        }
+        explorerCloseEdit();
+        explorerSelectPathAfterRebuild(path);
+        if (folder) {
+            g_expanded.insert(path);
+            explorerSelectPathAfterRebuild(path);
+        } else {
+            openFile(path);
+            g_selectedTreeRow = explorerRowForPath(path);
+        }
+        InvalidateRect(g_main, nullptr, FALSE);
+        return true;
+    }
+    std::wstring newPath;
+    std::wstring error;
+    if (!nc::renameExplorerItem(edit.targetPath, raw, newPath, error)) {
+        swprintf_s(message, nc::T(nc::Str::ExplorerRenameFailed), edit.originalName.c_str(),
+                   error.c_str());
+        notify(nc::InfobarSeverity::Error, message);
+        if (fromBlur) explorerCancelEdit();
+        return false;
+    }
+    explorerCloseEdit();
+    explorerUpdateOpenTabs(edit.targetPath, newPath);
+    explorerRewriteExpandedPaths(edit.targetPath, newPath);
+    explorerSelectPathAfterRebuild(newPath);
+    InvalidateRect(g_main, nullptr, FALSE);
+    return true;
+}
+
+void explorerCancelEdit() {
+    if (g_explorerEdit.kind == ExplorerEditNone) return;
+    const bool synthetic = g_explorerEdit.synthetic;
+    const int row = g_explorerEdit.row;
+    explorerCloseEdit();
+    if (synthetic && row >= 0 && row < static_cast<int>(g_treeRows.size())) {
+        g_treeRows.erase(g_treeRows.begin() + row);
+        g_selectedTreeRow = std::clamp(g_selectedTreeRow, 0,
+                                       std::max(0, static_cast<int>(g_treeRows.size()) - 1));
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void explorerNewFile() {
+    explorerBeginNew(false);
+}
+
+void explorerNewFolder() {
+    explorerBeginNew(true);
+}
+
+void showExplorerContextMenu(int row, POINT screen) {
+    const bool hasRow = row >= 0 && row < static_cast<int>(g_treeRows.size());
+    if (hasRow) {
+        g_selectedTreeRow = row;
+        focusShellForGraph();
+    }
+    const bool folder = hasRow && g_treeRows[static_cast<size_t>(row)].isDirectory;
+    std::vector<nc::MenuItem> items;
+    auto separator = [&] { items.push_back({0, L"", L""}); };
+    if (!hasRow || folder) {
+        items.push_back({1, nc::T(nc::Str::ExplorerNewFile), L""});
+        items.push_back({2, nc::T(nc::Str::ExplorerNewFolder), L""});
+        separator();
+    }
+    if (hasRow) {
+        items.push_back({3, nc::T(nc::Str::CopyPath), L""});
+        items.push_back({4, nc::T(nc::Str::CopyRelativePath), L""});
+        items.push_back({5, nc::T(nc::Str::RevealInExplorer), L""});
+        separator();
+        items.push_back({6, nc::T(nc::Str::ExplorerRename), L"F2"});
+        items.push_back({7, nc::T(nc::Str::ExplorerDelete), L"Delete"});
+    }
+    const int chosen = nc::showMenuPopup(g_main, screen.x, screen.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme);
+    if (chosen == 1) {
+        explorerNewFile();
+    } else if (chosen == 2) {
+        explorerNewFolder();
+    } else if (chosen == 3 && hasRow) {
+        copyToClipboard(g_treeRows[static_cast<size_t>(row)].path);
+    } else if (chosen == 4 && hasRow) {
+        copyToClipboard(relativeToRoot(g_treeRows[static_cast<size_t>(row)].path));
+    } else if (chosen == 5 && hasRow) {
+        explorerRevealRow(row);
+        focusShellForGraph();
+    } else if (chosen == 6 && hasRow) {
+        explorerBeginRename(row);
+    } else if (chosen == 7 && hasRow) {
+        explorerDeleteAt(row, false);
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void explorerCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring buildDir = module;
+    const std::wstring root = buildDir + L"\\explorer-check";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    g_rootDir = root;
+    g_activityIndex = 0;
+    g_showingResults = false;
+    g_showWelcome = false;
+    g_expanded.clear();
+    g_expanded.insert(root);
+    rebuildTree();
+    layoutChildren();
+    g_explorerAutoConfirm = true;
+
+    explorerBeginNew(false);
+    if (g_explorerEditHwnd) SendMessageW(g_explorerEditHwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"alpha.txt"));
+    const bool newFileOk = explorerCommitEdit(false);
+    const std::wstring alpha = root + L"\\alpha.txt";
+    const bool alphaCreated = PathFileExistsW(alpha.c_str()) != FALSE;
+
+    int row = explorerRowForPath(alpha);
+    g_selectedTreeRow = row;
+    const bool renameStarted = row >= 0;
+    if (renameStarted) explorerBeginRename(row);
+    if (g_explorerEditHwnd) SendMessageW(g_explorerEditHwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"beta.txt"));
+    const bool renameOk = explorerCommitEdit(false);
+    const std::wstring beta = root + L"\\beta.txt";
+    const bool betaExists = PathFileExistsW(beta.c_str()) != FALSE;
+    const bool alphaGone = PathFileExistsW(alpha.c_str()) == FALSE;
+
+    row = explorerRowForPath(beta);
+    g_selectedTreeRow = row;
+    explorerBeginNew(true);
+    if (g_explorerEditHwnd) SendMessageW(g_explorerEditHwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"dir"));
+    const bool newFolderOk = explorerCommitEdit(false);
+    const std::wstring dir = root + L"\\dir";
+    const bool dirCreated = PathFileExistsW(dir.c_str()) != FALSE;
+
+    row = explorerRowForPath(dir);
+    g_selectedTreeRow = row;
+    explorerBeginNew(false);
+    if (g_explorerEditHwnd) SendMessageW(g_explorerEditHwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"inner.txt"));
+    const bool innerOk = explorerCommitEdit(false);
+    const std::wstring inner = dir + L"\\inner.txt";
+    const bool innerCreated = PathFileExistsW(inner.c_str()) != FALSE;
+
+    row = explorerRowForPath(dir);
+    g_selectedTreeRow = row;
+    explorerDeleteAt(row, true);
+    const bool dirDeleted = PathFileExistsW(dir.c_str()) == FALSE;
+    const int tabsLeft = static_cast<int>(g_tabs.size());
+
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, (buildDir + L"\\explorer-check.txt").c_str(), L"w") == 0 && file) {
+        std::fprintf(file,
+                     "newFile=%d created=%d renameStarted=%d renamed=%d beta=%d alphaGone=%d "
+                     "newFolder=%d dir=%d inner=%d innerCreated=%d deleted=%d tabs=%d\n",
+                     newFileOk ? 1 : 0, alphaCreated ? 1 : 0, renameStarted ? 1 : 0,
+                     renameOk ? 1 : 0, betaExists ? 1 : 0, alphaGone ? 1 : 0, newFolderOk ? 1 : 0,
+                     dirCreated ? 1 : 0, innerOk ? 1 : 0, innerCreated ? 1 : 0, dirDeleted ? 1 : 0,
+                     tabsLeft);
+        std::fclose(file);
+    }
+    g_explorerAutoConfirm = false;
+    closeAllTabs();
+    std::filesystem::remove_all(root, ec);
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
@@ -14313,6 +14976,17 @@ void buildPalette() {
         }
     }
 
+    // Explorer file commands in the palette: VS Code contributes
+    // "File: New File..." / "File: New Folder..." (fileActions.contribution.ts:267-278).
+    for (const auto &entry : {std::pair{nc::Str::ExplorerNewFile, CmdExplorerNewFile},
+                              std::pair{nc::Str::ExplorerNewFolder, CmdExplorerNewFolder}}) {
+        nc::PaletteItem item;
+        item.command = entry.second;
+        item.label = entry.first;
+        item.category = nc::Str::MenuFile;
+        items.push_back(std::move(item));
+    }
+
     // Not a menu command: VS Code exposes language mode only through the palette
     // and the Ctrl+K M chord, so it is appended here with a literal label.
     nc::PaletteItem changeLanguage;
@@ -15170,6 +15844,12 @@ void executeCommand(int command) {
         case CmdColorTheme: showThemePicker(); break;
         case CmdOpenSettings: openSettingsFile(); break;
     case CmdOpenSettingsUI: openSettingsEditor(); break;
+        case CmdExplorerNewFile: explorerNewFile(); break;
+        case CmdExplorerNewFolder: explorerNewFolder(); break;
+        case CmdExplorerRename: explorerBeginRename(g_selectedTreeRow); break;
+        case CmdExplorerDelete: explorerDeleteAt(g_selectedTreeRow, false); break;
+        case CmdExplorerDeletePermanent: explorerDeleteAt(g_selectedTreeRow, true); break;
+        case CmdExplorerReveal: explorerRevealRow(g_selectedTreeRow); break;
         case CmdCloseOthers: closeTabsOtherThan(g_activeTab); break;
         case CmdCloseToRight: closeTabsToTheRight(g_activeTab); break;
         case CmdTogglePinTab: togglePinActiveTab(); break;
@@ -15915,6 +16595,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_tagSyncPending = false;
             syncLinkedTagEdit();
             updateLinkedTag();
+            return 0;
+        case kExplorerEditCommitMessage:
+            explorerCommitEdit(true);
+            return 0;
+        case kExplorerEditCancelMessage:
+            explorerCancelEdit();
             return 0;
         case kExtensionsIndexMessage: {
             nc::ExtensionIndex loaded;
@@ -17048,6 +17734,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 50);
                 sessionCheckProbe();
             }
+            if (wParam == 51) {
+                KillTimer(hwnd, 51);
+                explorerCheckProbe();
+            }
             if (wParam == 33) {
                 // files.autoSave = afterDelay plus the external-change watch.
                 static unsigned long long tick = 0;
@@ -17626,6 +18316,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const int maxScroll = std::max(0, rowCount * rowHeight - viewHeight);
                 const int step = rowHeight * 3 * (delta > 0 ? -1 : 1);
                 g_listScroll = std::max(0, std::min(maxScroll, g_listScroll + step));
+                if (g_explorerEdit.kind != ExplorerEditNone && g_activityIndex == 0 &&
+                    !g_showingResults) {
+                    explorerCancelEdit();
+                }
                 InvalidateRect(hwnd, &layout.sidebar, FALSE);
                 return 0;
             }
@@ -17666,8 +18360,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     } else if (g_activityIndex == 0) {
                         if (i == 0) {
-                            rebuildTree();
+                            explorerNewFile();
                         } else if (i == 1) {
+                            explorerNewFolder();
+                        } else if (i == 2) {
+                            rebuildTree();
+                        } else if (i == 3) {
                             g_expanded.clear();
                             rebuildTree();
                         }
@@ -18040,6 +18738,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // row happened to sit at that y before scrolling.
                 const int index = (pt.y - top + g_listScroll) / row;
                 if (index >= 0) {
+                    if (g_explorerEdit.kind != ExplorerEditNone && !g_showingResults &&
+                        index == g_explorerEdit.row) {
+                        if (g_explorerEditHwnd) SetFocus(g_explorerEditHwnd);
+                        return 0;
+                    }
                     if (g_showingResults &&
                         static_cast<size_t>(index) < g_searchRows.size()) {
                         g_selectedTreeRow = index;
@@ -18078,6 +18781,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                 }
+                // The Explorer is a keyboard list: F2/Delete act on the selection,
+                // so the shell keeps focus after a row or empty-area click.
+                if (!g_showingResults) focusShellForGraph();
                 return 0;
             }
 
@@ -18145,6 +18851,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 scmHandleClick(layout, pt, true)) {
                 return 0;
             }
+            if (g_activityIndex == 0 && g_sidebarVisible && !g_showingResults &&
+                PtInRect(&layout.sidebar, pt)) {
+                const int top = sidebarRowsTop(layout);
+                if (pt.y >= top) {
+                    const int rowHeight = S(g_theme.listRowHeight);
+                    int row = (pt.y - top + g_listScroll) / rowHeight;
+                    if (row < 0 || row >= static_cast<int>(g_treeRows.size())) row = -1;
+                    POINT screen = pt;
+                    ClientToScreen(hwnd, &screen);
+                    showExplorerContextMenu(row, screen);
+                    return 0;
+                }
+            }
             if (PtInRect(&layout.tabStrip, pt) || (g_split && PtInRect(&layout.tabStrip2, pt))) {
                 int tabIndex = -1;
                 for (size_t i = 0; i < g_tabRects.size(); ++i) {
@@ -18176,6 +18895,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 layoutChildren();
                 InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;
+            }
+            // Double-clicking empty Explorer space starts a new file
+            // (explorerView.ts:562-568).
+            if (g_activityIndex == 0 && g_sidebarVisible && !g_showingResults &&
+                PtInRect(&layout.sidebar, pt)) {
+                const int top = sidebarRowsTop(layout);
+                if (pt.y >= top) {
+                    const int row = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
+                    if (row >= static_cast<int>(g_treeRows.size())) {
+                        explorerNewFile();
+                        return 0;
+                    }
+                }
             }
             break;
         }
@@ -18600,6 +19332,21 @@ bool handleShortcut(WPARAM key) {
     if (ctrl && shift && !alt && key == 'O' && !g_palette.visible()) {
         openGoToSymbol();
         return true;
+    }
+
+    // The Explorer list: F2 renames the selected row and Delete moves it to the
+    // Recycle Bin (Shift+Delete deletes permanently), matching
+    // fileActions.contribution.ts:51-97. Only while the shell owns focus, so F2
+    // in the editor still reaches Rename Symbol.
+    if (GetFocus() == g_main && g_activityIndex == 0 && !g_showingResults) {
+        if (!ctrl && !alt && key == VK_F2) {
+            explorerBeginRename(g_selectedTreeRow);
+            return true;
+        }
+        if (!ctrl && !alt && key == VK_DELETE) {
+            explorerDeleteAt(g_selectedTreeRow, shift);
+            return true;
+        }
     }
 
     // The Source Control Graph is a list: arrows move the selection while the
@@ -19357,6 +20104,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_settingsUiHold = true;
                 } else if (arg == L"--session-check") {
                     g_sessionCheck = true;
+                } else if (arg == L"--explorer-check") {
+                    g_explorerCheck = true;
                 } else if (arg == L"--tab-check") {
                     g_tabCheck = true;
                 } else if (arg == L"--codeaction-check") {
@@ -20513,6 +21262,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_sessionCheck) {
         SetTimer(g_main, 50, 1200, nullptr);
+    }
+    if (g_explorerCheck) {
+        SetTimer(g_main, 51, 1200, nullptr);
     }
     if (g_formatCheck) {
         SetTimer(g_main, 46, 1200, nullptr);  // poll readiness, then format

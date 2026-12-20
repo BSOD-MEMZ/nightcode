@@ -581,6 +581,27 @@ enum class Str {
     WarningNodeRequired,
     ExtensionInstalling,
     ExtensionDownloadFailed,
+    // Explorer file operations (appended: keeps every earlier index stable).
+    ExplorerNewFile,
+    ExplorerNewFolder,
+    ExplorerRename,
+    ExplorerDelete,
+    ExplorerMoveToRecycleBin,
+    ExplorerDeleteConfirmFile,
+    ExplorerDeleteConfirmFolder,
+    ExplorerRestoreHintFile,
+    ExplorerRestoreHintFolder,
+    ExplorerNameEmpty,
+    ExplorerNameStartsWithSlash,
+    ExplorerNameExists,
+    ExplorerNameInvalid,
+    ExplorerCreateFailed,
+    ExplorerRenameFailed,
+    ExplorerDeleteFailed,
+    ExplorerDeleteConfirmPermanentFile,
+    ExplorerDeleteConfirmPermanentFolder,
+    ExplorerDeleteIrreversible,
+    ExplorerDeletePermanently,
     Count
 };
 
