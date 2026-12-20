@@ -1489,6 +1489,54 @@ constexpr Entry kStrings[] = {
      L"正在刷新扩展源...",
      L"正在重新整理擴充功能索引...",
      L"拡張機能インデックスを更新しています..."}, // ExtensionsRefreshing
+    {L"Marketplace",
+     L"市场",
+     L"市集",
+     L"マーケットプレイス"}, // ExtensionsMarketplaceSection
+    {L"Enabled",
+     L"已启用",
+     L"已啟用",
+     L"有効"}, // ExtensionsEnabledSection
+    {L"Filter Extensions...",
+     L"筛选扩展...",
+     L"篩選擴充功能...",
+     L"拡張機能をフィルター..."}, // ExtensionsFilter
+    {L"Clear Extensions Search Results",
+     L"清除扩展搜索结果",
+     L"清除擴充功能搜尋結果",
+     L"拡張機能の検索結果をクリア"}, // ExtensionsClearSearch
+    {L"No enabled extensions",
+     L"没有已启用的扩展",
+     L"沒有已啟用的擴充功能",
+     L"有効な拡張機能はありません"}, // ExtensionsNoEnabled
+    {L"No disabled extensions",
+     L"没有已禁用的扩展",
+     L"沒有已停用的擴充功能",
+     L"無効な拡張機能はありません"}, // ExtensionsNoDisabled
+    {L"No extensions found.",
+     L"未找到扩展。",
+     L"找不到擴充功能。",
+     L"拡張機能が見つかりません。"}, // ExtensionsNotFound
+    {L"Loading extensions...",
+     L"正在加载扩展...",
+     L"正在載入擴充功能...",
+     L"拡張機能を読み込んでいます..."}, // ExtensionsLoading
+    {L"Installing...",
+     L"正在安装...",
+     L"正在安裝...",
+     L"インストールしています..."}, // ExtensionsInstalling
+    {L"Themes",
+     L"主题",
+     L"佈景主題",
+     L"テーマ"}, // ExtensionsCategoryThemes
+    {L"Programming Languages",
+     L"编程语言",
+     L"程式語言",
+     L"プログラミング言語"}, // ExtensionsCategoryLanguages
+    {L"Skills",
+     L"技能",
+     L"技能",
+     L"スキル"}, // ExtensionsCategorySkills
     {L"1 Setting Found",
      L"找到 1 个设置",
      L"找到 1 項設定",

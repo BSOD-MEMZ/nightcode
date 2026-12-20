@@ -20,6 +20,9 @@ CODICONS = {
     # SCM hover action (stage) and the Extensions generic row icon.
     "add": 0xEA60,
     "extensions-large": 0xEC48,
+    # Configure/Manage extension action in the list footer (extensionsIcons.ts:8,
+    # Codicon.gear = 0xeaf8 in codiconsLibrary.ts).
+    "gear": 0xEAF8,
     "folder": 0xEA83,
     "folder-opened": 0xEAF7,
     "search": 0xEA6D,

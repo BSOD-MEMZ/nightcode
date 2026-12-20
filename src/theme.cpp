@@ -208,6 +208,8 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "foreground", &foreground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);
         applyColor(*colors, "activityBar.background", &activityBarBackground);
+        applyColor(*colors, "activityBarBadge.background", &activityBarBadgeBackground);
+        applyColor(*colors, "activityBarBadge.foreground", &activityBarBadgeForeground);
         applyColor(*colors, "statusBar.background", &statusBarBackground);
         applyColor(*colors, "statusBar.foreground", &statusBarForeground);
         applyColor(*colors, "tab.activeBackground", &tabActiveBackground);
@@ -770,6 +772,8 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "foreground", &foreground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);
         applyColor(*colors, "activityBar.background", &activityBarBackground);
+        applyColor(*colors, "activityBarBadge.background", &activityBarBadgeBackground);
+        applyColor(*colors, "activityBarBadge.foreground", &activityBarBadgeForeground);
         applyColor(*colors, "statusBar.background", &statusBarBackground);
         applyColor(*colors, "statusBar.foreground", &statusBarForeground);
         applyColor(*colors, "titleBar.activeBackground", &titleBarBackground);

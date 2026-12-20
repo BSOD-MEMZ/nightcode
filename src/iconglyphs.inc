@@ -45,6 +45,7 @@ static const CodiconEntry kCodiconTable[] = {
     {"fold-down", 0xEAF3u},
     {"folder", 0xEA83u},
     {"folder-opened", 0xEAF7u},
+    {"gear", 0xEAF8u},
     {"git-branch", 0xEC6Fu},
     {"go-to-file", 0xEA94u},
     {"history", 0xEA82u},

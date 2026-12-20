@@ -319,11 +319,12 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   rules without a screenshot.
   `--ext-check` writes `build\ext-check.txt` for the Extensions view: the install root, every
   installed manifest and what it contributed, the reason each refused one was refused, the
-  dynamic language ids the registry actually holds, and every row's height and `y`. The list
-  starts at `titleBarHeight + extensionsHeaderHeight` (35 + 41 = 111 with the menu bar) and
-  extension rows are 72 px — that is the proof the painter used VS Code's numbers. The market
-  half is fetched **synchronously** for this flag, so `HTTP 404` in the dump is a real reply,
-  not "not loaded yet".
+  dynamic language ids the registry actually holds, the search/filter/clear boxes, and every
+  row's height, `y`, kind, severity and action box. The list starts at
+  `titleBarHeight + extensionsHeaderHeight` (35 + 41 = 111 with the menu bar), pane headers are
+  22 px, message rows 26 px and extension rows 72 px — that is the proof the painter used VS
+  Code's numbers. The market half is fetched **synchronously** for this flag, so `HTTP 404` in
+  the dump is a real reply, not "not loaded yet".
   `--touch-check` replays synthetic finger sequences through `dispatchTouch()` — the same
   entry point WM_TOUCH uses — and writes `build\touch-check.txt` with the observable results
   (`pan=1 lines=5`, `tap=1 line=12`, `double_tap=1 word=beta`, `hold=1`, `pinch=1 zoom=2`,
@@ -485,11 +486,14 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   gets `Codicon.extensionsLarge` (0xEC48, `extensionsIcons.ts:10`) at 42 px
   (`extensionsWidgets.css:7-10`); a disabled row draws it at 0.5 opacity. `extensions-large`
   is in the codicon table; the 42 px size comes from `g_theme.extensionsIconSize`.
-- **The market shows VS Code's indeterminate bar while it loads.** Fetching `index.json`
-  or installing sets `setExtensionBusy(true)`; `paintExtensionProgressBar` reproduces
-  `progressbar.css` (2 px container, 2 % bit, `#0E70C0` from `progressbar.ts:79`, 4 s
-  sweep with `scaleX` 1→3→1) in the 2 px reserved at the sidebar bottom. An empty list
-  with no bar is what made users think the market was dead.
+- **The market shows VS Code's indeterminate bar and activity badge while it loads.** Fetching
+  `index.json` or installing sets `setExtensionBusy(true)`; `paintExtensionProgressBar`
+  reproduces `progressbar.css` (2 px container, 2 % bit, `#0E70C0` from `progressbar.ts:79`,
+  4 s sweep with `scaleX` 1→3→1) in the 2 px reserved at the sidebar bottom, and
+  `paintActivityProgressBadge` draws the activity-bar progress badge (`paneCompositePart.css:
+  238-265`, after the 300 ms delay from `progressService.ts:468-491`). The timer id is **56**;
+  50 belongs to `--session-check`, whose `WM_TIMER` branch runs `sessionCheckProbe()`
+  unconditionally — sharing it closed the window on the first Extensions click.
 
 **Search / replace**
 - **One matcher, used by both directions.** `findMatchesInBuffer()` is what
@@ -1053,7 +1057,7 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   42 `--demo-dialog`, 43 `--preview-check`, 44 `--demo-infobar`, 45 touch release inertia,
   46/47 `--format-check` request/dump, 48 `--settings-ui-check`, 49 editor-session save,
   50 `--session-check`, 51 `--explorer-check`, 52 `--tabs-check`, 53 Outline refresh,
-  54/55 `--signature-check` request/dump.
+  54/55 `--signature-check` request/dump, 56 Extensions progress timer.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)

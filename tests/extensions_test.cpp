@@ -163,6 +163,7 @@ void testRows() {
     one.id = "acme.one";
     one.displayName = "One";
     one.description = "first";
+    one.author = "Acme";
     one.installed = true;
     one.enabled = true;
     installed.push_back(one);
@@ -174,40 +175,127 @@ void testRows() {
     two.description = "second";
     two.fromIndex = true;
     market.push_back(two);
-    market.push_back(one);  // also installed: the market list still lists it separately
+    market.push_back(one);  // also installed: the Marketplace pane must not duplicate it
 
-    // Both sections expanded: 2 headers + 1 installed row + 2 market rows.
+    // Both panes expanded: an Installed header + row, then a Marketplace header
+    // + only the entry that is not installed.
     std::vector<nc::ExtensionRow> rows =
-        nc::buildExtensionRows(installed, market, L"", true, true);
-    CHECK(rows.size() == 5);
+        nc::buildExtensionRows(installed, market, L"", true, true, {});
+    CHECK(rows.size() == 4);
     CHECK(rows[0].kind == nc::ExtensionRow::Kind::Section);
+    CHECK(rows[0].section == 0);
     CHECK(rows[0].count == 1);
     CHECK(rows[1].kind == nc::ExtensionRow::Kind::Extension);
     CHECK(rows[1].installed);
+    CHECK(rows[1].publisher == L"Acme");
     CHECK(rows[2].kind == nc::ExtensionRow::Kind::Section);
-    CHECK(rows[2].count == 2);
+    CHECK(rows[2].section == 1);
+    CHECK(rows[2].count == 1);
+    CHECK(rows[3].kind == nc::ExtensionRow::Kind::Extension);
+    CHECK(rows[3].id == L"acme.two");
+    CHECK(!rows[3].installed);
 
-    // Collapsed: the header stays and the body disappears.
-    rows = nc::buildExtensionRows(installed, market, L"", false, false);
+    // Collapsed: the headers stay and the rows disappear.
+    rows = nc::buildExtensionRows(installed, market, L"", false, false, {});
     CHECK(rows.size() == 2);
     CHECK(rows[0].collapsed);
     CHECK(rows[1].collapsed);
 
-    // A query drops the sections and filters case-insensitively across name, id and
-    // description.
-    rows = nc::buildExtensionRows(installed, market, L"SECOND", true, true);
-    CHECK(rows.size() == 1);
-    CHECK(rows[0].kind == nc::ExtensionRow::Kind::Extension);
-    CHECK(rows[0].sourceIndex == 0);
+    // A query filters both panes. The installed match is in Installed, the
+    // marketplace match is in Marketplace, and an empty pane is not shown.
+    rows = nc::buildExtensionRows(installed, market, L"SECOND", true, true, {});
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].kind == nc::ExtensionRow::Kind::Section);
+    CHECK(rows[0].section == 1);
+    CHECK(rows[0].count == 1);
+    CHECK(rows[1].id == L"acme.two");
 
-    rows = nc::buildExtensionRows(installed, market, L"zzz", true, true);
-    CHECK(rows.size() == 1);
-    CHECK(rows[0].kind == nc::ExtensionRow::Kind::Message);
+    rows = nc::buildExtensionRows(installed, market, L"zzz", true, true, {});
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].kind == nc::ExtensionRow::Kind::Section);
+    CHECK(rows[0].section == 1);
+    CHECK(rows[0].count == 0);
+    CHECK(rows[1].kind == nc::ExtensionRow::Kind::Message);
+    CHECK(rows[1].severity == nc::ExtensionRow::Severity::Info);
 
     // An empty market says so instead of drawing nothing.
-    rows = nc::buildExtensionRows({}, {}, L"", true, true);
+    rows = nc::buildExtensionRows({}, {}, L"", true, true, {});
     CHECK(rows.size() == 4);  // 2 headers + 2 messages
     CHECK(rows[1].kind == nc::ExtensionRow::Kind::Message);
+    CHECK(rows[3].kind == nc::ExtensionRow::Kind::Message);
+
+    // A failed fetch is an error message inside the Marketplace pane, never a
+    // silently empty list.
+    rows = nc::buildExtensionRows({}, {}, L"", true, true, L"offline");
+    CHECK(rows.size() == 4);
+    CHECK(rows[3].kind == nc::ExtensionRow::Kind::Message);
+    CHECK(rows[3].severity == nc::ExtensionRow::Severity::Error);
+    CHECK(rows[3].label == L"offline");
+
+    // While the first fetch is in flight the pane says what is happening.
+    rows = nc::buildExtensionRows({}, {}, L"", true, true, {}, true);
+    CHECK(rows[3].kind == nc::ExtensionRow::Kind::Message);
+    CHECK(rows[3].severity == nc::ExtensionRow::Severity::Loading);
+
+    // Local views are one pane, just like VS Code's dedicated @installed /
+    // @enabled / @disabled views.
+    rows = nc::buildExtensionRows(installed, market, L"@installed", true, true, {});
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].section == 0);
+    CHECK(rows[0].label == L"Installed");
+    CHECK(rows[1].installed);
+
+    rows = nc::buildExtensionRows(installed, market, L"@disabled", true, true, {});
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].count == 0);
+    CHECK(rows[1].kind == nc::ExtensionRow::Kind::Message);
+}
+
+void testQuery() {
+    // @category narrows by contribution kind; @id pins the identity; @sort
+    // consumes a value this client does not support instead of turning it into
+    // free text.
+    nc::ExtensionQuery query = nc::parseExtensionQuery(L"@category:themes acme");
+    CHECK(query.categoryMask == nc::kExtensionCategoryThemes);
+    CHECK(query.text == L"acme");
+    CHECK(query.id.empty());
+    CHECK(!query.sortByName);
+
+    query = nc::parseExtensionQuery(L"@id:Acme.One");
+    CHECK(query.id == L"acme.one");
+    CHECK(query.text.empty());
+
+    query = nc::parseExtensionQuery(L"foo @sort:installs bar");
+    CHECK(query.text == L"foo bar");
+    CHECK(!query.sortByName);
+
+    query = nc::parseExtensionQuery(L"foo @sort:name");
+    CHECK(query.text == L"foo");
+    CHECK(query.sortByName);
+
+    nc::Extension themes;
+    themes.id = "acme.theme";
+    themes.installed = true;
+    themes.enabled = true;
+    nc::ThemeContribution theme;
+    theme.file = "t.json";
+    themes.themes.push_back(theme);
+    nc::Extension language;
+    language.id = "acme.lang";
+    language.installed = true;
+    language.enabled = true;
+    nc::LanguageContribution lang;
+    lang.id = "lang";
+    language.languages.push_back(lang);
+
+    CHECK(nc::extensionMatchesQuery(themes, nc::parseExtensionQuery(L"@category:themes")));
+    CHECK(!nc::extensionMatchesQuery(language, nc::parseExtensionQuery(L"@category:themes")));
+    CHECK(nc::extensionMatchesQuery(language, nc::parseExtensionQuery(L"@category:languages")));
+    CHECK(nc::extensionMatchesQuery(themes, nc::parseExtensionQuery(L"@installed")));
+    CHECK(!nc::extensionMatchesQuery(language, nc::parseExtensionQuery(L"@disabled")));
+    themes.enabled = false;
+    CHECK(nc::extensionMatchesQuery(themes, nc::parseExtensionQuery(L"@disabled")));
+    CHECK(!nc::extensionMatchesQuery(themes, nc::parseExtensionQuery(L"@enabled")));
 }
 
 void testDisk() {
@@ -300,7 +388,7 @@ void testUtf8Names() {
     installed.push_back(ext);
 
     std::vector<nc::ExtensionRow> rows =
-        nc::buildExtensionRows(installed, {}, L"", true, true);
+        nc::buildExtensionRows(installed, {}, L"", true, true, {});
     bool found = false;
     for (const nc::ExtensionRow &row : rows) {
         if (row.kind != nc::ExtensionRow::Kind::Extension) continue;
@@ -313,7 +401,7 @@ void testUtf8Names() {
 
     // A query must match the decoded name, not the raw bytes.
     std::vector<nc::ExtensionRow> matched =
-        nc::buildExtensionRows(installed, {}, L"\u793A", true, true);
+        nc::buildExtensionRows(installed, {}, L"\u793A", true, true, {});
     bool matchedFound = false;
     for (const nc::ExtensionRow &row : matched) {
         if (row.kind == nc::ExtensionRow::Kind::Extension) matchedFound = true;
@@ -327,6 +415,7 @@ int main() {
     testManifest();
     testIndex();
     testRows();
+    testQuery();
     testUtf8Names();
     testDisk();
     if (g_failures == 0) std::printf("extensions_test: all checks passed\n");

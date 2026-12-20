@@ -61,6 +61,8 @@ struct Theme {
     Rgba foreground{204, 204, 204, 255};              // workbench `foreground`
     Rgba sideBarBackground{37, 37, 38, 255};
     Rgba activityBarBackground{51, 51, 51, 255};
+    Rgba activityBarBadgeBackground{0, 122, 204, 255};  // activityBarBadge.background #007ACC
+    Rgba activityBarBadgeForeground{255, 255, 255, 255}; // activityBarBadge.foreground
     Rgba statusBarBackground{0, 122, 204, 255};
     Rgba statusBarForeground{255, 255, 255, 255};
     Rgba tabActiveBackground{30, 30, 30, 255};
@@ -369,9 +371,15 @@ struct Theme {
     int extensionsHeaderHeight = 41;      // extensionsViewlet.css:26 height: 41px
     int extensionsHeaderPadLeft = 20;     // extensionsViewlet.css:28 padding: 5px 12px 6px 20px
     int extensionsHeaderPadRight = 12;
+    int extensionsHeaderPadTop = 5;
+    int extensionsHeaderPadBottom = 6;
     int extensionsSearchHeight = 28;      // extensionsViewlet.css:37 height: 28px
     int extensionsSearchPadding = 4;      // extensionsViewlet.css:40 padding: 4px
     int extensionsSearchActionSize = 24;  // extensionsViewlet.css:47-52 (two 24 px actions)
+    int extensionsSearchReserve = 90;     // extensionsViewlet.ts:724 (width - 34 - 8 - 24 * 2)
+    int extensionsMessageHeight = 26;     // extensionsViewlet.css:128-140 message padding + line
+    int extensionsMessagePadRight = 9;    // extensionsViewlet.css:128-140 padding-right: 9px
+    int extensionsMessageIconGap = 5;     // extensionsViewlet.css:134-136 .message padding-left: 5px
     int extensionsRowHeight = 72;         // extensionsList.ts:29 EXTENSION_LIST_ELEMENT_HEIGHT
     int extensionsRowPadLeft = 16;        // extension.css:18 padding: 0 0 0 16px
     int extensionsIconSize = 42;          // extensionsWidgets.css:7-9 .extension-icon .icon 42x42
@@ -385,6 +393,17 @@ struct Theme {
     // extensionsViewlet.ts:721-722: the viewlet gains .narrow / .mini classes.
     int extensionsNarrowWidth = 250;
     int extensionsMiniWidth = 200;
+    int extensionsNarrowIconSize = 24;    // extensionsViewlet.css:166-169 .narrow icon 24px
+    int extensionsNarrowIconGap = 8;      // extensionsViewlet.css:169-173 .narrow gap 8px
+    int extensionsNarrowIconTop = 10;     // extensionsViewlet.css:161-165 .narrow padding-top 10px
+    int extensionsActionHeight = 18;      // inferred: line-height 14 + 2 px vertical inset
+    int extensionsActionPadX = 5;         // extensionActions.css:13-16 padding: 0 5px
+    int extensionsActionRadius = 2;       // extension.css:271-273 border-radius: 2px
+    int extensionsActionGap = 6;          // extension.css:248-251 margin-left: 6px
+    int activityBarBadgeSize = 13;        // paneCompositePart.css:238-250 badge.compact
+    int activityBarBadgeTop = 17;         // paneCompositePart.css:240-241 top: 17px
+    int activityBarBadgeIconSize = 11;    // paneCompositePart.css:259-265 mask-size: 11px
+    int progressBarHeight = 2;            // progressbar.css:6-14
     // Count badges (search results): countBadge.css:7-12.
     int countBadgeRadius = 11;       // countBadge.css:8 border-radius: 11px
     int countBadgePaddingX = 5;      // countBadge.css:7 padding: 3px 5px

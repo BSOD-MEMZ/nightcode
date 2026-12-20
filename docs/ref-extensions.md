@@ -1,11 +1,13 @@
 # VS Code 1.104.0 — Extensions view, extraction report
 
 Every geometry value the Extensions view uses, with the `file:line` it came from.
-The values live in `themes/tokens.json` as `extensions*` metrics; this page is the
-evidence behind them, in the same shape as `ref-1.148-search.md` and
-`ref-1.148-scm.md`.
+The values live in `themes/tokens.json` as `extensions*`, `activityBarBadge*` and
+`progressBarHeight` metrics; this page is the evidence behind them, in the same
+shape as `ref-1.148-search.md` and `ref-1.148-scm.md`.
 
-Tag: **1.104.0**. Paths are relative to `src/vs/workbench/`.
+Tag: **1.104.0**. Paths are relative to `src/vs/workbench/`. The CSS and source
+files are mirrored under `build/vscode-1.104-research/extensions-browser/` for
+working sessions (build output, not checked in).
 
 ## Path corrections
 
@@ -21,27 +23,47 @@ Three paths that a guess would produce do not exist at this tag:
 
 ```
 composite part title                        (35 px in NightCode's classic chrome)
+  refresh title action                      ViewContainerTitle, navigation order 2
 .extensions-viewlet
   .header                     41 px        extensionsViewlet.css:26
+    padding                   5 12 6 20    extensionsViewlet.css:28
     .extensions-search-container
       <search input>          28 px        extensionsViewlet.css:37
-      .extensions-search-actions-container (absolute, right:0, 2 x 24 px actions)
-    .notification-container   hidden        extensionsViewlet.css:55
+      .extensions-search-actions-container  (absolute, right: 0)
+        Clear Extensions Search Results    24 px, navigation order 1
+        Filter Extensions...               24 px, navigation order 2
+    .notification-container   hidden       extensionsViewlet.css:55
   .extensions                 calc(100% - 41px)   extensionsViewlet.css:94
-    <one ViewPane per section: "Installed", then the market>
-      .pane-header            22 px        paneviewlet.css (NightCode's paneHeaderHeight)
-        twisty + .title + count badge + actions
+    <one ViewPane per section>
+      .pane-header            22 px        paneviewlet.css + NightCode's classic pane header
+        twisty, uppercase title, CountBadge at the right edge
+        extensionsViewlet.css:103-105 count-badge-wrapper margin-right: 12
       .extensions-list
         .monaco-list-row      72 px        extensionsList.ts:29,45
           .extension-list-item
-            .icon-container  42x42 + 14 px gap   extensionsWidgets.css:6-17
+            padding-left      16 px        extension.css:18
+            .icon-container   42 + 14 gap  extensionsWidgets.css:6-17
             .details
-              .header-container 19 px        extension.css:58
-              .description      color: descriptionForeground  extension.css:151-155
-              .footer           24 px        extension.css:166-173
-                .publisher-name 90%, 600     extension.css:185-189
-                ActionBar (Install / Update / Manage)
+              .header-container 19 px      extension.css:58
+                .header > .name (bold)
+              .description               color: descriptionForeground  extension.css:151-155
+              .footer         24 px        extension.css:166-173
+                .publisher-container publisher-name (90 %, 600)
+                ActionBar: Install (not installed) or Manage gear (installed)
 ```
+
+VS Code's real extension view is a container of several views (Installed,
+Popular, Recommended, Enabled, Disabled, Marketplace search, Available Updates,
+Workspace Recommendations, Builtin, ...). NightCode's data-only market can
+truthfully populate two of them, so the body is:
+
+1. **Installed** — local extensions, with the count badge and a gear menu for
+   Enable / Disable / Uninstall.
+2. **Marketplace** — entries from `index.json` that are not installed, with an
+   Install button.
+
+A query filters both panes. A local query (`@installed`, `@enabled`,
+`@disabled`) shows one pane, mirroring VS Code's dedicated local views.
 
 ## Numbers
 
@@ -51,38 +73,47 @@ composite part title                        (35 px in NightCode's classic chrome
 | Header padding (T R B L) | 5 12 6 20 | `extensionsViewlet.css:28` |
 | Search box height | 28 | `extensionsViewlet.css:37` |
 | Search box padding | 4 | `extensionsViewlet.css:40` |
-| Search box border | 1 px transparent | `extensionsViewlet.css:41` |
-| Search actions reserved | 24 x 2 | `extensionsViewlet.ts:724` (`width - 34 - 8 - (24 * 2)`) |
+| Search box width reserve | 90 (`width - 34 - 8 - 24 * 2`) | `extensionsViewlet.ts:724` |
+| Search actions | 2 × 24 px | `extensionsViewlet.css:47-52`, `extensionsViewlet.ts:724` |
 | **Row height** | **72** | `extensionsList.ts:29` `EXTENSION_LIST_ELEMENT_HEIGHT = 72` |
 | Row left padding | 16 | `extension.css:18` |
-| Icon box | 42 x 42 | `extensionsWidgets.css:7-9` |
+| Icon box | 42 × 42 | `extensionsWidgets.css:7-9` |
 | Icon right gap | 14 | `extensionsWidgets.css:10` |
-| → text column starts at | 16 + 42 + 14 = **72** | derived |
+| Text column start | 16 + 42 + 14 = **72** | derived |
 | `.header-container` height | 19 | `extension.css:58` |
-| Header / description right padding | 11 | `extension.css:59`, `:151` |
+| Header / description right padding | 11 | `extension.css:59,151` |
+| Description line | 16 (inferred) | `extension.css:152` sets `line-height: normal` |
 | `.footer` height | 24 | `extension.css:170` |
 | `.footer` right padding | 7 | `extension.css:169` |
+| Action gap before footer label | 6 | `extension.css:248-251` |
+| Install height | 18 (inferred) | `extensionActions.css:28-32` line-height 14 + 2 px inset |
+| Install horizontal padding | 5 | `extensionActions.css:13-16` |
+| Install radius | 2 | `extension.css:271-273` |
+| Count badge | 18 min, padding 5, radius 11 | `countBadge.css:7-12` |
 | Count badge right margin | 12 | `extensionsViewlet.css:104` |
+| Message height | 26 | `extensionsViewlet.css:128-140` (5 + 16 + 5) |
+| Message left/right padding | 20 / 9 | `extensionsViewlet.css:128-140` |
+| Message icon gap | 5 | `extensionsViewlet.css:134-136` |
 | Narrow class | width ≤ 250 | `extensionsViewlet.ts:721` |
+| Narrow icon / gap / top | 24 / 8 / 10 | `extensionsViewlet.css:161-174` |
 | Mini class | width ≤ 200 | `extensionsViewlet.ts:722` |
-| Narrow icon | 24 px, 8 px gap | `extensionsViewlet.css:166-174` |
 | Optimal width | 400 | `extensionsViewlet.ts:733` |
-
-`extensionsDescriptionLineHeight` (16 px) is the one **inferred** value: the CSS
-sets only `line-height: normal` (`extension.css:152`), so 16 px is ~1.2 × the 13 px
-UI font. Everything else above is quoted.
 
 ## Fonts and colours
 
 | Element | Rule | Source |
 |---|---|---|
+| Section title | 11 px semibold, uppercase; `sideBarTitle.foreground` | `paneviewlet.css` / NightCode pane header |
 | Name | `font-weight: bold` (size inherited) | `extension.css:73-79` |
 | Publisher | `font-size: 90%; font-weight: 600; color: descriptionForeground` | `extension.css:185-189` |
-| Description | `color: descriptionForeground`, `line-height: normal` | `extension.css:151-155` |
-| Selected row | description colour becomes `unset` (the selection foreground) | `extension.css:157-159` |
-| Disabled row | `.disabled` → `disabledForeground`; icon at `opacity: .5` | `extension.css:226-232`, `extensionsViewlet.css:187-192` |
-| Install button | `extensionButton.prominentBackground` / `prominentForeground` | `extensionActions.css:44-62` |
-| Message row | `.message-container { padding: 5px 9px 5px 20px }` | `extensionsViewlet.css:128-140` |
+| Description | `color: descriptionForeground`, one line | `extension.css:151-155` |
+| Selected row | selection foreground; description becomes `unset` | `extension.css:157-159` |
+| Disabled row | all text `disabledForeground`; icon at 0.5 opacity | `extension.css:226-236`, `extensionsViewlet.css:187-192` |
+| Install button | `extensionButton.*`, whose 1.104 defaults equal `button.background` / `foreground` / `hoverBackground` | `extensionActions.css:44-62`, `extensionsActions.ts:3173-3215` |
+| Error text | `editorError.foreground` | theme registry |
+| Warning note | `editorWarning.foreground` | theme registry |
+| Message icons | error / warning / info codicons in their editor colours | `extensionsViewlet.css:194-204` |
+| Manage gear | `Codicon.gear` (0xEAF8), action label padding | `extensionsIcons.ts:8`, `codiconsLibrary.ts` |
 
 This view does **not** override `list.hoverBackground` or the selection colours —
 it only overrides `listBackground` (= `sideBar.background`) and the sticky-scroll
@@ -90,55 +121,92 @@ colours (`viewPane.ts:837-842`). Hover/selection therefore come from the workben
 list defaults, which is what NightCode's existing `list.hoverBackground` /
 `list.activeSelectionBackground` tokens already are.
 
-## Generic icon and indeterminate loading bar
-
-Two pieces of chrome the view needs that are not in `extension.css`:
+## Generic icon, buttons and loading
 
 | What | Value | Source |
 |---|---|---|
-| Generic row icon (extension without an image) | `Codicon.extensionsLarge`, codepoint **0xEC48** | `services/extensionManagement/common/extensionsIcons.ts:10` (`registerIcon('extension-default-icon', Codicon.extensionsLarge, …)`) |
-| Icon box | 42 x 42, 14 px right gap | `extensionsWidgets.css:7-10` |
-| Icon colour | inherits the row foreground (`currentColor`); disabled row at `opacity: .5` | `extensionsViewlet.css:187-192` |
-| Loading bar container | 2 px tall, full width, `overflow: hidden` | `base/browser/ui/progressbar/progressbar.css:2-6` |
-| Loading bar bit | 2 % wide, 2 px | `progressbar.css:8-13` |
-| Bit colour | `#0E70C0` (the no-theme fallback) | `progressbar.ts:79` (`options?.progressBarBackground \|\| '#0E70C0'`) |
-| Sweep | 4 s linear infinite; keyframes `0% {translateX(0) scaleX(1)}` → `50% {translateX(2500%) scaleX(3)}` → `100% {translateX(4900%) scaleX(1)}` | `progressbar.css:31-49` |
+| Generic row icon | `Codicon.extensionsLarge`, codepoint **0xEC48** | `extensionsIcons.ts:10` (`extension-default-icon`) |
+| Icon box | 42 × 42, 14 px right gap | `extensionsWidgets.css:7-10` |
+| Disabled icon | opacity 0.5 | `extensionsViewlet.css:187-192` |
+| Installed-row action | Manage gear, 22 × 22 action box | `extensionsActions.ts:1336-1415`, `extension.css:239-251` |
+| Manage menu | Enable or Disable, separator, Uninstall | `extensionsActions.ts:1359-1410` |
+| Install label | `Install`; while its own install runs, `Installing...` | `extensionsActions.ts:428-496` |
+| Loading bar container | 2 px tall, full width, `overflow: hidden` | `progressbar.css:6-14` |
+| Loading bar bit | 2 % wide, 2 px, `#0E70C0` fallback | `progressbar.css:31-49`, `progressbar.ts:79` |
+| Sweep | 4 s linear; 0 % `scaleX(1)` → 50 % `translateX(2500%) scaleX(3)` → 100 % `translateX(4900%) scaleX(1)` | `progressbar.css:31-49` |
+| Activity progress badge | 13 × 13 at top 17 / right 0, 11 px progress glyph, after 300 ms | `progressService.ts:468-491`, `paneCompositePart.css:238-265` |
 
-The `translateX` percentages are relative to the **bit's own width** (2 % of the
-container) and `scaleX` scales about the bit's centre, so the bit's centre runs from
-1 % to 99 % of the container and the bit never leaves it — which is why the keyframes
-end at 4900 % rather than 5000 %. NightCode reproduces this in
-`paintExtensionProgressBar`: the phase comes from `GetTickCount64()`, a 40 ms timer
-only triggers repaints, and the bar sits in the 2 px reserved at the sidebar bottom
-(`l.sidebar.bottom - 2`), drawn after the list clip so it is not cut off. It shows
-while the market index is being fetched or an extension is being installed
-(`setExtensionBusy`). VS Code shows the same bar for `ProgressLocation.Extensions`
-via `withPaneCompositeProgress` (`progressService.ts`); it also puts a clock badge on
-the activity-bar icon after a 300 ms delay, which NightCode does not (the bar is the
-part the user asked for).
+The bar sits in the 2 px reserved at the sidebar bottom (`paintExtensionProgressBar`);
+the activity-bar badge is the second, view-independent signal added in the rewrite
+(`paintActivityProgressBadge`). Both are driven by `setExtensionBusy()`; a 40 ms
+timer only triggers repaints and the timer id is **56**, never the session-check id
+50 (sharing 50 ran `sessionCheckProbe()` on the first Extensions click and closed
+the window).
+
+## Query and filter behaviour
+
+The search field accepts text plus VS Code-shaped tokens:
+
+| Token | Effect |
+|---|---|
+| `@installed` | Installed pane only, all installed extensions |
+| `@enabled` | Installed pane only, enabled extensions |
+| `@disabled` | Installed pane only, disabled extensions |
+| `@category:themes` | Contribution has a theme |
+| `@category:languages` | Contribution has a language |
+| `@category:skills` | Contribution has a skill |
+| `@id:publisher.name` | Exact extension identity |
+| `@sort:name` | Sort each pane by display name |
+
+The Filter Extensions... action opens the same tokens as menu entries
+(Installed, Enabled, Disabled, Themes, Programming Languages, Skills). The
+Clear Extensions Search Results action clears the field and returns to both
+panes. Unlike the old flat list, the panes and their headers survive a query;
+the Marketplace pane never repeats an installed extension.
 
 ## Deviations in NightCode
 
-- **Generic row icon, not a placeholder.** v1 extensions (themes / languages /
-  skills) carry no image, so each row draws VS Code's own fallback for an icon-less
-  extension — `Codicon.extensionsLarge` (0xEC48) — rasterised at 42 px. This is the
-  same glyph VS Code shows, not an invented one. An extension that ships an icon
-  would replace it; the 42 px box and 14 px gap are VS Code's either way.
-- **The count badge sits in the pane header**, next to the title, rather than in
-  VS Code's separate `.extension-view-header` element inside the body. The CSS
-  rule it follows (`margin-right: 12px`, `extensionsViewlet.css:104`) is the same.
-- **Two sections instead of VS Code's five**: "Installed" and the market. The
-  search-result views (`@installed`, `@enabled`, `@disabled`, …) are not
-  implemented, and a query collapses the sections into one flat list.
-- **The search prompt is painted by the shell, not by the EDIT.** The Search view
-  draws its placeholder over a subclassed `EDIT` (`paintEditCue`). Doing that on
-  this field rendered the string twice, two pixels apart, so the Extensions field
-  hides its `EDIT` while it is empty and unfocused and the shell draws the prompt
-  with Direct2D in `inputPlaceholderForeground`. Clicking the box shows and
-  focuses the real control; `EN_KILLFOCUS` hides it again when it is empty.
-  The geometry (`padding: 4px`, 28 px tall, 1 px border) is unchanged.
-- **No split Install button.** VS Code's split button (install + "install another
-  version") is a plain `Install` label here; the radii and paddings in
-  `extension.css:253-281` are still the ones the painter uses for the single form.
-- **The footer shows the version**, not the publisher name: with no publisher
-  profile there is nothing to show, and the version is what the row can prove.
+- **Two panes, not the full set.** There is no remote/web extension host, built-in
+  extension list, recommendations service or update check in this client, so the
+  Panes that VS Code synthesises from those services are absent. A query that
+  matches no installed extension shows only the Marketplace pane; a local query
+  shows one local pane.
+- **Marketplace rows exclude installed identities.** VS Code's gallery list can
+  show an installed extension with a Manage button. NightCode shows it once, in
+  Installed, and never duplicates it under Marketplace.
+- **No extension image or icon contributions.** v1 extensions are data (theme
+  JSON, language row, skill Markdown), so every row draws VS Code's own generic
+  `extensionsLarge` glyph. The 42 px box is still the real one from
+  `extensionsWidgets.css`.
+- **Single Install button, no split/version dropdown.** The index has exactly one
+  version per entry; there is no "Install Another Version" or pre-release path.
+- **No extension details editor, ratings, install counts, verified-publisher
+  badge or hover card.** The row shows name, description (or refusal reason),
+  publisher/note and its action. The Marketplace index has no statistics.
+- **Publisher comes from `author`, then the identity prefix.** There is no
+  publisher display-name or verification service. The footer still uses the real
+  `.publisher-name` rule (90 %, 600, descriptionForeground).
+- **Search prompt is painted by the shell while the field is empty and unfocused.**
+  Drawing it over a live EDIT produced two copies two pixels apart; the field is
+  shown and focused on click and hidden again when empty and blurred.
+- **A disabled/uninstalled extension asks for a reload via an info toast.** The
+  row does not grow VS Code's separate "Reload Required" action label.
+- **System pre-release/update status is not modelled.** Only installed,
+  enabled/disabled and a manifest error/note are row state.
+- **No built-in search synonyms beyond the tokens in the table.** Unknown
+  `@...` text stays in the free-text query instead of silently disappearing.
+
+## Verification
+
+`NightCode.exe --ext-check` writes `build\ext-check.txt`:
+
+- what is installed, what each manifest contributed, what was refused and why;
+- the language registry contents and the skill prompt size;
+- the latest painted layout: search box, filter/clear boxes, list top, every
+  row's kind/height/y/severity and every action box;
+- `progressTimer=56 alive=1`, proving a real `WM_TIMER` round does not close the
+  window.
+
+`tests/extensions_test.cpp` pins the pure model: query parsing, local panes,
+category filters, duplicate suppression, marketplace error/loading rows, disabled
+rows, UTF-8 names, installation/disable/removal on disk.

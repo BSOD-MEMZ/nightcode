@@ -3502,6 +3502,10 @@ void selectAllOccurrences() {
 }
 // ---------------------------------------------------------------- painting
 
+// Paints the compact progress badge after 300 ms without pulling the Extensions
+// globals (declared much later) into the activity-bar loop.
+void paintActivityProgressBadge(const RECT &box);
+
 void paintActivityBar(const Layout &l) {
     if (!g_sidebarVisible) return;
     fillRect(l.activityBar, g_theme.activityBarBackground);
@@ -3517,6 +3521,11 @@ void paintActivityBar(const Layout &l) {
         const bool active = (k == 6) ? g_chatVisible : (k == g_activityIndex);
         const bool highlighted = active || k == g_hoverActivity;
         drawIconBitmap(kIcons[k], box, highlighted, g_theme.activityBarIconSize);
+        // ProgressLocation.Extensions shows a compact progress badge on the
+        // activity-bar icon after 300 ms (progressService.ts:468-491,
+        // paneCompositePart.css:238-265). The sidebar's 2 px bar is easy to miss,
+        // so the badge is the persistent "loading extensions" signal.
+        if (k == 4) paintActivityProgressBadge(box);
         if (active) {
             // 2 px indicator, inset 10 px from both ends: activitybarpart.css.
             RECT indicator = {l.activityBar.left, box.top + S(g_theme.activityBarIndicatorInset),
@@ -7071,17 +7080,24 @@ bool g_marketLoading = false;
 bool g_extensionRestartPending = false;
 int g_extensionScroll = 0;
 int g_extensionHoverRow = -1;
+int g_extensionHoverHeaderButton = -1;  // -1 none, 0 filter, 1 clear
+std::wstring g_extensionSelectedId;
+std::wstring g_extensionInstallId;
 std::vector<nc::ExtensionRow> g_extensionRows;
-std::vector<RECT> g_extensionRowBoxes;
-// One action button per installed / market row, aligned with g_extensionRowBoxes.
-std::vector<RECT> g_extensionActionBoxes;
-std::vector<int> g_extensionActionKind;  // 0 none, 1 install, 2 uninstall, 3 toggle enable
-RECT g_extensionListRect{};
-RECT g_extensionSearchBox{};
-RECT g_extensionSearchActions{};
-RECT g_extensionRefreshBox{};
 HWND g_extensionSearchEdit = nullptr;
 std::wstring g_extensionQuery;
+bool g_extensionQuerySyncing = false;
+// Hit boxes from the last layout pass. They are diagnostics for --ext-check;
+// every click and hover recomputes the layout from the same function the
+// painter uses, so a row that moved can never leave a stale hit target behind.
+RECT g_extensionListRect{};
+RECT g_extensionSearchBox{};
+RECT g_extensionFilterBox{};
+RECT g_extensionClearBox{};
+RECT g_extensionProgressBox{};
+std::vector<RECT> g_extensionRowBoxes;
+std::vector<RECT> g_extensionActionBoxes;
+std::vector<int> g_extensionActionKind;  // 0 none, 1 install, 2 manage, 3 installing
 // The fetch/install worker and the UI thread share exactly these two fields.
 std::mutex g_extensionJobMutex;
 std::wstring g_extensionJobResult;
@@ -7111,6 +7127,15 @@ void setExtensionBusy(bool busy) {
     }
 }
 
+void paintActivityProgressBadge(const RECT &box) {
+    if (!g_extensionBusy || GetTickCount64() - g_extensionBusyStart < 300) return;
+    const int badgeSize = S(g_theme.activityBarBadgeSize);
+    RECT badge{box.right - badgeSize, box.top + S(g_theme.activityBarBadgeTop), box.right,
+               box.top + S(g_theme.activityBarBadgeTop) + badgeSize};
+    fillRound(badge, g_theme.activityBarBadgeBackground, static_cast<float>(badgeSize) * 0.5f);
+    drawIconVariant("loading", badge, "active", S(g_theme.activityBarBadgeIconSize));
+}
+
 // Defined below; the click handler above needs both.
 void extensionRefreshMarket();
 void extensionInstallFromMarket(int marketIndex);
@@ -7118,17 +7143,9 @@ void extensionInstallFromMarket(int marketIndex);
 void extensionRebuildRows() {
     g_extensionRows = nc::buildExtensionRows(g_installedExtensions, g_marketExtensions,
                                              g_extensionQuery, g_installedSectionExpanded,
-                                             g_marketSectionExpanded);
-    // A market that failed to load must say why. Without this the section just
-    // reads "no extensions", which is exactly the silent failure ClassIsland's
-    // index had when a manifest forgot `apiVersion`.
-    if (!g_marketError.empty()) {
-        nc::ExtensionRow row;
-        row.kind = nc::ExtensionRow::Kind::Message;
-        row.error = g_marketError;
-        row.label = g_marketError;
-        g_extensionRows.push_back(std::move(row));
-    }
+                                             g_marketSectionExpanded, g_marketError,
+                                             g_marketLoading);
+    g_extensionHoverRow = -1;
 }
 
 // Where the market index comes from. The environment variable exists so a school
@@ -7232,41 +7249,258 @@ void applyExtensionLanguages() {
     }
 }
 
+int extensionRowHeight(const nc::ExtensionRow &row) {
+    if (row.kind == nc::ExtensionRow::Kind::Extension) return S(g_theme.extensionsRowHeight);
+    if (row.kind == nc::ExtensionRow::Kind::Message) return S(g_theme.extensionsMessageHeight);
+    return S(g_theme.paneHeaderHeight);
+}
+
 int extensionContentHeight() {
     int total = 0;
-    for (const nc::ExtensionRow &row : g_extensionRows) {
-        total += row.kind == nc::ExtensionRow::Kind::Extension ? S(g_theme.extensionsRowHeight)
-                                                               : S(g_theme.paneHeaderHeight);
-    }
+    for (const nc::ExtensionRow &row : g_extensionRows) total += extensionRowHeight(row);
     return total;
 }
 
-void extensionClampScroll(const Layout &l) {
-    const int viewTop =
+int extensionListViewportHeight(const Layout &l) {
+    const int top =
         l.sidebar.top + S(g_theme.titleBarHeight) + S(g_theme.extensionsHeaderHeight);
-    const int viewHeight = l.sidebar.bottom - viewTop;
-    const int maxScroll = std::max(0, extensionContentHeight() - viewHeight);
+    const int bottom = l.sidebar.bottom - (g_extensionBusy ? S(g_theme.progressBarHeight) : 0);
+    return std::max(0, bottom - top);
+}
+
+void extensionClampScroll(const Layout &l) {
+    const int maxScroll = std::max(0, extensionContentHeight() - extensionListViewportHeight(l));
     g_extensionScroll = std::clamp(g_extensionScroll, 0, maxScroll);
+}
+
+// The search field's width in ExtensionsViewlet.layout(): dimension.width - 34 -
+// 8 - (24 * 2). The action bar is absolutely positioned at the right edge of
+// the 41 px header and holds two 24 px actions (Clear, then Filter).
+RECT extensionSearchBoxRect(const Layout &l) {
+    const int headerTop = l.sidebar.top + S(g_theme.titleBarHeight);
+    const int left = l.sidebar.left + S(g_theme.extensionsHeaderPadLeft);
+    const int width = std::max(
+        0, static_cast<int>(l.sidebar.right - l.sidebar.left) -
+               S(g_theme.extensionsSearchReserve));
+    const int top = headerTop + S(g_theme.extensionsHeaderPadTop);
+    return RECT{left, top, left + width, top + S(g_theme.extensionsSearchHeight)};
+}
+
+struct ExtensionViewLayout {
+    RECT header{};
+    RECT searchBox{};
+    RECT searchActions{};
+    RECT filterBox{};
+    RECT clearBox{};
+    RECT list{};
+    RECT progress{};
+    std::vector<RECT> rowBoxes;
+    std::vector<RECT> actionBoxes;
+    std::vector<int> actionKinds;  // 0 none, 1 install, 2 manage, 3 installing
+    int contentHeight = 0;
+};
+
+// One source of truth for paint, hit testing, hover and the scrollbar. Computing
+// it fresh each time (rather than reading the boxes the last paint left behind)
+// is what keeps a click from landing on a row that has since moved or vanished.
+ExtensionViewLayout computeExtensionViewLayout(const Layout &l) {
+    extensionClampScroll(l);
+    ExtensionViewLayout view;
+    view.header = RECT{
+        l.sidebar.left, l.sidebar.top + S(g_theme.titleBarHeight), l.sidebar.right,
+        l.sidebar.top + S(g_theme.titleBarHeight) + S(g_theme.extensionsHeaderHeight)};
+    view.searchBox = extensionSearchBoxRect(l);
+
+    const int actionSize = S(g_theme.extensionsSearchActionSize);
+    const int actionRight = l.sidebar.right - S(g_theme.extensionsHeaderPadRight);
+    const int actionTop = view.searchBox.top + (S(g_theme.extensionsSearchHeight) - actionSize) / 2;
+    view.filterBox = RECT{actionRight - actionSize, actionTop, actionRight, actionTop + actionSize};
+    view.clearBox = RECT{view.filterBox.left - actionSize, actionTop, view.filterBox.left,
+                         actionTop + actionSize};
+    view.searchActions = RECT{view.clearBox.left, actionTop, view.filterBox.right,
+                              actionTop + actionSize};
+
+    const int bar = S(g_theme.progressBarHeight);
+    view.progress = RECT{l.sidebar.left, l.sidebar.bottom - bar, l.sidebar.right, l.sidebar.bottom};
+    const int listBottom = l.sidebar.bottom - (g_extensionBusy ? bar : 0);
+    view.list = RECT{l.sidebar.left, view.header.bottom, l.sidebar.right, listBottom};
+
+    view.rowBoxes.resize(g_extensionRows.size());
+    view.actionBoxes.assign(g_extensionRows.size(), RECT{});
+    view.actionKinds.assign(g_extensionRows.size(), 0);
+    int y = view.list.top - g_extensionScroll;
+    for (size_t i = 0; i < g_extensionRows.size(); ++i) {
+        const nc::ExtensionRow &row = g_extensionRows[i];
+        const int height = extensionRowHeight(row);
+        const RECT box{l.sidebar.left, y, l.sidebar.right, y + height};
+        view.rowBoxes[i] = box;
+        view.contentHeight += height;
+        if (row.kind == nc::ExtensionRow::Kind::Extension) {
+            const int footerTop = box.bottom - S(g_theme.extensionsFooterHeight);
+            const int footerHeight = S(g_theme.extensionsFooterHeight);
+            const int right = box.right - S(g_theme.extensionsFooterPadRight);
+            if (row.installed) {
+                const int manageSize = S(g_theme.partTitleActionSize);
+                view.actionBoxes[i] = RECT{
+                    right - manageSize, footerTop + (footerHeight - manageSize) / 2, right,
+                    footerTop + (footerHeight - manageSize) / 2 + manageSize};
+                view.actionKinds[i] = 2;
+            } else if (row.error.empty()) {
+                const wchar_t *label = row.id == g_extensionInstallId
+                                           ? nc::T(nc::Str::ExtensionsInstalling)
+                                           : nc::T(nc::Str::ExtensionsInstall);
+                const int heightPx = S(g_theme.extensionsActionHeight);
+                const int width =
+                    static_cast<int>(measureText(g_fmtUiSmall, label)) +
+                    2 * S(g_theme.extensionsActionPadX);
+                view.actionBoxes[i] = RECT{
+                    right - width, footerTop + (footerHeight - heightPx) / 2, right,
+                    footerTop + (footerHeight - heightPx) / 2 + heightPx};
+                view.actionKinds[i] = row.id == g_extensionInstallId ? 3 : 1;
+            }
+        }
+        y += height;
+    }
+    return view;
+}
+
+// Stores the latest layout for --ext-check only. Hit testing never reads these.
+ExtensionViewLayout g_extensionViewSnapshot;
+
+// Sets the search field and the query together. Programmatic changes (the
+// filter menu, Clear) must not bounce through EN_CHANGE and rebuild twice.
+void extensionSetQuery(const std::wstring &value, bool focusSearch) {
+    g_extensionQuery = value;
+    g_extensionScroll = 0;
+    if (g_extensionSearchEdit) {
+        wchar_t current[1024]{};
+        GetWindowTextW(g_extensionSearchEdit, current, static_cast<int>(std::size(current)));
+        if (value != current) {
+            g_extensionQuerySyncing = true;
+            SetWindowTextW(g_extensionSearchEdit, value.c_str());
+            g_extensionQuerySyncing = false;
+        }
+    }
+    extensionRebuildRows();
+    if (focusSearch) {
+        extensionEnsureSearchEdit();
+        if (g_extensionSearchEdit) {
+            ShowWindow(g_extensionSearchEdit, SW_SHOW);
+            SetFocus(g_extensionSearchEdit);
+        }
+    }
+    const Layout layout = computeLayout(g_main);
+    extensionClampScroll(layout);
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void extensionShowFilterMenu() {
+    const ExtensionViewLayout view = computeExtensionViewLayout(computeLayout(g_main));
+    if (view.filterBox.right <= view.filterBox.left) return;
+    const std::vector<nc::MenuItem> items = {
+        {1, nc::T(nc::Str::ExtensionsInstalledSection), nullptr},
+        {2, nc::T(nc::Str::ExtensionsEnabledSection), nullptr},
+        {3, nc::T(nc::Str::ExtensionsDisabled), nullptr},
+        {4, nc::T(nc::Str::ExtensionsCategoryThemes), nullptr},
+        {5, nc::T(nc::Str::ExtensionsCategoryLanguages), nullptr},
+        {6, nc::T(nc::Str::ExtensionsCategorySkills), nullptr},
+    };
+    POINT screen{view.filterBox.left, view.filterBox.bottom};
+    ClientToScreen(g_main, &screen);
+    const int chosen = nc::showMenuPopup(g_main, screen.x, screen.y, items.data(),
+                                          static_cast<int>(items.size()), g_theme);
+    switch (chosen) {
+        case 1: extensionSetQuery(L"@installed", true); break;
+        case 2: extensionSetQuery(L"@enabled", true); break;
+        case 3: extensionSetQuery(L"@disabled", true); break;
+        case 4: extensionSetQuery(L"@category:themes", true); break;
+        case 5: extensionSetQuery(L"@category:languages", true); break;
+        case 6: extensionSetQuery(L"@category:skills", true); break;
+        default: break;
+    }
+}
+
+// The installed row's action is VS Code's Manage gear, not a permanent
+// "Uninstall" label. The menu is the row's only management affordance.
+void extensionShowManageMenu(int rowIndex, const RECT &anchor) {
+    if (rowIndex < 0 || rowIndex >= static_cast<int>(g_extensionRows.size())) return;
+    const nc::ExtensionRow &row = g_extensionRows[static_cast<size_t>(rowIndex)];
+    if (row.source != 0 || row.sourceIndex < 0 ||
+        row.sourceIndex >= static_cast<int>(g_installedExtensions.size())) {
+        return;
+    }
+    const nc::Extension &installed =
+        g_installedExtensions[static_cast<size_t>(row.sourceIndex)];
+    const bool enabled = installed.enabled;
+    const std::vector<nc::MenuItem> items = {
+        {1, nc::T(enabled ? nc::Str::ExtensionsDisable : nc::Str::ExtensionsEnable), nullptr},
+        {0, nullptr, nullptr},
+        {2, nc::T(nc::Str::ExtensionsUninstall), nullptr},
+    };
+    POINT screen{anchor.left, anchor.bottom};
+    ClientToScreen(g_main, &screen);
+    const int chosen = nc::showMenuPopup(g_main, screen.x, screen.y, items.data(),
+                                          static_cast<int>(items.size()), g_theme);
+    if (chosen != 1 && chosen != 2) return;
+
+    std::wstring error;
+    bool ok = false;
+    if (chosen == 1) {
+        ok = nc::setExtensionEnabled(installed.folder, !enabled, &error);
+    } else {
+        ok = nc::removeExtension(installed.folder, &error);
+        if (ok) g_extensionSelectedId.clear();
+    }
+    if (!ok) {
+        if (!error.empty()) {
+            g_extensionStatus = error;
+            g_infobar.show(g_main, nc::InfobarSeverity::Error, error);
+        }
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    g_extensionRestartPending = true;
+    extensionReloadInstalled();
+    const Layout layout = computeLayout(g_main);
+    extensionClampScroll(layout);
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, FALSE);
+    g_infobar.show(g_main, nc::InfobarSeverity::Info,
+                   nc::T(nc::Str::ExtensionsReloadRequired));
+}
+
+void extensionRefreshAll() {
+    extensionReloadInstalled();
+    extensionRefreshMarket();
 }
 
 // Clicks inside the Extensions view. Returns true when the click was ours, so the
 // shell does not fall through to the explorer's row handling.
 bool extensionsHandleClick(const POINT &pt) {
-    if (rectContains(g_extensionRefreshBox, pt)) {
-        extensionRefreshMarket();
+    const ExtensionViewLayout view = computeExtensionViewLayout(computeLayout(g_main));
+    if (rectContains(view.filterBox, pt)) {
+        extensionShowFilterMenu();
         return true;
     }
-    if (rectContains(g_extensionSearchBox, pt)) {
+    if (rectContains(view.clearBox, pt) && !g_extensionQuery.empty()) {
+        extensionSetQuery(L"", true);
+        return true;
+    }
+    if (rectContains(view.searchBox, pt)) {
         extensionEnsureSearchEdit();
+        if (g_extensionSearchEdit) {
+            ShowWindow(g_extensionSearchEdit, SW_SHOW);
+            SetFocus(g_extensionSearchEdit);
+        }
         layoutChildren();
-        if (g_extensionSearchEdit) SetFocus(g_extensionSearchEdit);
         InvalidateRect(g_main, nullptr, FALSE);
         return true;
     }
-    if (pt.y < g_extensionListRect.top) return true;  // the header owns the rest
+    if (pt.y < view.list.top) return true;  // the header owns the rest
 
-    for (size_t i = 0; i < g_extensionRowBoxes.size(); ++i) {
-        if (!rectContains(g_extensionRowBoxes[i], pt)) continue;
+    for (size_t i = 0; i < view.rowBoxes.size() && i < g_extensionRows.size(); ++i) {
+        if (!rectContains(view.rowBoxes[i], pt)) continue;
         const nc::ExtensionRow &row = g_extensionRows[i];
         if (row.kind == nc::ExtensionRow::Kind::Section) {
             if (row.section == 0) {
@@ -7275,37 +7509,24 @@ bool extensionsHandleClick(const POINT &pt) {
                 g_marketSectionExpanded = !g_marketSectionExpanded;
             }
             extensionRebuildRows();
-            g_extensionScroll = 0;
+            const Layout layout = computeLayout(g_main);
+            extensionClampScroll(layout);
             InvalidateRect(g_main, nullptr, FALSE);
             return true;
         }
         if (row.kind != nc::ExtensionRow::Kind::Extension) return true;
-        if (!rectContains(g_extensionActionBoxes[i], pt)) return true;
 
-        const int kind = g_extensionActionKind[i];
-        if (kind == 1) {
-            extensionInstallFromMarket(row.sourceIndex);
+        if (view.actionKinds[i] == 1 && rectContains(view.actionBoxes[i], pt)) {
+            if (g_extensionInstallId.empty()) extensionInstallFromMarket(row.sourceIndex);
             InvalidateRect(g_main, nullptr, FALSE);
             return true;
         }
-        if (row.source != 0 || row.sourceIndex < 0 ||
-            row.sourceIndex >= static_cast<int>(g_installedExtensions.size())) {
+        if (view.actionKinds[i] == 2 && rectContains(view.actionBoxes[i], pt)) {
+            extensionShowManageMenu(static_cast<int>(i), view.actionBoxes[i]);
             return true;
         }
-        const nc::Extension &installed = g_installedExtensions[static_cast<size_t>(row.sourceIndex)];
-        std::wstring error;
-        bool ok = false;
-        if (kind == 3) {
-            ok = nc::setExtensionEnabled(installed.folder, true, &error);
-            if (ok) g_extensionRestartPending = true;
-        } else if (kind == 2) {
-            ok = nc::removeExtension(installed.folder, &error);
-        }
-        if (!ok && !error.empty()) {
-            g_extensionStatus = error;
-            g_infobar.show(g_main, nc::InfobarSeverity::Error, error);
-        }
-        extensionReloadInstalled();
+        if (view.actionKinds[i] == 3) return true;
+        g_extensionSelectedId = row.id;
         InvalidateRect(g_main, nullptr, FALSE);
         return true;
     }
@@ -7320,6 +7541,13 @@ void extensionRefreshMarket() {
     g_marketError.clear();
     g_extensionStatus = nc::T(nc::Str::ExtensionsRefreshing);
     setExtensionBusy(true);
+    extensionRebuildRows();
+    {
+        const Layout layout = computeLayout(g_main);
+        extensionClampScroll(layout);
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
     std::thread([]() {
         nc::HttpGetResult result = nc::httpGet(extensionIndexUrl());
         nc::ExtensionIndex parsed;
@@ -7342,16 +7570,25 @@ void extensionRefreshMarket() {
 }
 
 void extensionInstallFromMarket(int marketIndex) {
+    if (!g_extensionInstallId.empty()) return;
     if (marketIndex < 0 || marketIndex >= static_cast<int>(g_marketExtensions.size())) return;
     const nc::Extension entry = g_marketExtensions[static_cast<size_t>(marketIndex)];
-    if (entry.sourcePath.empty()) return;
+    if (entry.sourcePath.empty() || !entry.error.empty()) return;
     {
         wchar_t status[512]{};
         swprintf_s(status, nc::T(nc::Str::ExtensionInstalling),
                    widenAsciiText(entry.displayName).c_str());
         g_extensionStatus = status;
     }
+    g_extensionInstallId = nc::widenUtf8(entry.id);
     setExtensionBusy(true);
+    extensionRebuildRows();
+    {
+        const Layout layout = computeLayout(g_main);
+        extensionClampScroll(layout);
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
     const std::string rawRoot = g_marketRawRoot;
     const std::wstring root = nc::extensionRoot();
     std::thread([entry, rawRoot, root]() {
@@ -7381,143 +7618,151 @@ void extensionInstallFromMarket(int marketIndex) {
     }).detach();
 }
 
-// A section header: chevron + 11 px title + count badge. Mirrors
-// paintViewPaneHeader but toggles the chevron and draws the count the way
-// extensionsViewlet.css:98-105 places it (12 px to the right of the title).
+// A view-pane header: chevron, 11 px uppercase title and the count badge at the
+// right edge (paneviewlet.css + extensionsViewlet.css:103-105). The badge is an
+// ordinary CountBadge (18 px minimum, 5 px horizontal padding, 11 px radius).
 void paintExtensionSectionHeader(const RECT &header, const nc::ExtensionRow &row) {
     const int height = header.bottom - header.top;
+    const int twistySize = S(g_theme.listTwistySize);
     const int twistyLeft = header.left + S(g_theme.listTwistyInset);
-    RECT twisty{twistyLeft, header.top, twistyLeft + S(g_theme.listTwistySize),
-                header.top + height};
+    RECT twisty{twistyLeft, header.top + (height - twistySize) / 2,
+                twistyLeft + twistySize, header.top + (height + twistySize) / 2};
     drawIconVariant(row.collapsed ? "chevron-right" : "chevron-down", twisty, "normal", 16);
+
+    wchar_t count[16]{};
+    swprintf_s(count, L"%d", row.count);
+    const int countWidth = static_cast<int>(measureText(g_fmtUiTiny, count));
+    const int badgeWidth =
+        std::max(S(g_theme.countBadgeMinSize), countWidth + 2 * S(g_theme.countBadgePaddingX));
+    const int badgeHeight = S(g_theme.countBadgeMinSize);
+    const int badgeRight = header.right - S(g_theme.extensionsBadgePadRight);
+    RECT badge{badgeRight - badgeWidth, header.top + (height - badgeHeight) / 2, badgeRight,
+               header.top + (height - badgeHeight) / 2 + badgeHeight};
 
     std::wstring text = row.label;
     if (!nc::isCjk()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
     const int labelLeft = header.left + S(g_theme.graphHeaderTitleInset);
-    drawText(text, g_fmtUiTinyBold, g_theme.sideBarTitleForeground,
-             static_cast<float>(labelLeft), static_cast<float>(header.top),
-             static_cast<float>(header.right - labelLeft), static_cast<float>(height));
-
-    wchar_t count[16]{};
-    swprintf_s(count, L"%d", row.count);
-    const int textWidth = static_cast<int>(measureText(g_fmtUiTiny, count));
-    const int badgeWidth =
-        std::max(S(g_theme.countBadgeMinSize), textWidth + 2 * S(g_theme.countBadgePaddingX));
-    const int badgeHeight = S(g_theme.countBadgeMinSize);
-    const int badgeLeft = labelLeft + static_cast<int>(measureText(g_fmtUiTinyBold, text)) +
-                          S(g_theme.extensionsBadgePadRight);
-    RECT badge{badgeLeft, header.top + (height - badgeHeight) / 2, badgeLeft + badgeWidth,
-               header.top + (height - badgeHeight) / 2 + badgeHeight};
-    if (badge.right < header.right) {
+    const int labelWidth = std::max(
+        0, static_cast<int>(badge.left - S(g_theme.extensionsBadgePadRight) - labelLeft));
+    drawText(elideText(text, g_fmtUiTinyBold, static_cast<float>(labelWidth)), g_fmtUiTinyBold,
+             g_theme.sideBarTitleForeground, static_cast<float>(labelLeft),
+             static_cast<float>(header.top), static_cast<float>(labelWidth),
+             static_cast<float>(height));
+    if (badgeWidth > 0) {
         fillRound(badge, g_theme.badgeBackground, static_cast<float>(S(g_theme.countBadgeRadius)));
-        drawText(count, g_fmtUiTiny, g_theme.badgeForeground, static_cast<float>(badge.left),
+        drawText(count, g_fmtUiTiny, g_theme.badgeForeground,
+                 static_cast<float>(badge.left + (badgeWidth - countWidth) / 2),
                  static_cast<float>(badge.top), static_cast<float>(badgeWidth),
                  static_cast<float>(badgeHeight));
     }
 }
 
-// One extension row. `action` is the button box the caller recorded for hit testing.
+// One extension row, top-to-bottom extension.css:
+//   .extension-list-item (padding-left 16) -> .icon-container (42/24 px)
+//   -> .details (flex column, centered): .header-container (19 px bold name),
+//      .description (descriptionForeground, one line), .footer (24 px publisher
+//      on the left + the row's action bar on the right).
 void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovered,
-                       bool selected, const RECT &action) {
+                       bool selected, const RECT &action, int actionKind, bool narrow,
+                       bool mini) {
     if (selected) {
         fillRect(box, g_theme.listActiveSelectionBackground);
     } else if (hovered) {
         fillRect(box, g_theme.listHoverBackground);
     }
-    const bool disabled = row.installed && !row.enabled;
-    const int iconSize = S(g_theme.extensionsIconSize);
-    const int iconLeft = box.left + S(g_theme.extensionsRowPadLeft);
-    const int iconTop = box.top + ((box.bottom - box.top) - iconSize) / 2;
-    RECT iconBox{iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize};
-    // VS Code's generic extension icon (an extension without an icon of its own) is
-    // Codicon.extensionsLarge, extensionsIcons.ts:10, drawn at 42 px in the row's
-    // foreground colour; a disabled row dims it to 0.5 opacity
-    // (extensionsViewlet.css:187-192).
-    drawIconVariant("extensions-large", iconBox, "muted", g_theme.extensionsIconSize,
-                    disabled ? 0.5f : 1.0f);
 
-    const int textLeft = iconLeft + iconSize + S(g_theme.extensionsIconGap);
+    const bool disabled = row.installed && !row.enabled;
+    const int rowHeight = box.bottom - box.top;
+    const int iconSize = narrow ? S(g_theme.extensionsNarrowIconSize) : S(g_theme.extensionsIconSize);
+    const int iconGap = narrow ? S(g_theme.extensionsNarrowIconGap) : S(g_theme.extensionsIconGap);
+    const int iconLeft = box.left + S(g_theme.extensionsRowPadLeft);
+    int textLeft = box.left + S(g_theme.extensionsRowPadLeft);
+    if (!mini) {
+        const int iconTop = narrow ? box.top + S(g_theme.extensionsNarrowIconTop)
+                                   : box.top + (rowHeight - iconSize) / 2;
+        RECT iconBox{iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize};
+        drawIconVariant("extensions-large", iconBox, selected ? "active" : "muted", iconSize,
+                        disabled ? 0.5f : 1.0f);
+        textLeft = iconLeft + iconSize + iconGap;
+    }
+
     const int textRight = box.right - S(g_theme.extensionsTextPadRight);
+    const int textWidth = std::max(0, textRight - textLeft);
     const int headerHeight = S(g_theme.extensionsHeaderRowHeight);
     const int footerHeight = S(g_theme.extensionsFooterHeight);
     const int descriptionHeight = S(g_theme.extensionsDescriptionLineHeight);
     const int detailsHeight = headerHeight + descriptionHeight + footerHeight;
-    const int detailsTop = static_cast<int>(box.top) +
-                           std::max(0, (static_cast<int>(box.bottom - box.top) - detailsHeight) / 2);
+    const int detailsTop = box.top + std::max(0, (rowHeight - detailsHeight) / 2);
 
-    const nc::Rgba nameColor =
-        disabled ? g_theme.disabledForeground
-                 : (selected ? g_theme.listActiveSelectionForeground : g_theme.foreground);
-    drawText(elideText(row.name, g_fmtUiBold, static_cast<float>(std::max(0, textRight - textLeft))),
-             g_fmtUiBold, nameColor, static_cast<float>(textLeft),
-             static_cast<float>(detailsTop), static_cast<float>(std::max(0, textRight - textLeft)),
-             static_cast<float>(headerHeight));
+    const nc::Rgba base = disabled && !selected ? g_theme.disabledForeground
+                                                : (selected ? g_theme.listActiveSelectionForeground
+                                                            : g_theme.foreground);
+    drawText(elideText(row.name, g_fmtUiBold, static_cast<float>(textWidth)), g_fmtUiBold, base,
+             static_cast<float>(textLeft), static_cast<float>(detailsTop),
+             static_cast<float>(textWidth), static_cast<float>(headerHeight));
 
     const std::wstring detail = row.error.empty() ? row.description : row.error;
-    const nc::Rgba detailColor = row.error.empty()
-                                     ? (selected ? g_theme.listActiveSelectionForeground
-                                                 : g_theme.descriptionForeground)
-                                     : g_theme.editorErrorForeground;
-    drawText(elideText(detail, g_fmtUi, static_cast<float>(std::max(0, textRight - textLeft))),
-             g_fmtUi, detailColor, static_cast<float>(textLeft),
-             static_cast<float>(detailsTop + headerHeight),
-             static_cast<float>(std::max(0, textRight - textLeft)),
-             static_cast<float>(descriptionHeight));
+    const nc::Rgba detailColor =
+        !row.error.empty()
+            ? g_theme.editorErrorForeground
+            : (selected ? g_theme.listActiveSelectionForeground
+                        : (disabled ? g_theme.disabledForeground : g_theme.descriptionForeground));
+    drawText(elideText(detail, g_fmtUi, static_cast<float>(textWidth)), g_fmtUi, detailColor,
+             static_cast<float>(textLeft), static_cast<float>(detailsTop + headerHeight),
+             static_cast<float>(textWidth), static_cast<float>(descriptionHeight));
 
     const int footerTop = detailsTop + headerHeight + descriptionHeight;
-    // .footer .publisher-container { flex: 1; line-height: 24px }
-    const int publisherRight = disabled || action.right <= action.left ? textRight : action.left - S(6);
-    // A note wins the footer over the version: it is the thing the user has to act
-    // on (a refused language, a Node requirement this Windows cannot meet).
-    const bool hasNote = !row.note.empty();
-    const std::wstring meta = hasNote ? row.note : (row.error.empty() ? row.version : L"");
+    const int publisherRight = action.right > action.left
+                                   ? action.left - S(g_theme.extensionsActionGap)
+                                   : textRight;
+    const int metaWidth = std::max(0, publisherRight - textLeft);
+    // A non-fatal note wins the footer over the publisher: it is the thing the
+    // user has to act on (a refused language, a Node version Windows 7 cannot run).
+    const std::wstring meta = row.note.empty() ? row.publisher : row.note;
     if (!meta.empty()) {
-        const nc::Rgba metaColor = hasNote ? g_theme.editorWarningForeground
-                                           : (disabled ? g_theme.disabledForeground
-                                                       : g_theme.descriptionForeground);
-        drawText(elideText(meta, g_fmtUiDescription,
-                           static_cast<float>(std::max(0, publisherRight - textLeft))),
-                 g_fmtUiDescription, metaColor,
-                 static_cast<float>(textLeft), static_cast<float>(footerTop),
-                 static_cast<float>(std::max(0, publisherRight - textLeft)),
-                 static_cast<float>(footerHeight));
+        const nc::Rgba metaColor =
+            !row.note.empty()
+                ? g_theme.editorWarningForeground
+                : (selected ? g_theme.listActiveSelectionForeground : g_theme.descriptionForeground);
+        drawText(elideText(meta, g_fmtUiTinyBold, static_cast<float>(metaWidth)), g_fmtUiTinyBold,
+                 metaColor, static_cast<float>(textLeft), static_cast<float>(footerTop),
+                 static_cast<float>(metaWidth), static_cast<float>(footerHeight));
     }
 
-    // The row action: a prominent button for "install", plain text otherwise
-    // (extensionActions.css:44-62 uses extensionButton.* for the install button).
     if (action.right > action.left) {
         const bool actionHovered = rectContains(action, g_mousePoint);
-        if (!row.installed) {
-            fillRound(action, actionHovered ? g_theme.buttonHoverBackground : g_theme.buttonBackground,
-                      static_cast<float>(S(2)));
-            const wchar_t *label = nc::T(nc::Str::ExtensionsInstall);
-            drawText(label, g_fmtUiSmall, g_theme.buttonForeground,
-                     static_cast<float>(action.left + S(5)), static_cast<float>(action.top),
-                     static_cast<float>(action.right - action.left - 2 * S(5)),
+        if (actionKind == 1 || actionKind == 3) {
+            const bool installing = actionKind == 3;
+            const bool anotherInstall = !g_extensionInstallId.empty() && !installing;
+            const bool hot = actionHovered && !anotherInstall && !installing;
+            nc::Rgba background = hot ? g_theme.buttonHoverBackground : g_theme.buttonBackground;
+            if (anotherInstall || installing) {
+                background = blendColor(background, g_theme.sideBarBackground);
+            }
+            fillRound(action, background, static_cast<float>(S(g_theme.extensionsActionRadius)));
+            const wchar_t *label =
+                nc::T(installing ? nc::Str::ExtensionsInstalling : nc::Str::ExtensionsInstall);
+            const nc::Rgba labelColor =
+                anotherInstall ? blendColor(g_theme.buttonForeground, g_theme.buttonBackground)
+                : installing ? blendColor(g_theme.buttonForeground, g_theme.sideBarBackground)
+                             : g_theme.buttonForeground;
+            drawText(label, g_fmtUiSmall, labelColor,
+                     static_cast<float>(action.left + S(g_theme.extensionsActionPadX)),
+                     static_cast<float>(action.top),
+                     static_cast<float>(action.right - action.left -
+                                        2 * S(g_theme.extensionsActionPadX)),
                      static_cast<float>(action.bottom - action.top));
-        } else {
-            const wchar_t *label = nc::T(row.enabled ? nc::Str::ExtensionsUninstall
-                                                     : nc::Str::ExtensionsEnable);
-            drawText(label, g_fmtUiSmall,
-                     actionHovered ? g_theme.foreground : g_theme.descriptionForeground,
-                     static_cast<float>(action.left), static_cast<float>(action.top),
-                     static_cast<float>(action.right - action.left),
-                     static_cast<float>(action.bottom - action.top));
+        } else if (actionKind == 2) {
+            if (actionHovered) {
+                fillRound(action, g_theme.toolbarHoverBackground,
+                          static_cast<float>(S(g_theme.actionLabelRadius)));
+            }
+            const int pad = S(g_theme.rowActionPadding);
+            RECT glyph{action.left + pad, action.top + pad, action.right - pad,
+                       action.bottom - pad};
+            drawIconVariant("gear", glyph, actionHovered ? "active" : "normal", 16);
         }
     }
-}
-
-// The search box inside the 41 px header. Shared by the painter and the layout, so
-// the EDIT can be placed outside the paint path.
-RECT extensionSearchBoxRect(const Layout &l) {
-    const int headerTop = l.sidebar.top + S(g_theme.titleBarHeight);
-    const int actionSize = S(g_theme.extensionsSearchActionSize);
-    const int boxLeft = l.sidebar.left + S(g_theme.extensionsHeaderPadLeft);
-    const int boxRight = l.sidebar.right - S(g_theme.extensionsHeaderPadRight);
-    return RECT{boxLeft, headerTop + S(g_theme.extensionsSearchPadding),
-                boxRight - actionSize - S(g_theme.extensionsSearchPadding),
-                headerTop + S(g_theme.extensionsSearchPadding) +
-                    S(g_theme.extensionsSearchHeight)};
 }
 
 // VS Code's indeterminate progress bar: a 2 px container holding a 2 %-wide bit that
@@ -7528,7 +7773,7 @@ RECT extensionSearchBoxRect(const Layout &l) {
 // bit never leaves it. The phase comes from the clock, so the timer only triggers
 // repaints.
 void paintExtensionProgressBar(const Layout &l) {
-    const int barTop = l.sidebar.bottom - S(2);
+    const int barTop = l.sidebar.bottom - S(g_theme.progressBarHeight);
     const int barBottom = l.sidebar.bottom;
     const float width = static_cast<float>(l.sidebar.right - l.sidebar.left);
     const float bitWidth = width * 0.02f;
@@ -7560,108 +7805,92 @@ void paintExtensionProgressBar(const Layout &l) {
 void paintExtensionsSidebar(const Layout &l) {
     paintSidebarTitle(l, nc::T(nc::Str::ExtensionsViewTitle), {"refresh"});
 
-    const int headerTop = l.sidebar.top + S(g_theme.titleBarHeight);
-    const RECT header{l.sidebar.left, headerTop, l.sidebar.right,
-                      headerTop + S(g_theme.extensionsHeaderHeight)};
-    const int actionSize = S(g_theme.extensionsSearchActionSize);
-    const int boxRight = header.right - S(g_theme.extensionsHeaderPadRight);
+    const ExtensionViewLayout view = computeExtensionViewLayout(l);
+    g_extensionViewSnapshot = view;
+    g_extensionSearchBox = view.searchBox;
+    g_extensionFilterBox = view.filterBox;
+    g_extensionClearBox = view.clearBox;
+    g_extensionListRect = view.list;
+    g_extensionProgressBox = view.progress;
+    g_extensionRowBoxes = view.rowBoxes;
+    g_extensionActionBoxes = view.actionBoxes;
+    g_extensionActionKind = view.actionKinds;
 
-    // .extensions-search-actions-container: absolute, top 0, right 0, height 100%.
-    g_extensionSearchActions = RECT{boxRight - actionSize, header.top + S(g_theme.extensionsSearchPadding),
-                                    boxRight, header.top + S(g_theme.extensionsHeaderHeight) -
-                                                  S(g_theme.extensionsSearchPadding)};
-    g_extensionRefreshBox = g_extensionSearchActions;
-    g_extensionSearchBox = extensionSearchBoxRect(l);
-    const bool searchFocused =
-        g_extensionSearchEdit && GetFocus() == g_extensionSearchEdit;
-    paintInputBox(g_extensionSearchBox, searchFocused);
+    const bool searchFocused = g_extensionSearchEdit && GetFocus() == g_extensionSearchEdit;
+    paintInputBox(view.searchBox, searchFocused);
     if (g_extensionQuery.empty() && !searchFocused) {
-        // .search-box padding 4 px, so the prompt starts where the text would.
-        const int left = g_extensionSearchBox.left + S(g_theme.extensionsSearchPadding) + S(1);
+        // The EDIT is hidden until focused, so this is the only copy of the
+        // prompt while empty. Its 4 px padding puts the text where the control's
+        // own text starts.
+        const int left = view.searchBox.left + S(g_theme.extensionsSearchPadding) + S(1);
         drawText(nc::T(nc::Str::ExtensionsSearchPlaceholder), g_fmtUi,
                  blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground),
-                 static_cast<float>(left), static_cast<float>(g_extensionSearchBox.top),
-                 static_cast<float>(g_extensionSearchBox.right - left),
-                 static_cast<float>(g_extensionSearchBox.bottom - g_extensionSearchBox.top));
+                 static_cast<float>(left), static_cast<float>(view.searchBox.top),
+                 static_cast<float>(view.searchBox.right - left),
+                 static_cast<float>(view.searchBox.bottom - view.searchBox.top));
     }
-    paintIconAction(g_extensionRefreshBox, "refresh",
-                    rectContains(g_extensionRefreshBox, g_mousePoint));
+    paintIconAction(view.filterBox, "filter", rectContains(view.filterBox, g_mousePoint));
+    if (!g_extensionQuery.empty()) {
+        paintIconAction(view.clearBox, "clear-all", rectContains(view.clearBox, g_mousePoint));
+    }
 
     // The EDIT itself is positioned by layoutChildren(), not here.
     extensionEnsureSearchEdit();
 
-    // .extensions-viewlet > .extensions { height: calc(100% - 41px) }
-    // While the indeterminate bar shows, reserve its 2 px at the bottom so rows are
-    // not covered: VS Code's composite is a flex column (content, then the bar).
-    const int barReserve = g_extensionBusy ? S(2) : 0;
-    g_extensionListRect = RECT{l.sidebar.left, header.bottom, l.sidebar.right,
-                               l.sidebar.bottom - barReserve};
-    g_extensionRowBoxes.assign(g_extensionRows.size(), RECT{});
-    g_extensionActionBoxes.assign(g_extensionRows.size(), RECT{});
-    g_extensionActionKind.assign(g_extensionRows.size(), 0);
-
     g_renderTarget->PushAxisAlignedClip(
-        D2D1::RectF(static_cast<float>(g_extensionListRect.left),
-                    static_cast<float>(g_extensionListRect.top),
-                    static_cast<float>(g_extensionListRect.right),
-                    static_cast<float>(g_extensionListRect.bottom)),
+        D2D1::RectF(static_cast<float>(view.list.left), static_cast<float>(view.list.top),
+                    static_cast<float>(view.list.right), static_cast<float>(view.list.bottom)),
         D2D1_ANTIALIAS_MODE_ALIASED);
-
-    int y = g_extensionListRect.top - g_extensionScroll;
-    for (size_t i = 0; i < g_extensionRows.size(); ++i) {
+    const int sidebarWidth = l.sidebar.right - l.sidebar.left;
+    const bool narrow = sidebarWidth <= S(g_theme.extensionsNarrowWidth);
+    const bool mini = sidebarWidth <= S(g_theme.extensionsMiniWidth);
+    for (size_t i = 0; i < g_extensionRows.size() && i < view.rowBoxes.size(); ++i) {
         const nc::ExtensionRow &row = g_extensionRows[i];
-        int height = 0;
+        const RECT &box = view.rowBoxes[i];
+        if (box.bottom <= view.list.top || box.top >= view.list.bottom) continue;
         if (row.kind == nc::ExtensionRow::Kind::Section) {
-            height = S(g_theme.paneHeaderHeight);
+            paintExtensionSectionHeader(box, row);
         } else if (row.kind == nc::ExtensionRow::Kind::Message) {
-            height = S(g_theme.paneHeaderHeight);
-        } else {
-            height = S(g_theme.extensionsRowHeight);
-        }
-        const RECT box{l.sidebar.left, y, l.sidebar.right, y + height};
-        g_extensionRowBoxes[i] = box;
-        if (box.bottom > g_extensionListRect.top && box.top < g_extensionListRect.bottom) {
-            if (row.kind == nc::ExtensionRow::Kind::Section) {
-                paintExtensionSectionHeader(box, row);
-            } else if (row.kind == nc::ExtensionRow::Kind::Message) {
-                // .message-container { padding: 5px 9px 5px 20px }
-                drawText(elideText(row.label, g_fmtUi,
-                                   static_cast<float>(box.right - box.left - S(29))),
-                         g_fmtUi,
-                         row.error.empty() ? g_theme.descriptionForeground
-                                           : g_theme.editorErrorForeground,
-                         static_cast<float>(box.left + S(20)), static_cast<float>(box.top),
-                         static_cast<float>(box.right - box.left - S(29)),
-                         static_cast<float>(height));
-            } else {
-                RECT action{};
-                const int kind = row.installed ? (row.enabled ? 2 : 3) : 1;
-                if (row.error.empty()) {
-                    const wchar_t *label = nc::T(row.installed ? (row.enabled
-                                                                      ? nc::Str::ExtensionsUninstall
-                                                                      : nc::Str::ExtensionsEnable)
-                                                               : nc::Str::ExtensionsInstall);
-                    const int textWidth = static_cast<int>(measureText(g_fmtUiSmall, label));
-                    const int padding = row.installed ? S(6) : S(5);
-                    const int width = textWidth + 2 * padding;
-                    const int height16 = S(g_theme.uiFontSizePx + 5);
-                    // The action lives in the 24 px footer band, not centred on the
-                    // whole row: VS Code puts it in `.footer`, and centring it on the
-                    // row drew the Install button across the description line.
-                    const int footerBand = static_cast<int>(box.bottom) -
-                                           S(g_theme.extensionsFooterHeight);
-                    const int top = footerBand + (S(g_theme.extensionsFooterHeight) - height16) / 2;
-                    action = RECT{box.right - S(g_theme.extensionsFooterPadRight) - width, top,
-                                  box.right - S(g_theme.extensionsFooterPadRight), top + height16};
-                    g_extensionActionBoxes[i] = action;
-                    g_extensionActionKind[i] = kind;
-                }
-                paintExtensionRow(box, row, static_cast<int>(i) == g_extensionHoverRow, false,
-                                  action);
+            // .message-container { padding: 5px 9px 5px 20px; cursor: default }
+            const RECT icon{box.left + S(g_theme.graphHeaderTitleInset),
+                            box.top + (box.bottom - box.top - 16) / 2,
+                            box.left + S(g_theme.graphHeaderTitleInset) + 16,
+                            box.top + (box.bottom - box.top + 16) / 2};
+            const char *iconName = "info";
+            const char *variant = "blue";
+            switch (row.severity) {
+                case nc::ExtensionRow::Severity::Warning:
+                    iconName = "warning";
+                    variant = "yellow";
+                    break;
+                case nc::ExtensionRow::Severity::Error:
+                    iconName = "error";
+                    variant = "error";
+                    break;
+                case nc::ExtensionRow::Severity::Loading:
+                    iconName = "loading";
+                    variant = "normal";
+                    break;
+                case nc::ExtensionRow::Severity::Info: break;
             }
+            drawIconVariant(iconName, icon, variant, 16);
+            const int textLeft = icon.right + S(g_theme.extensionsMessageIconGap);
+            const int textRight = box.right - S(g_theme.extensionsMessagePadRight);
+            const int textWidth = std::max(0, textRight - textLeft);
+            const nc::Rgba color =
+                row.severity == nc::ExtensionRow::Severity::Error
+                    ? g_theme.editorErrorForeground
+                    : (row.severity == nc::ExtensionRow::Severity::Warning
+                           ? g_theme.editorWarningForeground
+                           : g_theme.descriptionForeground);
+            drawText(elideText(row.label, g_fmtUi, static_cast<float>(textWidth)), g_fmtUi, color,
+                     static_cast<float>(textLeft), static_cast<float>(box.top),
+                     static_cast<float>(textWidth), static_cast<float>(box.bottom - box.top));
+        } else {
+            paintExtensionRow(box, row, static_cast<int>(i) == g_extensionHoverRow,
+                              !row.id.empty() && row.id == g_extensionSelectedId,
+                              view.actionBoxes[i], view.actionKinds[i], narrow, mini);
         }
-        y += height;
-        if (y > g_extensionListRect.bottom) break;
     }
     g_renderTarget->PopAxisAlignedClip();
 
@@ -7690,6 +7919,20 @@ void writeExtensionCheck(bool progressAlive) {
              nc::extensionLanguageCount());
     fwprintf(file, L"progressTimer=%u alive=%d\n", kExtensionProgressTimer,
              progressAlive ? 1 : 0);
+    fwprintf(file,
+             L"searchBox=%ld,%ld,%ld,%ld filter=%ld,%ld,%ld,%ld clear=%ld,%ld,%ld,%ld\n",
+             static_cast<long>(g_extensionSearchBox.left),
+             static_cast<long>(g_extensionSearchBox.top),
+             static_cast<long>(g_extensionSearchBox.right),
+             static_cast<long>(g_extensionSearchBox.bottom),
+             static_cast<long>(g_extensionFilterBox.left),
+             static_cast<long>(g_extensionFilterBox.top),
+             static_cast<long>(g_extensionFilterBox.right),
+             static_cast<long>(g_extensionFilterBox.bottom),
+             static_cast<long>(g_extensionClearBox.left),
+             static_cast<long>(g_extensionClearBox.top),
+             static_cast<long>(g_extensionClearBox.right),
+             static_cast<long>(g_extensionClearBox.bottom));
     fwprintf(file, L"themeEntries=%zu searchEdit=%d columns=%d\n", g_extensionThemes.size(),
              g_extensionSearchEdit ? 1 : 0,
              static_cast<int>(g_extensionThemes.size()));
@@ -7748,7 +7991,7 @@ void writeExtensionCheck(bool progressAlive) {
     fwprintf(file, L"rows sections=%d extensions=%d messages=%d\n", sections, extensionRows,
              messageRows);
     // The rows the painter just laid out: proves the list starts under the 41 px
-    // header and that every row is 72 px tall.
+    // header, the pane headers are 22 px, messages 26 px and extension rows 72 px.
     if (!g_extensionRowBoxes.empty()) {
         fwprintf(file, L"list=top:%ld first_row_top:%ld first_row_height:%ld\n",
                  static_cast<long>(g_extensionListRect.top),
@@ -7758,9 +8001,25 @@ void writeExtensionCheck(bool progressAlive) {
     }
     for (size_t i = 0; i < g_extensionRowBoxes.size(); ++i) {
         const RECT &box = g_extensionRowBoxes[i];
-        fwprintf(file, L"row[%zu] h=%ld y=%ld kind=%d label=%ls\n", i,
-                 static_cast<long>(box.bottom - box.top), static_cast<long>(box.top),
-                 static_cast<int>(g_extensionRows[i].kind), g_extensionRows[i].label.c_str());
+        const nc::ExtensionRow &row = g_extensionRows[i];
+        fwprintf(file,
+                 L"row[%zu] h=%ld y=%ld kind=%d severity=%d label=%ls actionKind=%d "
+                 L"action=%ld,%ld,%ld,%ld\n",
+                 i, static_cast<long>(box.bottom - box.top), static_cast<long>(box.top),
+                 static_cast<int>(row.kind), static_cast<int>(row.severity), row.label.c_str(),
+                 i < g_extensionActionKind.size() ? g_extensionActionKind[i] : 0,
+                 static_cast<long>(i < g_extensionActionBoxes.size()
+                                       ? g_extensionActionBoxes[i].left
+                                       : 0),
+                 static_cast<long>(i < g_extensionActionBoxes.size()
+                                       ? g_extensionActionBoxes[i].top
+                                       : 0),
+                 static_cast<long>(i < g_extensionActionBoxes.size()
+                                       ? g_extensionActionBoxes[i].right
+                                       : 0),
+                 static_cast<long>(i < g_extensionActionBoxes.size()
+                                       ? g_extensionActionBoxes[i].bottom
+                                       : 0));
     }
 
     const std::string skills = nc::skillsPrompt(g_installedExtensions);
@@ -8366,6 +8625,14 @@ void paintSidebarScrollbar(const Layout &l) {
                 thumbs.push_back(Thumb{graphTop, graphViewport, graphContentHeight(),
                                        g_graphScroll});
             }
+        }
+    } else if (g_activityIndex == 4) {
+        const int top =
+            l.sidebar.top + S(g_theme.titleBarHeight) + S(g_theme.extensionsHeaderHeight);
+        const int viewport = extensionListViewportHeight(l);
+        const int content = extensionContentHeight();
+        if (content > viewport && viewport > 0) {
+            thumbs.push_back(Thumb{top, viewport, content, g_extensionScroll});
         }
     } else {
         const int rowCount = g_showingResults ? static_cast<int>(g_searchRows.size())
@@ -18119,6 +18386,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             setExtensionBusy(false);
             extensionRebuildRows();
+            {
+                const Layout layout = computeLayout(hwnd);
+                extensionClampScroll(layout);
+            }
             layoutChildren();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -18131,15 +18402,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 ok = g_extensionJobOk;
                 error = g_extensionJobResult;
             }
+            g_extensionInstallId.clear();
             setExtensionBusy(false);
             g_extensionStatus = ok ? std::wstring() : error;
             extensionReloadInstalled();
             if (ok) g_extensionRestartPending = true;
+            {
+                const Layout layout = computeLayout(hwnd);
+                extensionClampScroll(layout);
+            }
             layoutChildren();
             InvalidateRect(hwnd, nullptr, FALSE);
             if (ok) {
                 g_infobar.show(g_main, nc::InfobarSeverity::Info,
                                nc::T(nc::Str::ExtensionsReloadRequired));
+            } else if (!error.empty()) {
+                g_infobar.show(g_main, nc::InfobarSeverity::Error, error);
             }
             return 0;
         }
@@ -18297,19 +18575,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (HIWORD(wParam) == EN_CHANGE) {
                 const HWND source = reinterpret_cast<HWND>(lParam);
                 if (source == g_extensionSearchEdit) {
-                    // VS Code filters the two lists as you type; there is no debounce
-                    // because nothing here touches the disk.
-                    wchar_t text[512]{};
+                    if (g_extensionQuerySyncing) return 0;
+                    // VS Code filters both view panes as you type; there is no
+                    // debounce because nothing here touches the disk.
+                    wchar_t text[1024]{};
                     GetWindowTextW(source, text, static_cast<int>(std::size(text)));
                     g_extensionQuery = text;
                     extensionRebuildRows();
                     g_extensionScroll = 0;
+                    const Layout layout = computeLayout(g_main);
+                    extensionClampScroll(layout);
                     // The field is hidden again once it is both empty and unfocused.
-                    layoutChildren();
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    return 0;
-                }
-                if (HIWORD(wParam) == EN_KILLFOCUS && source == g_extensionSearchEdit) {
                     layoutChildren();
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
@@ -18486,9 +18762,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == kExtensionProgressTimer) {
                 // Advance the indeterminate progress bar. The sweep phase is derived
                 // from the clock at paint time, so the timer only has to trigger
-                // repaints; skip them when the Extensions view is not on screen.
+                // repaints. The activity-bar badge is visible from every view.
+                const Layout progressLayout = computeLayout(hwnd);
+                InvalidateRect(hwnd, &progressLayout.activityBar, FALSE);
                 if (g_sidebarVisible && g_activityIndex == 4) {
-                    const Layout progressLayout = computeLayout(hwnd);
                     InvalidateRect(hwnd, &progressLayout.sidebar, FALSE);
                 }
             }
@@ -19572,6 +19849,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             g_hoverScrollbar = false;
             g_hoverTreeRow = -1;
+            g_extensionHoverRow = -1;
+            g_extensionHoverHeaderButton = -1;
             g_hoverGraphRow = -1;
             g_hoverGraphAction = -1;
             g_hoverSidebar = false;
@@ -19813,55 +20092,92 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_hoverTitleAction = titleAction;
                     InvalidateRect(hwnd, &layout.sidebar, FALSE);
                 }
-                int rowAction = -1;
-                int rowActionRow = -1;
-                for (size_t i = 0; i < g_searchRowActionBoxes.size(); ++i) {
-                    if (rectContains(g_searchRowActionBoxes[i], pt)) {
-                        rowAction = static_cast<int>(i);
-                        rowActionRow = g_searchRowActionRows[i];
-                        break;
-                    }
-                }
-                if (rowAction != g_hoverSearchRowAction ||
-                    rowActionRow != g_hoverSearchRowActionRow) {
-                    g_hoverSearchRowAction = rowAction;
-                    g_hoverSearchRowActionRow = rowActionRow;
-                    InvalidateRect(hwnd, &layout.sidebar, FALSE);
-                }
-                if (g_activityIndex == 2) {
-                    if (graphHeaderActionsVisible()) {
-                        for (int action = 0; action < 2; ++action) {
-                            const RECT actionRect = graphHeaderActionRect(layout, action);
-                            if (PtInRect(&actionRect, pt)) {
-                                hoverGraphAction = action;
-                                break;
-                            }
+                if (g_activityIndex == 4) {
+                    const ExtensionViewLayout ext = computeExtensionViewLayout(layout);
+                    int extensionHover = -1;
+                    for (size_t i = 0; i < ext.rowBoxes.size(); ++i) {
+                        if (rectContains(ext.rowBoxes[i], pt)) {
+                            extensionHover = static_cast<int>(i);
+                            break;
                         }
                     }
-                    const int scmRowHover = scmRowAt(layout, pt);
-                    if (scmRowHover >= 0) {
-                        hoverRow = -1;
-                        g_scmHoverRow = scmRowHover;
-                    } else if (g_scmHoverRow != -1) {
-                        g_scmHoverRow = -1;
+                    int headerButton = -1;
+                    if (rectContains(ext.filterBox, pt)) {
+                        headerButton = 0;
+                    } else if (!g_extensionQuery.empty() && rectContains(ext.clearBox, pt)) {
+                        headerButton = 1;
+                    }
+                    if (headerButton != g_extensionHoverHeaderButton) {
+                        g_extensionHoverHeaderButton = headerButton;
+                        InvalidateRect(hwnd, &ext.header, FALSE);
+                    }
+                    if (extensionHover != g_extensionHoverRow) {
+                        g_extensionHoverRow = extensionHover;
                         InvalidateRect(hwnd, &layout.sidebar, FALSE);
-                    }
-                    // Graph rows start below the SCM block, not below the pane header.
-                    const int graphTop = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
-                    if (!g_graphCollapsed && hoverGraphAction < 0 && scmRowHover < 0 &&
-                        pt.y >= graphTop) {
-                        const int index = (pt.y - graphTop + g_graphScroll) / graphRowHeight();
-                        if (index >= 0 &&
-                            index < static_cast<int>(g_gitGraph.rows().size())) {
-                            hoverRow = index;
-                        }
+                    } else if (extensionHover >= 0) {
+                        // The action button inside the row has its own hover
+                        // colour, so the row still needs repainting as the
+                        // pointer moves between its label and its action.
+                        InvalidateRect(hwnd, &ext.rowBoxes[static_cast<size_t>(extensionHover)],
+                                       FALSE);
                     }
                 } else {
-                    // Same origin the painter used: the tree sits under the inputs.
-                    const int top = sidebarRowsTop(layout);
-                    const int index = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
-                    if (index >= 0) hoverRow = index;
+                    int rowAction = -1;
+                    int rowActionRow = -1;
+                    for (size_t i = 0; i < g_searchRowActionBoxes.size(); ++i) {
+                        if (rectContains(g_searchRowActionBoxes[i], pt)) {
+                            rowAction = static_cast<int>(i);
+                            rowActionRow = g_searchRowActionRows[i];
+                            break;
+                        }
+                    }
+                    if (rowAction != g_hoverSearchRowAction ||
+                        rowActionRow != g_hoverSearchRowActionRow) {
+                        g_hoverSearchRowAction = rowAction;
+                        g_hoverSearchRowActionRow = rowActionRow;
+                        InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    }
+                    if (g_activityIndex == 2) {
+                        if (graphHeaderActionsVisible()) {
+                            for (int action = 0; action < 2; ++action) {
+                                const RECT actionRect = graphHeaderActionRect(layout, action);
+                                if (PtInRect(&actionRect, pt)) {
+                                    hoverGraphAction = action;
+                                    break;
+                                }
+                            }
+                        }
+                        const int scmRowHover = scmRowAt(layout, pt);
+                        if (scmRowHover >= 0) {
+                            hoverRow = -1;
+                            g_scmHoverRow = scmRowHover;
+                        } else if (g_scmHoverRow != -1) {
+                            g_scmHoverRow = -1;
+                            InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                        }
+                        // Graph rows start below the SCM block, not below the pane header.
+                        const int graphTop = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
+                        if (!g_graphCollapsed && hoverGraphAction < 0 && scmRowHover < 0 &&
+                            pt.y >= graphTop) {
+                            const int index = (pt.y - graphTop + g_graphScroll) / graphRowHeight();
+                            if (index >= 0 &&
+                                index < static_cast<int>(g_gitGraph.rows().size())) {
+                                hoverRow = index;
+                            }
+                        }
+                    } else {
+                        // Same origin the painter used: the tree sits under the inputs.
+                        const int top = sidebarRowsTop(layout);
+                        const int index = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
+                        if (index >= 0) hoverRow = index;
+                    }
                 }
+            }
+            if (!overSidebar && g_activityIndex == 4 &&
+                (g_extensionHoverRow != -1 || g_extensionHoverHeaderButton != -1)) {
+                g_extensionHoverRow = -1;
+                g_extensionHoverHeaderButton = -1;
+                InvalidateRect(hwnd, &layout.sidebar, FALSE);
             }
             if (overSidebar != g_hoverSidebar || hoverGraphAction != g_hoverGraphAction ||
                 (g_activityIndex == 2 ? hoverRow != g_hoverGraphRow
@@ -19900,8 +20216,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
                 if (g_activityIndex == 4) {
-                    // VS Code scrolls a list by three rows per wheel notch.
-                    const int step = S(g_theme.listRowHeight) * 3 * (delta > 0 ? -1 : 1);
+                    // Monaco lists scroll by three row heights per wheel notch.
+                    const int step =
+                        S(g_theme.extensionsRowHeight) * 3 * (delta > 0 ? -1 : 1);
                     g_extensionScroll += step;
                     extensionClampScroll(layout);
                     InvalidateRect(hwnd, &layout.sidebar, FALSE);
@@ -19980,6 +20297,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             g_expanded.clear();
                             rebuildTree();
                         }
+                    } else if (g_activityIndex == 4 && i == 0) {
+                        extensionRefreshAll();
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
@@ -20033,9 +20352,25 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Explorer / graph scrollbar: jump to the clicked fraction.
+            // Explorer / graph / Extensions scrollbar: jump to the clicked fraction.
             if (!g_showWelcome && PtInRect(&layout.sidebarScroll, pt) &&
                 layout.sidebarScroll.right > layout.sidebarScroll.left) {
+                if (g_activityIndex == 4) {
+                    const int rowsTop = layout.sidebar.top + S(g_theme.titleBarHeight) +
+                                        S(g_theme.extensionsHeaderHeight);
+                    const int viewHeight = extensionListViewportHeight(layout);
+                    const int contentHeight = extensionContentHeight();
+                    if (contentHeight > viewHeight && viewHeight > 0) {
+                        const double ratio = static_cast<double>(pt.y - rowsTop) /
+                                             static_cast<double>(viewHeight);
+                        g_extensionScroll = std::max(
+                            0, std::min(contentHeight - viewHeight,
+                                        static_cast<int>(ratio * (contentHeight - viewHeight))));
+                        extensionClampScroll(layout);
+                        InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                    }
+                    return 0;
+                }
                 const bool graph = g_activityIndex == 2;
                 const int rowCount =
                     graph ? static_cast<int>(g_gitGraph.rows().size())

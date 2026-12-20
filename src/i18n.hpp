@@ -373,6 +373,21 @@ enum class Str {
     ExtensionsReloadRequired,
     ExtensionsIndexFailed,
     ExtensionsRefreshing,
+    // Extensions view, against 1.104.0's ExtensionsViewlet / ExtensionsListView:
+    // the Marketplace view pane, the filter menu, the clear-search action and the
+    // real empty/loading states instead of silently drawing a blank list.
+    ExtensionsMarketplaceSection,
+    ExtensionsEnabledSection,
+    ExtensionsFilter,
+    ExtensionsClearSearch,
+    ExtensionsNoEnabled,
+    ExtensionsNoDisabled,
+    ExtensionsNotFound,
+    ExtensionsLoading,
+    ExtensionsInstalling,
+    ExtensionsCategoryThemes,
+    ExtensionsCategoryLanguages,
+    ExtensionsCategorySkills,
     // Settings editor chrome (VS Code settingsEditor2.ts / settingsSearchMenu.ts).
     SettingsFoundOne,
     SettingsFoundMany,
