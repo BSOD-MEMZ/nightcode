@@ -328,7 +328,16 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   entry point WM_TOUCH uses — and writes `build\touch-check.txt` with the observable results
   (`pan=1 lines=5`, `tap=1 line=12`, `double_tap=1 word=beta`, `hold=1`, `pinch=1 zoom=2`,
   `inertia=1 frames=15`, `shell_tap=1`). There is no digitizer in the test environment, so
-  this is the only proof that the gestures reach the editor and the shell hit tests.
+  this is the only proof that the gestures reach the editor and the shell hit tests; it also
+  reports `two_finger_tap=1 word=beta` for the two-finger-tap selection path.
+  `--session-check` saves/restores a two-tab split session through the real Scintilla view
+  state (`tabs=2 split=1 activeGroup=0 caret=35 folded=1`); `--explorer-check` drives the
+  Explorer inline editor through new file/folder, rename and permanent delete;
+  `--tabs-check` proves preview replacement, preview pinning, cross-group drag/collapse and
+  reorder. `--signature-check` waits for the active language server, parks the caret after
+  the last `(` and writes `build\signature-check.txt` (`visible=1 signatures=1 label=…`).
+  `--lsp-check`'s diagnostics also print the Outline symbol/row counts and whether the
+  completion docs pane resolved an item.
   `--ui-check` drives the chrome through its real entry points and writes `build\ui-check.txt`
   (`contextGauge ring=… fill0=0 fill12=15 track12=181 ok=1` is the proof that the status-bar
   context ring paints a second, brighter arc at 12 % — the fill used to be drawn with the
