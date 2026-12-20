@@ -68,6 +68,7 @@
 #include "json.hpp"
 #include "extensions.hpp"
 #include "extensionsview.hpp"
+#include "editorstate.hpp"
 #include "httpget.hpp"
 #include "links.hpp"
 #include "menupopup.hpp"
@@ -151,6 +152,13 @@ bool g_tearCheck = false;
 // through their real entry points and dump the result (build\ui-check.txt).
 bool g_uiCheck = false;
 bool g_extCheck = false;
+// --session-check: saves a two-tab split session, closes it, restores it from the
+// file and dumps the restored tabs/caret/folds (the restart path, without a
+// second process).
+bool g_sessionCheck = false;
+// Set when the command line carries a demo/probe flag. Writing the real
+// workspace-state file from a probe would restore demo tabs on the next launch.
+bool g_sessionDisabled = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
@@ -524,10 +532,14 @@ struct Tab {
     bool pinned = false;
     // Diff tabs only: which side pair is shown (HEAD↔index or index↔worktree).
     bool diffStaged = false;
+    // VS Code preview tab: a single-click open is italic and is replaced by the
+    // next single-click open in the same group; a double click pins it.
+    bool preview = false;
 };
 
 std::vector<Tab> g_tabs;
 int g_activeTab = -1;
+
 bool g_split = false;             // whether the second editor group exists
 int g_activeGroup = 0;            // which group has the focus
 int g_groupActive[2] = {-1, -1};  // active tab index per group (-1 = empty)
@@ -583,6 +595,9 @@ void closeTabsToTheRight(int from);
 void copyToClipboard(const std::wstring &text);
 std::wstring relativeToRoot(const std::wstring &path);
 bool confirmCloseTab(int index);
+void saveEditorSession(bool closing);
+void restoreEditorSession();
+void sessionCheckProbe();
 
 enum EditorMode {
     EditorText = 0,
@@ -12498,6 +12513,303 @@ void newDocument() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// ---------------------------------------------------------------- editor session
+//
+// VS Code's workspace state restores open editors, the active group/tab and each
+// editor's cursor, scroll and folded ranges. The JSON model lives in
+// src/editorstate.*; this layer owns only the Scintilla reads/writes and the
+// workspace-root key. Dirty and untitled buffers carry their text in the session
+// file so a crash (or a restart with unsaved documents) comes back with the same
+// bytes, not the stale file on disk.
+
+nc::EditorSessionState captureEditorSession(bool closing) {
+    nc::EditorSessionState state;
+    state.splitRatio = g_splitRatio;
+    state.activeGroup = std::clamp(g_activeGroup, 0, 1);
+    const int groupCount = g_split ? 2 : 1;
+    for (int group = 0; group < groupCount; ++group) {
+        nc::EditorSessionGroup saved;
+        for (size_t i = 0; i < g_tabs.size(); ++i) {
+            const Tab &tab = g_tabs[i];
+            if (tab.group != group) continue;
+            if (tab.mode == EditorDiff || tab.mode == EditorSettings) continue;
+            // On a normal close `confirmCloseAll()` has already asked about every
+            // dirty tab. A tab that is still dirty was discarded ("Don't Save"), so
+            // bringing it back would resurrect edits the user explicitly threw away.
+            if (closing && tab.dirty) continue;
+            nc::EditorSessionTab entry;
+            entry.path = tab.path;
+            entry.title = tab.title;
+            entry.mode = tab.mode;
+            entry.language = static_cast<int>(tab.language);
+            entry.languagePinned = tab.languagePinned;
+            entry.encoding = tab.encoding;
+            entry.eol = tab.eol;
+            entry.tabSize = tab.tabSize;
+            entry.insertSpaces = tab.insertSpaces;
+            entry.pinned = tab.pinned;
+            entry.preview = tab.preview;
+            entry.dirty = tab.dirty;
+            if (tab.editor && tab.mode <= EditorMarkdownEditor) {
+                entry.caret =
+                    static_cast<long long>(SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0));
+                entry.anchor =
+                    static_cast<long long>(SendMessageW(tab.editor, SCI_GETANCHOR, 0, 0));
+                entry.firstVisibleLine = static_cast<long long>(
+                    SendMessageW(tab.editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                entry.xOffset =
+                    static_cast<int>(SendMessageW(tab.editor, SCI_GETXOFFSET, 0, 0));
+                const long long lines =
+                    std::max<long long>(1, SendMessageW(tab.editor, SCI_GETLINECOUNT, 0, 0));
+                if (lines <= 200000) {
+                    for (long long line = 0; line < lines; ++line) {
+                        const long long level = SendMessageW(
+                            tab.editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+                        if ((level & SC_FOLDLEVELHEADERFLAG) &&
+                            SendMessageW(tab.editor, SCI_GETFOLDEXPANDED,
+                                         static_cast<WPARAM>(line), 0) == 0) {
+                            entry.foldedLines.push_back(static_cast<int>(line));
+                        }
+                    }
+                }
+                // Only unsaved/untitled buffers need their bytes: a clean file can
+                // be reopened from disk. A buffer over 8 MB is not duplicated into
+                // the session file; the tab reopens from disk without the dirty mark.
+                if (tab.dirty || tab.path.empty()) {
+                    const size_t length =
+                        static_cast<size_t>(SendMessageW(tab.editor, SCI_GETLENGTH, 0, 0));
+                    if (length <= 8u * 1024u * 1024u) {
+                        entry.content = editorText(tab.editor);
+                    } else {
+                        entry.dirty = false;
+                        if (tab.path.empty()) continue;
+                    }
+                }
+            }
+            saved.tabs.push_back(std::move(entry));
+            if (static_cast<int>(i) == g_groupActive[group]) saved.active = static_cast<int>(saved.tabs.size()) - 1;
+        }
+        state.groups.push_back(std::move(saved));
+    }
+    return state;
+}
+
+bool saveEditorSessionTo(const std::wstring &path, bool closing) {
+    const nc::EditorSessionState state = captureEditorSession(closing);
+    const std::string json = nc::serializeEditorSession(state);
+    static std::wstring lastPath;
+    static std::string lastSaved;
+    if (!closing && path == lastPath && json == lastSaved) return true;
+    std::string error;
+    if (!nc::saveEditorSessionFile(path, state, &error)) {
+        OutputDebugStringA("[nightcode] editor session: ");
+        OutputDebugStringA(error.c_str());
+        OutputDebugStringA("\n");
+        return false;
+    }
+    lastPath = path;
+    lastSaved = json;
+    return true;
+}
+
+void saveEditorSession(bool closing) {
+    if (g_sessionDisabled) return;
+    saveEditorSessionTo(nc::editorSessionPath(g_rootDir), closing);
+}
+
+// Puts one restored tab's document/view state back. The tab is already active.
+bool applyRestoredTabState(const nc::EditorSessionTab &saved, int &outIndex) {
+    if (!saved.path.empty()) {
+        if (GetFileAttributesW(saved.path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        openFile(saved.path);
+    } else {
+        newDocument();
+    }
+    if (g_activeTab < 0) return false;
+    const int index = g_activeTab;
+    Tab &tab = g_tabs[static_cast<size_t>(index)];
+    if (!saved.title.empty() && saved.path.empty()) tab.title = saved.title;
+    if (!saved.path.empty()) tab.title = saved.title.empty() ? tab.title : saved.title;
+    tab.pinned = saved.pinned;
+    tab.preview = saved.preview;
+    tab.tabSize = saved.tabSize;
+    tab.insertSpaces = saved.insertSpaces;
+    tab.encoding = saved.encoding;
+    tab.eol = saved.eol;
+    applyEditorOptions(tab.editor, saved.tabSize, saved.insertSpaces);
+    if (saved.languagePinned && saved.language >= 0 &&
+        saved.language < static_cast<int>(nc::LanguageId::Count)) {
+        applyLanguageToActiveTab(static_cast<nc::LanguageId>(saved.language));
+    }
+    const bool textMode = tab.mode <= EditorMarkdownEditor;
+    if (textMode && (saved.dirty || tab.path.empty())) {
+        const std::string text = saved.content;
+        SendMessageW(tab.editor, SCI_SETTEXT, 0,
+                     reinterpret_cast<LPARAM>(text.empty() ? "" : text.c_str()));
+        // SCI_SETTEXT marks the buffer modified; when the saved tab was clean (an
+        // untouched untitled document) put the save point back.
+        if (!saved.dirty) SendMessageW(tab.editor, SCI_SETSAVEPOINT, 0, 0);
+        SendMessageW(tab.editor, SCI_SETEOLMODE, static_cast<WPARAM>(saved.eol), 0);
+        tab.dirty = saved.dirty;
+    } else {
+        SendMessageW(tab.editor, SCI_SETEOLMODE, static_cast<WPARAM>(saved.eol), 0);
+    }
+    if (saved.mode == EditorMarkdownPreview || saved.mode == EditorMarkdownEditor) {
+        setActiveEditorMode(saved.mode);
+    }
+    if (!saved.foldedLines.empty() && tab.mode <= EditorMarkdownEditor &&
+        g_settings.editor.folding) {
+        // Fold levels are produced by the lexer lazily; force the colour pass before
+        // asking which lines are headers.
+        SendMessageW(tab.editor, SCI_COLOURISE, 0, -1);
+        const long long lines =
+            SendMessageW(tab.editor, SCI_GETLINECOUNT, 0, 0);
+        for (int line : saved.foldedLines) {
+            if (line < 0 || line >= lines) continue;
+            const long long level =
+                SendMessageW(tab.editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+            if (level & SC_FOLDLEVELHEADERFLAG) {
+                SendMessageW(tab.editor, SCI_SETFOLDEXPANDED, static_cast<WPARAM>(line), 0);
+            }
+        }
+    }
+    if (textMode) {
+        const long long length = SendMessageW(tab.editor, SCI_GETLENGTH, 0, 0);
+        const long long caret = std::clamp(saved.caret, 0ll, length);
+        const long long anchor = std::clamp(saved.anchor, 0ll, length);
+        SendMessageW(tab.editor, SCI_SETSEL, static_cast<WPARAM>(anchor),
+                     static_cast<LPARAM>(caret));
+        SendMessageW(tab.editor, SCI_SETFIRSTVISIBLELINE,
+                     static_cast<WPARAM>(std::max<long long>(0, saved.firstVisibleLine)), 0);
+        SendMessageW(tab.editor, SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, saved.xOffset)), 0);
+    }
+    if (index == g_activeTab) g_dirty = tab.dirty;
+    outIndex = index;
+    return true;
+}
+
+bool restoreEditorSessionFrom(const std::wstring &path) {
+    nc::EditorSessionState state;
+    if (!nc::loadEditorSessionFile(path, state)) return false;
+    if (state.groups.empty()) return false;
+    const int groupCount = std::min<int>(2, static_cast<int>(state.groups.size()));
+    std::vector<int> restored[2];
+    int activeIndex[2] = {-1, -1};
+    for (int group = 0; group < groupCount; ++group) {
+        const nc::EditorSessionGroup &savedGroup = state.groups[static_cast<size_t>(group)];
+        for (size_t t = 0; t < savedGroup.tabs.size(); ++t) {
+            const nc::EditorSessionTab &saved = savedGroup.tabs[t];
+            if (!saved.path.empty()) {
+                bool duplicate = false;
+                for (const Tab &open : g_tabs) {
+                    if (!open.path.empty() && open.path == saved.path) duplicate = true;
+                }
+                if (duplicate) continue;
+            }
+            int index = -1;
+            if (!applyRestoredTabState(saved, index)) continue;
+            g_tabs[static_cast<size_t>(index)].group = group;
+            restored[group].push_back(index);
+            if (static_cast<int>(t) == savedGroup.active) activeIndex[group] = index;
+        }
+    }
+    if (restored[0].empty() && (groupCount < 2 || restored[1].empty())) return false;
+    for (int group = 0; group < 2; ++group) {
+        if (activeIndex[group] < 0 && !restored[group].empty()) activeIndex[group] = restored[group][0];
+        g_groupActive[group] = activeIndex[group];
+    }
+    g_split = groupCount >= 2 && (!restored[1].empty() || !state.groups[1].tabs.empty());
+    g_splitRatio = state.splitRatio;
+    g_activeGroup = std::clamp(state.activeGroup, 0, groupCount - 1);
+    if (g_groupActive[g_activeGroup] < 0) g_activeGroup = g_activeGroup == 0 ? 1 : 0;
+    if (g_groupActive[g_activeGroup] < 0) return false;
+    const int target = g_groupActive[g_activeGroup];
+    // The opens above left some tab active; clear it so activateTab() always runs
+    // the normal activation path (LSP, viewers, layout, focus).
+    g_activeTab = -1;
+    g_editor = nullptr;
+    activateTab(target);
+    g_showWelcome = false;
+    return true;
+}
+
+void restoreEditorSession() {
+    if (g_sessionDisabled) return;
+    restoreEditorSessionFrom(nc::editorSessionPath(g_rootDir));
+}
+
+// --session-check drives the real save -> close -> load path in one process and
+// writes build\session-check.txt. It uses an explicit file so it cannot touch the
+// user's workspace state.
+void sessionCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring buildDir = module;
+    const std::wstring sampleDir = PathFileExistsW(L"samples\\demo.cpp") ? L"samples"
+                                       : PathFileExistsW((buildDir + L"\\..\\samples\\demo.cpp").c_str())
+                                           ? buildDir + L"\\..\\samples"
+                                           : buildDir + L"\\..\\..\\samples";
+    const std::wstring demo = sampleDir + L"\\demo.cpp";
+    const std::wstring html = sampleDir + L"\\link-check.html";
+    openFile(demo);
+    if (g_editor) {
+        SendMessageW(g_editor, SCI_SETSEL, 0, 35);
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 2, 0);
+    }
+    executeCommand(CmdFoldAll);
+    openFile(html);
+    if (g_editor) SendMessageW(g_editor, SCI_SETSEL, 10, 20);
+    toggleSplit();
+    // Make the first group active again, then the second, so activeGroup has a
+    // meaningful value other than the opening order.
+    if (g_groupActive[0] >= 0) activateTab(g_groupActive[0]);
+    const int beforeTabs = static_cast<int>(g_tabs.size());
+    const int beforeActiveGroup = g_activeGroup;
+    const int beforeFold = g_editor
+                               ? static_cast<int>(SendMessageW(g_editor, SCI_GETFOLDEXPANDED, 0, 0))
+                               : -1;
+    const std::wstring sessionFile = buildDir + L"\\session-check.json";
+    const bool saved = saveEditorSessionTo(sessionFile, false);
+    closeAllTabs();
+    const bool restored = restoreEditorSessionFrom(sessionFile);
+    int folded = 0;
+    long long caret = -1;
+    int groups = 0;
+    if (g_activeTab >= 0) {
+        const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+        caret = SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0);
+        groups = g_split ? 2 : 1;
+        const long long lines = SendMessageW(tab.editor, SCI_GETLINECOUNT, 0, 0);
+        for (long long line = 0; line < lines; ++line) {
+            const long long level =
+                SendMessageW(tab.editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+            if ((level & SC_FOLDLEVELHEADERFLAG) &&
+                SendMessageW(tab.editor, SCI_GETFOLDEXPANDED, static_cast<WPARAM>(line), 0) == 0) {
+                ++folded;
+            }
+        }
+    }
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, (buildDir + L"\\session-check.txt").c_str(), L"w") == 0 && file) {
+        std::fprintf(file, "saved=%d restored=%d tabs=%d split=%d activeGroup=%d caret=%lld folded=%d\n",
+                     saved ? 1 : 0, restored ? 1 : 0, static_cast<int>(g_tabs.size()), g_split ? 1 : 0,
+                     g_activeGroup, caret, folded);
+        for (size_t i = 0; i < g_tabs.size(); ++i) {
+            std::fprintf(file, "tab[%zu] group=%d path=%s title=%s dirty=%d\n", i,
+                         g_tabs[i].group, narrow(g_tabs[i].path).c_str(),
+                         narrow(g_tabs[i].title).c_str(), g_tabs[i].dirty ? 1 : 0);
+        }
+        std::fclose(file);
+    }
+    (void)beforeTabs;
+    (void)beforeActiveGroup;
+    (void)beforeFold;
+    (void)groups;
+    (void)caret;
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
@@ -16726,6 +17038,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(hwnd, 22);
         updateMarkdownPreview(false);
     }
+            if (wParam == 49) {
+                // Periodic workspace-state capture (VS Code writes its workspace state
+                // while running, not only on exit). The timer is disabled for probes.
+                saveEditorSession(false);
+            }
+            if (wParam == 50) {
+                // --session-check: one-process save -> close -> restore round trip.
+                KillTimer(hwnd, 50);
+                sessionCheckProbe();
+            }
             if (wParam == 33) {
                 // files.autoSave = afterDelay plus the external-change watch.
                 static unsigned long long tick = 0;
@@ -17903,6 +18225,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case WM_CLOSE:
             if (!confirmCloseAll()) return 0;
+            // After the prompts, a still-dirty tab was discarded; capture skips those
+            // so a "Don't Save" is not resurrected on the next launch.
+            saveEditorSession(true);
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
@@ -18920,6 +19245,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         if (argv) {
             for (int k = 1; k < argc; ++k) {
                 std::wstring arg = argv[k];
+                // Any --flag is a probe/demo: do not read or write the user's real
+                // workspace session from it. --session-check drives an explicit file.
+                if (arg.size() >= 2 && arg[0] == L'-' && arg[1] == L'-') g_sessionDisabled = true;
                 if (arg == L"--demo") {
                     demoMode = true;
                 } else if (arg == L"--demo-find") {
@@ -19027,6 +19355,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_settingsUiCheck = true;
                 } else if (arg == L"--settings-ui-hold") {
                     g_settingsUiHold = true;
+                } else if (arg == L"--session-check") {
+                    g_sessionCheck = true;
                 } else if (arg == L"--tab-check") {
                     g_tabCheck = true;
                 } else if (arg == L"--codeaction-check") {
@@ -19099,6 +19429,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             rebuildTree();
         }
     }
+
+    // Restore the previous editor session for this folder (or the empty window)
+    // unless this is a probe/demo or the command line asked for specific files.
+    if (!g_sessionDisabled && filesToOpen.empty()) restoreEditorSession();
+    if (!g_sessionDisabled) SetTimer(g_main, 49, 2000, nullptr);
 
     // Single rule, like VS Code: the welcome page owns the editor area until a
     // document is open. Opening a folder alone keeps it visible.
@@ -20175,6 +20510,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         }
         PostMessageW(g_main, WM_CLOSE, 0, 0);
         return 0;
+    }
+    if (g_sessionCheck) {
+        SetTimer(g_main, 50, 1200, nullptr);
     }
     if (g_formatCheck) {
         SetTimer(g_main, 46, 1200, nullptr);  // poll readiness, then format
