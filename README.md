@@ -44,7 +44,7 @@ primary development machine has 4 GB of RAM.
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
-| Design tokens pinned to VS Code 1.104.0 (Sept 2025), read from themes/tokens.json | ✅ 69 metrics / 55 colours |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025) + 1.148.0 search/SCM/chat surfaces, read from themes/tokens.json | ✅ 237 metrics / 118 colours |
 | Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0), panel title (35, tabs 11px/pad 10/indicator inset 10, actions 22/16/gap 4), terminal tabs (120/22), terminal find (419, 20px buttons, 73px count) | ✅ |
 | Hardcoded literals remain only inside NightCode's own screens (the welcome page's prose and the commit graph's row geometry), marked as such in the source | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
@@ -53,6 +53,9 @@ primary development machine has 4 GB of RAM.
 | Command palette (Ctrl+Shift+P, fuzzy, matches EN and ZH labels) | ✅ |
 | KanadeAI: sidebar + inline chat on a native multi-provider backend (DeepSeek V4, Claude, GPT-6, GLM-5, Kimi K3; Chat/Responses/Anthropic wires), streaming tool loop, view-only/workspace-edit/full-access modes, persisted sessions, `@` file attachments; ghost text still mock | ✅ |
 | KanadeAI model dialog (provider templates, base URL, key, model, reasoning effort) | ✅ |
+| Settings editor (`Ctrl+,`) with VS Code 1.104 layout, search and real controls | ✅ |
+| Extensions view / market: data-only themes, languages and skills (no DLL/code plugins) | ✅ |
+| Minimap, breadcrumbs, indent guides and notification toasts | ✅ |
 | Draggable explorer↔editor and editor↔chat sashes (hover line, double-click reset) | ✅ |
 | Markdown Preview / Markdown Editor (custom-editor style modes for `.md`, live split editor) | ✅ |
 | NightCode-branded VS Code `resources/win32` `.ico` assets, embedded app icon, per-user file associations | ✅ code (registry write blocked in agent sandbox) |

@@ -16,7 +16,11 @@ The Source Control container is a 35 px title over two 22 px pane headers ("CHAN
 split-view panes), file rows show the git status letter in its `gitDecoration.*` colour and
 hover actions, and the graph draws VS Code's node radii/rings with 18 px pill badges. All new
 numbers live in `themes/tokens.json` with `1.148.0` sources; `--sidebar-check` dumps the
-computed boxes so the layout can be verified without a screenshot. The previous round was the
+computed boxes so the layout can be verified without a screenshot. Later rounds added the
+Settings editor (`Ctrl+,`, `src/settingseditor.*`), the data-only extensions market and
+Extensions view (`src/extensions.*`, `src/extensionsview.*`), runtime-rasterised codicon/Seti
+icons, and the `en/sc/tc/ja` string table; those surfaces were extracted from the same 1.104.0
+source tree. The previous round was the
 "touch input" one: the shell and every Scintilla child register for
 `WM_TOUCH`, and `src/touch.cpp` recognises VS Code's gestures (tap, 700 ms hold, pan, pinch)
 with the same thresholds and release inertia as `src/vs/base/browser/touch.ts`. Taps are
@@ -100,8 +104,12 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | **Panel maximise/restore and draggable 4 px sash** | ✅ | panel rect h 220 ↔ 474, drag to 300 |
 | UTF-8 terminal output and banner (nested cmd + `chcp 65001`) | ✅ | Chinese banner renders correctly |
 | LSP client: per-language server discovery/start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua/Ruby/PHP/CMake/TOML/HTML/CSS/JSON/YAML servers), diagnostics, Ctrl+Space completion, F12 definition, formatting; one server process at a time | ✅ servers optional | `tests/lsp_test.cpp`; `--lsp-check` with pyright → `language=python errors=2 completion=200` |
-| i18n (en / zh, follows Windows UI language) | ✅ | static_assert on table size |
+| i18n (en / sc / tc / ja, follows Windows UI language, switchable live) | ✅ | static_assert on table size, `tests/i18n_test.cpp` |
 | Settings model (`%APPDATA%\NightCode\settings.json`): `editor.*` + `files.*` + `workbench.colorTheme`, `[language]` overrides, JSONC (comments, trailing commas) | ✅ | `tests/settings_test.cpp`, `--settings-check` |
+| Settings editor (`Ctrl+,`): VS Code 1.104 Settings Editor layout, searchable category tree, User scope, real controls for each setting | ✅ | `--settings-ui-check`, screenshot |
+| Extensions view / market: data-only themes, languages and skills from `index.json`; install, disable, loading bar, per-row reasons | ✅ data-only | `--ext-check`, `tests/extensions_test.cpp` |
+| Breadcrumbs bar with file path and editor-type dropdown; toggleable, editor shrinks/grows with it | ✅ | `--ui-check` |
+| Indent guides (`editor.guides.indentation`) | ✅ | `SCI_SETINDENTATIONGUIDES` |
 | Indentation: per-editor `tabSize`/`insertSpaces`, `editor.detectIndentation` (content sniffing), status-bar picker (Indent Using Spaces/Tabs, Change Tab Display Size, Detect from Content, Convert to Spaces/Tabs, Trim Trailing Whitespace) | ✅ | `--diag` `options tabSize=2 useTabs=0` on a 2-space file; `--settings-check` |
 | Save participants: trim trailing whitespace, insert final newline, trim final newlines; `editor.formatOnSave` (LSP formatting before the write) | ✅ | `tests/settings_test.cpp`, `--settings-check` |
 | Auto save (`files.autoSave` off/afterDelay/onFocusChange/onWindowChange + delay) and external-change detection (clean → silent reload, dirty → prompt) | ✅ | timer 33; `--diag` `settings autoSave=` |
@@ -558,12 +566,12 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 
 | Item | Detail |
 |---|---|
-| Settings are a file, not a UI | `settings.json` is read at startup and can be edited through View → Preferences: Open Settings (JSON); there is no settings *page*, and a change made outside NightCode needs a restart (the file is not watched). |
+| Settings editor | `Ctrl+,` opens the Settings editor (search, category tree, User scope, real controls for each row). It writes `settings.json`; a change made outside NightCode still needs a restart because the file is not watched, and there is no Workspace scope tab yet. |
 | `renderWhitespace` | Scintilla can only show all white space or the white space after indentation, so "trailing" and "selection" both map to `SCWS_VISIBLEAFTERINDENT`. |
 | Indentation guessing | Not a port of VS Code's `guessIndentation` (source not available locally); the GCD-of-space-runs heuristic is documented in `settings.hpp`. |
 | Folding strategy | `editor.foldingStrategy` is ignored: fold ranges come from Lexilla ("auto" would need LSP folding ranges). `editor.foldingHighlight` has no equivalent (Scintilla colours the margin, not the collapsed lines). |
 | Code actions | Only actions with a `WorkspaceEdit` are applied. Actions that are just a server `command` (e.g. some organize-imports) are listed and refused. No lightbulb, no `only` filters, no automatic (on-cursor-move) triggering, no resolve round-trip. |
-| Theme picker | Lists whatever `themes\*.json` exists; only the three dark 1.104 themes are bundled (no light themes), and the label is the theme file's `name`. The shell chrome is repainted in place, but child windows that cached a palette (terminal, chat, hover) refresh on their next paint. |
+| Theme picker | Lists whatever `themes\*.json` exists: the three dark 1.104 themes (`dark_plus`, `dark_modern`, `dark_vs`) plus `hc_black` and `hc_light`; the label is the theme file's `name`. No Default Light+ theme and no thumbnail previews. The shell chrome is repainted in place, but child windows that cached a palette (terminal, chat, hover) refresh on their next paint. |
 | Tab drag / drop | Tabs cannot be reordered by dragging, and files cannot be dropped on the window: the context menu covers close/pin/paths only. |
 | Auto save | `files.autoSave` cannot save untitled buffers (VS Code asks for a name first); `onWindowChange` behaves like `onFocusChange` because there is one window. |
 | External change | Detected with a 2 s `GetFileAttributesEx` poll (timestamp + size), not `ReadDirectoryChangesW`, so a change with an identical size and timestamp within the same 2 s window can be missed. |
@@ -572,10 +580,10 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Output / Debug Console / Ports | Empty placeholder bodies; only Problems and Terminal have content |
 | Scrollback reflow | 1000 lines per session; resizing truncates history to the new column count instead of reflowing |
 | Terminal context menu | Right-click is copyPaste (VS Code's Windows default); Shift+right-click does not open a menu |
-| Find | `std::wregex` ECMAScript; no preserve-case, no history, no "search selection" |
+| Find | Editor find has case / whole-word / regex, preserve case, query history and find-in-selection. Regex uses Scintilla's C++11 engine, so replacement backreferences are `\1`; the terminal find widget uses `std::wregex` and has no preserve-case/history. |
 | Right pane in the 1.147 UI | This build follows 1.104's 35 px flat panel title, not 1.147's rounded redesign |
-| Split sash (editor) | Still drawn but not draggable; split ratio fixed at 50% |
-| LSP completion | `SCI_AUTOCSHOW` over labels, filtered by the typed word prefix; no snippets or detail column |
+| Editor split | The sash is draggable (120 px minimum per group, double-click resets to 50 %), but there are still only two groups. |
+| LSP completion | VS Code suggest-widget renderer: kind icon, bold label match, dimmed detail column and shell-painted scrollbar. Snippet placeholders are inserted as plain text and there is no completion documentation preview. Only one server process runs at a time. |
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
 | Session restore | Not implemented |
@@ -583,8 +591,8 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Quick Open | Workspace file scan (max 5 000 files, skips `.git`, `node_modules`, `build`, `out`, `third_party`, `refs`, …); no file watcher/index, so a huge tree costs a scan on each Ctrl+P. |
 | Encoding | Per-tab detection and Reopen/Save with Encoding are implemented. No auto-guess setting, no UTF-32, no per-language default; characters the target code page cannot represent become `?` without a warning. UTF-16 without a BOM is still classified as binary. |
 | Source Control Graph | Read-only history in the left sidebar (the change list, staging, commit, diff and branch actions live in the SCM view above it): no tree/list toggle, no ref filter, no commit detail/file list, no hover actions, at most 300 commits from the open folder. |
-| Source Control polish | The commit input is a plain `EDIT` (no reference completion, no preview). File rows carry the status letter and `+N −M`; per-file actions live in the right-click menu instead of a hover icon row. No folder tree, no incoming/outgoing counts, no conflict resolution, no stash, no blame, no timeline. The diff viewer has no intra-line (word level) highlighting and no "ignore whitespace". `--scm-check` **commits** to the folder it is given, so only point it at a throwaway repository. |
-| Search view polish | The query is a real input now, but the tree has no single-file Replace, no replace preview, no search history and no "open in editor". Include/exclude are plain glob lists with no per-workspace settings UI. Replace All rewrites whole files, so an already-open tab is reloaded instead of keeping its undo history. |
+| Source Control polish | The commit input is a plain `EDIT` (no reference completion, no preview). File rows carry the status letter and `+N −M` and per-row hover actions. No folder tree, no incoming/outgoing counts, no conflict resolution, no stash, no blame, no timeline. The diff viewer has no intra-line (word level) highlighting and no "ignore whitespace". `--scm-check` **commits** to the folder it is given, so only point it at a throwaway repository. |
+| Search view polish | The query and replace fields are real inputs, with per-file Replace All. Still missing: replace preview, per-match replace, search history, search-in-open-editors/changed-files and the "Search again" links of the no-results state. Include/exclude are plain glob lists. Replace All rewrites whole files, so an already-open tab is reloaded instead of keeping its undo history. |
 | Comment toggling | Fixed: `lineCommentToken()` / `blockCommentOpen()` return `nullptr` for languages without that comment form; the old code built `std::string(nullptr)` and crashed in ucrtbase. |
 | KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. **No ACP/DSH subprocess, no parallel tool calls, no retry, no diff preview/checkpoints, no image input.** |
 | KanadeAI approvals | **View Only** refuses writes; **Workspace Edit** opens a modal `MessageBox` for every edit/write/command; **Full Access** does not ask. No "always allow in this workspace", no command allow-list. |
@@ -602,6 +610,7 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Markdown Editor | Native split source + live preview, not the 1.148.0 contenteditable WYSIWYG custom editor. The split is fixed at 50%; source and preview scroll positions are synchronised proportionally. |
 | File associations | Per-user `OpenWithProgids`/ProgID only; it does not silently take over the default handler. Registration could not be run end-to-end in the agent sandbox (registry writes are denied there). |
 | Ghost suggestions | Deterministic mock (`std::`, `ret`, `for`, `if`); not model output. The old `// TODO:` suggestion on an empty line was removed — it was noise, not a completion |
+| Extensions | Data-only: a theme is a VS Code theme JSON, a language is a registry row plus an LSP command, a skill is Markdown. No DLL, helper process or code plugin; the plugin architecture in `docs/plugin-architecture.md` is still a proposal. A contributed language must name a Lexilla lexer the binary already links and a built-in style-id role map. |
 | Animation | Not implemented; renderer is immediate-mode D2D into a window DC |
 
 ## Terminal internals worth knowing

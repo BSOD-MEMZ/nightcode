@@ -1084,7 +1084,8 @@ so the cheap path stays an opt-in env var rather than a silent flip.
   shown. Diagnostics are tracked for
   the reported file, not per tab. Servers are not bundled, and only one runs at a time (tab
   switches restart it). Ctrl+Shift+O uses `textDocument/documentSymbol`, but the picker is a
-  flat list: no Outline view, no breadcrumbs, no kind icons/nesting.
+  flat list; the breadcrumbs bar reads the same symbols, but there is still no Outline view
+  and no kind icons/nesting in the Go to Symbol list.
 - Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
   not appear; a hover taller than 340 DIP scrolls rather than growing.
 - Smart editing added in the 2025-12 pass: `editor.emptySelectionClipboard` and
