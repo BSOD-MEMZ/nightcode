@@ -78,6 +78,8 @@ void TouchGesture::down(int id, int x, int y, long long nowMs,
         moved_ = false;
         pinched_ = false;
         pinchLast_ = 0;
+        twoFingerTapCandidate_ = false;
+        twoFingerTapPending_ = false;
     }
     Finger finger;
     finger.id = id;
@@ -90,10 +92,16 @@ void TouchGesture::down(int id, int x, int y, long long nowMs,
     touches_.push_back(finger);
 
     if (touches_.size() == 2) {
-        // Two fingers means a pinch, and a pinch is never a tap.
+        // Two fingers means a pinch, and a pinch is never a tap. Both fingers may
+        // still lift inside the hold delay without moving into a two-finger tap.
         pinchLast_ = pinchDistance();
         moved_ = true;
         pinched_ = true;
+        twoFingerTapCandidate_ = true;
+        twoFingerTapPending_ = false;
+    } else if (touches_.size() > 2) {
+        twoFingerTapCandidate_ = false;
+        twoFingerTapPending_ = false;
     }
 
     TouchEvent event;
@@ -117,8 +125,22 @@ void TouchGesture::move(int id, int x, int y, long long nowMs,
     pushSample(*finger, nowMs, x, y);
 
     if (touches_.size() >= 2) {
+        for (const Finger &f : touches_) {
+            if (axisDistance(f.lastX, f.startX) >= config_.tapSlop ||
+                axisDistance(f.lastY, f.startY) >= config_.tapSlop) {
+                twoFingerTapCandidate_ = false;
+                twoFingerTapPending_ = false;
+                break;
+            }
+        }
         computePinch(out);
         return;
+    }
+    if (twoFingerTapPending_ &&
+        (axisDistance(x, finger->startX) >= config_.tapSlop ||
+         axisDistance(y, finger->startY) >= config_.tapSlop)) {
+        twoFingerTapCandidate_ = false;
+        twoFingerTapPending_ = false;
     }
 
     // VS Code compares each axis against the same 30 px slop (touch.ts:194).
@@ -147,6 +169,36 @@ void TouchGesture::up(int id, int x, int y, long long nowMs,
     const bool onlyFinger = touches_.size() == 1;
     const bool insideSlop = axisDistance(x, finger->startX) < config_.tapSlop &&
                             axisDistance(y, finger->startY) < config_.tapSlop;
+    const bool twoFingerLift = twoFingerTapCandidate_ || twoFingerTapPending_;
+    if (twoFingerTapCandidate_ && touches_.size() == 2) {
+        // First of two fingers lifts. Wait for the second: only when it also lifts
+        // inside the hold delay and slop does the pair become a two-finger tap.
+        if (insideSlop && holdMs < config_.holdDelayMs) {
+            int sumX = 0;
+            int sumY = 0;
+            for (const Finger &f : touches_) {
+                sumX += (f.id == id) ? x : f.lastX;
+                sumY += (f.id == id) ? y : f.lastY;
+            }
+            twoFingerTapX_ = sumX / 2;
+            twoFingerTapY_ = sumY / 2;
+            twoFingerTapPending_ = true;
+        } else {
+            twoFingerTapCandidate_ = false;
+            twoFingerTapPending_ = false;
+        }
+    } else if (twoFingerTapPending_ && touches_.size() == 1) {
+        if (insideSlop && holdMs < config_.holdDelayMs && twoFingerTapCandidate_) {
+            TouchEvent event;
+            event.type = TouchEventType::ContextMenu;
+            event.id = id;
+            event.x = twoFingerTapX_;
+            event.y = twoFingerTapY_;
+            out.push_back(event);
+        }
+        twoFingerTapCandidate_ = false;
+        twoFingerTapPending_ = false;
+    }
 
     // Release velocity, from the last few samples only (touch.ts:211-228).
     double vx = 0;
@@ -163,7 +215,7 @@ void TouchGesture::up(int id, int x, int y, long long nowMs,
     // VS Code decides Tap / Contextmenu on release. A gesture that scrolled is
     // never also a tap: it moved past the slop, and a click on top of a scroll
     // is the one thing a touch UI must not do.
-    if (onlyFinger && !moved_ && insideSlop) {
+    if (onlyFinger && !moved_ && insideSlop && !twoFingerLift) {
         TouchEvent event;
         event.type = holdMs < config_.holdDelayMs ? TouchEventType::Tap
                                                   : TouchEventType::ContextMenu;
@@ -207,6 +259,8 @@ void TouchGesture::cancel(std::vector<TouchEvent> &out) {
     moved_ = false;
     pinched_ = false;
     pinchLast_ = 0;
+    twoFingerTapCandidate_ = false;
+    twoFingerTapPending_ = false;
 }
 
 int TouchGesture::nextTapCount(long long nowMs) const {

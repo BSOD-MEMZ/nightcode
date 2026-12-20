@@ -124,6 +124,13 @@ private:
     long long lastTapMs_ = 0;
     int lastTapCount_ = 0;
     long long lastEventMs_ = 0;
+    // Two-finger tap: both fingers down and up within the hold delay without
+    // leaving the tap slop or spreading into a pinch. It emits the same
+    // ContextMenu event as a single-finger hold.
+    bool twoFingerTapCandidate_ = false;
+    bool twoFingerTapPending_ = false;
+    int twoFingerTapX_ = 0;
+    int twoFingerTapY_ = 0;
 };
 
 // Release inertia. VS Code's model: speed is |Δposition| / Δtime of the

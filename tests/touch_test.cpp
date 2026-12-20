@@ -192,6 +192,48 @@ int main() {
         check(!pinch.active(), "reset ends the pinch");
     }
 
+    // Two stationary fingers that lift within the hold delay are a context menu,
+    // not a pinch and not a pair of taps.
+    {
+        nc::TouchGesture gesture;
+        std::vector<nc::TouchEvent> events;
+        gesture.down(1, 100, 100, 40000, events);
+        gesture.down(2, 160, 100, 40010, events);
+        gesture.up(1, 100, 100, 40080, events);
+        gesture.up(2, 160, 100, 40120, events);
+        check(countType(events, nc::TouchEventType::ContextMenu) == 1,
+              "two-finger tap asks for the context menu");
+        check(countType(events, nc::TouchEventType::Tap) == 0,
+              "two-finger tap is not an ordinary tap");
+        const nc::TouchEvent *menu = findType(events, nc::TouchEventType::ContextMenu);
+        check(menu && menu->x == 130 && menu->y == 100,
+              "two-finger tap is reported at the midpoint");
+    }
+    // Spreading the two fingers is still a pinch, never a two-finger tap.
+    {
+        nc::TouchGesture gesture;
+        std::vector<nc::TouchEvent> events;
+        gesture.down(1, 100, 100, 41000, events);
+        gesture.down(2, 160, 100, 41010, events);
+        gesture.move(2, 220, 100, 41060, events);
+        gesture.up(1, 100, 100, 41100, events);
+        gesture.up(2, 220, 100, 41120, events);
+        check(countType(events, nc::TouchEventType::ContextMenu) == 0,
+              "a spread pinch is not a two-finger tap");
+        check(countType(events, nc::TouchEventType::Pinch) > 0, "the spread is still a pinch");
+    }
+    // A two-finger tap that is held past the delay is not a context menu either.
+    {
+        nc::TouchGesture gesture;
+        std::vector<nc::TouchEvent> events;
+        gesture.down(1, 100, 100, 42000, events);
+        gesture.down(2, 160, 100, 42010, events);
+        gesture.up(1, 100, 100, 42800, events);
+        gesture.up(2, 160, 100, 42820, events);
+        check(countType(events, nc::TouchEventType::ContextMenu) == 0,
+              "a slow two-finger release is not a context menu");
+    }
+
     // Cancelling (window hidden, touch redirected) drops the gesture cleanly.
     {
         nc::TouchGesture gesture;
