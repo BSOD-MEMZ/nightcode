@@ -7092,7 +7092,10 @@ nc::ExtensionIndex g_pendingMarket;  // moved out on the UI thread
 // is installed. progressbar.css / progressbar.ts.
 bool g_extensionBusy = false;
 ULONGLONG g_extensionBusyStart = 0;
-constexpr UINT kExtensionProgressTimer = 50;
+// 50 belongs to --session-check; its WM_TIMER handler runs the probe unconditionally.
+// Sharing that id made the Extensions progress timer start a session-check round trip
+// and close the window on the first click of the Extensions activity button.
+constexpr UINT kExtensionProgressTimer = 56;
 
 std::wstring widenAsciiText(const std::string &text) {
     return widen(text);
@@ -7673,7 +7676,7 @@ void paintExtensionsSidebar(const Layout &l) {
 // --ext-check: the extension system has almost no pixel-verifiable surface, so the
 // state is what gets asserted: what is installed, what each manifest contributed,
 // what was refused and why, and what the language registry ended up holding.
-void writeExtensionCheck() {
+void writeExtensionCheck(bool progressAlive) {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     PathRemoveFileSpecW(exe);
@@ -7685,6 +7688,8 @@ void writeExtensionCheck() {
     fwprintf(file, L"installed=%zu market=%zu rows=%zu languages=%zu\n",
              g_installedExtensions.size(), g_marketExtensions.size(), g_extensionRows.size(),
              nc::extensionLanguageCount());
+    fwprintf(file, L"progressTimer=%u alive=%d\n", kExtensionProgressTimer,
+             progressAlive ? 1 : 0);
     fwprintf(file, L"themeEntries=%zu searchEdit=%d columns=%d\n", g_extensionThemes.size(),
              g_extensionSearchEdit ? 1 : 0,
              static_cast<int>(g_extensionThemes.size()));
@@ -23299,7 +23304,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         layoutChildren();
         InvalidateRect(g_main, nullptr, TRUE);
         UpdateWindow(g_main);
-        writeExtensionCheck();
+        // The progress timer lost the sidebar on the first click while --session-check's
+        // WM_TIMER branch (id 50) ran its probe unconditionally. Pump a real WM_TIMER
+        // round here so the dump reports whether the window survived it.
+        setExtensionBusy(true);
+        const ULONGLONG until = GetTickCount64() + 150;
+        while (GetTickCount64() < until) {
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Sleep(10);
+        }
+        const bool progressAlive = IsWindow(g_main) != FALSE;
+        setExtensionBusy(false);
+        writeExtensionCheck(progressAlive);
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
 
