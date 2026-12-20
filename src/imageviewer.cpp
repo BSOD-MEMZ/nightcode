@@ -18,6 +18,15 @@ constexpr wchar_t kClassName[] = L"NC_ImageViewer";
 
 COLORREF toColor(Rgba c) { return RGB(c.r, c.g, c.b); }
 
+TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
+}
+
 }  // namespace
 
 ImageViewer::~ImageViewer() {
@@ -43,18 +52,25 @@ bool ImageViewer::create(HWND owner) {
     window_ = CreateWindowExW(0, kClassName, L"", WS_CHILD | WS_TABSTOP, 0, 0, 100, 100,
                               owner, nullptr, GetModuleHandleW(nullptr), this);
     if (!window_) return false;
+    TouchCallbacks touchCallbacks;
+    touchCallbacks.pan = [this](int dx, int dy) { touchPan(dx, dy); };
+    touchCallbacks.event = [this](const TouchEvent &event) { touchEvent(event); };
+    touchCallbacks.zoom = [this](int steps, int x, int y) { touchZoom(steps, x, y); };
+    touch_.attach(window_, std::move(touchCallbacks), touchConfigFor(theme_, dpi_));
     ensureFonts();
     return true;
 }
 
 void ImageViewer::setTheme(const Theme &theme) {
     theme_ = theme;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     releaseChecker();
     if (window_) InvalidateRect(window_, nullptr, TRUE);
 }
 
 void ImageViewer::setDpi(int dpi) {
     dpi_ = dpi > 0 ? dpi : 96;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     destroyFonts();
     ensureFonts();
     if (window_) InvalidateRect(window_, nullptr, TRUE);
@@ -223,6 +239,56 @@ void ImageViewer::zoomAt(double factor) {
     InvalidateRect(window_, nullptr, TRUE);
 }
 
+// Zoom while keeping the image point under (x, y) fixed. The touch pinch
+// passes the gesture midpoint; wheel and keyboard zoom still use the centre.
+void ImageViewer::zoomAtPoint(double factor, int x, int y) {
+    if (!window_) return;
+    RECT client{};
+    GetClientRect(window_, &client);
+    const double current = fit_ ? fitZoom(client) : zoom_;
+    const double target = std::clamp(current * factor, 0.05, 16.0);
+    const double scale = current > 0 ? current : 1.0;
+    const RECT box = imageRect(client);
+    const double u = (x - box.left) / scale;
+    const double v = (y - box.top) / scale;
+    const int newW = std::max(1, static_cast<int>(std::lround(width_ * target)));
+    const int newH = std::max(1, static_cast<int>(std::lround(height_ * target)));
+    const double newLeft = x - u * target;
+    const double newTop = y - v * target;
+    fit_ = false;
+    zoom_ = target;
+    panX_ = static_cast<int>(
+        std::lround(newLeft - (client.right - client.left - newW) / 2.0));
+    panY_ = static_cast<int>(
+        std::lround(newTop - (client.bottom - client.top - newH) / 2.0));
+    clampPan(client);
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void ImageViewer::dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs) {
+    touch_.dispatch(points, count, nowMs);
+}
+
+void ImageViewer::touchEvent(const TouchEvent &event) {
+    if (event.type == TouchEventType::Tap && window_) SetFocus(window_);
+    // Hold/context is a no-op in the image viewer.
+}
+
+void ImageViewer::touchPan(int dx, int dy) {
+    if ((dx == 0 && dy == 0) || !window_) return;
+    panX_ += dx;
+    panY_ += dy;
+    RECT client{};
+    GetClientRect(window_, &client);
+    clampPan(client);
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
+void ImageViewer::touchZoom(int steps, int x, int y) {
+    if (steps == 0) return;
+    zoomAtPoint(std::pow(1.25, static_cast<double>(steps)), x, y);
+}
+
 void ImageViewer::paint(HDC dc) {
     RECT client{};
     GetClientRect(window_, &client);
@@ -323,6 +389,18 @@ LRESULT ImageViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE:
             InvalidateRect(window_, nullptr, TRUE);
             return 0;
+        case WM_TOUCH:
+            touch_.handleTouchMessage(wParam, lParam);
+            return 0;
+        case WM_TOUCHCANCEL:
+            touch_.cancel();
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTouchInertiaTimerId) {
+                touch_.tickInertia(static_cast<long long>(GetTickCount64()));
+                return 0;
+            }
+            break;
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (GetKeyState(VK_CONTROL) & 0x8000) {
@@ -384,6 +462,9 @@ LRESULT ImageViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         case WM_GETDLGCODE:
             return DLGC_WANTARROWS | DLGC_WANTCHARS;
+        case WM_DESTROY:
+            touch_.detach();
+            return 0;
         default:
             break;
     }

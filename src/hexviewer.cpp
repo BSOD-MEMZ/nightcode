@@ -15,6 +15,15 @@ constexpr wchar_t kClassName[] = L"NC_HexViewer";
 
 COLORREF toColor(Rgba c) { return RGB(c.r, c.g, c.b); }
 
+TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
+}
+
 }  // namespace
 
 HexViewer::~HexViewer() { clear(); }
@@ -63,6 +72,38 @@ void HexViewer::clampScroll() {
     scrollRow_ = std::clamp(scrollRow_, 0, maxRow);
 }
 
+void HexViewer::dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs) {
+    touch_.dispatch(points, count, nowMs);
+}
+
+void HexViewer::touchEvent(const TouchEvent &event) {
+    if (event.type == TouchEventType::Start) {
+        touchPanCarry_ = 0;
+    } else if (event.type == TouchEventType::Tap) {
+        touchClickAt(event.x, event.y);
+    }
+    // Double tap, hold and pinch are no-ops in the hex viewer.
+}
+
+void HexViewer::touchPan(int, int dy) {
+    if (dy == 0) return;
+    touchPanCarry_ -= dy;
+    const int height = std::max(1, rowHeight());
+    const int rows = touchPanCarry_ / height;
+    if (rows == 0) return;
+    touchPanCarry_ -= rows * height;
+    scrollRow_ += rows;
+    clampScroll();
+    if (window_) InvalidateRect(window_, nullptr, TRUE);
+}
+
+void HexViewer::touchClickAt(int x, int y) {
+    if (!window_) return;
+    const LPARAM at = MAKELPARAM(x, y);
+    SendMessageW(window_, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    SendMessageW(window_, WM_LBUTTONUP, 0, at);
+}
+
 bool HexViewer::create(HWND owner) {
     owner_ = owner;
     static bool registered = false;
@@ -80,17 +121,23 @@ bool HexViewer::create(HWND owner) {
     window_ = CreateWindowExW(0, kClassName, L"", WS_CHILD | WS_TABSTOP, 0, 0, 100, 100,
                               owner, nullptr, GetModuleHandleW(nullptr), this);
     if (!window_) return false;
+    touch_.attach(window_, TouchCallbacks{[this](int dx, int dy) { touchPan(dx, dy); },
+                                           [this](const TouchEvent &event) { touchEvent(event); },
+                                           nullptr},
+                  touchConfigFor(theme_, dpi_));
     ensureFonts();
     return true;
 }
 
 void HexViewer::setTheme(const Theme &theme) {
     theme_ = theme;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     if (window_) InvalidateRect(window_, nullptr, TRUE);
 }
 
 void HexViewer::setDpi(int dpi) {
     dpi_ = dpi > 0 ? dpi : 96;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     destroyFonts();
     ensureFonts();
     if (window_) InvalidateRect(window_, nullptr, TRUE);
@@ -347,6 +394,18 @@ LRESULT HexViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(window_, nullptr, TRUE);
             return 0;
         }
+        case WM_TOUCH:
+            touch_.handleTouchMessage(wParam, lParam);
+            return 0;
+        case WM_TOUCHCANCEL:
+            touch_.cancel();
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTouchInertiaTimerId) {
+                touch_.tickInertia(static_cast<long long>(GetTickCount64()));
+                return 0;
+            }
+            break;
         case WM_MOUSEWHEEL: {
             const int steps = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
             scrollRow_ -= steps * 3;
@@ -416,6 +475,9 @@ LRESULT HexViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_GETDLGCODE:
             return DLGC_WANTARROWS | DLGC_WANTCHARS;
+        case WM_DESTROY:
+            touch_.detach();
+            return 0;
         default:
             break;
     }

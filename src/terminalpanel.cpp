@@ -40,6 +40,15 @@ constexpr COLORREF kPalette[16] = {
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
+TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
+}
+
 // Flattens a translucent theme colour over an opaque background. GDI has no
 // alpha brush; every translucent token is pre-blended before it is used.
 Rgba blendOver(Rgba foreground, Rgba background) {
@@ -248,6 +257,13 @@ bool TerminalPanel::create(HWND owner) {
                               0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), this);
     if (!window_) return false;
 
+    // Only the panel registers: the find EDIT stays unregistered so it keeps
+    // promoted touch-to-mouse input for caret and selection.
+    TouchCallbacks touchCallbacks;
+    touchCallbacks.pan = [this](int dx, int dy) { touchPan(dx, dy); };
+    touchCallbacks.event = [this](const TouchEvent &event) { touchEvent(event); };
+    touch_.attach(window_, std::move(touchCallbacks), touchConfigFor(theme_, dpi_));
+
     ensureFonts();
 
     edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_LEFT | ES_AUTOHSCROLL, 0, 0, 0, 0,
@@ -359,6 +375,7 @@ void TerminalPanel::ensureFonts() {
 
 void TerminalPanel::setTheme(const Theme &theme) {
     theme_ = theme;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     ensureFonts();
     if (editBrush_) {
         DeleteObject(editBrush_);
@@ -1987,6 +2004,97 @@ void TerminalPanel::scrollToBottom() {
     InvalidateRect(window_, nullptr, FALSE);
 }
 
+// ---------------------------------------------------------------- touch
+
+int TerminalPanel::viewOffsetForTest() const {
+    const Session *session = active();
+    return session ? session->viewOffset : 0;
+}
+
+std::wstring TerminalPanel::wordSelectionForTest() const { return selectionText(); }
+
+void TerminalPanel::dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs) {
+    touch_.dispatch(points, count, nowMs);
+}
+
+void TerminalPanel::rightClickAt(int x, int y) {
+    const Hit hit = hitTest(x, y);
+    if (hit.target != Target::Grid) return;
+    // VS Code's Windows default is copyPaste: a selection is copied and
+    // cleared, otherwise the clipboard is pasted.
+    if (hasSelection()) {
+        copySelection(true);
+    } else {
+        paste();
+    }
+}
+
+void TerminalPanel::touchEvent(const TouchEvent &event) {
+    switch (event.type) {
+        case TouchEventType::Start:
+            if (touch_.gesture().activeCount() == 1) {
+                touchOnGrid_ = hitTest(event.x, event.y).target == Target::Grid;
+                touchPanned_ = false;
+                touchPanCarry_ = 0;
+                touchTwoFinger_ = false;
+            } else if (touch_.gesture().activeCount() == 2) {
+                // A two-finger tap is the terminal's right-click gesture; a
+                // moving pinch cancels it below and is a no-op. A second finger
+                // added to an already-scrolling drag is not a two-finger tap.
+                touchTwoFinger_ = !touchPanned_;
+                touchTwoFingerX_ = event.x;
+                touchTwoFingerY_ = event.y;
+            }
+            break;
+        case TouchEventType::Pinch:
+            touchTwoFinger_ = false;
+            break;
+        case TouchEventType::Tap:
+            if (event.tapCount >= 2 && view_ == View::Terminal) {
+                int line = 0;
+                int column = 0;
+                if (cellFromPoint(event.x, event.y, &line, &column)) {
+                    if (window_) SetFocus(window_);
+                    selectWordAt(line, column);
+                    return;
+                }
+            }
+            touchClickAt(event.x, event.y);
+            break;
+        case TouchEventType::ContextMenu:
+            // Hold is the same copy/paste action as WM_RBUTTONDOWN.
+            rightClickAt(event.x, event.y);
+            break;
+        case TouchEventType::End:
+            if (touchTwoFinger_ && touch_.gesture().activeCount() == 0) {
+                touchTwoFinger_ = false;
+                rightClickAt(touchTwoFingerX_, touchTwoFingerY_);
+            }
+            break;
+        case TouchEventType::Change:
+            break;
+    }
+}
+
+void TerminalPanel::touchPan(int, int dy) {
+    touchPanned_ = true;
+    touchTwoFinger_ = false;
+    if (!touchOnGrid_ || dy == 0) return;
+    touchPanCarry_ += dy;
+    const int height = std::max(1, cellHeight_);
+    const int rows = touchPanCarry_ / height;
+    if (rows == 0) return;
+    touchPanCarry_ -= rows * height;
+    scrollBy(rows);
+}
+
+void TerminalPanel::touchClickAt(int x, int y) {
+    if (!window_) return;
+    const LPARAM at = MAKELPARAM(x, y);
+    SendMessageW(window_, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    SendMessageW(window_, WM_LBUTTONUP, 0, at);
+}
+
 void TerminalPanel::charInput(uint32_t codepoint) {
     // A UTF-16 surrogate pair arrives as two WM_CHAR messages.
     if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
@@ -2125,6 +2233,18 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_TOUCH:
+            touch_.handleTouchMessage(wParam, lParam);
+            return 0;
+        case WM_TOUCHCANCEL:
+            touch_.cancel();
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTouchInertiaTimerId) {
+                touch_.tickInertia(static_cast<long long>(GetTickCount64()));
+                return 0;
+            }
+            break;
         case WM_SIZE:
             if (memDC_) {
                 if (memOld_) SelectObject(memDC_, memOld_);
@@ -2254,21 +2374,9 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ReleaseCapture();
             }
             return 0;
-        case WM_RBUTTONDOWN: {
-            const int x = GET_X_LPARAM(lParam);
-            const int y = GET_Y_LPARAM(lParam);
-            const Hit hit = hitTest(x, y);
-            if (hit.target == Target::Grid) {
-                // VS Code's Windows default is copyPaste: a selection is copied
-                // and cleared, otherwise the clipboard is pasted.
-                if (hasSelection()) {
-                    copySelection(true);
-                } else {
-                    paste();
-                }
-            }
+        case WM_RBUTTONDOWN:
+            rightClickAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
             return 0;
-        }
         case WM_MBUTTONDOWN: {
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
@@ -2326,6 +2434,9 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return reinterpret_cast<LRESULT>(editBrush_);
             }
             break;
+        case WM_DESTROY:
+            touch_.detach();
+            return 0;
         default:
             break;
     }

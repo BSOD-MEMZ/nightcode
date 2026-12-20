@@ -23,6 +23,7 @@
 #include "chatsessions.hpp"
 #include "mentionpopup.hpp"
 #include "theme.hpp"
+#include "touchwin.hpp"
 
 namespace nc {
 
@@ -60,6 +61,11 @@ public:
     bool compactNow(std::string *error = nullptr);
     void setCloseHandler(std::function<void()> handler) { closeHandler_ = std::move(handler); }
     HWND hwnd() const { return window_; }
+
+    // Probe hooks for --touch-panels-check; no digitizer or window needed.
+    int scrollForTest() const { return scroll_; }
+    bool stickToBottomForTest() const { return stickToBottom_; }
+    void dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs);
 
 private:
     enum class Mode { Ask, Edit, Agent };
@@ -185,6 +191,10 @@ private:
     int contentHeight() const;
     bool atBottom() const { return scroll_ >= maxScroll(); }
 
+    void touchEvent(const TouchEvent &event);
+    void touchPan(int dx, int dy);
+    void touchClickAt(int x, int y);
+
     void hitTest(POINT point);
     void updateScrollThumb();
     void paintScrollbar(HDC dc);
@@ -226,6 +236,8 @@ private:
     bool streaming_ = false;
 
     int scroll_ = 0;
+    TouchWindow touch_;
+    bool touchOnList_ = false;
     bool draggingThumb_ = false;
     int dragOffset_ = 0;
     int hover_ = 0;          // composer/header action id

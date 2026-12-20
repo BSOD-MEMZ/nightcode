@@ -20,6 +20,7 @@
 
 #include "terminal.hpp"
 #include "theme.hpp"
+#include "touchwin.hpp"
 
 namespace nc {
 
@@ -102,6 +103,11 @@ public:
     std::wstring sessionDetail(int index) const;
     // "Terminal" when the terminal view is active, else the visible view's name.
     const wchar_t *viewName() const;
+
+    // Probe hooks for --touch-panels-check; safe without a digitizer.
+    int viewOffsetForTest() const;
+    std::wstring wordSelectionForTest() const;
+    void dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs);
 
 private:
     enum class View { Problems = 0, Output = 1, DebugConsole = 2, Terminal = 3, Ports = 4 };
@@ -219,6 +225,10 @@ private:
     void setActiveSession(int index);
     void scrollBy(int lines);
     void scrollToBottom();
+    void rightClickAt(int x, int y);
+    void touchEvent(const TouchEvent &event);
+    void touchPan(int dx, int dy);
+    void touchClickAt(int x, int y);
     void setView(View view);
     const Session *active() const;
     Session *active();
@@ -283,6 +293,13 @@ private:
     int cellWidth_ = 8;
     int cellHeight_ = 16;
     bool selecting_ = false;
+    TouchWindow touch_;
+    bool touchOnGrid_ = false;
+    bool touchPanned_ = false;
+    int touchPanCarry_ = 0;
+    bool touchTwoFinger_ = false;
+    int touchTwoFingerX_ = 0;
+    int touchTwoFingerY_ = 0;
 
     // Find widget.
     bool findOpen_ = false;

@@ -17,6 +17,15 @@ constexpr wchar_t kClassName[] = L"NC_MarkdownPreview";
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
+TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
+}
+
 COLORREF blend(const Rgba &foreground, const Rgba &background) {
     if (foreground.a >= 255) return toColor(foreground);
     if (foreground.a <= 0) return toColor(background);
@@ -79,6 +88,10 @@ bool MarkdownPreview::create(HWND owner, const std::wstring &assetDir) {
                               0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), this);
     if (!window_) return false;
     ensureFonts();
+    TouchCallbacks touchCallbacks;
+    touchCallbacks.pan = [this](int dx, int dy) { touchPan(dx, dy); };
+    touchCallbacks.event = [this](const TouchEvent &event) { touchEvent(event); };
+    touch_.attach(window_, std::move(touchCallbacks), touchConfigFor(theme_, dpi_));
     ShowWindow(window_, SW_HIDE);
     return true;
 }
@@ -161,6 +174,7 @@ ChatMarkdownStyle MarkdownPreview::style() const {
 
 void MarkdownPreview::setTheme(const Theme &theme) {
     theme_ = theme;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     ensureFonts();
     if (window_) {
         layout();
@@ -171,6 +185,7 @@ void MarkdownPreview::setTheme(const Theme &theme) {
 void MarkdownPreview::setDpi(int dpi) {
     if (dpi <= 0 || dpi == dpi_) return;
     dpi_ = dpi;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     ensureFonts();
     if (window_) {
         layout();
@@ -232,6 +247,40 @@ int MarkdownPreview::maxScroll() const {
 
 void MarkdownPreview::clampScroll() {
     scroll_ = std::max(0, std::min(scroll_, maxScroll()));
+}
+
+void MarkdownPreview::dispatchTouchForTest(const TouchPoint *points, size_t count,
+                                           long long nowMs) {
+    touch_.dispatch(points, count, nowMs);
+}
+
+void MarkdownPreview::touchEvent(const TouchEvent &event) {
+    if (event.type == TouchEventType::Tap) activateLinkAt(event.x, event.y);
+    // Hold/context and pinch are no-ops in the preview.
+}
+
+void MarkdownPreview::touchPan(int, int dy) {
+    if (dy == 0) return;
+    scroll_ = std::clamp(scroll_ - dy, 0, maxScroll());
+    if (scrollHandler_) scrollHandler_(scroll_, maxScroll());
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+bool MarkdownPreview::activateLinkAt(int x, int y) {
+    POINT point{x, y + scroll_};
+    for (const ChatLinkHit &link : links_) {
+        if (!PtInRect(&link.rect, point) || link.url.empty()) continue;
+        std::wstring target = link.url;
+        if (target.find(L"://") == std::wstring::npos &&
+            target.rfind(L"mailto:", 0) != 0 && target[0] != L'#') {
+            wchar_t combined[MAX_PATH]{};
+            PathCombineW(combined, basePath_.c_str(), target.c_str());
+            target = combined;
+        }
+        ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return true;
+    }
+    return false;
 }
 
 void MarkdownPreview::layout() {
@@ -371,6 +420,18 @@ LRESULT MarkdownPreview::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             layout();
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
+        case WM_TOUCH:
+            touch_.handleTouchMessage(wParam, lParam);
+            return 0;
+        case WM_TOUCHCANCEL:
+            touch_.cancel();
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTouchInertiaTimerId) {
+                touch_.tickInertia(static_cast<long long>(GetTickCount64()));
+                return 0;
+            }
+            break;
         case WM_MOUSEWHEEL:
             scroll_ = std::max(0, scroll_ - (GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA) * S(56));
             clampScroll();
@@ -401,24 +462,12 @@ LRESULT MarkdownPreview::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         case WM_LBUTTONDOWN: {
-            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            point.y += scroll_;
-            for (const ChatLinkHit &link : links_) {
-                if (PtInRect(&link.rect, point) && !link.url.empty()) {
-                    std::wstring target = link.url;
-                    if (target.find(L"://") == std::wstring::npos &&
-                        target.rfind(L"mailto:", 0) != 0 && target[0] != L'#') {
-                        wchar_t combined[MAX_PATH]{};
-                        PathCombineW(combined, basePath_.c_str(), target.c_str());
-                        target = combined;
-                    }
-                    ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr,
-                                  SW_SHOWNORMAL);
-                    return 0;
-                }
-            }
+            if (activateLinkAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
             break;
         }
+        case WM_DESTROY:
+            touch_.detach();
+            return 0;
         default:
             break;
     }

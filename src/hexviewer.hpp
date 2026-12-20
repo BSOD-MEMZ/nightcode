@@ -12,6 +12,7 @@
 #include <string>
 
 #include "theme.hpp"
+#include "touchwin.hpp"
 
 namespace nc {
 
@@ -33,6 +34,10 @@ public:
     uint64_t fileSize() const { return size_; }
     bool hasFile() const { return data_ != nullptr; }
 
+    // Probe hooks for --touch-panels-check; safe without a digitizer.
+    int scrollRowForTest() const { return scrollRow_; }
+    void dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs);
+
 private:
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handle(UINT, WPARAM, LPARAM);
@@ -44,6 +49,9 @@ private:
     int visibleRows() const;
     int totalRows() const;
     void clampScroll();
+    void touchEvent(const TouchEvent &event);
+    void touchPan(int dx, int dy);
+    void touchClickAt(int x, int y);
     void updateColumns(int clientWidth);
     void paint(HDC dc);
     void scrollThumb(HDC dc, const RECT &client);
@@ -63,6 +71,8 @@ private:
     std::wstring path_;
 
     int scrollRow_ = 0;
+    TouchWindow touch_;
+    int touchPanCarry_ = 0;
     int bytesPerRow_ = 16;
     bool dragging_ = false;
     int dragOffset_ = 0;

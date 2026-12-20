@@ -112,6 +112,7 @@ constexpr int kMenuSessionDelete = 502;
 constexpr int kMenuHideChat = 900;
 constexpr int kMenuNoHistory = 901;
 constexpr int kMenuCompact = 902;  // dsh-command-compact's /compact trigger
+constexpr int kMenuUndoAiEdit = 903;  // restore the last file-tool checkpoint
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
@@ -125,6 +126,15 @@ COLORREF blend(const Rgba &foreground, const Rgba &background) {
     Rgba out{mix(foreground.r, background.r), mix(foreground.g, background.g),
              mix(foreground.b, background.b), 255};
     return toColor(out);
+}
+
+TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
 }
 
 void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
@@ -250,6 +260,11 @@ bool ChatPanel::create(HWND owner, const std::wstring &assetDir) {
                               0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), this);
     if (!window_) return false;
     ensureFonts();
+
+    TouchCallbacks touchCallbacks;
+    touchCallbacks.pan = [this](int dx, int dy) { touchPan(dx, dy); };
+    touchCallbacks.event = [this](const TouchEvent &event) { touchEvent(event); };
+    touch_.attach(window_, std::move(touchCallbacks), touchConfigFor(theme_, dpi_));
 
     input_ = CreateWindowExW(0, L"EDIT", L"",
                              WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_LEFT,
@@ -422,6 +437,7 @@ ChatMarkdownStyle ChatPanel::markdownStyle() const {
 
 void ChatPanel::setTheme(const Theme &theme) {
     theme_ = theme;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     ensureFonts();
     mention_.setTheme(theme_);
     if (input_) SendMessageW(input_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
@@ -438,6 +454,7 @@ void ChatPanel::setTheme(const Theme &theme) {
 void ChatPanel::setDpi(int dpi) {
     if (dpi <= 0 || dpi == dpi_) return;
     dpi_ = dpi;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     mention_.setDpi(dpi);
     ensureFonts();
     if (input_) SendMessageW(input_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
@@ -820,6 +837,38 @@ void ChatPanel::scrollToBottom() {
 void ChatPanel::clampScroll() {
     scroll_ = std::max(0, std::min(scroll_, maxScroll()));
     if (scroll_ >= maxScroll() - 1) stickToBottom_ = true;
+}
+
+// ---------------------------------------------------------------- touch
+
+void ChatPanel::dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs) {
+    touch_.dispatch(points, count, nowMs);
+}
+
+void ChatPanel::touchEvent(const TouchEvent &event) {
+    if (event.type == TouchEventType::Start && touch_.gesture().activeCount() == 1) {
+        POINT point{event.x, event.y};
+        touchOnList_ = PtInRect(&list_, point) != 0;
+    } else if (event.type == TouchEventType::Tap) {
+        // Replay through WM_LBUTTONDOWN/UP so header, code-copy and footer
+        // actions keep their one hit-test implementation.
+        touchClickAt(event.x, event.y);
+    }
+    // Hold/context and pinch are no-ops in the chat panel today (no menu).
+}
+
+void ChatPanel::touchPan(int, int dy) {
+    if (!touchOnList_ || dy == 0) return;
+    scroll_ = std::clamp(scroll_ - dy, 0, maxScroll());
+    stickToBottom_ = atBottom();
+    if (window_) InvalidateRect(window_, &list_, FALSE);
+}
+
+void ChatPanel::touchClickAt(int x, int y) {
+    if (!window_) return;
+    const LPARAM at = MAKELPARAM(x, y);
+    SendMessageW(window_, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    SendMessageW(window_, WM_LBUTTONUP, 0, at);
 }
 
 // ---------------------------------------------------------------- messages
@@ -2027,13 +2076,24 @@ void ChatPanel::showModelMenu() {
 void ChatPanel::showMoreMenu() {
     // "Compact Conversation" mirrors dsh-command-compact: the on-demand trigger
     // for the condensation backend. It runs only when the agent is idle.
-    MenuItem items[2]{{kMenuHideChat, T(Str::ChatHide), nullptr},
-                      {kMenuCompact, T(Str::ChatCompactAction), nullptr}};
+    MenuItem items[3]{{kMenuHideChat, T(Str::ChatHide), nullptr},
+                      {kMenuCompact, T(Str::ChatCompactAction), nullptr},
+                      {kMenuUndoAiEdit, T(Str::AiUndoLastEdit), nullptr}};
     POINT point{moreRect_.left, moreRect_.bottom};
     ClientToScreen(window_, &point);
-    const int command = showMenuPopup(window_, point.x, point.y, items, 2, theme_);
+    const int command = showMenuPopup(window_, point.x, point.y, items, 3, theme_);
     if (command == kMenuHideChat) {
         hideAndNotify();
+    } else if (command == kMenuUndoAiEdit) {
+        std::wstring message;
+        if (host_ && host_->undoLastAiCheckpoint(message)) {
+            activity_ = message;
+        } else {
+            activity_ = message.empty() ? T(Str::AiUndoUnavailable) : message;
+        }
+        InvalidateRect(window_, nullptr, FALSE);
+        if (input_) SetFocus(input_);
+        return;
     } else if (command == kMenuCompact) {
         std::string error;
         if (!compactNow(&error)) {
@@ -2345,6 +2405,18 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             layout();
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
+        case WM_TOUCH:
+            touch_.handleTouchMessage(wParam, lParam);
+            return 0;
+        case WM_TOUCHCANCEL:
+            touch_.cancel();
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTouchInertiaTimerId) {
+                touch_.tickInertia(static_cast<long long>(GetTickCount64()));
+                return 0;
+            }
+            break;
         case kAiEventMessage:
             drainAi();
             return 0;
@@ -2554,6 +2626,7 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         case WM_DESTROY:
+            touch_.detach();
             saveSession();
             ai_.setNotify(nullptr, 0);
             ai_.cancel();

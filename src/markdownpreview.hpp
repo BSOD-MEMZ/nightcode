@@ -13,6 +13,7 @@
 
 #include "chatmarkdown.hpp"
 #include "theme.hpp"
+#include "touchwin.hpp"
 
 namespace nc {
 
@@ -33,6 +34,10 @@ public:
     void setScrollHandler(std::function<void(int, int)> handler);
     HWND hwnd() const { return window_; }
 
+    // Probe hooks for --touch-panels-check; safe without a digitizer.
+    int scrollForTest() const { return scroll_; }
+    void dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs);
+
 private:
     static LRESULT CALLBACK wndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handle(UINT, WPARAM, LPARAM);
@@ -45,6 +50,9 @@ private:
     void paint(HDC dc);
     int maxScroll() const;
     void clampScroll();
+    bool activateLinkAt(int x, int y);
+    void touchEvent(const TouchEvent &event);
+    void touchPan(int dx, int dy);
 
     HWND owner_ = nullptr;
     HWND window_ = nullptr;
@@ -55,6 +63,7 @@ private:
     int dpi_ = 96;
     int scroll_ = 0;
     int contentHeight_ = 0;
+    TouchWindow touch_;
     ChatMarkdownCache *cache_ = nullptr;
     std::vector<ChatLinkHit> links_;
     int hoverLink_ = -1;
