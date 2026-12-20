@@ -38,6 +38,12 @@ src/htmlpath.*        HTML attribute path-completion rules (vscode-html-language
                       extension priority (no Win32; unit tested)
 src/emmet.*           Small Emmet for HTML (tag.class#id, >, +, *, {}, [], !) expanded
                       on Tab; parser + renderer are pure (unit tested)
+src/snippet.*         Pure LSP snippet parser/expander (tabstops, defaults, choices,
+                      mirrors, variables); no Win32, unit tested
+src/editorstate.*     Workspace editor-session JSON model: tabs, view state, folds,
+                      dirty/untitled content; workspace-keyed, unit tested
+src/explorerops.*     Explorer file operations: name validation, create/rename/delete
+                      (recycle-bin move stays in main.cpp); unit tested
 src/suggestlist.*     VS Code suggest-widget renderer: subclasses the ListBoxX popup
                       Scintilla creates for SCI_AUTOCSHOW, paints the kind icon
                       (codicon or Seti), the label with a bold match highlight, the
@@ -88,6 +94,8 @@ src/quickpick.*       Command palette overlay (owned popup + real EDIT field)
 src/ai.*               KanadeAI native agent: provider store, WinHTTP SSE client (Chat /
                       Responses / Anthropic), tool loop, 23 model tools (workspace, session
                       state, background jobs, persistent terminals, web), host approvals
+src/editreview.*      AI edit review model: base/proposed diff into accepted/rejected
+                      hunks and exact-EOL reconstruction (no Win32; unit tested)
 src/applypatch.*      apply_patch dialect: *** Begin Patch sections, validate-everything-first,
                       unique-hunk matching, CRLF preservation (no Win32; unit tested)
 src/glob.*            glob tool matcher + walk: basename-at-any-depth vs anchored depth,
@@ -116,7 +124,10 @@ src/icons.*           Runtime vector icon rasteriser: codicon.ttf and seti.ttf g
                       are rendered at the requested pixel size (4x supersampled), tinted
                       and cached; no baked PNG icons. Also draws Scintilla RGBA markers
 src/touch.*           Touch gesture model: VS Code's Gesture thresholds (tap / hold /
-                      pan / pinch) plus release inertia; no Win32 (unit tested)
+                      pan / pinch) plus release inertia and two-finger tap; no Win32
+                      (unit tested)
+src/touchwin.*        Win32 WM_TOUCH decoder and per-window TouchWindow for the child
+                      panels (touch registration, inertia timer, synthetic dispatch)
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
 src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY process
 src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
@@ -147,7 +158,7 @@ Two seams matter more than anything else:
    the same enum. Either side can change independently and any VS Code theme JSON works
    unchanged. Keep this seam intact.
 
-2. **Every geometry value comes from `themes/tokens.json`.** 237 metrics + 118 colours. The
+2. **Every geometry value comes from `themes/tokens.json`.** 249 metrics + 136 colours. The
    baseline is VS Code **1.104.0** (`f220831`, 2025-09-09); chat/inline-chat/welcome values
    were refreshed against **1.148.0**, and so were the search view, the Source Control view
    and the commit graph (`search*`, `countBadge*`, `inputOption*`, `scm*` metrics and the
@@ -1030,7 +1041,10 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   32 transient status-message timeout, 33 auto-save + disk-change watch (500 ms),
   34 `--fold-check`, 35 `--settings-check`, 36 `--tab-check`, 37 `--codeaction-check`,
   38 `--find-check`, 39 `--scm-check`, 40 search-view debounce, 41 `--search-check`,
-  42 `--demo-dialog`, 43 `--preview-check`, 44 `--demo-infobar`, 45 touch release inertia.
+  42 `--demo-dialog`, 43 `--preview-check`, 44 `--demo-infobar`, 45 touch release inertia,
+  46/47 `--format-check` request/dump, 48 `--settings-ui-check`, 49 editor-session save,
+  50 `--session-check`, 51 `--explorer-check`, 52 `--tabs-check`, 53 Outline refresh,
+  54/55 `--signature-check` request/dump.
 - Everything is committed on `master`; the working tree is expected to be clean.
 
 ## Measured numbers (this machine, 4 GB RAM)
@@ -1080,12 +1094,14 @@ so the cheap path stays an opt-in env var rather than a silent flip.
 - LSP completion is rendered by the VS Code suggest widget (`src/suggestlist.cpp`): kind
   icon, label with the matched prefix highlighted, and the server's `detail` in the right
   column. The scrollbar is painted by the shell in monaco's style (see the Scintilla rules).
-  Snippets are inserted as plain text (no tab stops) and documentation previews are not
-  shown. Diagnostics are tracked for
-  the reported file, not per tab. Servers are not bundled, and only one runs at a time (tab
-  switches restart it). Ctrl+Shift+O uses `textDocument/documentSymbol`, but the picker is a
-  flat list; the breadcrumbs bar reads the same symbols, but there is still no Outline view
-  and no kind icons/nesting in the Go to Symbol list.
+  `completionItem/resolve` feeds a HoverPanel docs pane, and snippets expand through
+  `src/snippet.*` with Tab/Shift+Tab tabstops (no `${var/regex/format}` transformations).
+  Signature Help is requested on server trigger characters and Ctrl+Shift+Space; Up/Down
+  selects overloads. Diagnostics are tracked for the reported file, not per tab. Servers are
+  not bundled, and only one runs at a time (tab switches restart it). Ctrl+Shift+O uses
+  `textDocument/documentSymbol`; the Outline view below the Explorer tree and the breadcrumbs
+  bar use the same symbols. The Go to Symbol quick-input list itself is still a flat list with
+  no kind icons/nesting.
 - Hover: markdown is rendered by the chat markdown pass, so remote images and full KaTeX do
   not appear; a hover taller than 340 DIP scrolls rather than growing.
 - Smart editing added in the 2025-12 pass: `editor.emptySelectionClipboard` and
@@ -1136,9 +1152,13 @@ so the cheap path stays an opt-in env var rather than a silent flip.
   links of the no-results states, and folding of the result tree by folder beyond the flat
   list + tree toggle.
 - Line height ratio (1.35) is in tokens but unapplied (see Scintilla rule above).
-- No editor session restore. Quick Open (Ctrl+P) scans the workspace on each open
-  (5 000-file cap, heavy directories skipped); there is no file watcher or persistent
-  index, and open files outside the folder are appended to the list.
+- Editor session restore is implemented (`src/editorstate.*`): tabs per group, active
+  group/tab, split ratio, caret/anchor, scroll, folded ranges, mode/language/encoding/EOL/
+  indentation, pinned/preview and dirty/untitled text are written to workspace state and
+  restored on startup. Diff and Settings tabs are not saved, and only two groups exist.
+  Quick Open (Ctrl+P) still scans the workspace on each open (5 000-file cap, heavy
+  directories skipped); there is no file watcher or persistent index, and open files outside
+  the folder are appended to the list.
 - Menus: the **Run menu is omitted** (there is no debugger/task runner to back it), so the
   title bar shows 文件/编辑/选择/视图/转到/终端/帮助 rather than VS Code's eight menus. The
   command centre is a static search box plus the current file name, not the full command
@@ -1185,9 +1205,11 @@ so the cheap path stays an opt-in env var rather than a silent flip.
   recency ordering, delete). The composer supports `@` workspace file attachments. The
   persona/system prompt lives in `prompts/kanade.md` and is loaded at
   runtime (AppData override, exe-dir copy, then cwd); do not hardcode it in C++. `GhostText`
-  is still a deterministic mock. There is **no ACP/DSH
-  subprocess, no parallel tool calls, no diff preview, no image input and no retry**; the
-  current DeepSeek ids are `deepseek-v4-pro` / `deepseek-flash` (old `deepseek-chat` /
+  is still a deterministic mock. Workspace Edit stages file tools into a modal per-hunk
+  review (`src/editreview.*`) with a compact text diff and keeps up to 20 file checkpoints
+  for the chat overflow menu's Undo Last AI Edit; there is still no side-by-side diff view or
+  chat-turn rollback. There is **no ACP/DSH subprocess, no parallel tool calls, no image
+  input and no retry**; the current DeepSeek ids are `deepseek-v4-pro` / `deepseek-flash` (old `deepseek-chat` /
   `deepseek-reasoner` are retired and mapped on load). Provider keys live in
   `%APPDATA%\NightCode\models.json` (or the exe-dir fallback). See `docs/kanadeai.md`.
   The MIT Copilot Chat extension is TypeScript for the VS Code host and does not provide
@@ -1215,13 +1237,12 @@ so the cheap path stays an opt-in env var rather than a silent flip.
   split view because the model here has one minimap per window rather than per editor group.
   The viewport slider is draggable (and clicking the strip centres it under the pointer); its
   band is composited as a translucent overlay so the characters stay visible underneath.
-- Touch: the editor, the explorer list / graph and the whole chrome (taps replayed as clicks)
-  respond to a finger: tap, 700 ms hold for the context menu, drag-to-scroll with release
-  inertia, pinch-to-zoom, double tap for word selection. **Not** adapted: the KanadeAI chat
-  panel, the terminal panel, the Markdown preview, the hex/image viewers and the minimap
-  (those child windows are not registered for touch, so a finger there still becomes a mouse:
-  taps work, dragging does nothing), text selection by dragging (use the context menu's
-  Select All), two-finger tap for right-click, and the scrollbar slider is not touch-draggable.
+- Touch: the editor, explorer list/graph, chrome, chat, terminal, Markdown preview, hex/image
+  viewers and title menus respond to a finger: tap, 700 ms hold (word selected, then the
+  context menu), two-finger tap (context menu), drag-to-scroll with release inertia,
+  pinch-to-zoom, double-tap word selection. The panels share `src/touchwin.*`. Still missing:
+  selection handles / drag-to-extend selection, minimap touch, touch-dragging the scrollbar
+  slider, and pinch on the chat/terminal/preview (no zoom state there).
 - Dialogs: the widget covers message + detail, an optional choice list (checkbox for
   `multi_select`, radio behaviour for single select, with a dimmed per-option description) and
   up to N text buttons. There is still no free-text input field, no "do not ask again" and no

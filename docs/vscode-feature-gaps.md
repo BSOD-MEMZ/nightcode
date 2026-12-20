@@ -35,12 +35,14 @@ P1 的本轮进度（2026-12-01，详见 `docs/status.md` 同名小节）：
 |---|---|
 | 触摸输入（`WM_TOUCH`） | **已补**：主窗口与每个 Scintilla 子窗口都 `RegisterTouchWindow`；`src/touch.cpp` 复刻 VS Code `src/vs/base/browser/touch.ts` 的 700 ms 长按、30 px 点击 slop、400 ms 双击窗口、−0.005 px/ms² 惯性摩擦 |
 | 点按 / 双击 / 拖动 / 甩动 / 长按 / 双指缩放 | **已补**：点按回放成真实 `WM_LBUTTONDOWN`（命中测试只有一份），拖动滚编辑器和侧边栏列表，松手惯性由 timer 45 驱动，长按弹右键菜单，双指缩放走 `SCI_SETZOOM`；`--touch-check` + `tests/touch_test.cpp` |
-| 聊天面板 / 终端 / Markdown 预览 / 十六进制 / 图片查看器 | **未做**：这些子窗口没有注册触摸，手指仍按鼠标处理（能点按，不能拖动滚动） |
-| 触摸选择文本 / 双指轻点当右键 | **未做**：触摸选择请用右键菜单的 Select All |
+| 聊天面板 / 终端 / Markdown 预览 / 十六进制 / 图片查看器 | **已补**：共享 `src/touchwin.*`；拖动滚动/平移 + 惯性、点按回放、终端双击选词、图片双指缩放 |
+| 触摸选择文本 / 双指轻点当右键 | **部分已补**：长按/双指轻点在编辑器里选中光标下的词并打开右键菜单；没有选择手柄/拖动扩展选区 |
 
 2026-12-12 之后补上：设置的可视化 UI（`Ctrl+,`，见 `docs/ref-settings-ui.md`）、数据型扩展市场与 Extensions 视图、Minimap、Breadcrumbs、缩进参考线、通知 toast、高对比主题。SCM（暂存/提交/diff/分支/推送）与搜索视图真实输入框 + 替换已在 2026-12-02 补上。
 
-仍属 P1 未做：Signature Help、补全文档/snippet 展开、Outline 视图、AI diff 预览、标签拖拽重排与拖放打开、编辑器会话恢复、Explorer 文件操作。
+2026-12-20 补上：编辑器会话恢复、Explorer 新建/重命名/回收站删除、标签拖拽/跨组移动/文件拖放/预览标签、Outline 视图、Signature Help、补全文档 `completionItem/resolve` 与 snippet 展开、AI Workspace Edit 的 hunk 审核与文件检查点、五个子面板的触摸。
+
+仍缺的高优先级：超过两个编辑组（VS Code 网格）、AI 审核的并排 diff 视图与对话回滚检查点、完整 snippet transform。
 
 GitHub 登录：**不做 UI**。推送/拉取直接调 git，凭据由 Git Credential Manager 保管（浏览器登录 + Windows 凭据管理器）。不复用 VS Code 的 OAuth client_id（那是微软的 App），也不把 token 存进 settings.json。
 
@@ -60,20 +62,20 @@ GitHub 登录：**不做 UI**。推送/拉取直接调 git，凭据由 Git Crede
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
 | Ctrl+P Quick Open（按文件名模糊搜索） | **已有**：扫描工作区（5 000 文件上限，跳过 `.git`/`node_modules`/`build` 等），复用命令面板的模糊匹配；Go 菜单 / Ctrl+P | 无文件监视和持久索引，大仓库每次打开都重新扫描 | — |
-| Ctrl+Shift+O Go to Symbol（文件内符号） | **已有**：`textDocument/documentSymbol`（DocumentSymbol/SymbolInformation 都支持，children 已展平）→ quick input → 跳到 selectionRange.start | 没有 Outline 视图和 breadcrumbs；符号列表是平铺的，不显示嵌套层级/kind 图标 | — |
+| Ctrl+Shift+O Go to Symbol（文件内符号） | **已有**：`textDocument/documentSymbol`（DocumentSymbol/SymbolInformation 都支持，children 已展平）→ quick input → 跳到 selectionRange.start | quick input 列表仍是平铺的，不显示嵌套层级/kind 图标；Outline 与 breadcrumbs 已有 | — |
 | Save All / Revert File / Save As | 已有（本次补齐） | — | — |
 | Auto Save（afterDelay/onFocusChange） | **已有**（`files.autoSave` + `files.autoSaveDelay`，timer 33） | — | — |
 | 外部修改检测（文件被别的程序改了） | **已有**：2 s 轮询 mtime+size；干净缓冲区自动重载，脏缓冲区询问 | 未用 `ReadDirectoryChangesW`，同尺寸同时间戳的改动可能漏检 | — |
-| 编辑会话恢复（重启后恢复标签、光标、折叠） | 没有（只有 KanadeAI 聊天会话持久化） | 需要按工作区写 session JSON | P1 |
-| 拖放文件到窗口 / 标签拖拽重排 / 拆分标签组 | 只能通过打开对话框；标签固定顺序；最多两组 | 标签拖拽 + 组间移动是较大的 UI 工作 | P1 |
+| 编辑会话恢复（重启后恢复标签、光标、折叠） | **已有**：按工作区写 `workspaceState/workspace-<hash>.json`，恢复标签/分组/活动标签/光标/滚动/折叠/模式/编码/EOL/缩进/固定/预览和脏/未命名缓冲 | 不保存 diff/Settings 标签；仍只有两组 | — |
+| 拖放文件到窗口 / 标签拖拽重排 / 拆分标签组 | **已有**：标签拖拽重排、跨两组拖动、文件拖入按目标组打开、资源管理器单击预览双击固定 | 仍只有两组；拖动到编辑器边缘不会新建组；Ctrl+拖动复制未做 | P1（组数） |
 | 最近文件、快速切换（Ctrl+Tab MRU） | Ctrl+Tab 只按数组顺序切换 | MRU 栈 | P2 |
 | 文件编码 / EOL | 已有（本次补齐） | — | — |
 | 文件监视下的 explorer 自动刷新 | 没有（explorer 只在打开文件夹时构建） | 目录变更通知 | P2 |
 
 ## 2. 编辑器设置与排版
 
-VS Code 的"基本文本编辑器"体验很大一部分来自这些设置项。NightCode 目前**没有设置界面**，
-大部分行为是写死的，这是最大的结构性差距之一。
+VS Code 的"基本文本编辑器"体验很大一部分来自这些设置项。NightCode 有 `Ctrl+,` 设置界面，
+但仍有设置没有对应项、外部修改 `settings.json` 不会自动生效。
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
@@ -82,10 +84,10 @@ VS Code 的"基本文本编辑器"体验很大一部分来自这些设置项。N
 | Trim trailing whitespace / Insert final newline / Trim final newlines | **已有**：保存参与者，受设置控制 | — | — |
 | Format on save / format on type | **format on save 已有**（保存等到 LSP 回复后再写盘）；format on type 仍无 | 语言服务器必须实现 `textDocument/formatting` | P2 |
 | Render whitespace / render control characters | **部分**：`SCI_SETVIEWWS` 已用于 `renderWhitespace` | Scintilla 只能区分“全部/缩进后”，`trailing` 和 `selection` 都映射为 `SCWS_VISIBLEAFTERINDENT` | P2 |
-| Bracket pair colorization / indent guides | 无括号着色；indent guide 颜色在主题里但未绘制 | Scintilla 的 brace highlight 可以接近，但不是 VS Code 的彩色括号 | P2 |
+| Bracket pair colorization / indent guides | 缩进参考线已有；**没有**彩色括号 | Scintilla 的 brace highlight 可以接近，但不是 VS Code 的彩色括号 | P2 |
 | Minimap | **已有**：`minimap.ts` 比例宽度、1×2 px 字符图集、滑块拖拽和点击定位；分屏时隐藏 | `fill`/`fit`、section header、搜索/诊断装饰未做 | — |
 | Sticky scroll | 没有 | 需要行高缓存和滚动锚点 | P2 |
-| Breadcrumbs | **已有**：文件路径/符号栏 + 编辑器类型下拉，`breadcrumbs.enabled` 可切换 | 符号层级只来自 documentSymbol（平铺/路径）；没有 Outline 树 | — |
+| Breadcrumbs | **已有**：文件路径/符号栏 + 编辑器类型下拉，`breadcrumbs.enabled` 可切换 | 符号层级只来自 documentSymbol（平铺/路径）；Outline 树在 Explorer 下方 | — |
 | Folding（代码折叠） | **已有**：Lexilla fold 属性、字形边栏（行高宽度）、codicon 箭头、Ctrl+K Ctrl+L/0/J | `editor.foldingStrategy` 未实现（没有 LSP foldingRange），折叠区间来自 lexer | — |
 | Word wrap / 列选择 / 多光标 | wrap、Ctrl+D、Ctrl+Shift+L、Ctrl+Alt+上下、Alt+Shift+上下 | 缺 Alt+Click 加光标、列选择模式 | P2 |
 | 缩进参考线 | **已有**：`SCI_SETINDENTATIONGUIDES`，颜色取主题 `editorIndentGuide.*` | — | — |
@@ -108,15 +110,15 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 | VS Code 能力 | 差距 | 优先级 |
 |---|---|---|
 | Code Actions / Quick Fix（灯泡、Ctrl+.） | **Ctrl+. 已有**：请求 + 命令面板选择 + `WorkspaceEdit` 应用 | 没有灯泡图标、没有 only 过滤、没有自动触发、仅 command 的动作不支持 | — |
-| Signature Help（参数提示） | 没有 | P1 |
-| Document Symbols / Outline | `textDocument/documentSymbol` 已用于 Ctrl+Shift+O 和 Breadcrumbs；还没有 Outline 视图，Go to Symbol 列表也不显示 kind/嵌套 | P1 |
+| Signature Help（参数提示） | **已有**：触发字符 + Ctrl+Shift+Space、上/下切换重载、参数/签名文档；`--signature-check` | 外观用 HoverPanel 近似，不是 VS Code 的完整 controls 布局 | — |
+| Document Symbols / Outline | **已有**：Ctrl+Shift+O、Breadcrumbs 和 Explorer 下方 Outline 树（22 px 行、SymbolKind 图标、折叠/展开、点击跳到 selectionRange.start）；`--lsp-check` diag | Outline 单击不需要 150 ms 防抖；双击/多选未做；Go to Symbol quick input 仍为平铺 | — |
 | Folding Ranges | 没有 | P1 |
 | Semantic Tokens / Inlay Hints | 没有 | P2 |
 | Call Hierarchy / Type Hierarchy | 没有 | P2 |
 | Peek Definition / Peek References | 右键里的 Peek 目前等同 Go to Definition | P2 |
-| Snippets / Emmet | Emmet 已实现 HTML 子集（`src/emmet.*`，Tab 展开）；LSP snippet 插入仍是纯文本 | 没有通用 snippet 补全/展开 | P2 |
+| Snippets / Emmet | Emmet 已实现 HTML 子集（`src/emmet.*`，Tab 展开）；LSP snippet 支持 tabstop/default/choice/mirror/variable 与 Tab/Shift+Tab | 不支持 `${var/regex/format}` 等 transformation；不支持用户 snippet 文件 | P2 |
 | 多服务器并行 / 按文件缓存 diagnostics | 只保持一个语言服务器，切标签会重启 | P2 |
-| 补全文档预览、kind 图标、snippet 展开 | kind 图标、标签高亮和 detail 列已由 VS Code 风格补全窗口渲染；缺文档预览（`completionItem/resolve`）和 snippet 占位符展开 | P1 |
+| 补全文档预览、kind 图标、snippet 展开 | **已有**：kind 图标、标签高亮、detail 列、`completionItem/resolve` 文档面板、snippet 展开；文档面板在条目有文档时即显示（没有 Show More 开关） | 仍只有一个语言服务器 | — |
 
 ## 5. 工作台 / 外观
 
@@ -127,8 +129,8 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 | 扩展 / 插件 | **已有数据型扩展市场**：主题 JSON、语言注册 + LSP 命令、Kanade 技能；`index.json` + 安装/禁用 | 没有任意代码插件；插件 DLL/ABI 与 helper 进程只是设计提案（`docs/plugin-architecture.md`） | 超出当前范围 |
 | Zen mode / 全屏 / 居中布局 | 没有 | 可以后做 | P2 |
 | 面板：Problems 真实；Output/Debug Console/Ports 是占位 | 占位 | Output 可以接命令输出；Debug Console 需要调试器 | P2 |
-| 编辑器标签：关闭其他/关闭右侧/固定/预览标签 | **右键菜单已有**：关闭/关闭其他/关闭右侧/固定/复制路径/在资源管理器中显示 | 没有"预览标签"（单击预览、双击常驻）和拖拽重排 | P2 |
-| 分屏：只能两组、比例固定 50%、sash 不可拖 | **sash 已可拖**，双击回 50% | 仍只有两组 | — |
+| 编辑器标签：关闭其他/关闭右侧/固定/预览标签 | **已有**：关闭其他/右侧/固定/复制路径/在资源管理器中显示；单击预览（斜体）、新预览原地替换、双击固定、拖拽重排/跨组、文件拖入 | 不能拖动到边缘新建组；Ctrl+拖动复制未做 | — |
+| 编辑器分组 | 两个编辑组；sash 可拖、双击回 50%；标签可跨组移动 | 仍只有两个组，没有 VS Code 的可嵌套网格/行列布局 | P2 |
 | 状态栏：分支、同步、错误/警告可点击 | 有文件、问题数、行列、缩进、编码、EOL、语言 | 缺少分支/同步状态；问题项不可点击 | P2 |
 | 命令中心（完整版） | 静态搜索框 + 文件名 | 需要最近文件/命令建议 | P2 |
 | Welcome / 空编辑器组 | 已有 | — | — |
@@ -167,8 +169,8 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
 | Chat / Inline Chat / 工具循环 / 模型切换 / 会话 | 已有（原生后端） | — | — |
-| Diff 预览 / 逐文件接受 | 没有（Workspace Edit 直接写盘，可确认） | 需要 diff 模型 + 预览 UI | **P1** |
-| 并行工具调用 / 重试 / 图片输入 | 没有 | 后端能力扩展 | P2 |
+| Diff 预览 / 逐文件接受 | **已有（Workspace Edit）**：`src/editreview.*` 生成 hunk；审核对话框逐 hunk/文件勾选并显示紧凑文本 diff；Keep 只写勾选项；Full Access 直接写；20 个文件快照的 Undo Last AI Edit | 不是并排 diff 编辑器；没有 chat 回滚/Redo 检查点 | **P1（并排视图）** |
+| 并行工具调用 / 重试 / 图片输入 | 没有（每个请求的 `@` 附件只支持文本） | 后端能力扩展 | P2 |
 | ACP / DSH 子进程 | 没有 | 见 `docs/dsh-backend-assessment.md` | P2 |
 | Ghost text 真实补全 | 仍是 deterministic mock | 需要真实 inline completion 后端 | P2 |
 
@@ -177,14 +179,12 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 1. ~~Quick Open（Ctrl+P）+ Go to Symbol（Ctrl+Shift+O）~~：已完成（见 `docs/status.md`）。
 2. ~~设置模型 + `settings.json` + 缩进/自动保存/trim/final newline~~：已完成。Settings
    **UI**（Ctrl+, 的可视化设置页）也已补上；剩 Workspace scope 与外部修改监视。
-3. **文件操作与标签管理**：仍缺资源管理器的新建/重命名/删除；标签拖拽重排、跨组拖动、
-   文件拖放打开和预览标签仍未做；关闭其他/关闭右侧/固定已完成。
-4. ~~折叠~~ + ~~Breadcrumbs~~ 已完成；**Outline 视图**仍未做（需要 documentSymbol 的嵌套 UI）。
-5. **语言功能**：~~Code Actions~~、~~折叠~~ 已完成；**Signature Help**、**补全文档/snippet
-   展开**、**Outline** 仍未做。
+3. **文件操作与标签管理**：~~Explorer 新建/重命名/删除~~、~~标签拖拽重排/跨组拖动/文件拖放/预览标签~~ 已完成；仍缺超过两个编辑组。
+4. ~~折叠~~ + ~~Breadcrumbs~~ + ~~Outline 视图~~ 已完成；Outline 点击不加防抖、没有选择手柄。
+5. **语言功能**：~~Code Actions~~、~~Signature Help~~、~~补全文档/snippet 展开~~、~~Outline~~、~~折叠~~ 已完成；剩 Semantic Tokens/Inlay Hints/Call Hierarchy、LSP foldingRanges、snippet transform。
 6. **源代码管理**：暂存/提交/diff 视图已补上；仍缺 ref 过滤、提交详情、stash、blame、冲突 UI。
 7. **调试器/远程/代码插件**：与"原生、低内存、不嵌入 Chromium"的硬约束冲突最大，放在最后单独设计。
-8. **AI diff 预览**：Workspace Edit 现在直接写盘（可确认），没有 diff 模型和检查点。
+8. ~~AI diff 审核~~：Workspace Edit 现在有 hunk 审核 + 文本 diff 预览 + 文件检查点；仍缺并排 diff 编辑器和 chat 回滚。
 9. ~~搜索视图的真实输入框 + 替换 + include/exclude UI~~：已完成；剩替换预览和搜索历史。
 
 ## 11. 如何验证本清单

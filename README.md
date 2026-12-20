@@ -44,7 +44,7 @@ primary development machine has 4 GB of RAM.
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
-| Design tokens pinned to VS Code 1.104.0 (Sept 2025) + 1.148.0 search/SCM/chat surfaces, read from themes/tokens.json | ✅ 237 metrics / 118 colours |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025) + 1.148.0 search/SCM/chat surfaces, read from themes/tokens.json | ✅ 249 metrics / 136 colours |
 | Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0), panel title (35, tabs 11px/pad 10/indicator inset 10, actions 22/16/gap 4), terminal tabs (120/22), terminal find (419, 20px buttons, 73px count) | ✅ |
 | Hardcoded literals remain only inside NightCode's own screens (the welcome page's prose and the commit graph's row geometry), marked as such in the source | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
@@ -67,7 +67,11 @@ primary development machine has 4 GB of RAM.
 | LSP client: clangd diagnostics, completion, F12 go-to-definition | ✅ |
 | Split view: two editor groups, per-group tab strips — Ctrl+\ | ✅ |
 | New tab creates its own document (never clears the open one) | ✅ |
-| Editor session restore | ❌ next (KanadeAI chat sessions are restored) |
+| Editor session restore (tabs, active group/tab, caret, scroll, folds, mixed indentation, dirty/untitled buffers) | ✅ |
+| Explorer file operations (New File/New Folder, Rename, Delete to Recycle Bin, Shift+Delete permanent) | ✅ |
+| Preview tabs, tab drag/reorder, cross-group move (two groups) and file drop | ✅ |
+| Outline view, Signature Help, completion documentation (`completionItem/resolve`) and snippet expansion | ✅ |
+| AI Workspace Edit review: per-hunk review dialog, compact diff preview, Undo Last AI Edit checkpoints | ✅ |
 
 ## Keyboard
 
@@ -133,13 +137,15 @@ same gestures as VS Code's own touch layer (`src/vs/base/browser/touch.ts`): 700
 | Double tap | Select the word under the finger |
 | Drag | Scroll the editor (pixel-accurate, line-quantised) or the explorer / Source Control list |
 | Flick | Keeps gliding after the finger lifts, then stops |
-| Hold 700 ms | Editor context menu (Go to Definition, Rename, Select All, …) |
+| Hold 700 ms | Select the word under the finger, then open the editor context menu |
+| Two-finger tap | Same context-menu selection/gesture |
 | Pinch | Zoom the editor font in Scintilla points |
 
-`--touch-check` writes the state proof to `build\touch-check.txt`. The chat panel, terminal
-panel, Markdown preview and viewers are separate windows that still take touch as a mouse
-(tap works, drag does not); touch text selection is not implemented — use the context menu's
-Select All.
+`--touch-check` writes the state proof to `build\touch-check.txt` (including a two-finger tap
+and the word it selects). The chat panel, terminal panel, Markdown preview and hex/image
+viewers use the shared `src/touchwin.*` helper: drag scrolls or pans with inertia, taps
+replay the normal click path. Selection handles / drag-to-extend selection, minimap touch
+and touch-dragging the scrollbar slider are still not implemented.
 
 ## Build
 

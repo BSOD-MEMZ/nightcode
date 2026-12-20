@@ -258,7 +258,10 @@ Remove-Item Env:KANADEAI_WIRE, Env:KANADEAI_BASE_URL
 
 - **没有 ACP**，不会连接或启动 `dsh --profile acp`；DSH 升级与这里无关。
 - **没有并行工具调用**：模型给出的 tool_calls 串行执行。
-- **没有 diff 预览/检查点**：编辑直接写入，undo 依赖 Scintilla 的撤销栈。
+- **diff 审核仍不是 VS Code 的并排 diff 视图**：Workspace Edit 的文件工具会先在内存中生成
+  `EditReview`，用模态审核对话框按 hunk 勾选并显示紧凑文本 diff；Keep 只写勾选的 hunk。
+  Full Access 直接写入。文件检查点只有最近 20 次的 Undo Last AI Edit（恢复文件内容或删除
+  新建文件），没有对话回滚、Redo 或 VS Code 的 checkpoint 条。
 - **`web_search` 只实现了 DeepSeek 一家**：DSH 有 `ctx.web` 的 provider seam（可换
   Tavily/Brave 等），这里固定为 DeepSeek 的 Anthropic 兼容端点；换供应商要改
   `toolWebSearch()`。`web_fetch` 只做 GET，不支持 POST、认证头或自定义 UA。
@@ -267,7 +270,8 @@ Remove-Item Env:KANADEAI_WIRE, Env:KANADEAI_BASE_URL
 - **`ask_user_question` 没有 DSH 的 `timed` 模式**：`multi_select` 和每个选项的
   `description` 已经实现（对话框里是可勾选的行，见 §5），但“超时后仍可回答”需要非阻塞的
   问题队列和会话事件重放，NightCode 的工具循环是同步的，所以不做半套。
-- **工作区修改模式是模态审批**，没有“本工作区始终允许”；完全权限模式不弹确认。
+- **工作区修改模式是模态审核**：文件编辑走 hunk 审核对话框，命令仍单独确认；没有“本工作区
+  始终允许”。完全权限模式不弹确认。
 - **非 DeepSeek 供应商没有真实 key 实测**：Claude / OpenAI / GLM / Kimi 的请求体、
   认证头和流事件按各自官方文档实现，并用 DeepSeek 的 Responses/Anthropic 兼容端点验证了
   同一套传输代码；但 Claude/OpenAI 的真实账号、模型名和思考签名仍需要一次真机验证。

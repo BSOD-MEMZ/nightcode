@@ -47,7 +47,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Empty editor group when the last tab closes: NightCode `assets/svg/logo.svg` watermark (black at 30% opacity) + command/keybinding table | ✅ | `--demo-empty` (tabs=0, watermark rows); screenshot |
 | Scintilla editor, Lexilla highlighting for 30 languages + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake) | ✅ | `--diag` style dump; `--language python` proves the per-tab lexer switch; `tests/languages_test.cpp` |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |
-| Design tokens from VS Code 1.104.0 + 1.148.0 search/SCM/chat/welcome overrides (`themes/tokens.json`) | ✅ 237 metrics / 118 colours | `python -c json.load` |
+| Design tokens from VS Code 1.104.0 + 1.148.0 search/SCM/chat/welcome overrides (`themes/tokens.json`) | ✅ 249 metrics / 136 colours | `python -c json.load` |
 | Explorer with Seti icons, 22 px rows, hover, wheel, scrollbar | ✅ | screenshot + child probe |
 | Multi-tab (one Scintilla window per tab) | ✅ | `--diag` tab list |
 | New tab (Ctrl+N / menu / palette) | ✅ | `--demo-new` → `tabs=2`, `tab[0]` unchanged |
@@ -124,6 +124,14 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | Git remote/branch actions: Push (with `--set-upstream` when the branch has none), Pull, branch picker | ✅ code | committed to no CI; `git push`/`pull` go through the user's credential helper |
 | Search view with real inputs: query box (Aa / ab / .* toggles inside the field), replace box with the preserve-case toggle and the Replace All icon action, "files to include" / "files to exclude" behind the ellipsis (with the exclude-settings toggle), debounced live search, "N results in M files - Open in editor", 22 px rows with count badge and hover actions (Dismiss / Replace All in file) | ✅ | `--search-check` → `4 results in 2 files`, then `Replaced 4 in 2 files`; `--sidebar-check` dumps the boxes; `tests/replace_test.cpp` |
 | Replace in files: literal / whole-word / regex with `$1` capture expansion, preserve case, binary and size skips, temp-file + rename write | ✅ | `tests/replace_test.cpp` |
+| Editor session restore: tabs per group, active group/tab, split ratio, caret/anchor, scroll, folded ranges, mode/language/encoding/EOL/indentation, pinned/preview state and dirty/untitled content; JSON under `workspaceState`, saved over 2 s and on close | ✅ | `--session-check`, `tests/editorstate_test.cpp` |
+| Explorer file operations: inline New File/New Folder/Rename, Move to Recycle Bin (Shift+Delete permanent), title actions, context menu and F2/Delete; open tabs follow renames | ✅ | `--explorer-check`, `tests/explorerops_test.cpp` |
+| Preview tabs and tab drag/file drop: single-click preview in italic, replacement in place, double-click pins; drag reorder and cross-group move (two groups); dropped files open in the target group | ✅ | `--tabs-check` |
+| Outline view under the Explorer tree: `textDocument/documentSymbol` tree, 22 px rows, SymbolKind icons, collapse/expand and collapse/expand all actions, click opens the selection start; refreshed after edits | ✅ | `--lsp-check` diagnostic `outline symbols=4 rows=4` |
+| Signature Help: server trigger characters, Ctrl+Shift+Space, overload Up/Down, active-parameter and signature documentation | ✅ | `--signature-check` (`visible=1 signatures=1`) |
+| Completion documentation and snippets: `completionItem/resolve` docs panel, `insertTextFormat: 2` snippets with tabstops/choices/mirrors/variables, Tab/Shift+Tab navigation | ✅ | `--lsp-check` diagnostic `suggest lsp_items=9 docs_visible=1`, `tests/snippet_test.cpp` |
+| AI Workspace Edit review: every file tool is staged and diffed before any write; the modal review has one checkbox per hunk (or per file for new/deleted/binary/large sets) and a compact diff preview; Keep applies only checked hunks | ✅ model+UI | `tests/editreview_test.cpp`, `tests/ai_test.cpp` |
+| AI file checkpoints: the chat overflow menu has Undo Last AI Edit, restoring the pre-edit content (or deleting a newly created file) from a stack of 20 snapshots | ✅ | code path in `EditorAiHost` |
 
 ## Touch input (2026-12-03)
 
@@ -159,10 +167,13 @@ shell_tap=1 activity=1
 ```
 
 The same sequences are unit tested in `tests/touch_test.cpp` (tap / double-tap window /
-hold / pan / pinch / inertia). Note what is *not* adapted: the chat panel, terminal panel,
-Markdown preview, viewers and minimap are separate child windows that are deliberately not
-registered, so a finger there still acts as a mouse (taps work, dragging does not). There is
-no touch text selection — the context menu's Select All is the way in.
+hold / pan / pinch / inertia / two-finger tap). The chat panel, terminal panel, Markdown
+preview, hex/image viewers use the shared `src/touchwin.*` helper: one-finger drag scrolls
+or pans with inertia, taps replay the existing click path, the terminal adds double-tap word
+selection, and the image viewer pinches to zoom. A long press or two-finger tap selects the
+word under the finger in the editor and opens the context menu. Still missing: selection
+handles / drag-to-extend a selection, minimap touch, and touch-dragging the scrollbar slider
+(the shell's scrollbar is still mouse-only).
 
 ## Search view inputs and replace in files (2026-12-02)
 
@@ -572,7 +583,7 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Folding strategy | `editor.foldingStrategy` is ignored: fold ranges come from Lexilla ("auto" would need LSP folding ranges). `editor.foldingHighlight` has no equivalent (Scintilla colours the margin, not the collapsed lines). |
 | Code actions | Only actions with a `WorkspaceEdit` are applied. Actions that are just a server `command` (e.g. some organize-imports) are listed and refused. No lightbulb, no `only` filters, no automatic (on-cursor-move) triggering, no resolve round-trip. |
 | Theme picker | Lists whatever `themes\*.json` exists: the three dark 1.104 themes (`dark_plus`, `dark_modern`, `dark_vs`) plus `hc_black` and `hc_light`; the label is the theme file's `name`. No Default Light+ theme and no thumbnail previews. The shell chrome is repainted in place, but child windows that cached a palette (terminal, chat, hover) refresh on their next paint. |
-| Tab drag / drop | Tabs cannot be reordered by dragging, and files cannot be dropped on the window: the context menu covers close/pin/paths only. |
+| Tab drag / drop | Tabs can be dragged within/across the two groups and files can be dropped on a group/tab strip. Dropping on an editor edge does not create another group, and the model is still capped at two groups. Ctrl+drag copy is not implemented. |
 | Auto save | `files.autoSave` cannot save untitled buffers (VS Code asks for a name first); `onWindowChange` behaves like `onFocusChange` because there is one window. |
 | External change | Detected with a 2 s `GetFileAttributesEx` poll (timestamp + size), not `ReadDirectoryChangesW`, so a change with an identical size and timestamp within the same 2 s window can be missed. |
 | No terminal split panes | `+` creates a new session (new tab), not a side-by-side split; VS Code's Ctrl+Shift+5 is not implemented |
@@ -583,10 +594,10 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Find | Editor find has case / whole-word / regex, preserve case, query history and find-in-selection. Regex uses Scintilla's C++11 engine, so replacement backreferences are `\1`; the terminal find widget uses `std::wregex` and has no preserve-case/history. |
 | Right pane in the 1.147 UI | This build follows 1.104's 35 px flat panel title, not 1.147's rounded redesign |
 | Editor split | The sash is draggable (120 px minimum per group, double-click resets to 50 %), but there are still only two groups. |
-| LSP completion | VS Code suggest-widget renderer: kind icon, bold label match, dimmed detail column and shell-painted scrollbar. Snippet placeholders are inserted as plain text and there is no completion documentation preview. Only one server process runs at a time. |
+| LSP completion | VS Code suggest-widget renderer plus a docs panel driven by `completionItem/resolve`; `insertTextFormat: 2` snippets support tabstops, defaults, choices, mirrors and variables, with Tab/Shift+Tab navigation. Snippet transformations (`${var/regex/format}`) are not supported; the docs panel is shown whenever the focused item has docs (VS Code leaves it behind Show More by default). Only one server process runs at a time. |
 | Diagnostics | Kept for the reported URI; Problems lists all reported files but the squiggles only apply to the active file |
 | Line height | 1.35 ratio is in tokens; `SCI_SETEXTRAASCENT/DESCENT` is ignored by this Scintilla build |
-| Session restore | Not implemented |
+| Session restore | Restores clean/dirty tabs per group, active group/tab, split ratio, caret/anchor, first visible line, x-offset, folded ranges, language/encoding/EOL/indentation, pinned/preview and unsaved text. Diff and Settings tabs are not saved, and the two-group limit applies to the saved layout. |
 | Files over 20 MB | Opened with the null lexer and a `SC_DOCUMENTOPTION_STYLES_NONE` document (no per-character style array, so no colours). Changing the language with Ctrl+K M cannot colour such a tab — the styles are a no-op in that document — and the same trade VS Code makes for large files. |
 | Quick Open | Workspace file scan (max 5 000 files, skips `.git`, `node_modules`, `build`, `out`, `third_party`, `refs`, …); no file watcher/index, so a huge tree costs a scan on each Ctrl+P. |
 | Encoding | Per-tab detection and Reopen/Save with Encoding are implemented. No auto-guess setting, no UTF-32, no per-language default; characters the target code page cannot represent become `?` without a warning. UTF-16 without a BOM is still classified as binary. |
@@ -594,8 +605,8 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Source Control polish | The commit input is a plain `EDIT` (no reference completion, no preview). File rows carry the status letter and `+N −M` and per-row hover actions. No folder tree, no incoming/outgoing counts, no conflict resolution, no stash, no blame, no timeline. The diff viewer has no intra-line (word level) highlighting and no "ignore whitespace". `--scm-check` **commits** to the folder it is given, so only point it at a throwaway repository. |
 | Search view polish | The query and replace fields are real inputs, with per-file Replace All. Still missing: replace preview, per-match replace, search history, search-in-open-editors/changed-files and the "Search again" links of the no-results state. Include/exclude are plain glob lists. Replace All rewrites whole files, so an already-open tab is reloaded instead of keeping its undo history. |
 | Comment toggling | Fixed: `lineCommentToken()` / `blockCommentOpen()` return `nullptr` for languages without that comment form; the old code built `std::string(nullptr)` and crashed in ucrtbase. |
-| KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. **No ACP/DSH subprocess, no parallel tool calls, no retry, no diff preview/checkpoints, no image input.** |
-| KanadeAI approvals | **View Only** refuses writes; **Workspace Edit** opens a modal `MessageBox` for every edit/write/command; **Full Access** does not ask. No "always allow in this workspace", no command allow-list. |
+| KanadeAI backend | Real streaming + tool loop over Chat Completions / Responses / Anthropic. Workspace Edit stages file tools and shows a per-hunk review with a text diff preview; Full Access auto-applies; Undo Last AI Edit restores file snapshots (no chat rollback). **No ACP/DSH subprocess, no parallel tool calls, no retry, no image input, no side-by-side diff view.** |
+| KanadeAI approvals | **View Only** refuses writes; **Workspace Edit** stages edits into the review dialog (per-hunk checkboxes) and still asks before commands; **Full Access** does not ask. No "always allow in this workspace", no command allow-list. |
 | KanadeAI model picker | Provider list from `models.json`; the dialog presets DeepSeek/Claude/OpenAI/GLM/Kimi/custom, base URL, key, model and reasoning effort. Non-DeepSeek providers are implemented from their docs but were only live-tested through DeepSeek's Responses/Anthropic compatibility endpoints. |
 | KanadeAI mode picker | 仅查看 / 工作区修改 / 完全权限; the last one skips confirmations. |
 | KanadeAI history | Persisted as `%APPDATA%\NightCode\sessions\*.json` (or `<exe>\sessions` fallback); newest is restored on launch, history menu loads files. No cross-device sync, no DSH log replay. |
@@ -672,19 +683,18 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 
 ## Suggested next steps
 
-The full audit lives in `docs/vscode-feature-gaps.md`. The first five, in order:
+The latest audit lives in `docs/vscode-feature-gaps.md`. The remaining high-value gaps are:
 
-1. `Ctrl+P` Quick Open + `Ctrl+Shift+O` Go to Symbol. Both reuse the palette model and close
-   the two largest "basic editor" gaps.
-2. Settings model (`settings.json` at least) and the settings that currently look fixed:
-   tab size / insert spaces / detect indentation, trim trailing whitespace, insert final
-   newline, format on save, auto save.
-3. Explorer file operations (new file/folder, rename, delete, reveal) and tab management
-   (close others/right, drag reorder, draggable split sash).
-4. Folding ranges + Outline/Breadcrumbs from `textDocument/documentSymbol`.
-5. SCM leftovers: the graph's ref filter (`scm.graph.badges`), commit detail/file list on
-   selection, and replace *preview* in the search rows.
+1. More than two editor groups (the VS Code grid), edge-drop splits and Ctrl+drag copy of tabs.
+2. A real side-by-side diff view inside the AI review (the review dialog currently shows a
+   compact text diff and per-hunk checkboxes), plus chat-turn rollback and Redo for checkpoints.
+3. SCM: graph ref filter, commit detail/file list, stash, blame, timeline, conflict resolution
+   and intra-line diff highlighting.
+4. Settings: Workspace scope and watching `settings.json` for external changes.
+5. Language features beyond Signature Help: semantic tokens, inlay hints, call/type hierarchy,
+   real Peek Definition/References and completion-item documentation toggled behind Show More.
+6. Terminal split panes and shell integration; Sticky Scroll; snippet transformations
+   (`${var/regex/format}`); full KaTeX and remote images in the Markdown preview.
 
-Then language features (code actions, signature help, completion docs/icons), the remaining
-KanadeAI follow-ups (live-verify providers, diff preview, image input), and finally the
-terminal/debug/plugin items. See the gap doc for the complete list and priorities.
+Debugger/DAP, arbitrary-code plugins and remote development stay out of scope for the current
+native, low-memory design. See the gap doc for the complete list and priorities.
