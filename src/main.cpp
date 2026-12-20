@@ -168,6 +168,8 @@ bool g_explorerCheck = false;
 bool g_explorerAutoConfirm = false;
 // --tabs-check: preview replacement, cross-group drag/collapse and reorder.
 bool g_tabsCheck = false;
+// --signature-check: park the caret after the first '(' and request Signature Help.
+bool g_signatureCheck = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
@@ -19271,6 +19273,50 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 53);
                 outlineRequestSymbols();
             }
+            if (wParam == 54) {
+                static int attempts = 0;
+                if (!g_lspReady && ++attempts < 30) {
+                    ensureLspFor(activeLanguage());
+                    SetTimer(hwnd, 54, 1000, nullptr);
+                } else {
+                    KillTimer(hwnd, 54);
+                    if (g_editor) {
+                        const std::string text = editorText(g_editor);
+                        const size_t open = text.rfind('(');
+                        if (open != std::string::npos) {
+                            SendMessageW(g_editor, SCI_GOTOPOS,
+                                         static_cast<WPARAM>(open + 1), 0);
+                            requestSignatureHelpExplicit();
+                        }
+                    }
+                    SetTimer(hwnd, 55, 3000, nullptr);
+                }
+            }
+            if (wParam == 55) {
+                KillTimer(hwnd, 55);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                FILE *file = nullptr;
+                if (_wfopen_s(&file,
+                              (std::wstring(directory) + L"\\signature-check.txt").c_str(),
+                              L"w") == 0 &&
+                    file) {
+                    std::fprintf(file,
+                                 "visible=%d signatures=%zu selected=%d label=%s\n",
+                                 g_signatureVisible ? 1 : 0,
+                                 g_signatureHelp ? g_signatureHelp->signatures.size() : 0,
+                                 g_signatureSelected,
+                                 g_signatureHelp && !g_signatureHelp->signatures.empty()
+                                     ? g_signatureHelp->signatures[static_cast<size_t>(
+                                           std::clamp(g_signatureSelected, 0,
+                                                      static_cast<int>(g_signatureHelp->signatures.size()) - 1))]
+                                           .label.c_str()
+                                     : "");
+                    std::fclose(file);
+                }
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
             if (wParam == 33) {
                 // files.autoSave = afterDelay plus the external-change watch.
                 static unsigned long long tick = 0;
@@ -21233,6 +21279,9 @@ void writeDiagnostics(const std::wstring &path) {
     std::fprintf(f, "signature visible=%d pending=%d selected=%d signatures=%zu\n",
                  g_signatureVisible ? 1 : 0, g_signaturePending ? 1 : 0, g_signatureSelected,
                  g_signatureHelp ? g_signatureHelp->signatures.size() : 0);
+    std::fprintf(f, "suggest lsp_items=%zu docs_visible=%d resolve_token=%d\n",
+                 g_suggestLspItems.size(), g_suggestDocs.visible() ? 1 : 0,
+                 g_suggestResolveToken);
     {
         const Layout dl = computeLayout(g_main);
         std::fprintf(f, "minimap left=%ld right=%ld width=%ld char=%dx%d lines=%lld visible=%lld ink=%d\n",
@@ -21778,6 +21827,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_explorerCheck = true;
                 } else if (arg == L"--tabs-check") {
                     g_tabsCheck = true;
+                } else if (arg == L"--signature-check") {
+                    g_signatureCheck = true;
                 } else if (arg == L"--tab-check") {
                     g_tabCheck = true;
                 } else if (arg == L"--codeaction-check") {
@@ -22940,6 +22991,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_tabsCheck) {
         SetTimer(g_main, 52, 1200, nullptr);
+    }
+    if (g_signatureCheck) {
+        SetTimer(g_main, 54, 1200, nullptr);
     }
     if (g_formatCheck) {
         SetTimer(g_main, 46, 1200, nullptr);  // poll readiness, then format
