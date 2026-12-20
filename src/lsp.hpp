@@ -156,9 +156,20 @@ struct LspRenameEdit {
 struct LspSymbol {
     std::string name;
     int kind = 0;
-    int line = 0;
+    int line = 0;        // selectionRange start: where Go to Symbol puts the caret
     int character = 0;
     int depth = 0;
+    // Full symbol range (DocumentSymbol.range / SymbolInformation.location.range).
+    // The Outline view uses it for double-click selection and follow-cursor; the
+    // selection range stays the single-click jump target.
+    int rangeStartLine = 0;
+    int rangeStartCharacter = 0;
+    int rangeEndLine = 0;
+    int rangeEndCharacter = 0;
+    int selectionEndLine = 0;
+    int selectionEndCharacter = 0;
+    std::string detail;
+    bool deprecated = false;
 };
 
 // One `CodeAction` from textDocument/codeAction. `edits` is flattened from

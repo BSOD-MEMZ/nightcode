@@ -686,22 +686,45 @@ void readDocumentSymbols(const Json &item, int depth, std::vector<LspSymbol> *ou
     symbol.name = name->stringValue;
     symbol.depth = depth;
     if (const Json *kind = item.find("kind")) symbol.kind = static_cast<int>(kind->numberValue);
-
-    const Json *range = item.find("selectionRange");
-    if (!range) {
-        if (const Json *location = item.find("location")) range = location->find("range");
+    if (const Json *detail = item.find("detail"); detail && detail->isString()) {
+        symbol.detail = detail->stringValue;
     }
-    if (!range) range = item.find("range");
-    if (range) {
-        if (const Json *start = range->find("start")) {
-            if (const Json *line = start->find("line")) {
-                symbol.line = static_cast<int>(line->numberValue);
-            }
-            if (const Json *character = start->find("character")) {
-                symbol.character = static_cast<int>(character->numberValue);
+    if (const Json *tags = item.find("tags"); tags && tags->isArray()) {
+        for (const Json &tag : tags->arrayValue) {
+            if (tag.type == Json::Type::Number && static_cast<int>(tag.numberValue) == 1) {
+                symbol.deprecated = true;
             }
         }
     }
+
+    const Json *fullRange = item.find("range");
+    if (!fullRange) {
+        if (const Json *location = item.find("location")) fullRange = location->find("range");
+    }
+    const Json *selectionRange = item.find("selectionRange");
+    if (!selectionRange) selectionRange = fullRange;
+    auto readStart = [](const Json *range, int *line, int *character) {
+        if (!range) return;
+        if (const Json *start = range->find("start")) {
+            if (const Json *value = start->find("line")) *line = static_cast<int>(value->numberValue);
+            if (const Json *value = start->find("character")) {
+                *character = static_cast<int>(value->numberValue);
+            }
+        }
+    };
+    auto readEnd = [](const Json *range, int *line, int *character) {
+        if (!range) return;
+        if (const Json *end = range->find("end")) {
+            if (const Json *value = end->find("line")) *line = static_cast<int>(value->numberValue);
+            if (const Json *value = end->find("character")) {
+                *character = static_cast<int>(value->numberValue);
+            }
+        }
+    };
+    readStart(fullRange, &symbol.rangeStartLine, &symbol.rangeStartCharacter);
+    readEnd(fullRange, &symbol.rangeEndLine, &symbol.rangeEndCharacter);
+    readStart(selectionRange, &symbol.line, &symbol.character);
+    readEnd(selectionRange, &symbol.selectionEndLine, &symbol.selectionEndCharacter);
     out->push_back(std::move(symbol));
 
     if (const Json *children = item.find("children")) {
