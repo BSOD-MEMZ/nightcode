@@ -15,6 +15,8 @@
 
 #include <windows.h>
 
+#include "editreview.hpp"
+
 #include <atomic>
 #include <deque>
 #include <map>
@@ -187,6 +189,14 @@ struct AiEvent {
 
 // ---------------------------------------------------------------- host
 
+// One file's pre-edit state for a checkpoint. `existed == false` means the file
+// was created by the edit and undoing it deletes the path again.
+struct AiCheckpointFile {
+    std::wstring path;
+    bool existed = true;
+    std::string content;
+};
+
 // Implemented by the editor shell. Methods marked "worker" are called from the
 // agent thread and must marshal to the UI thread themselves (SendMessage is the
 // intended mechanism); the others are called from the UI thread only.
@@ -206,7 +216,25 @@ public:
     virtual bool replaceOpenDocument(const std::wstring &path, const std::string &text) = 0;
     virtual std::string diagnostics() const = 0;
     virtual bool confirm(const std::wstring &title, const std::wstring &detail) = 0;
+    // Review a proposed set of file edits before any byte is written. The UI sets
+    // each hunk's `accepted` flag (and the whole-file `accepted` flag for new,
+    // deleted or binary files) and returns false when the user undoes everything /
+    // cancels. The default accepts every change, which keeps older hosts and the
+    // headless tool tests working.
+    virtual bool reviewEdits(EditReview &review) {
+        (void)review;
+        return true;
+    }
     virtual bool applySelectionEdit(const std::string &text) = 0;
+
+    // File-tool checkpoints: the pre-edit state of every file the AI is about to
+    // change. The host keeps a stack; Undo Last AI Edit writes the snapshot back
+    // to disk and to any open buffer.
+    virtual void recordAiCheckpoint(const std::vector<AiCheckpointFile> &files) { (void)files; }
+    virtual bool undoLastAiCheckpoint(std::wstring &message) {
+        (void)message;
+        return false;
+    }
 
     // ask_user_question: shows `options` as the dialog's buttons and reports the
     // chosen index. Returns false when the host has no question widget (or the

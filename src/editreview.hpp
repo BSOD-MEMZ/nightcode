@@ -60,6 +60,9 @@ struct ReviewFile {
     bool isNew = false;        // file does not exist yet
     bool isDelete = false;     // file should be removed
     bool binary = false;       // caller-supplied marker: never diffed
+    // Whole-file decision for isNew / isDelete / binary proposals (the ones with
+    // no per-hunk review). Modified text files use their hunks instead.
+    bool accepted = true;
     // Filled by buildEditReview(). For binary files this is always empty and the
     // caller decides the whole file at once.
     std::vector<ReviewHunk> hunks;

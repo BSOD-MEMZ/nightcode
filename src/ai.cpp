@@ -1326,6 +1326,13 @@ std::string toolEditFile(ToolContext &context, const Json &args, std::string &er
         error = replaceError + " in " + relative;
         return {};
     }
+    if (context.host) {
+        AiCheckpointFile snapshot;
+        snapshot.path = path.wstring();
+        snapshot.existed = true;
+        snapshot.content = text;
+        context.host->recordAiCheckpoint({snapshot});
+    }
     if (!writeWholeFile(path, updated)) {
         error = "cannot write file: " + relative;
         return {};
@@ -1342,6 +1349,19 @@ std::string toolWriteFile(ToolContext &context, const Json &args, std::string &e
     if (content.size() > 5 * 1024 * 1024) {
         error = "content is larger than 5 MB";
         return {};
+    }
+    if (context.host) {
+        std::string existing;
+        bool existed = context.host->readOpenDocument(path.wstring(), existing);
+        std::error_code ec;
+        if (!existed && fs::is_regular_file(path, ec)) {
+            existed = readWholeFile(path, existing, kMaxReadBytes);
+        }
+        AiCheckpointFile snapshot;
+        snapshot.path = path.wstring();
+        snapshot.existed = existed;
+        snapshot.content = existed ? existing : std::string();
+        context.host->recordAiCheckpoint({snapshot});
     }
     if (!writeWholeFile(path, content)) {
         error = "cannot write file: " + relative;
@@ -2525,6 +2545,342 @@ std::string toolDiagnostics(ToolContext &context, const Json &, std::string &) {
     return truncate(text, kMaxToolOutput);
 }
 
+// --------------------------------------------------- staged edit proposals
+//
+// Workspace Edit holds every file tool behind a review before anything is
+// written. The proposal is built from the open buffer when there is one (a dirty
+// buffer is the true base) and from disk otherwise; the patch dialect runs
+// against an in-memory file system so validation happens before the user sees
+// the review and no byte reaches disk first.
+
+bool binaryText(const std::string &text) {
+    return text.find('\0') != std::string::npos;
+}
+
+bool readProposalBase(ToolContext &context, const fs::path &path, std::string &text,
+                      bool &exists, std::string &error) {
+    exists = false;
+    if (context.host && context.host->readOpenDocument(path.wstring(), text)) {
+        exists = true;
+        return true;
+    }
+    std::error_code ec;
+    exists = fs::is_regular_file(path, ec);
+    if (!exists) {
+        text.clear();
+        return true;
+    }
+    if (!readWholeFile(path, text, kMaxReadBytes)) {
+        error = "cannot read file: " + path.filename().string();
+        return false;
+    }
+    return true;
+}
+
+bool proposeEditFile(ToolContext &context, const Json &args, EditReview &review,
+                     std::string &error) {
+    const std::string relative = jsonString(args, "path");
+    fs::path path;
+    if (!resolveWorkspacePath(context.root, relative, path, error)) return false;
+    std::string base;
+    bool exists = false;
+    if (!readProposalBase(context, path, base, exists, error)) return false;
+    if (!exists) {
+        error = "file not found: " + relative;
+        return false;
+    }
+    if (binaryText(base)) {
+        error = "file is binary: " + relative;
+        return false;
+    }
+    std::string replaceError;
+    const std::string proposed =
+        applyStringReplacement(base, jsonString(args, "old_string"), jsonString(args, "new_string"),
+                               jsonBool(args, "replace_all", false), replaceError);
+    if (!replaceError.empty()) {
+        error = replaceError + " in " + relative;
+        return false;
+    }
+    ReviewFile file;
+    file.path = path.wstring();
+    file.baseText = base;
+    file.proposedText = proposed;
+    std::vector<ReviewFile> proposals{std::move(file)};
+    std::string buildError;
+    if (!buildEditReview(proposals, review, &buildError)) {
+        error = buildError;
+        return false;
+    }
+    return true;
+}
+
+bool proposeWriteFile(ToolContext &context, const Json &args, EditReview &review,
+                      std::string &error) {
+    const std::string relative = jsonString(args, "path");
+    fs::path path;
+    if (!resolveWorkspacePath(context.root, relative, path, error)) return false;
+    const std::string content = jsonString(args, "content");
+    if (content.size() > 5 * 1024 * 1024) {
+        error = "content is larger than 5 MB";
+        return false;
+    }
+    std::string base;
+    bool exists = false;
+    if (!readProposalBase(context, path, base, exists, error)) return false;
+    if (exists && binaryText(base)) {
+        error = "file is binary: " + relative;
+        return false;
+    }
+    ReviewFile file;
+    file.path = path.wstring();
+    if (!exists) {
+        file.isNew = true;
+        file.binary = binaryText(content);
+    } else {
+        file.baseText = base;
+        file.binary = binaryText(base) || binaryText(content);
+    }
+    file.proposedText = content;
+    std::vector<ReviewFile> proposals{std::move(file)};
+    std::string buildError;
+    if (!buildEditReview(proposals, review, &buildError)) {
+        error = buildError;
+        return false;
+    }
+    return true;
+}
+
+bool proposeApplyPatch(ToolContext &context, const Json &args, EditReview &review,
+                       std::string &error) {
+    const std::string patch = jsonString(args, "input");
+    if (patch.empty()) {
+        error = "input is required";
+        return false;
+    }
+    struct Staged {
+        fs::path path;
+        bool initialExists = false;
+        bool finalExists = false;
+        bool touched = false;
+        std::string base;
+        std::string current;
+    };
+    std::map<std::wstring, Staged> files;
+    std::vector<std::wstring> order;
+    std::string guardError;
+    auto resolve = [&](const std::string &relative, fs::path &path) {
+        std::string message;
+        if (!resolveWorkspacePath(context.root, relative, path, message)) {
+            guardError = message;
+            return false;
+        }
+        return true;
+    };
+    auto load = [&](const fs::path &path) -> Staged & {
+        const std::wstring key = path.wstring();
+        auto found = files.find(key);
+        if (found != files.end()) return found->second;
+        Staged staged;
+        staged.path = path;
+        std::string readError;
+        if (!readProposalBase(context, path, staged.base, staged.initialExists, readError)) {
+            guardError = readError;
+        }
+        staged.finalExists = staged.initialExists;
+        staged.current = staged.base;
+        auto inserted = files.emplace(key, std::move(staged));
+        order.push_back(key);
+        return inserted.first->second;
+    };
+    PatchFileSystem fs;
+    fs.read = [&](const std::string &relative, std::string &text) {
+        fs::path path;
+        if (!resolve(relative, path)) return false;
+        Staged &staged = load(path);
+        if (!guardError.empty()) return false;
+        if (!staged.finalExists) return false;
+        text = staged.current;
+        return true;
+    };
+    fs.write = [&](const std::string &relative, const std::string &text) {
+        fs::path path;
+        if (!resolve(relative, path)) return false;
+        Staged &staged = load(path);
+        if (!guardError.empty()) return false;
+        staged.current = text;
+        staged.finalExists = true;
+        staged.touched = true;
+        return true;
+    };
+    fs.remove = [&](const std::string &relative) {
+        fs::path path;
+        if (!resolve(relative, path)) return false;
+        Staged &staged = load(path);
+        if (!guardError.empty() || !staged.finalExists) return false;
+        staged.current.clear();
+        staged.finalExists = false;
+        staged.touched = true;
+        return true;
+    };
+    const PatchOutcome outcome = applyPatchText(patch, fs, false);
+    if (!guardError.empty()) {
+        error = guardError;
+        return false;
+    }
+    if (!outcome.ok) {
+        error = outcome.error;
+        return false;
+    }
+    std::vector<ReviewFile> proposals;
+    for (const std::wstring &key : order) {
+        Staged &staged = files[key];
+        if (!staged.touched) continue;
+        if (!staged.initialExists && !staged.finalExists) continue;
+        ReviewFile file;
+        file.path = staged.path.wstring();
+        if (!staged.initialExists) {
+            file.isNew = true;
+            file.binary = binaryText(staged.current);
+            file.proposedText = staged.current;
+        } else if (!staged.finalExists) {
+            file.isDelete = true;
+            file.binary = binaryText(staged.base);
+            file.baseText = staged.base;
+        } else {
+            if (staged.base == staged.current) continue;
+            file.baseText = staged.base;
+            file.proposedText = staged.current;
+            file.binary = binaryText(staged.base) || binaryText(staged.current);
+        }
+        proposals.push_back(std::move(file));
+    }
+    std::string buildError;
+    if (!buildEditReview(proposals, review, &buildError)) {
+        error = buildError;
+        return false;
+    }
+    return true;
+}
+
+std::string relativeDisplayPath(const fs::path &path, const fs::path &root) {
+    std::error_code ec;
+    const fs::path relative = fs::relative(path, root, ec);
+    if (!ec && !relative.empty()) return relative.generic_string();
+    return path.filename().string();
+}
+
+bool applyReviewedEdits(ToolContext &context, EditReview &review, std::string &error,
+                        std::string &result) {
+    if (!context.host || !context.host->reviewEdits(review)) {
+        error = "the user undid all proposed changes; nothing was written";
+        return false;
+    }
+    std::vector<AiCheckpointFile> snapshots;
+    for (ReviewFile &file : review.files) {
+        bool changes = false;
+        if (file.isDelete) {
+            changes = file.accepted;
+        } else if (file.isNew) {
+            changes = file.accepted;
+        } else if (file.binary || file.hunks.empty()) {
+            changes = file.accepted && file.proposedText != file.baseText;
+        } else {
+            changes = acceptedText(file) != file.baseText;
+        }
+        if (!changes) continue;
+        AiCheckpointFile snapshot;
+        snapshot.path = file.path;
+        snapshot.existed = !file.isNew;
+        snapshot.content = file.isNew ? std::string() : file.baseText;
+        snapshots.push_back(std::move(snapshot));
+    }
+    if (!snapshots.empty() && context.host) {
+        context.host->recordAiCheckpoint(snapshots);
+    }
+    std::string report;
+    int changedFiles = 0;
+    for (ReviewFile &file : review.files) {
+        const fs::path path(file.path);
+        const std::string display = relativeDisplayPath(path, context.root);
+        if (file.isDelete) {
+            if (!file.accepted) {
+                report += "Undid delete of " + display + ".\n";
+                continue;
+            }
+            std::error_code ec;
+            if (!fs::remove(path, ec) || ec) {
+                error = "cannot delete " + display;
+                return false;
+            }
+            ++changedFiles;
+            report += "Deleted " + display + ".\n";
+            continue;
+        }
+        if (file.isNew) {
+            if (!file.accepted) {
+                report += "Did not create " + display + ".\n";
+                continue;
+            }
+            if (!writeWholeFile(path, file.proposedText)) {
+                error = "cannot write " + display;
+                return false;
+            }
+            context.host->replaceOpenDocument(file.path, file.proposedText);
+            ++changedFiles;
+            report += "Added " + display + " (" + std::to_string(file.proposedText.size()) +
+                      " bytes).\n";
+            continue;
+        }
+        if (file.binary || file.hunks.empty()) {
+            if (!file.accepted) {
+                report += "Undid all changes in " + display + ".\n";
+                continue;
+            }
+            if (file.proposedText == file.baseText) {
+                report += "No changes in " + display + ".\n";
+                continue;
+            }
+            if (!writeWholeFile(path, file.proposedText)) {
+                error = "cannot write " + display;
+                return false;
+            }
+            context.host->replaceOpenDocument(file.path, file.proposedText);
+            ++changedFiles;
+            report += "Edited " + display + " (" + std::to_string(file.proposedText.size()) +
+                      " bytes).\n";
+            continue;
+        }
+        int kept = 0;
+        int undone = 0;
+        for (const ReviewHunk &hunk : file.hunks) {
+            if (hunk.accepted) ++kept;
+            else ++undone;
+        }
+        const std::string finalText = acceptedText(file);
+        if (finalText == file.baseText) {
+            report += "Undid all " + std::to_string(undone) + " proposed change(s) in " + display +
+                      ".\n";
+            continue;
+        }
+        if (!writeWholeFile(path, finalText)) {
+            error = "cannot write " + display;
+            return false;
+        }
+        context.host->replaceOpenDocument(file.path, finalText);
+        ++changedFiles;
+        if (undone == 0) {
+            report += "Edited " + display + " (" + std::to_string(finalText.size()) +
+                      " bytes).\n";
+        } else {
+            report += "Edited " + display + ": kept " + std::to_string(kept) + " of " +
+                      std::to_string(kept + undone) + " changes.\n";
+        }
+    }
+    if (changedFiles == 0) result = report.empty() ? "No changes were kept.\n" : report;
+    else result = report;
+    return true;
+}
+
 std::string executeTool(ToolContext &context, const AiToolCall &call) {
     const bool mutating = call.name == "edit_file" || call.name == "write_file" ||
                           call.name == "run_command" || call.name == "apply_patch" ||
@@ -2557,40 +2913,47 @@ std::string executeTool(ToolContext &context, const AiToolCall &call) {
         }
     } else if (call.name == "apply_patch") {
         if (ask && context.host) {
-            const bool allowed = context.host->confirm(
-                L"KanadeAI",
-                std::wstring(T(Str::ChatPermissionEdit)) + L"\n\n" +
-                    widenUtf8(truncate(jsonString(args, "input"), 1200)));
-            if (!allowed) error = "the user denied this patch";
+            EditReview review;
+            std::string proposalError;
+            std::string reviewed;
+            if (!proposeApplyPatch(context, args, review, proposalError)) {
+                error = proposalError;
+            } else if (applyReviewedEdits(context, review, error, reviewed)) {
+                result = std::move(reviewed);
+            }
+        } else {
+            result = toolApplyPatch(context, args, error);
         }
-        if (error.empty()) result = toolApplyPatch(context, args, error);
     } else if (call.name == "todo_write") {
         result = toolTodoWrite(context, args, error);
     } else if (call.name == "ask_user_question") {
         result = toolAskUser(context, args, error);
     } else if (call.name == "edit_file") {
         if (ask && context.host) {
-            const std::string relative = jsonString(args, "path");
-            const std::string oldText = jsonString(args, "old_string");
-            const std::string newText = jsonString(args, "new_string");
-            std::wstring detail = widenUtf8(relative);
-            detail += L"\n\n" + widenUtf8(truncate(oldText, 500)) + L"\n"
-                      L"->\n" + widenUtf8(truncate(newText, 500));
-            if (!context.host->confirm(L"KanadeAI", std::wstring(T(Str::ChatPermissionEdit)) +
-                                                        L"\n\n" + detail)) {
-                error = "the user denied this edit";
+            EditReview review;
+            std::string proposalError;
+            std::string reviewed;
+            if (!proposeEditFile(context, args, review, proposalError)) {
+                error = proposalError;
+            } else if (applyReviewedEdits(context, review, error, reviewed)) {
+                result = std::move(reviewed);
             }
+        } else {
+            result = toolEditFile(context, args, error);
         }
-        if (error.empty()) result = toolEditFile(context, args, error);
     } else if (call.name == "write_file") {
         if (ask && context.host) {
-            const std::string relative = jsonString(args, "path");
-            const bool allowed = context.host->confirm(
-                L"KanadeAI",
-                std::wstring(T(Str::ChatPermissionWrite)) + L"\n\n" + widenUtf8(relative));
-            if (!allowed) error = "the user denied this write";
+            EditReview review;
+            std::string proposalError;
+            std::string reviewed;
+            if (!proposeWriteFile(context, args, review, proposalError)) {
+                error = proposalError;
+            } else if (applyReviewedEdits(context, review, error, reviewed)) {
+                result = std::move(reviewed);
+            }
+        } else {
+            result = toolWriteFile(context, args, error);
         }
-        if (error.empty()) result = toolWriteFile(context, args, error);
     } else if (call.name == "run_command") {
         result = toolRunCommand(context, args, error);
     } else if (call.name == "get_diagnostics") {
