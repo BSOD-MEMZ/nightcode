@@ -71,6 +71,8 @@ struct Theme {
     Rgba tabActiveBorderTop{0, 122, 204, 255};   // tab.activeBorderTop #007ACC
     Rgba tabBorder{37, 37, 38, 255};             // tab.border
     Rgba tabDirtyBorderTop{0, 120, 212, 255};    // tab.dirtyBorderTop, falls back to #0078D4
+    // tab.dragAndDropBorder = tab.activeForeground (workbench/common/theme.ts:159-164).
+    Rgba tabDragAndDropBorder{255, 255, 255, 255};
     // Title bar (1.104.0 titlebarpart.css). The command centre is
     // commandCenter.background = white@5 % over the title bar, its border 20 %
     // of titleBar.activeForeground (workbench/common/theme.ts COMMAND_CENTER_*).
@@ -269,6 +271,7 @@ struct Theme {
     int tabHeight = 35;
     int titleBarHeight = 35;
     int sideBarWidth = 300;
+    int outlineHeight = 200;         // initial Outline view height (inferred SplitView share)
     int spacingUnit = 4;
     int chatWidth = 300;             // secondary sidebar default
     int chatHeaderHeight = 35;       // part.css .part > .title

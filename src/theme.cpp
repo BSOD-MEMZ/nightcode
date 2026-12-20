@@ -215,6 +215,7 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
         applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
         applyColor(*colors, "tab.hoverBackground", &tabHoverBackground);
+        applyColor(*colors, "tab.dragAndDropBorder", &tabDragAndDropBorder);
         applyColor(*colors, "titleBar.activeBackground", &titleBarBackground);
         applyColor(*colors, "focusBorder", &focusBorder);
         applyColor(*colors, "panel.border", &border);
@@ -594,6 +595,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("touchTapCountWindow", &touchTapCountWindow);
     metric("touchPinchStepPercent", &touchPinchStepPercent);
     metric("treeIndent", &treeIndent);
+    metric("outlineHeight", &outlineHeight);
     metric("listTwistySize", &listTwistySize);
     metric("listIconSize", &listIconSize);
     metric("listIconGap", &listIconGap);
@@ -776,6 +778,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
         applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
         applyColor(*colors, "tab.hoverBackground", &tabHoverBackground);
+        applyColor(*colors, "tab.dragAndDropBorder", &tabDragAndDropBorder);
         applyColor(*colors, "tab.border", &border);
         applyColor(*colors, "focusBorder", &focusBorder);
         applyColor(*colors, "list.hoverBackground", &listHoverBackground);
