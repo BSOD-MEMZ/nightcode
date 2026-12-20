@@ -41,24 +41,88 @@ struct LspDiagnostic {
     std::string message;
 };
 
-struct LspCompletionItem {
-    std::string label;
-    std::string detail;
-    std::string insertText;
-    int kind = 0;
-    // The server's `commitCharacters`: typing one of these accepts the item
-    // (client capability commitCharactersSupport, requested in lsp.cpp).
-    std::string commitCharacters;
-};
-
-// One `TextEdit` from textDocument/formatting. Columns are UTF-16 code units
-// (LSP), the same unit `utf16ToByteOffset` expects.
+// One `TextEdit` from textDocument/formatting or a completion item's `textEdit` /
+// `additionalTextEdits`. Columns are UTF-16 code units (LSP), the same unit
+// `utf16ToByteOffset` expects.
 struct LspTextEdit {
     int startLine = 0;
     int startChar = 0;
     int endLine = 0;
     int endChar = 0;
     std::string newText;
+};
+
+// One `CompletionItem`, carrying every field the suggest widget and
+// completionItem/resolve need. The first five fields are the original shared
+// surface and keep their meaning; everything after them is additive.
+struct LspCompletionItem {
+    std::string label;
+    std::string detail;
+    // `insertText` when the server sent one, otherwise the label. `textEdit`, when
+    // present, is the edit the spec says to prefer over insertText.
+    std::string insertText;
+    int kind = 0;
+    // The server's `commitCharacters`: typing one of these accepts the item
+    // (client capability commitCharactersSupport, requested in lsp.cpp).
+    std::string commitCharacters;
+
+    // `insertTextFormat`: 1 = plain text, 2 = snippet (LSP InsertTextFormat).
+    int insertTextFormat = 1;
+    // `textEdit`: the server's replacement range and text, in UTF-16 columns.
+    std::optional<LspTextEdit> textEdit;
+    // `additionalTextEdits`: edits (for example an import) applied together with
+    // the item. Same units as LspTextEdit.
+    std::vector<LspTextEdit> additionalTextEdits;
+    // `documentation` flattened to text. `documentationIsMarkdown` is true only
+    // for MarkupContent with kind "markdown"; a bare string is plain text, which
+    // is what VS Code's protocol converter records as "$string".
+    std::string documentation;
+    bool documentationIsMarkdown = false;
+    // `labelDetails.detail` / `labelDetails.description`: the dimmed detail and
+    // the source/module description shown beside the label.
+    std::string labelDetailsDetail;
+    std::string labelDetailsDescription;
+    std::string filterText;
+    std::string sortText;
+    // The raw `data` member as JSON text (empty when absent). Servers use it as
+    // the completionItem/resolve handle.
+    std::string dataJson;
+    // The complete original item as JSON, ready to pass to
+    // requestCompletionResolve(). Parsing cannot preserve byte-for-byte spelling,
+    // but every field (including `data`) survives.
+    std::string rawJson;
+};
+
+// One `ParameterInformation` of a signature. `label` holds the text when the
+// server sent a string; when it sent `[start, end]` offsets into the signature
+// label, `hasLabelOffsets` is true and `labelStart`/`labelEnd` hold the UTF-16
+// offsets.
+struct LspParameterInformation {
+    std::string label;
+    bool hasLabelOffsets = false;
+    int labelStart = 0;
+    int labelEnd = 0;
+    std::string documentation;
+    bool documentationIsMarkdown = false;
+};
+
+// One `SignatureInformation`. `activeParameter` is -1 when this signature does
+// not override the top-level active parameter; otherwise it is that override.
+struct LspSignatureInformation {
+    std::string label;
+    std::string documentation;
+    bool documentationIsMarkdown = false;
+    int activeParameter = -1;
+    std::vector<LspParameterInformation> parameters;
+};
+
+// One `SignatureHelp`. `activeSignature` / `activeParameter` select the
+// signature and parameter to highlight; a server that sent `activeParameter:
+// null` is represented as -1.
+struct LspSignatureHelp {
+    std::vector<LspSignatureInformation> signatures;
+    int activeSignature = 0;
+    int activeParameter = 0;
 };
 
 // One `Hover` result. LSP allows MarkupContent ({kind,value}) or a MarkedString
@@ -115,6 +179,21 @@ struct LspEvents {
     // Diagnostics keyed by the file URI the server reported.
     std::vector<std::pair<std::wstring, std::vector<LspDiagnostic>>> diagnostics;
     std::vector<LspCompletionItem> completion;
+    // CompletionList.isIncomplete when the server answered with {items,
+    // isIncomplete}; false for the plain-array form. The caller may ask again
+    // with triggerKind 3 (TriggerForIncompleteCompletions) when it is true.
+    bool completionIsIncomplete = false;
+    // completionItem/resolve: `completionResolveAnswered` is true when the
+    // server replied (even with an error/null), `completionResolveToken` is the
+    // caller's token passed to requestCompletionResolve(), and `completionResolved`
+    // carries the item with the resolved fields merged over the original.
+    bool completionResolveAnswered = false;
+    int completionResolveToken = 0;
+    std::optional<LspCompletionItem> completionResolved;
+    // textDocument/signatureHelp. `signatureHelpAnswered` is true even when the
+    // result was null or an error, so the caller can hide "loading".
+    bool signatureHelpAnswered = false;
+    std::optional<LspSignatureHelp> signatureHelp;
     bool hasDefinition = false;
     std::wstring definitionPath;
     int definitionLine = 0;
@@ -145,6 +224,14 @@ struct LspEvents {
     // list, so the picker can say "no code actions available".
     bool codeActionsAnswered = false;
     std::vector<LspCodeAction> codeActions;
+    // Server capabilities read from the initialize result and delivered with
+    // `serverReady`: completionProvider.triggerCharacters / resolveProvider and
+    // signatureHelpProvider.triggerCharacters / retriggerCharacters. The same
+    // values are available from the LspClient getters after the handshake.
+    std::vector<std::string> completionTriggerCharacters;
+    bool completionResolveProvider = false;
+    std::vector<std::string> signatureHelpTriggerCharacters;
+    std::vector<std::string> signatureHelpRetriggerCharacters;
     bool serverReady = false;
     bool serverExited = false;
     // Set when the initialize handshake came back as an error (a server that does
@@ -170,7 +257,31 @@ public:
     void didSave(const std::wstring &path);
     void didClose(const std::wstring &path);
 
+    // textDocument/completion. The three-argument overload is the original API and
+    // means CompletionTriggerKind 1 (Invoked) with no trigger character. The
+    // overload sends LSP `context` with `triggerKind` (1 Invoked, 2
+    // TriggerCharacter, 3 TriggerForIncompleteCompletions) and, when non-empty,
+    // `triggerCharacter`. The reply lands in LspEvents::completion and
+    // LspEvents::completionIsIncomplete.
     void requestCompletion(const std::wstring &path, int line, int character);
+    void requestCompletion(const std::wstring &path, int line, int character, int triggerKind,
+                           const std::string &triggerCharacter = {});
+    // completionItem/resolve. `rawItemJson` is the item exactly as received
+    // (LspCompletionItem::rawJson); `token` is echoed in
+    // LspEvents::completionResolveToken so the caller can match the reply to the
+    // item it asked about. The enriched item arrives as
+    // LspEvents::completionResolved.
+    void requestCompletionResolve(int token, const std::string &rawItemJson);
+    // textDocument/signatureHelp. `triggerKind` is SignatureHelpTriggerKind
+    // (1 Invoked, 2 TriggerCharacter, 3 ContentChange). `triggerCharacter` is sent
+    // only when non-empty. When either active index is non-negative, the params
+    // carry `context.activeSignatureHelp` with those indices (and an empty
+    // signatures list, because only the indices were supplied). The reply lands in
+    // LspEvents::signatureHelp / signatureHelpAnswered.
+    void requestSignatureHelp(const std::wstring &path, int line, int character,
+                              int triggerKind = 1, const std::string &triggerCharacter = {},
+                              bool isRetrigger = false, int activeSignature = -1,
+                              int activeParameter = -1);
     void requestDefinition(const std::wstring &path, int line, int character);
     // Definition / Declaration / Implementation / TypeDefinition / References.
     // `kind` is an LspNavigationKind; the reply lands in LspEvents::locations.
@@ -196,6 +307,20 @@ public:
     // Moves whatever arrived on the wire into `events` (call from the UI thread).
     LspEvents pump();
 
+    // Server capabilities from the initialize result. They stay empty/false until
+    // the handshake reply has been pumped, and start() clears them for the next
+    // server. The same values are emitted in LspEvents with `serverReady`.
+    const std::vector<std::string> &completionTriggerCharacters() const {
+        return completionTriggerCharacters_;
+    }
+    bool completionResolveProvider() const { return completionResolveProvider_; }
+    const std::vector<std::string> &signatureHelpTriggerCharacters() const {
+        return signatureHelpTriggerCharacters_;
+    }
+    const std::vector<std::string> &signatureHelpRetriggerCharacters() const {
+        return signatureHelpRetriggerCharacters_;
+    }
+
     // ---- pure protocol helpers, unit tested ----
     static std::string frame(const std::string &body);
     // Parses as many complete frames as `buffer` holds, erasing them from it.
@@ -204,6 +329,35 @@ public:
     // so tests/lsp_test.cpp can cover the CodeAction/Command shapes (changes,
     // documentChanges, command-only) without a language server.
     static std::vector<LspCodeAction> parseCodeActions(const std::string &resultJson);
+    // The `result` of textDocument/completion -> items. Both the plain
+    // CompletionItem[] shape and the CompletionList {items, isIncomplete} shape are
+    // accepted. When `isIncomplete` is non-null it receives isIncomplete (false
+    // for the array form). Invalid entries (no label) are skipped. Pure, so
+    // tests/lsp_test.cpp covers textEdit, documentation, labelDetails, raw data
+    // and the list shapes without a language server.
+    static std::vector<LspCompletionItem> parseCompletionItems(const std::string &resultJson,
+                                                               bool *isIncomplete = nullptr);
+    // The `result` of textDocument/signatureHelp -> help. Null, a malformed
+    // result, or a non-object result yields nullopt. Parses both the string and
+    // [start, end] forms of ParameterInformation.label, and documentation as a
+    // string or MarkupContent. Pure, so tests cover every shape without a server.
+    static std::optional<LspSignatureHelp> parseSignatureHelp(const std::string &resultJson);
+    // The `capabilities` object sent with initialize, as JSON text. Pure, so
+    // tests/lsp_test.cpp can assert the advertised completion/signatureHelp
+    // capabilities without spawning a server.
+    static std::string clientCapabilitiesJson();
+    // Params for textDocument/completion / textDocument/signatureHelp, as JSON
+    // text. Pure, so tests can assert the LSP context (trigger kind/character,
+    // isRetrigger, activeSignatureHelp) without a server. The signatures are also
+    // used by requestCompletion() and requestSignatureHelp().
+    static std::string completionParamsJson(const std::wstring &path, int line, int character,
+                                            int triggerKind,
+                                            const std::string &triggerCharacter);
+    static std::string signatureHelpParamsJson(const std::wstring &path, int line, int character,
+                                               int triggerKind,
+                                               const std::string &triggerCharacter,
+                                               bool isRetrigger, int activeSignature,
+                                               int activeParameter);
     // file:///D:/path with forward slashes and percent-encoding of the essentials.
     // Paths are UTF-8 on the wire: a CJK directory name must round-trip, so this
     // goes through WideCharToMultiByte, not a byte truncation.
@@ -252,7 +406,17 @@ private:
     int pendingFormatting_ = -1;
     int pendingSymbols_ = -1;
     int pendingCodeActions_ = -1;
+    int pendingSignatureHelp_ = -1;
+    int pendingCompletionResolve_ = -1;
+    int pendingCompletionResolveToken_ = 0;
+    std::string pendingCompletionResolveItem_;
     std::wstring pendingFormattingPath_;
+    // Server capabilities captured from the initialize result. start() clears
+    // them for the next server; the getters expose them to the shell.
+    std::vector<std::string> completionTriggerCharacters_;
+    bool completionResolveProvider_ = false;
+    std::vector<std::string> signatureHelpTriggerCharacters_;
+    std::vector<std::string> signatureHelpRetriggerCharacters_;
     // textDocument/didChange carries a version the server expects to increase.
     // It used to be the literal 2 forever, which some servers treat as a stale
     // update and drop. Keyed by URI (UTF-8), the same string that goes on the wire.

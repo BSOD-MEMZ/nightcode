@@ -168,6 +168,64 @@ int LspClient::utf16ToByteOffset(const std::string &utf8Line, int utf16Column) {
     return bytes;
 }
 
+std::string LspClient::clientCapabilitiesJson() {
+    Json completionItem = Json::makeObject();
+    // Snippets are advertised so servers may send insertTextFormat 2. The editor
+    // still decides how to insert the text; advertising the capability is what
+    // makes the server offer snippet edits in the first place.
+    completionItem.set("snippetSupport", Json::makeBool(true));
+    // Ask for commitCharacters so acceptSuggestionOnCommitCharacter can use the
+    // server's own list instead of a guess.
+    completionItem.set("commitCharactersSupport", Json::makeBool(true));
+    Json completionItemFormats = Json::makeArray();
+    completionItemFormats.push(Json::makeString("markdown"));
+    completionItemFormats.push(Json::makeString("plaintext"));
+    completionItem.set("documentationFormat", completionItemFormats);
+    completionItem.set("labelDetailsSupport", Json::makeBool(true));
+    // Resolve may fill these four fields for an item that arrived without them.
+    Json resolveProperties = Json::makeArray();
+    resolveProperties.push(Json::makeString("documentation"));
+    resolveProperties.push(Json::makeString("detail"));
+    resolveProperties.push(Json::makeString("additionalTextEdits"));
+    resolveProperties.push(Json::makeString("command"));
+    Json resolveSupport = Json::makeObject();
+    resolveSupport.set("properties", resolveProperties);
+    completionItem.set("resolveSupport", resolveSupport);
+    Json completion = Json::makeObject();
+    completion.set("completionItem", completionItem);
+    // The client now sends CompletionContext (triggerKind/triggerCharacter).
+    completion.set("contextSupport", Json::makeBool(true));
+
+    // Hover: markdown first, plaintext as the fallback the protocol allows.
+    Json hover = Json::makeObject();
+    Json hoverFormats = Json::makeArray();
+    hoverFormats.push(Json::makeString("markdown"));
+    hoverFormats.push(Json::makeString("plaintext"));
+    hover.set("contentFormat", hoverFormats);
+
+    Json parameterInformation = Json::makeObject();
+    parameterInformation.set("labelOffsetSupport", Json::makeBool(true));
+    Json signatureFormats = Json::makeArray();
+    signatureFormats.push(Json::makeString("markdown"));
+    signatureFormats.push(Json::makeString("plaintext"));
+    Json signatureInformation = Json::makeObject();
+    signatureInformation.set("documentationFormat", signatureFormats);
+    signatureInformation.set("parameterInformation", parameterInformation);
+    signatureInformation.set("activeParameterSupport", Json::makeBool(true));
+    Json signatureHelp = Json::makeObject();
+    signatureHelp.set("signatureInformation", signatureInformation);
+    signatureHelp.set("contextSupport", Json::makeBool(true));
+
+    Json textDocument = Json::makeObject();
+    textDocument.set("completion", completion);
+    textDocument.set("hover", hover);
+    textDocument.set("signatureHelp", signatureHelp);
+
+    Json capabilities = Json::makeObject();
+    capabilities.set("textDocument", textDocument);
+    return capabilities.dump();
+}
+
 bool LspClient::start(const std::wstring &root, const std::wstring &commandLine) {
     if (running_.load()) return false;
 
@@ -186,7 +244,15 @@ bool LspClient::start(const std::wstring &root, const std::wstring &commandLine)
     pendingFormatting_ = -1;
     pendingSymbols_ = -1;
     pendingCodeActions_ = -1;
+    pendingSignatureHelp_ = -1;
+    pendingCompletionResolve_ = -1;
+    pendingCompletionResolveToken_ = 0;
+    pendingCompletionResolveItem_.clear();
     pendingFormattingPath_.clear();
+    completionTriggerCharacters_.clear();
+    completionResolveProvider_ = false;
+    signatureHelpTriggerCharacters_.clear();
+    signatureHelpRetriggerCharacters_.clear();
     documentVersions_.clear();
     openDocuments_.clear();
     {
@@ -244,30 +310,13 @@ bool LspClient::start(const std::wstring &root, const std::wstring &commandLine)
     running_.store(true);
     reader_ = std::thread([this] { readerLoop(); });
 
-    // initialize -> initialized, the handshake every LSP server expects.
-    Json clientCapabilities = Json::makeObject();
-    Json completionItem = Json::makeObject();
-    completionItem.set("snippetSupport", Json::makeBool(false));
-    // ask for commitCharacters so acceptSuggestionOnCommitCharacter can use the
-    // server's own list instead of a guess.
-    completionItem.set("commitCharactersSupport", Json::makeBool(true));
-    Json completion = Json::makeObject();
-    completion.set("completionItem", completionItem);
-    // Hover: markdown first, plaintext as the fallback the protocol allows.
-    Json hover = Json::makeObject();
-    Json formats = Json::makeArray();
-    formats.push(Json::makeString("markdown"));
-    formats.push(Json::makeString("plaintext"));
-    hover.set("contentFormat", formats);
-    Json textDocument = Json::makeObject();
-    textDocument.set("completion", completion);
-    textDocument.set("hover", hover);
-    clientCapabilities.set("textDocument", textDocument);
-
+    // initialize -> initialized, the handshake every LSP server expects. The
+    // capabilities live in clientCapabilitiesJson() so tests can assert the
+    // advertised completion/signatureHelp support without spawning a server.
     Json params = Json::makeObject();
     params.set("processId", Json::makeNumber(static_cast<double>(GetCurrentProcessId())));
     params.set("rootUri", Json::makeString(toUri(root)));
-    params.set("capabilities", clientCapabilities);
+    params.setRaw("capabilities", clientCapabilitiesJson());
 
     Json request = Json::makeObject();
     request.set("jsonrpc", Json::makeString("2.0"));
@@ -340,6 +389,214 @@ Json positionParams(const std::wstring &path, int line, int character) {
     params.set("textDocument", Json::makeObject().set("uri", Json::makeString(LspClient::toUri(path))));
     params.set("position", position);
     return params;
+}
+
+// Reads a Position's line/character when present. Missing fields keep the
+// defaults, matching how the formatting parser has always treated partial ranges.
+void readPositionFields(const Json *position, int *line, int *character) {
+    if (!position || !position->isObject()) return;
+    if (const Json *value = position->find("line"); value && value->type == Json::Type::Number) {
+        *line = static_cast<int>(value->numberValue);
+    }
+    if (const Json *value = position->find("character");
+        value && value->type == Json::Type::Number) {
+        *character = static_cast<int>(value->numberValue);
+    }
+}
+
+// Reads a TextEdit ({range, newText}) into the UTF-16 range shape. False when the
+// required members are absent, so malformed entries are skipped.
+bool readTextEdit(const Json &item, LspTextEdit *out) {
+    if (!item.isObject()) return false;
+    const Json *range = item.find("range");
+    const Json *newText = item.find("newText");
+    if (!range || !range->isObject() || !newText || !newText->isString()) return false;
+    LspTextEdit edit;
+    edit.newText = newText->stringValue;
+    readPositionFields(range->find("start"), &edit.startLine, &edit.startChar);
+    readPositionFields(range->find("end"), &edit.endLine, &edit.endChar);
+    *out = std::move(edit);
+    return true;
+}
+
+// CompletionItem.documentation / SignatureInformation.documentation: a plain
+// string or MarkupContent {kind, value}. A bare string and kind "plaintext" are
+// not markdown; only kind "markdown" is. This mirrors VS Code's protocol
+// converter, which keeps string docs as "$string" instead of a MarkdownString.
+void readDocumentation(const Json *documentation, std::string *text, bool *isMarkdown) {
+    if (!documentation) return;
+    if (documentation->isString()) {
+        *text = documentation->stringValue;
+        *isMarkdown = false;
+        return;
+    }
+    if (!documentation->isObject()) return;
+    if (const Json *value = documentation->find("value"); value && value->isString()) {
+        *text = value->stringValue;
+    }
+    const Json *kind = documentation->find("kind");
+    *isMarkdown = kind && kind->isString() && kind->stringValue == "markdown";
+}
+
+// Reads one CompletionItem into the flattened struct. `rawJson` is the complete
+// item as the server sent it (re-serialised through Json), which
+// completionItem/resolve needs because servers keep their handle in `data`.
+bool readCompletionItem(const Json &item, LspCompletionItem *out) {
+    if (!item.isObject()) return false;
+    const Json *label = item.find("label");
+    if (!label || !label->isString() || label->stringValue.empty()) return false;
+
+    LspCompletionItem completion;
+    completion.label = label->stringValue;
+    // The old client always exposed the label when the server sent no insertText.
+    completion.insertText = completion.label;
+    completion.rawJson = item.dump();
+
+    if (const Json *value = item.find("detail"); value && value->isString()) {
+        completion.detail = value->stringValue;
+    }
+    if (const Json *value = item.find("insertText"); value && value->isString()) {
+        completion.insertText = value->stringValue;
+    }
+    if (const Json *value = item.find("kind"); value && value->type == Json::Type::Number) {
+        completion.kind = static_cast<int>(value->numberValue);
+    }
+    if (const Json *value = item.find("insertTextFormat");
+        value && value->type == Json::Type::Number) {
+        completion.insertTextFormat = static_cast<int>(value->numberValue);
+    }
+    if (const Json *value = item.find("textEdit")) {
+        LspTextEdit edit;
+        if (readTextEdit(*value, &edit)) completion.textEdit = std::move(edit);
+    }
+    if (const Json *value = item.find("additionalTextEdits"); value && value->isArray()) {
+        for (const Json &entry : value->arrayValue) {
+            LspTextEdit edit;
+            if (readTextEdit(entry, &edit)) {
+                completion.additionalTextEdits.push_back(std::move(edit));
+            }
+        }
+    }
+    // client capability commitCharactersSupport: the server names the characters
+    // that accept this item (`.` `(` `;` ...). VS Code's
+    // acceptSuggestionOnCommitCharacter uses exactly this list.
+    if (const Json *chars = item.find("commitCharacters"); chars && chars->isArray()) {
+        for (const Json &entry : chars->arrayValue) {
+            if (entry.isString() && !entry.stringValue.empty()) {
+                completion.commitCharacters.push_back(entry.stringValue[0]);
+            }
+        }
+    }
+    readDocumentation(item.find("documentation"), &completion.documentation,
+                      &completion.documentationIsMarkdown);
+    if (const Json *details = item.find("labelDetails"); details && details->isObject()) {
+        if (const Json *value = details->find("detail"); value && value->isString()) {
+            completion.labelDetailsDetail = value->stringValue;
+        }
+        if (const Json *value = details->find("description"); value && value->isString()) {
+            completion.labelDetailsDescription = value->stringValue;
+        }
+    }
+    if (const Json *value = item.find("filterText"); value && value->isString()) {
+        completion.filterText = value->stringValue;
+    }
+    if (const Json *value = item.find("sortText"); value && value->isString()) {
+        completion.sortText = value->stringValue;
+    }
+    if (const Json *data = item.find("data")) completion.dataJson = data->dump();
+    *out = std::move(completion);
+    return true;
+}
+
+std::vector<LspCompletionItem> parseCompletionItemsJson(const Json &result, bool *isIncomplete) {
+    if (isIncomplete) *isIncomplete = false;
+    std::vector<LspCompletionItem> items;
+    const Json *array = nullptr;
+    if (result.isArray()) {
+        array = &result;
+    } else if (result.isObject()) {
+        if (const Json *flag = result.find("isIncomplete");
+            flag && flag->type == Json::Type::Bool) {
+            if (isIncomplete) *isIncomplete = flag->boolValue;
+        }
+        array = result.find("items");
+    }
+    if (!array || !array->isArray()) return items;
+    for (const Json &entry : array->arrayValue) {
+        LspCompletionItem item;
+        if (readCompletionItem(entry, &item)) items.push_back(std::move(item));
+    }
+    return items;
+}
+
+std::optional<LspSignatureHelp> parseSignatureHelpJson(const Json &result) {
+    if (!result.isObject()) return std::nullopt;
+    LspSignatureHelp help;
+    if (const Json *value = result.find("activeSignature");
+        value && value->type == Json::Type::Number) {
+        help.activeSignature = static_cast<int>(value->numberValue);
+    }
+    if (const Json *value = result.find("activeParameter")) {
+        if (value->type == Json::Type::Number) {
+            help.activeParameter = static_cast<int>(value->numberValue);
+        } else if (value->type == Json::Type::Null) {
+            // Servers use null for "no parameter selected"; VS Code maps it to -1.
+            help.activeParameter = -1;
+        }
+    }
+    const Json *signatures = result.find("signatures");
+    if (signatures && signatures->isArray()) {
+        for (const Json &entry : signatures->arrayValue) {
+            if (!entry.isObject()) continue;
+            LspSignatureInformation signature;
+            if (const Json *value = entry.find("label"); value && value->isString()) {
+                signature.label = value->stringValue;
+            }
+            readDocumentation(entry.find("documentation"), &signature.documentation,
+                              &signature.documentationIsMarkdown);
+            if (const Json *value = entry.find("activeParameter");
+                value && value->type == Json::Type::Number) {
+                signature.activeParameter = static_cast<int>(value->numberValue);
+            }
+            if (const Json *parameters = entry.find("parameters");
+                parameters && parameters->isArray()) {
+                for (const Json &parameterEntry : parameters->arrayValue) {
+                    if (!parameterEntry.isObject()) continue;
+                    LspParameterInformation parameter;
+                    if (const Json *parameterLabel = parameterEntry.find("label")) {
+                        if (parameterLabel->isString()) {
+                            parameter.label = parameterLabel->stringValue;
+                        } else if (parameterLabel->isArray() &&
+                                   parameterLabel->arrayValue.size() >= 2) {
+                            const Json &start = parameterLabel->arrayValue[0];
+                            const Json &end = parameterLabel->arrayValue[1];
+                            if (start.type == Json::Type::Number &&
+                                end.type == Json::Type::Number) {
+                                parameter.hasLabelOffsets = true;
+                                parameter.labelStart = static_cast<int>(start.numberValue);
+                                parameter.labelEnd = static_cast<int>(end.numberValue);
+                            }
+                        }
+                    }
+                    readDocumentation(parameterEntry.find("documentation"),
+                                      &parameter.documentation,
+                                      &parameter.documentationIsMarkdown);
+                    signature.parameters.push_back(std::move(parameter));
+                }
+            }
+            help.signatures.push_back(std::move(signature));
+        }
+    }
+    return help;
+}
+
+std::vector<std::string> readStringArray(const Json *value) {
+    std::vector<std::string> strings;
+    if (!value || !value->isArray()) return strings;
+    for (const Json &entry : value->arrayValue) {
+        if (entry.isString()) strings.push_back(entry.stringValue);
+    }
+    return strings;
 }
 
 // Reads one Location / LocationLink into `out`. Returns false when the object does
@@ -503,13 +760,55 @@ void LspClient::didClose(const std::wstring &path) {
 }
 
 void LspClient::requestCompletion(const std::wstring &path, int line, int character) {
+    // The original three-argument API: an Invoked request with no trigger
+    // character. Kept so existing callers compile and behave as before.
+    requestCompletion(path, line, character, 1, {});
+}
+
+void LspClient::requestCompletion(const std::wstring &path, int line, int character, int triggerKind,
+                                  const std::string &triggerCharacter) {
     Json request = Json::makeObject();
     request.set("jsonrpc", Json::makeString("2.0"));
     const int id = nextId();
     request.set("id", Json::makeNumber(id));
     request.set("method", Json::makeString("textDocument/completion"));
-    request.set("params", positionParams(path, line, character));
+    request.setRaw("params",
+                   completionParamsJson(path, line, character, triggerKind, triggerCharacter));
     pendingCompletion_ = id;
+    send(frame(request.dump()));
+}
+
+void LspClient::requestCompletionResolve(int token, const std::string &rawItemJson) {
+    // The raw item is the CompletionItem the server itself sent. It is re-sent
+    // verbatim (as JSON) because the server's resolve handle lives in `data`;
+    // dumping and parsing through Json preserves every member.
+    std::string error;
+    Json item = Json::parse(rawItemJson, &error);
+    if (!item.isObject()) item = Json::makeObject();
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("completionItem/resolve"));
+    request.set("params", item);
+    pendingCompletionResolve_ = id;
+    pendingCompletionResolveToken_ = token;
+    pendingCompletionResolveItem_ = item.dump();
+    send(frame(request.dump()));
+}
+
+void LspClient::requestSignatureHelp(const std::wstring &path, int line, int character, int triggerKind,
+                                     const std::string &triggerCharacter, bool isRetrigger,
+                                     int activeSignature, int activeParameter) {
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    const int id = nextId();
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString("textDocument/signatureHelp"));
+    request.setRaw("params", signatureHelpParamsJson(path, line, character, triggerKind,
+                                                     triggerCharacter, isRetrigger,
+                                                     activeSignature, activeParameter));
+    pendingSignatureHelp_ = id;
     send(frame(request.dump()));
 }
 
@@ -754,6 +1053,61 @@ std::vector<LspCodeAction> LspClient::parseCodeActions(const std::string &result
     return actions;
 }
 
+std::vector<LspCompletionItem> LspClient::parseCompletionItems(const std::string &resultJson,
+                                                              bool *isIncomplete) {
+    if (isIncomplete) *isIncomplete = false;
+    std::string error;
+    const Json result = Json::parse(resultJson, &error);
+    return parseCompletionItemsJson(result, isIncomplete);
+}
+
+std::optional<LspSignatureHelp> LspClient::parseSignatureHelp(const std::string &resultJson) {
+    std::string error;
+    const Json result = Json::parse(resultJson, &error);
+    return parseSignatureHelpJson(result);
+}
+
+std::string LspClient::completionParamsJson(const std::wstring &path, int line, int character,
+                                            int triggerKind,
+                                            const std::string &triggerCharacter) {
+    Json params = positionParams(path, line, character);
+    Json context = Json::makeObject();
+    context.set("triggerKind", Json::makeNumber(triggerKind));
+    if (!triggerCharacter.empty()) {
+        context.set("triggerCharacter", Json::makeString(triggerCharacter));
+    }
+    params.set("context", context);
+    return params.dump();
+}
+
+std::string LspClient::signatureHelpParamsJson(const std::wstring &path, int line, int character,
+                                               int triggerKind,
+                                               const std::string &triggerCharacter,
+                                               bool isRetrigger, int activeSignature,
+                                               int activeParameter) {
+    Json params = positionParams(path, line, character);
+    Json context = Json::makeObject();
+    context.set("triggerKind", Json::makeNumber(triggerKind));
+    if (!triggerCharacter.empty()) {
+        context.set("triggerCharacter", Json::makeString(triggerCharacter));
+    }
+    context.set("isRetrigger", Json::makeBool(isRetrigger));
+    if (activeSignature >= 0 || activeParameter >= 0) {
+        // SignatureHelp requires `signatures`; only the active indices are known
+        // here, so the list is empty and the server uses the indices to keep the
+        // selection it already sent. -1 means "not provided" for either index.
+        Json active = Json::makeObject();
+        active.set("signatures", Json::makeArray());
+        active.set("activeSignature",
+                   Json::makeNumber(activeSignature >= 0 ? activeSignature : 0));
+        active.set("activeParameter",
+                   Json::makeNumber(activeParameter >= 0 ? activeParameter : 0));
+        context.set("activeSignatureHelp", active);
+    }
+    params.set("context", context);
+    return params.dump();
+}
+
 std::string LspClient::serverRequestReply(const std::string &method,
                                           const std::string &paramsJson, bool *known) {
     if (known) *known = true;
@@ -900,6 +1254,36 @@ LspEvents LspClient::pump() {
                 continue;
             }
             initialized_ = true;
+            // Capture the completion / signatureHelp provider capabilities from
+            // the initialize result. Trigger characters tell the shell which keys
+            // may start a request; resolveProvider says whether
+            // completionItem/resolve is worth sending. `start()` clears them for
+            // the next server.
+            if (const Json *result = message.find("result")) {
+                if (const Json *capabilities = result->find("capabilities")) {
+                    if (const Json *provider = capabilities->find("completionProvider");
+                        provider && provider->isObject()) {
+                        completionTriggerCharacters_ =
+                            readStringArray(provider->find("triggerCharacters"));
+                        completionResolveProvider_ = false;
+                        if (const Json *resolve = provider->find("resolveProvider");
+                            resolve && resolve->type == Json::Type::Bool) {
+                            completionResolveProvider_ = resolve->boolValue;
+                        }
+                    }
+                    if (const Json *provider = capabilities->find("signatureHelpProvider");
+                        provider && provider->isObject()) {
+                        signatureHelpTriggerCharacters_ =
+                            readStringArray(provider->find("triggerCharacters"));
+                        signatureHelpRetriggerCharacters_ =
+                            readStringArray(provider->find("retriggerCharacters"));
+                    }
+                }
+            }
+            events.completionTriggerCharacters = completionTriggerCharacters_;
+            events.completionResolveProvider = completionResolveProvider_;
+            events.signatureHelpTriggerCharacters = signatureHelpTriggerCharacters_;
+            events.signatureHelpRetriggerCharacters = signatureHelpRetriggerCharacters_;
             sendNotification("initialized", Json::makeObject());
             events.serverReady = true;
             continue;
@@ -909,36 +1293,42 @@ LspEvents LspClient::pump() {
             pendingCompletion_ = -1;
             const Json *result = message.find("result");
             if (!result) continue;
-            const Json *items = result;
-            if (result->isObject()) {
-                if (const Json *nested = result->find("items")) items = nested;
-            }
-            if (!items || !items->isArray()) continue;
-            for (const Json &item : items->arrayValue) {
-                LspCompletionItem completion;
-                if (const Json *label = item.find("label")) completion.label = label->stringValue;
-                if (const Json *detail = item.find("detail")) completion.detail = detail->stringValue;
-                if (const Json *insert = item.find("insertText"))
-                    completion.insertText = insert->stringValue;
-                else
-                    completion.insertText = completion.label;
-                if (const Json *kind = item.find("kind"))
-                    completion.kind = static_cast<int>(kind->numberValue);
-                // client capability commitCharactersSupport: the server names the
-                // characters that accept this item (`.` `(` `;` ...). VS Code's
-                // acceptSuggestionOnCommitCharacter uses exactly this list.
-                if (const Json *chars = item.find("commitCharacters");
-                    chars && chars->isArray()) {
-                    for (const Json &entry : chars->arrayValue) {
-                        if (entry.isString() && !entry.stringValue.empty()) {
-                            completion.commitCharacters.push_back(entry.stringValue[0]);
-                        }
-                    }
+            // Both result shapes (CompletionItem[] and {items, isIncomplete}) are
+            // handled by the pure parser the tests cover.
+            events.completion =
+                parseCompletionItemsJson(*result, &events.completionIsIncomplete);
+        } else if (responseId == pendingCompletionResolve_ && pendingCompletionResolve_ != -1) {
+            pendingCompletionResolve_ = -1;
+            events.completionResolveAnswered = true;
+            events.completionResolveToken = pendingCompletionResolveToken_;
+            const std::string baseRaw = pendingCompletionResolveItem_;
+            pendingCompletionResolveItem_.clear();
+            const Json *result = message.find("result");
+            if (message.find("error") || !result || !result->isObject()) continue;
+            // Resolve replies normally carry the whole item. Merge over the
+            // original so a server that sends only the resolved fields still
+            // yields a complete item (label, kind, data, ...).
+            std::string error;
+            Json base = Json::parse(baseRaw, &error);
+            Json merged;
+            if (base.isObject()) {
+                merged = std::move(base);
+                for (const auto &entry : result->objectValue) {
+                    merged.objectValue[entry.first] = entry.second;
                 }
-                if (!completion.label.empty()) {
-                    events.completion.push_back(std::move(completion));
-                }
+            } else {
+                merged = *result;
             }
+            LspCompletionItem resolved;
+            if (readCompletionItem(merged, &resolved)) {
+                events.completionResolved = std::move(resolved);
+            }
+        } else if (responseId == pendingSignatureHelp_ && pendingSignatureHelp_ != -1) {
+            pendingSignatureHelp_ = -1;
+            events.signatureHelpAnswered = true;
+            const Json *result = message.find("result");
+            if (!result) continue;
+            events.signatureHelp = parseSignatureHelpJson(*result);
         } else if (responseId == pendingDefinition_ && pendingDefinition_ != -1) {
             pendingDefinition_ = -1;
             const Json *result = message.find("result");
