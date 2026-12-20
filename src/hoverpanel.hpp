@@ -36,6 +36,10 @@ public:
     // placed just below it (or above when there is no room). `markdown` is the
     // hover text; `codeFont` selects the monospace face used for fenced blocks.
     void show(const RECT &anchor, const std::wstring &markdown);
+    // Completion documentation side panel (suggestWidgetDetails.ts:46): fixed
+    // 330 DIP width, placed east/west/south of the suggest list, clamped to the
+    // monitor. Shares the hover widget's GDI markdown renderer.
+    void showSuggestionDocs(const RECT &listScreen, const std::wstring &markdown);
     void hide();
 
     // The rectangle the widget occupies, in screen coordinates.
@@ -47,7 +51,7 @@ public:
 private:
     void ensureFonts();
     void destroyFonts();
-    void layout();
+    void layout(int fixedWidth = 0);
     void paint(HDC dc);
     int contentHeight();
 

@@ -161,23 +161,29 @@ int HoverPanel::contentHeight() {
     return measured.height;
 }
 
-void HoverPanel::layout() {
+void HoverPanel::layout(int fixedWidth) {
     if (!window_) return;
     const int paddingX = MulDiv(kPaddingX, dpi_, 96);
     const int paddingY = MulDiv(kPaddingY, dpi_, 96);
 
-    HDC dc = GetDC(window_);
-    SIZE measured{};
-    // Measure on one line first so a short signature gets a short tooltip instead
-    // of a 500 px wide box.
-    HGDIOBJ old = SelectObject(dc, fonts_.body);
-    GetTextExtentPoint32W(dc, markdown_.c_str(), static_cast<int>(markdown_.size()), &measured);
-    SelectObject(dc, old);
-    ReleaseDC(window_, dc);
+    if (fixedWidth > 0) {
+        width_ = fixedWidth;
+    } else {
+        HDC dc = GetDC(window_);
+        SIZE measured{};
+        // Measure on one line first so a short signature gets a short tooltip instead
+        // of a 500 px wide box.
+        HGDIOBJ old = SelectObject(dc, fonts_.body);
+        GetTextExtentPoint32W(dc, markdown_.c_str(), static_cast<int>(markdown_.size()),
+                              &measured);
+        SelectObject(dc, old);
+        ReleaseDC(window_, dc);
 
-    const int maxWidth = MulDiv(kMaxWidth, dpi_, 96);
-    const int natural = std::min<int>(maxWidth, measured.cx + 2 * paddingX + MulDiv(8, dpi_, 96));
-    width_ = std::max<int>(MulDiv(120, dpi_, 96), natural);
+        const int maxWidth = MulDiv(kMaxWidth, dpi_, 96);
+        const int natural =
+            std::min<int>(maxWidth, measured.cx + 2 * paddingX + MulDiv(8, dpi_, 96));
+        width_ = std::max<int>(MulDiv(120, dpi_, 96), natural);
+    }
 
     contentHeight_ = contentHeight();
     const int maxHeight = MulDiv(kMaxHeight, dpi_, 96);
@@ -207,6 +213,45 @@ void HoverPanel::show(const RECT &anchor, const std::wstring &markdown) {
     }
     if (left < static_cast<int>(monitor.rcWork.left)) left = static_cast<int>(monitor.rcWork.left);
     (void)paddingY;
+
+    bounds_ = RECT{left, top, left + width_ + 1, top + height_ + 1};
+    SetWindowPos(window_, HWND_TOPMOST, bounds_.left, bounds_.top, bounds_.right - bounds_.left,
+                 bounds_.bottom - bounds_.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    HRGN region = CreateRoundRectRgn(0, 0, bounds_.right - bounds_.left + 1,
+                                     bounds_.bottom - bounds_.top + 1,
+                                     MulDiv(kRadius, dpi_, 96) * 2,
+                                     MulDiv(kRadius, dpi_, 96) * 2);
+    SetWindowRgn(window_, region, TRUE);
+    visible_ = true;
+    InvalidateRect(window_, nullptr, TRUE);
+    UpdateWindow(window_);
+}
+
+void HoverPanel::showSuggestionDocs(const RECT &listScreen, const std::wstring &markdown) {
+    if (!window_ && !create(owner_)) return;
+    markdown_ = markdown;
+    scroll_ = 0;
+    // suggestWidgetDetails.ts:46: the details pane starts at 330 px wide.
+    layout(MulDiv(330, dpi_, 96));
+
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromRect(&listScreen, MONITOR_DEFAULTTONEAREST), &monitor);
+    const RECT work = monitor.rcWork;
+    int left = listScreen.right;
+    int top = listScreen.top;
+    if (left + width_ + 1 > work.right) {
+        // West, then south; the fitting rule paints the least-bad option rather
+        // than running off the monitor.
+        left = listScreen.left - width_ - 1;
+        if (left < work.left) {
+            left = listScreen.left;
+            top = listScreen.bottom + 1;
+        }
+    }
+    if (top + height_ + 1 > work.bottom) top = work.bottom - height_ - 1;
+    if (top < work.top) top = work.top;
+    if (left < work.left) left = work.left;
+    if (left + width_ + 1 > work.right) left = work.right - width_ - 1;
 
     bounds_ = RECT{left, top, left + width_ + 1, top + height_ + 1};
     SetWindowPos(window_, HWND_TOPMOST, bounds_.left, bounds_.top, bounds_.right - bounds_.left,

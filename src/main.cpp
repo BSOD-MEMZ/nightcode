@@ -70,6 +70,7 @@
 #include "extensionsview.hpp"
 #include "editorstate.hpp"
 #include "explorerops.hpp"
+#include "snippet.hpp"
 #include "httpget.hpp"
 #include "links.hpp"
 #include "menupopup.hpp"
@@ -122,6 +123,7 @@ ID2D1SolidColorBrush *g_brush = nullptr;
 ID2D1StrokeStyle *g_roundStroke = nullptr;
 
 IDWriteTextFormat *g_fmtUi = nullptr;
+IDWriteTextFormat *g_fmtUiItalic = nullptr;  // preview tabs (iconLabel.css font-style: italic)
 IDWriteTextFormat *g_fmtUiBold = nullptr;
 IDWriteTextFormat *g_fmtUiSmall = nullptr;        // 12 px: graph badge description, panel tabs
 IDWriteTextFormat *g_fmtUiTiny = nullptr;         // 11 px: part title, h4, count badge
@@ -164,6 +166,8 @@ bool g_sessionDisabled = false;
 // and writes build\explorer-check.txt.
 bool g_explorerCheck = false;
 bool g_explorerAutoConfirm = false;
+// --tabs-check: preview replacement, cross-group drag/collapse and reorder.
+bool g_tabsCheck = false;
 bool g_demoWrap = false;
 bool g_demoPalette = false;
 bool g_demoTerminal = false;
@@ -328,6 +332,12 @@ bool g_graphCollapsed = false;
 bool g_keepShellFocus = false;
 nc::GhostText g_ghost;
 nc::HoverPanel g_hover;
+// Completion documentation panel (completionItem/resolve + docs). Separate from
+// the hover so showing one never hides the other.
+nc::HoverPanel g_suggestDocs;
+// Signature Help (parameter hints) widget. Shares the hover's GDI markdown
+// renderer and editorHoverWidget colours; overload selection is local.
+nc::HoverPanel g_signaturePanel;
 // VS Code style modal dialog and notification toast (src/vcdialog.cpp,
 // src/infobar.cpp). They replace MessageBoxW and the status-bar-only feedback.
 nc::VcDialog g_dialog;
@@ -350,6 +360,10 @@ bool g_chatVisible = false;
 // The KanadeAI host is heap-allocated in wWinMain and intentionally never freed,
 // so it outlives every window and the ChatPanel's worker thread during shutdown.
 nc::AiHost *g_aiHostPtr = nullptr;
+// File-tool checkpoints (pre-edit snapshots). Written by the agent worker through
+// EditorAiHost::recordAiCheckpoint and popped by ChatPanel's Undo Last AI Edit.
+std::mutex g_aiCheckpointMutex;
+std::vector<std::vector<nc::AiCheckpointFile>> g_aiCheckpoints;
 
 // Command palette (Ctrl+Shift+P). The model is pure and unit-tested; the drawing
 // and key handling stay here so they can reuse the chrome helpers.
@@ -371,6 +385,27 @@ std::string g_lspCommand;
 std::string g_lspMissingCommand;
 nc::LanguageId g_lspLanguage = nc::LanguageId::PlainText;
 int g_lspCompletionItems = 0;
+// Signature Help state. The selected overload is local (no extra request until
+// the next retrigger), exactly like parameterHintsModel.selectSignature.
+std::optional<nc::LspSignatureHelp> g_signatureHelp;
+int g_signatureSelected = 0;
+bool g_signatureVisible = false;
+bool g_signaturePending = false;
+// Outline view (Explorer container, below the file tree). The flattened
+// documentSymbol stream carries depth and now ranges; visibility is derived from
+// g_outlineCollapsed (keys include name/depth/line so a refresh keeps folds).
+std::wstring g_outlineFile;
+std::set<std::wstring> g_outlineCollapsed;
+std::vector<int> g_outlineRows;
+int g_outlineSelectedRow = -1;
+int g_outlineScroll = 0;
+RECT g_outlineHeaderRect{};
+RECT g_outlineBodyRect{};
+RECT g_outlineCollapseRect{};
+RECT g_outlineExpandRect{};
+std::vector<RECT> g_outlineRowRects;
+std::vector<RECT> g_outlineTwistyRects;
+bool g_outlineVisible = true;
 int g_diagnosticErrors = 0;
 int g_diagnosticWarnings = 0;
 std::vector<nc::TerminalPanel::Problem> g_problems;
@@ -470,11 +505,24 @@ void refreshSourceControlView();
 void scmPublish();
 void scmSync();
 void openFile(const std::wstring &path);
+void openFileWithOptions(const std::wstring &path, bool preview, int group, bool focusEditor);
 void openDiffTab(const std::wstring &root, const std::wstring &path, bool staged);
 void clampGraphScroll();
 void revealGraphRow(int row);
 void showInlineChat();
 void requestLspCompletion();
+bool applyLspCompletionRow(HWND editor, int row);
+void updateSuggestDocsForSelection();
+void snippetApplyModification(long long position, long long length, bool insert);
+void signatureHelpHide();
+void signatureHelpOnAnswer(const nc::LspEvents &events);
+void signatureHelpForChar(int ch);
+void requestSignatureHelpExplicit();
+void rebuildOutlineRows();
+void outlineScheduleRefresh();
+void outlineRequestSymbols();
+void outlineOpenSymbol(int index, bool selectFullRange);
+std::wstring outlineSymbolKey(const nc::LspSymbol &symbol);
 void syncLspToActiveTab();
 bool requestLspHover();
 bool requestLspHoverAt(long long documentPosition);
@@ -551,6 +599,21 @@ int g_groupActive[2] = {-1, -1};  // active tab index per group (-1 = empty)
 std::vector<RECT> g_tabRects;
 std::vector<RECT> g_tabCloseRects;
 std::vector<int> g_tabIndices;  // global tab index for each collected rect
+
+// Editor tab drag (multiEditorTabsControl.ts:1087-1115 / 1264-1290). The drag
+// starts after the system drag threshold; the drop target is the left/right half
+// of a tab, or the empty end of a tab strip, or another group's editor area.
+struct TabDragState {
+    int index = -1;         // tab being dragged
+    int sourceGroup = 0;
+    POINT start{};
+    bool dragging = false;
+    int targetGroup = -1;
+    int targetPosition = -1;
+    RECT indicator{};       // 1 px vertical insertion marker
+    bool indicatorValid = false;
+};
+TabDragState g_tabDrag;
 std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
 
 // Editor navigation history (workbench.action.navigateBack / navigateForward).
@@ -604,6 +667,7 @@ void saveEditorSession(bool closing);
 void restoreEditorSession();
 void sessionCheckProbe();
 void explorerCheckProbe();
+void tabsCheckProbe();
 void explorerBeginNew(bool folder);
 void explorerBeginRename(int row);
 bool explorerCommitEdit(bool fromBlur);
@@ -1566,6 +1630,9 @@ struct Layout {
     RECT panelSash;      // 4 px drag handle between editor and panel
     RECT chat;           // KanadeAI chat sidebar, when open
     RECT sidebarSash;    // drag handle between explorer and editor
+    RECT outlineHeader;  // Explorer container's Outline pane header (22 px)
+    RECT outlineBody;    // Outline rows
+    RECT outlineSash;    // divider between the file tree and Outline
     RECT chatSash;       // drag handle between editor and chat
     RECT tabStrip2;      // split group tab strip
     RECT editor2;        // split group editor area
@@ -1597,6 +1664,21 @@ Layout computeLayout(HWND hwnd) {
                          std::max<int>(S(170), rc.right / 3))
             : 0;
     l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + sideWidth, statusTop};
+    // Explorer container: the file tree plus a second view (Outline) at the bottom,
+    // with the standard 22 px pane header and a split sash above it.
+    if (sideWidth > 0 && g_outlineVisible && g_activityIndex == 0 && !g_showingResults) {
+        const int title = S(g_theme.titleBarHeight);
+        const int header = S(g_theme.paneHeaderHeight);
+        const int body = S(g_theme.outlineHeight);
+        const int available = statusTop - bodyTop - title;
+        if (available >= body + header + S(g_theme.splitSashWidth) + S(g_theme.listRowHeight) * 2) {
+            l.outlineHeader = {l.sidebar.left, statusTop - body - header, l.sidebar.right,
+                               statusTop - body};
+            l.outlineBody = {l.sidebar.left, l.outlineHeader.bottom, l.sidebar.right, statusTop};
+            l.outlineSash = {l.sidebar.left, l.outlineHeader.top - sashWidth, l.sidebar.right,
+                             l.outlineHeader.top};
+        }
+    }
     const int editorLeft = l.sidebar.right + (sideWidth > 0 ? sashWidth : 0);
     l.sidebarSash = g_sidebarVisible
                         ? RECT{l.sidebar.right, bodyTop, l.sidebar.right + sashWidth, statusTop}
@@ -1773,9 +1855,10 @@ void focusShellForGraph() {
 
 // ---------------------------------------------------------------- Direct2D
 
-IDWriteTextFormat *makeFormat(const wchar_t *family, float sizeDip, DWRITE_FONT_WEIGHT weight) {
+IDWriteTextFormat *makeFormat(const wchar_t *family, float sizeDip, DWRITE_FONT_WEIGHT weight,
+                              DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL) {
     IDWriteTextFormat *fmt = nullptr;
-    if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+    if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight, style,
                                              DWRITE_FONT_STRETCH_NORMAL, sizeDip, L"zh-CN",
                                              &fmt))) {
         return nullptr;
@@ -1797,6 +1880,7 @@ void rebuildTextFormats() {
         g_uiFontFamily = nc::uiFontFamily();
     }
     if (g_fmtUi) g_fmtUi->Release();
+    if (g_fmtUiItalic) g_fmtUiItalic->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
     if (g_fmtUiSmall) g_fmtUiSmall->Release();
     if (g_fmtUiTiny) g_fmtUiTiny->Release();
@@ -1805,6 +1889,8 @@ void rebuildTextFormats() {
     if (g_fmtSection) g_fmtSection->Release();
     g_fmtUi = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
                          DWRITE_FONT_WEIGHT_NORMAL);
+    g_fmtUiItalic = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
+                               DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC);
     g_fmtUiBold = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx),
                              DWRITE_FONT_WEIGHT_SEMI_BOLD);
     g_fmtUiSmall = makeFormat(family(), static_cast<float>(g_theme.uiFontSizePx - 1),
@@ -2577,7 +2663,8 @@ std::string textAfterCaret(HWND editor, size_t maxChars = 128) {
 bool showHtmlAutocomplete(HWND editor);
 std::vector<nc::SuggestItem> suggestItems(const std::vector<std::string> &labels, int kind);
 void showSuggest(HWND editor, const std::vector<nc::SuggestItem> &items, size_t prefixLength,
-                 const std::string &commitCharacters = std::string());
+                 const std::string &commitCharacters = std::string(),
+                 const std::vector<nc::LspCompletionItem> *lspItems = nullptr);
 
 void showAutocomplete() {
     // Inside an HTML/XML tag name the useful list is elements, not document
@@ -2719,15 +2806,49 @@ std::string typedCompletionText(HWND editor, size_t prefixLength) {
 bool g_suggestPreviewActive = false;
 long long g_suggestPosStart = -1;
 
+// LSP completions displayed in the suggest list. `SuggestItem` only carries the
+// visual fields; this parallel vector keeps insertText/textEdit/snippet format,
+// documentation and the raw resolve handle for the selected row.
+std::vector<nc::LspCompletionItem> g_suggestLspItems;
+std::vector<bool> g_suggestResolveRequested;
+int g_suggestResolveToken = 0;
+int g_suggestResolveRow = -1;
+int g_suggestNextResolveToken = 1;
+
+// Active snippet session (Tab/Shift+Tab between placeholders). Ranges are
+// absolute byte offsets and are shifted by SCN_MODIFIED edits.
+struct ActiveSnippetRange {
+    int index = 0;
+    long long start = 0;
+    long long end = 0;
+};
+struct ActiveSnippet {
+    bool active = false;
+    std::vector<int> order;
+    std::vector<ActiveSnippetRange> ranges;
+    int group = 0;
+};
+ActiveSnippet g_snippet;
+
 // One entry point for every completion list: Scintilla filters/inserts, and
 // styleSuggestPopup() turns its popup into the VS Code widget. `commitCharacters`
 // adds the server's accept-on-type characters to Scintilla's fillup set, which is
 // VS Code's editor.acceptSuggestionOnCommitCharacter.
 void showSuggest(HWND editor, const std::vector<nc::SuggestItem> &items, size_t prefixLength,
-                 const std::string &commitCharacters) {
+                 const std::string &commitCharacters,
+                 const std::vector<nc::LspCompletionItem> *lspItems) {
+    g_suggestLspItems.clear();
+    g_suggestResolveRequested.clear();
+    g_suggestResolveToken = 0;
+    g_suggestResolveRow = -1;
+    if (g_suggestDocs.visible()) g_suggestDocs.hide();
     if (items.empty()) {
         SendMessageW(editor, SCI_AUTOCCANCEL, 0, 0);
         return;
+    }
+    if (lspItems && lspItems->size() == items.size()) {
+        g_suggestLspItems = *lspItems;
+        g_suggestResolveRequested.assign(items.size(), false);
     }
     const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
     g_suggestPosStart = caret - static_cast<long long>(prefixLength);
@@ -4334,6 +4455,16 @@ int sidebarRowsTop(const Layout &l) {
     return l.sidebar.top + S(g_theme.titleBarHeight);
 }
 
+// The Explorer list ends at the Outline sash; Search and the other views use the
+// whole sidebar.
+int sidebarListBottom(const Layout &l) {
+    if (g_activityIndex == 0 && !g_showingResults && g_outlineVisible &&
+        l.outlineSash.bottom > l.outlineSash.top) {
+        return l.outlineSash.top;
+    }
+    return l.sidebar.bottom;
+}
+
 // ------------------------------------------------------- sidebar part title
 //
 // VS Code spends 35 px on the sidebar part title and merges a container's single
@@ -5380,9 +5511,10 @@ void paintExplorerTree(const Layout &l, int top) {
     const int firstRow = row > 0 ? g_listScroll / row : 0;
     const int rowOffset = row > 0 ? g_listScroll % row : 0;
     const bool focused = GetFocus() == g_main;
+    const int bottom = sidebarListBottom(l);
     int y = top - rowOffset;
     for (size_t k = static_cast<size_t>(firstRow); k < g_treeRows.size(); ++k) {
-        if (y + row > l.sidebar.bottom) break;
+        if (y + row > bottom) break;
         RECT item{l.sidebar.left, y, l.sidebar.right, y + row};
         const bool selected = static_cast<int>(k) == g_selectedTreeRow;
         const bool hovered = static_cast<int>(k) == g_hoverTreeRow && !selected;
@@ -5435,6 +5567,7 @@ void paintExplorerTree(const Layout &l, int top) {
 // the hit test uses exactly what was drawn.
 std::vector<TitleAction> g_scmPaneActions;
 std::vector<TitleAction> g_graphPaneActions;
+std::vector<TitleAction> g_outlineActions;
 RECT g_graphBodyRect{};
 RECT g_scmHeaderRect{};
 RECT g_graphHeaderRect{};
@@ -6244,6 +6377,137 @@ void paintViewPaneHeader(const RECT &header, const RECT &pane, const std::wstrin
             paintIconAction(action, icon, rectContains(action, g_mousePoint));
         }
         left += box + gap;
+    }
+}
+
+// ---------------------------------------------------------------- Outline view
+
+const char *outlineIconForKind(int kind) {
+    switch (kind) {
+        case 1: return "symbol-file";
+        case 2: return "symbol-module";
+        case 3: return "symbol-namespace";
+        case 4: return "symbol-package";
+        case 5: return "symbol-class";
+        case 6: return "symbol-method";
+        case 7: return "symbol-property";
+        case 8: return "symbol-field";
+        case 9: return "symbol-constructor";
+        case 10: return "symbol-enum";
+        case 11: return "symbol-interface";
+        case 12: return "symbol-function";
+        case 13: return "symbol-variable";
+        case 14: return "symbol-constant";
+        case 15: return "symbol-string";
+        case 16: return "symbol-number";
+        case 17: return "symbol-boolean";
+        case 18: return "symbol-array";
+        case 19: return "symbol-object";
+        case 20: return "symbol-key";
+        case 21: return "symbol-null";
+        case 22: return "symbol-enum-member";
+        case 23: return "symbol-struct";
+        case 24: return "symbol-event";
+        case 25: return "symbol-operator";
+        case 26: return "symbol-type-parameter";
+        default: return "symbol-property";
+    }
+}
+
+const char *outlineVariantForKind(int kind) {
+    switch (kind) {
+        case 6:
+        case 9:
+        case 12: return "symbol-purple";
+        case 7:
+        case 8:
+        case 11:
+        case 13: return "symbol-blue";
+        case 5:
+        case 10: return "symbol-orange";
+        default: return "normal";
+    }
+}
+
+bool outlineHasChildren(int symbolIndex) {
+    return symbolIndex >= 0 && symbolIndex + 1 < static_cast<int>(g_lspSymbols.size()) &&
+           g_lspSymbols[static_cast<size_t>(symbolIndex + 1)].depth >
+               g_lspSymbols[static_cast<size_t>(symbolIndex)].depth;
+}
+
+void paintOutlinePane(const Layout &l) {
+    if (l.outlineHeader.bottom <= l.outlineHeader.top) return;
+    fillRect(l.outlineHeader, g_theme.sideBarBackground);
+    fillRect(l.outlineBody, g_theme.sideBarBackground);
+    fillRect(l.outlineSash, g_theme.sideBarBackground);
+    RECT sashLine{l.outlineSash.left, l.outlineSash.bottom - 1, l.outlineSash.right,
+                  l.outlineSash.bottom};
+    fillRect(sashLine, g_theme.border);
+    paintViewPaneHeader(l.outlineHeader, l.outlineBody, nc::T(nc::Str::Outline),
+                        {"collapse-all", "expand-all"}, &g_outlineActions, true);
+
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int top = l.outlineBody.top;
+    const int first = rowHeight > 0 ? g_outlineScroll / rowHeight : 0;
+    const int offset = rowHeight > 0 ? g_outlineScroll % rowHeight : 0;
+    g_outlineRowRects.clear();
+    g_outlineTwistyRects.clear();
+    int y = top - offset;
+    const bool focused = GetFocus() == g_main;
+    for (int row = first; row < static_cast<int>(g_outlineRows.size()); ++row) {
+        if (y + rowHeight > l.outlineBody.bottom) break;
+        const int symbolIndex = g_outlineRows[static_cast<size_t>(row)];
+        if (symbolIndex < 0 || symbolIndex >= static_cast<int>(g_lspSymbols.size())) break;
+        const nc::LspSymbol &symbol = g_lspSymbols[static_cast<size_t>(symbolIndex)];
+        RECT item{l.outlineBody.left, y, l.outlineBody.right, y + rowHeight};
+        const bool selected = row == g_outlineSelectedRow;
+        if (selected) {
+            fillRect(item, focused ? g_theme.listActiveSelectionBackground
+                                   : g_theme.listInactiveSelectionBackground);
+        }
+        const nc::Rgba foreground = selected ? g_theme.listActiveSelectionForeground
+                                             : g_theme.foreground;
+        const int indent = S(g_theme.treeIndent) * (symbol.depth + 1);
+        const bool children = outlineHasChildren(symbolIndex);
+        const bool collapsed = g_outlineCollapsed.count(outlineSymbolKey(symbol)) != 0;
+        RECT twisty{};
+        if (children) {
+            twisty = RECT{l.outlineBody.left + indent + S(g_theme.listTwistyInset), y,
+                          l.outlineBody.left + indent + S(g_theme.listTwistyInset) +
+                              S(g_theme.listTwistySize),
+                          y + rowHeight};
+            drawIconVariant(collapsed ? "chevron-right" : "chevron-down", twisty, "normal", 16);
+        }
+        const int iconLeft = l.outlineBody.left + indent + S(g_theme.listTwistySize) +
+                             S(g_theme.listTwistyPadRight);
+        RECT icon{iconLeft, y, iconLeft + S(g_theme.listIconSize), y + rowHeight};
+        drawIconVariant(outlineIconForKind(symbol.kind), icon,
+                        selected ? "active" : outlineVariantForKind(symbol.kind), 16);
+        const int labelLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
+        const std::wstring name = widen(symbol.name);
+        const float nameWidth = measureText(g_fmtUi, name);
+        drawText(name, g_fmtUi, foreground, static_cast<float>(labelLeft),
+                 static_cast<float>(y),
+                 static_cast<float>(l.outlineBody.right - labelLeft),
+                 static_cast<float>(rowHeight));
+        if (!symbol.detail.empty() && labelLeft + static_cast<int>(nameWidth) + S(8) <
+                                         l.outlineBody.right) {
+            drawText(widen(symbol.detail), g_fmtUiDescription, g_theme.descriptionForeground,
+                     static_cast<float>(labelLeft) + nameWidth + S(8), static_cast<float>(y),
+                     static_cast<float>(l.outlineBody.right) -
+                         (static_cast<float>(labelLeft) + nameWidth + S(8)),
+                     static_cast<float>(rowHeight));
+        }
+        g_outlineRowRects.push_back(item);
+        g_outlineTwistyRects.push_back(twisty);
+        y += rowHeight;
+    }
+    if (g_outlineRows.empty()) {
+        drawText(nc::T(nc::Str::NoSymbolsFound), g_fmtUi, g_theme.descriptionForeground,
+                 static_cast<float>(l.outlineBody.left + S(g_theme.graphHeaderTitleInset)),
+                 static_cast<float>(l.outlineBody.top),
+                 static_cast<float>(l.outlineBody.right - l.outlineBody.left),
+                 static_cast<float>(rowHeight));
     }
 }
 
@@ -7540,6 +7804,7 @@ void paintSidebar(const Layout &l) {    if (!g_sidebarVisible) {
         searchHideEdits();
         paintExplorerTree(l, contentTop);
         explorerPositionEdit();
+        paintOutlinePane(l);
     }
 
     RECT sep = {l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
@@ -7591,7 +7856,8 @@ void paintTabStripGroup(const RECT &strip, int group) {
         // never narrower than its label plus its icon and action strip. The sum
         // mirrors exactly what the paint path spends: paddingLeft, icon, gap,
         // label and the reserved action strip. Pinned tabs are icon-only.
-        const float titleWidth = measureText(g_fmtUi, tab.title);
+        IDWriteTextFormat *tabFormat = tab.preview ? g_fmtUiItalic : g_fmtUi;
+        const float titleWidth = measureText(tabFormat, tab.title);
         const int fitContent = paddingLeft + iconSize + iconGap +
                                static_cast<int>(titleWidth) + actionsWidth;
         int width = std::max({minWidth, fitWidth, fitContent});
@@ -7640,9 +7906,9 @@ void paintTabStripGroup(const RECT &strip, int group) {
         const int labelRight = box.right - (showActions ? actionsWidth : paddingLeft);
 
         if (!tab.pinned) {
-            drawText(elideText(tab.title, g_fmtUi,
+            drawText(elideText(tab.title, tabFormat,
                                static_cast<float>(std::max(0, labelRight - contentLeft))),
-                     g_fmtUi, foreground, static_cast<float>(contentLeft),
+                     tabFormat, foreground, static_cast<float>(contentLeft),
                      static_cast<float>(box.top),
                      static_cast<float>(std::max(0, labelRight - contentLeft)),
                      static_cast<float>(box.bottom - box.top));
@@ -7699,6 +7965,9 @@ void paintTabStrip(const Layout &l) {
     if (g_split) paintTabStripGroup(l.tabStrip2, 1);
     if (g_split) {
         fillRect(l.splitter, g_theme.border);
+    }
+    if (g_tabDrag.dragging && g_tabDrag.indicatorValid) {
+        fillRect(g_tabDrag.indicator, g_theme.tabDragAndDropBorder);
     }
     // The editor-mode picker is no longer drawn here: VS Code moved it to the
     // breadcrumbs bar as `.breadcrumbs-editor-type` (see paintBreadcrumbs), so the
@@ -8879,11 +9148,27 @@ HWND createTabEditor(bool styleless) {
     }
     SetWindowSubclass(editor, editorSubclass, 1, 0);
     enableTouchInput(editor);
+    DragAcceptFiles(editor, TRUE);
     return editor;
+}
+
+void outlineActiveFileChanged(const std::wstring &path) {
+    if (g_outlineFile != path) {
+        g_outlineFile = path;
+        g_outlineCollapsed.clear();
+        g_outlineRows.clear();
+        g_outlineSelectedRow = -1;
+        g_outlineScroll = 0;
+        g_lspSymbols.clear();
+    }
+    outlineScheduleRefresh();
 }
 
 void activateTab(int index) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+    if (g_snippet.active) g_snippet = ActiveSnippet{};
+    signatureHelpHide();
+    if (g_suggestDocs.visible()) g_suggestDocs.hide();
 
     const Tab &target = g_tabs[static_cast<size_t>(index)];
     if (index == g_activeTab && target.group == g_activeGroup) return;
@@ -8905,6 +9190,7 @@ void activateTab(int index) {
     g_dirty = target.dirty;
     g_minimap.invalidate();
     syncLspToActiveTab();
+    outlineActiveFileChanged(g_filePath);
 
     layoutChildren();
     updateMarkdownPreview(true);
@@ -10066,7 +10352,11 @@ void formatDocument() {
 void lspPump() {
     if (!g_lsp.running()) return;
     nc::LspEvents events = g_lsp.pump();
-    if (events.serverReady) g_lspReady = true;
+    if (events.serverReady) {
+        g_lspReady = true;
+        outlineScheduleRefresh();
+    }
+    signatureHelpOnAnswer(events);
     if (!events.initializeError.empty()) {
         // The handshake was rejected: stop pretending the server is usable, otherwise
         // every later request silently does nothing and the only symptom is "nothing
@@ -10086,6 +10376,7 @@ void lspPump() {
     }
     if (events.symbolsAnswered) {
         g_lspSymbols = std::move(events.symbols);
+        rebuildOutlineRows();
         if (g_paletteMode == PaletteSymbols) buildSymbolPalette();
     }
     if (events.codeActionsAnswered) {
@@ -10148,16 +10439,19 @@ void lspPump() {
         // by the suggest-widget renderer, the two columns VS Code's list fills
         // from the same fields.
         std::vector<nc::SuggestItem> filtered;
+        std::vector<nc::LspCompletionItem> filteredLsp;
         filtered.reserve(events.completion.size());
+        filteredLsp.reserve(events.completion.size());
         std::string commitCharacters;
         for (const nc::LspCompletionItem &item : events.completion) {
             if (typed.size() > item.label.size()) continue;
             if (_strnicmp(item.label.c_str(), typed.c_str(), typed.size()) != 0) continue;
             nc::SuggestItem entry;
             entry.label = item.label;
-            entry.detail = item.detail;
+            entry.detail = item.detail.empty() ? item.labelDetailsDetail : item.detail;
             entry.kind = item.kind;
             filtered.push_back(std::move(entry));
+            filteredLsp.push_back(item);
             for (const char c : item.commitCharacters) {
                 if (c && commitCharacters.find(c) == std::string::npos) {
                     commitCharacters.push_back(c);
@@ -10166,7 +10460,20 @@ void lspPump() {
         }
         if (!filtered.empty()) {
             SendMessageW(g_editor, SCI_AUTOCSETTYPESEPARATOR, '\x01', 0);
-            showSuggest(g_editor, filtered, static_cast<size_t>(prefix), commitCharacters);
+            showSuggest(g_editor, filtered, static_cast<size_t>(prefix), commitCharacters,
+                        &filteredLsp);
+        }
+    }
+    if (events.completionResolveAnswered) {
+        if (events.completionResolveToken == g_suggestResolveToken) {
+            const int row = g_suggestResolveRow;
+            if (events.completionResolved && row >= 0 &&
+                row < static_cast<int>(g_suggestLspItems.size())) {
+                g_suggestLspItems[static_cast<size_t>(row)] = *events.completionResolved;
+            }
+            g_suggestResolveToken = 0;
+            g_suggestResolveRow = -1;
+            updateSuggestDocsForSelection();
         }
     }
     if (events.hoverAnswered) {
@@ -10198,6 +10505,539 @@ void lspPump() {
             g_lastHoverText.clear();
         }
     }
+}
+
+// ---------------------------------------------------------------- outline view
+
+std::wstring outlineSymbolKey(const nc::LspSymbol &symbol) {
+    return widen(symbol.name) + L"\x1f" + std::to_wstring(symbol.depth) + L"\x1f" +
+           std::to_wstring(symbol.line) + L"\x1f" + std::to_wstring(symbol.character);
+}
+
+void rebuildOutlineRows() {
+    g_outlineRows.clear();
+    struct StackEntry {
+        int depth = 0;
+        bool collapsed = false;
+    };
+    std::vector<StackEntry> stack;
+    for (int i = 0; i < static_cast<int>(g_lspSymbols.size()); ++i) {
+        const nc::LspSymbol &symbol = g_lspSymbols[static_cast<size_t>(i)];
+        while (!stack.empty() && stack.back().depth >= symbol.depth) stack.pop_back();
+        bool hidden = false;
+        for (const StackEntry &entry : stack) {
+            if (entry.collapsed) {
+                hidden = true;
+                break;
+            }
+        }
+        if (!hidden) g_outlineRows.push_back(i);
+        stack.push_back(StackEntry{symbol.depth,
+                                    g_outlineCollapsed.count(outlineSymbolKey(symbol)) != 0});
+    }
+    if (g_outlineSelectedRow >= static_cast<int>(g_outlineRows.size())) {
+        g_outlineSelectedRow = g_outlineRows.empty() ? -1 : 0;
+    }
+    const Layout layout = computeLayout(g_main);
+    const int bodyHeight = std::max(1, static_cast<int>(layout.outlineBody.bottom - layout.outlineBody.top));
+    const int rowHeight = std::max(1, S(g_theme.listRowHeight));
+    const int maxScroll =
+        std::max(0, static_cast<int>(g_outlineRows.size()) * rowHeight - bodyHeight);
+    g_outlineScroll = std::clamp(g_outlineScroll, 0, maxScroll);
+}
+
+void outlineRequestSymbols() {
+    if (!g_lspReady || !g_lsp.running() || !g_editor || g_filePath.empty()) return;
+    g_lsp.requestDocumentSymbols(g_filePath);
+}
+
+void outlineScheduleRefresh() {
+    if (!g_main) return;
+    KillTimer(g_main, 53);
+    SetTimer(g_main, 53, 350, nullptr);
+}
+
+// ---------------------------------------------------------------- signature help
+//
+// parameterHintsModel.ts: server-supplied trigger characters, 120 ms debounce,
+// explicit Ctrl+Shift+Space, overload selection with Up/Down (cycle=true).
+// The widget is an owned HoverPanel anchored at the caret; the active parameter
+// documentation precedes the signature documentation (parameterHintsWidget.ts:
+// 217-241).
+
+std::wstring signatureMarkdownForCurrent() {
+    if (!g_signatureHelp || g_signatureHelp->signatures.empty()) return {};
+    const size_t count = g_signatureHelp->signatures.size();
+    const size_t selected = static_cast<size_t>(
+        std::clamp(g_signatureSelected, 0, static_cast<int>(count) - 1));
+    const nc::LspSignatureInformation &signature = g_signatureHelp->signatures[selected];
+    std::wstring markdown;
+    if (count > 1) {
+        wchar_t counter[32]{};
+        swprintf_s(counter, L"%zu/%zu", selected + 1, count);
+        markdown += counter;
+        markdown += L"\n\n";
+    }
+    markdown += L"```\n";
+    markdown += widen(signature.label);
+    markdown += L"\n```\n\n";
+    const int activeParameter =
+        signature.activeParameter >= 0 ? signature.activeParameter
+                                       : g_signatureHelp->activeParameter;
+    if (activeParameter >= 0 &&
+        activeParameter < static_cast<int>(signature.parameters.size())) {
+        const nc::LspParameterInformation &parameter =
+            signature.parameters[static_cast<size_t>(activeParameter)];
+        std::string label = parameter.label;
+        if (label.empty() && parameter.hasLabelOffsets) {
+            const int start = nc::LspClient::utf16ToByteOffset(signature.label, parameter.labelStart);
+            const int end = nc::LspClient::utf16ToByteOffset(signature.label, parameter.labelEnd);
+            if (start >= 0 && end > start) label = signature.label.substr(static_cast<size_t>(start),
+                                                                           static_cast<size_t>(end - start));
+        }
+        if (!label.empty()) {
+            markdown += L"**";
+            markdown += widen(label);
+            markdown += L"**\n\n";
+        }
+        if (!parameter.documentation.empty()) {
+            markdown += widen(parameter.documentation);
+            markdown += L"\n\n";
+        }
+    }
+    if (!signature.documentation.empty()) markdown += widen(signature.documentation);
+    return markdown;
+}
+
+void signatureHelpClear() {
+    g_signatureHelp.reset();
+    g_signatureSelected = 0;
+    g_signaturePending = false;
+    g_signatureVisible = false;
+    if (g_signaturePanel.visible()) g_signaturePanel.hide();
+}
+
+void signatureHelpHide() {
+    signatureHelpClear();
+}
+
+void signatureHelpShow() {
+    if (!g_editor || !g_signatureHelp || g_signatureHelp->signatures.empty()) {
+        signatureHelpHide();
+        return;
+    }
+    const std::wstring markdown = signatureMarkdownForCurrent();
+    if (markdown.empty()) {
+        signatureHelpHide();
+        return;
+    }
+    const long long caret =
+        static_cast<long long>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const long long line = static_cast<long long>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(caret), 0));
+    POINT point{};
+    point.x = static_cast<LONG>(
+        SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(caret)));
+    point.y = static_cast<LONG>(
+        SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(caret)));
+    ClientToScreen(g_editor, &point);
+    const int height = std::max<int>(
+        S(g_theme.uiFontSizePx), static_cast<int>(SendMessageW(
+                                     g_editor, SCI_TEXTHEIGHT, static_cast<WPARAM>(line), 0)));
+    RECT anchor{point.x, point.y, point.x + S(120), point.y + height};
+    if (!g_signaturePanel.hwnd() && !g_signaturePanel.create(g_main)) return;
+    g_signaturePanel.setTheme(g_theme);
+    g_signaturePanel.setDpi(g_dpi);
+    g_signaturePanel.show(anchor, markdown);
+    g_signatureVisible = true;
+}
+
+void signatureHelpOnAnswer(const nc::LspEvents &events) {
+    if (!events.signatureHelpAnswered || !g_signaturePending) return;
+    g_signaturePending = false;
+    if (!events.signatureHelp || events.signatureHelp->signatures.empty()) {
+        signatureHelpClear();
+        return;
+    }
+    g_signatureHelp = *events.signatureHelp;
+    if (g_signatureSelected < 0 ||
+        g_signatureSelected >= static_cast<int>(g_signatureHelp->signatures.size())) {
+        g_signatureSelected = std::clamp(g_signatureHelp->activeSignature, 0,
+                                         static_cast<int>(g_signatureHelp->signatures.size()) - 1);
+    }
+    signatureHelpShow();
+}
+
+void requestSignatureHelpAt(int triggerKind, int triggerCharacter, bool isRetrigger) {
+    if (!g_editor || g_filePath.empty() || !g_lsp.running() || !g_lspReady) return;
+    const Sci_Position position = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position line = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (line < 0 || lineStart < 0) return;
+    const std::string lineText = lineUtf8(static_cast<int>(line));
+    const int character = byteToUtf16(lineText, static_cast<int>(position - lineStart));
+    int activeSignature = -1;
+    int activeParameter = -1;
+    if (isRetrigger && g_signatureHelp && !g_signatureHelp->signatures.empty()) {
+        activeSignature = std::clamp(g_signatureSelected, 0,
+                                     static_cast<int>(g_signatureHelp->signatures.size()) - 1);
+        const nc::LspSignatureInformation &signature =
+            g_signatureHelp->signatures[static_cast<size_t>(activeSignature)];
+        activeParameter = signature.activeParameter >= 0 ? signature.activeParameter
+                                                         : g_signatureHelp->activeParameter;
+    }
+    g_lsp.requestSignatureHelp(g_filePath, static_cast<int>(line), character, triggerKind,
+                               triggerCharacter > 0 && triggerCharacter < 128
+                                   ? std::string(1, static_cast<char>(triggerCharacter))
+                                   : std::string(),
+                               isRetrigger, activeSignature, activeParameter);
+    g_signaturePending = true;
+}
+
+void requestSignatureHelpExplicit() {
+    if (!g_editor || g_filePath.empty()) return;
+    ensureLspFor(activeLanguage());
+    if (!g_lsp.running() || !g_lspReady) return;
+    requestSignatureHelpAt(1, 0, false);
+}
+
+void signatureHelpForChar(int ch) {
+    if (!g_editor || g_filePath.empty() || !g_lsp.running() || !g_lspReady) return;
+    const char c = static_cast<char>(ch & 0x7F);
+    auto contains = [](const std::vector<std::string> &list, char value) {
+        for (const std::string &entry : list) {
+            if (entry.size() == 1 && entry[0] == value) return true;
+        }
+        return false;
+    };
+    const bool trigger = c && contains(g_lsp.signatureHelpTriggerCharacters(), c);
+    const bool retrigger =
+        g_signatureVisible && c && contains(g_lsp.signatureHelpRetriggerCharacters(), c);
+    if (trigger || retrigger) {
+        requestSignatureHelpAt(2, static_cast<unsigned char>(c), g_signatureVisible);
+    } else if (g_signatureVisible) {
+        requestSignatureHelpAt(3, 0, true);
+    }
+}
+
+// -------------------------------------------------------- completions and snippets
+
+// LSP line/character (UTF-16 columns) -> byte offset in the active document.
+long long lspPositionToOffset(int line, int character) {
+    if (!g_editor) return -1;
+    const long long lineStart = static_cast<long long>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (lineStart < 0) return -1;
+    const std::string text = lineUtf8(line);
+    return lineStart + nc::LspClient::utf16ToByteOffset(text, character);
+}
+
+void outlineOpenSymbol(int index, bool selectFullRange) {
+    if (!g_editor || index < 0 || index >= static_cast<int>(g_lspSymbols.size())) return;
+    const nc::LspSymbol &symbol = g_lspSymbols[static_cast<size_t>(index)];
+    long long start = -1;
+    long long end = -1;
+    if (selectFullRange) {
+        start = lspPositionToOffset(symbol.rangeStartLine, symbol.rangeStartCharacter);
+        end = lspPositionToOffset(symbol.rangeEndLine, symbol.rangeEndCharacter);
+    } else {
+        start = lspPositionToOffset(symbol.line, symbol.character);
+        end = start;
+    }
+    if (start < 0 || end < 0) return;
+    if (end < start) std::swap(start, end);
+    SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(start), static_cast<LPARAM>(end));
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    SetFocus(g_editor);
+}
+
+nc::SnippetContext snippetContextForCompletion(HWND editor) {
+    nc::SnippetContext context;
+    if (!editor) return context;
+    const long long start =
+        static_cast<long long>(SendMessageW(editor, SCI_GETSELECTIONSTART, 0, 0));
+    const long long end =
+        static_cast<long long>(SendMessageW(editor, SCI_GETSELECTIONEND, 0, 0));
+    if (end > start) {
+        const std::string document = editorText(editor);
+        if (start >= 0 && end <= static_cast<long long>(document.size())) {
+            context.selectedText = document.substr(static_cast<size_t>(start),
+                                                   static_cast<size_t>(end - start));
+        }
+    }
+    const long long caret =
+        static_cast<long long>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    const long long line =
+        static_cast<long long>(SendMessageW(editor, SCI_LINEFROMPOSITION,
+                                            static_cast<WPARAM>(caret), 0));
+    context.lineIndex = static_cast<int>(line);
+    context.lineNumber = static_cast<int>(line) + 1;
+    context.currentLine = lineUtf8(static_cast<int>(line));
+    const long long wordStart = static_cast<long long>(
+        SendMessageW(editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(caret), 1));
+    const long long wordEnd = static_cast<long long>(
+        SendMessageW(editor, SCI_WORDENDPOSITION, static_cast<WPARAM>(caret), 1));
+    if (wordEnd > wordStart) {
+        const std::string document = editorText(editor);
+        if (wordStart >= 0 && wordEnd <= static_cast<long long>(document.size())) {
+            context.currentWord = document.substr(static_cast<size_t>(wordStart),
+                                                  static_cast<size_t>(wordEnd - wordStart));
+        }
+    }
+    if (!g_filePath.empty()) {
+        const std::filesystem::path path(g_filePath);
+        context.filename = narrow(path.filename().wstring());
+        context.filenameBase = narrow(path.stem().wstring());
+        context.directory = narrow(path.parent_path().wstring());
+        context.filepath = narrow(g_filePath);
+    }
+    return context;
+}
+
+void snippetClearRanges() {
+    g_snippet = ActiveSnippet{};
+}
+
+void snippetSelectCurrentGroup() {
+    if (!g_editor || !g_snippet.active || g_snippet.order.empty()) return;
+    if (g_snippet.group < 0 || g_snippet.group >= static_cast<int>(g_snippet.order.size())) {
+        snippetClearRanges();
+        return;
+    }
+    const int index = g_snippet.order[static_cast<size_t>(g_snippet.group)];
+    for (const ActiveSnippetRange &range : g_snippet.ranges) {
+        if (range.index != index) continue;
+        SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(range.start),
+                     static_cast<LPARAM>(range.end));
+        SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+        return;
+    }
+    // A group whose placeholder disappeared still advances on the next Tab.
+}
+
+bool snippetAdvance(bool forward) {
+    if (!g_snippet.active || !g_editor) return false;
+    int next = g_snippet.group + (forward ? 1 : -1);
+    while (next >= 0 && next < static_cast<int>(g_snippet.order.size())) {
+        const int index = g_snippet.order[static_cast<size_t>(next)];
+        const bool hasRange = std::any_of(g_snippet.ranges.begin(), g_snippet.ranges.end(),
+                                          [index](const ActiveSnippetRange &r) {
+                                              return r.index == index;
+                                          });
+        if (hasRange) {
+            g_snippet.group = next;
+            snippetSelectCurrentGroup();
+            return true;
+        }
+        next += forward ? 1 : -1;
+    }
+    snippetClearRanges();
+    return false;
+}
+
+// Scintilla's SCN_MODIFIED reports each insertion/deletion. Keep placeholder
+// ranges in step so Tab still finds them after the user edits a default.
+void snippetApplyModification(long long position, long long length, bool insert) {
+    if (!g_snippet.active || length < 0 || position < 0) return;
+    for (ActiveSnippetRange &range : g_snippet.ranges) {
+        if (insert) {
+            if (range.start == range.end && position == range.start) {
+                range.end += length;
+            } else if (position <= range.start) {
+                range.start += length;
+                range.end += length;
+            } else if (position < range.end) {
+                range.end += length;
+            } else if (position == range.end) {
+                range.end += length;
+            }
+        } else {
+            const long long deletedEnd = position + length;
+            if (deletedEnd <= range.start) {
+                range.start -= length;
+                range.end -= length;
+            } else if (position >= range.end) {
+                // Deletion after the range leaves it unchanged.
+            } else if (position <= range.start && deletedEnd >= range.end) {
+                range.start = position;
+                range.end = position;
+            } else if (position <= range.start) {
+                range.end -= deletedEnd - range.start;
+                range.start = position;
+            } else if (position < range.end) {
+                range.end = std::max(position, range.end - (std::min(deletedEnd, range.end) -
+                                                            position));
+            }
+        }
+        range.start = std::max<long long>(0, range.start);
+        range.end = std::max(range.start, range.end);
+    }
+}
+
+void updateSuggestDocsForSelection();
+
+bool lspCompletionNeedsCustom(const nc::LspCompletionItem &item) {
+    return item.insertTextFormat == 2 || item.textEdit.has_value() ||
+           !item.additionalTextEdits.empty() ||
+           (!item.insertText.empty() && item.insertText != item.label);
+}
+
+long long applyCompletionText(HWND editor, const nc::LspCompletionItem &item,
+                              bool &snippetStarted) {
+    snippetStarted = false;
+    snippetClearRanges();
+    if (!editor) return -1;
+    const long long caret =
+        static_cast<long long>(SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    long long primaryStart = static_cast<long long>(
+        SendMessageW(editor, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(caret), 1));
+    long long primaryEnd = caret;
+    std::string insertSource;
+    if (item.textEdit) {
+        primaryStart = lspPositionToOffset(item.textEdit->startLine, item.textEdit->startChar);
+        primaryEnd = lspPositionToOffset(item.textEdit->endLine, item.textEdit->endChar);
+        insertSource = item.textEdit->newText;
+    } else {
+        insertSource = item.insertText.empty() ? item.label : item.insertText;
+    }
+    if (primaryStart < 0 || primaryEnd < 0) return -1;
+    if (primaryEnd < primaryStart) std::swap(primaryStart, primaryEnd);
+
+    nc::SnippetExpansion expansion;
+    bool snippet = item.insertTextFormat == 2;
+    std::string inserted = insertSource;
+    if (snippet) {
+        const nc::SnippetContext context = snippetContextForCompletion(editor);
+        if (!nc::expandSnippet(insertSource, context, expansion)) {
+            snippet = false;
+            inserted = insertSource;
+            expansion = nc::SnippetExpansion{};
+        } else {
+            inserted = expansion.text;
+        }
+    }
+
+    struct AbsEdit {
+        long long start = 0;
+        long long end = 0;
+        std::string text;
+        bool primary = false;
+    };
+    std::vector<AbsEdit> edits;
+    edits.push_back(AbsEdit{primaryStart, primaryEnd, inserted, true});
+    for (const nc::LspTextEdit &extra : item.additionalTextEdits) {
+        const long long extraStart = lspPositionToOffset(extra.startLine, extra.startChar);
+        const long long extraEnd = lspPositionToOffset(extra.endLine, extra.endChar);
+        if (extraStart < 0 || extraEnd < 0) continue;
+        const long long start = std::min(extraStart, extraEnd);
+        const long long end = std::max(extraStart, extraEnd);
+        // VS Code applies additional edits around the insertion; overlapping edits
+        // would corrupt offsets, so skip those instead of applying a bad patch.
+        if (end > primaryStart && start < primaryEnd) continue;
+        edits.push_back(AbsEdit{start, end, extra.newText, false});
+    }
+    long long shiftBeforePrimary = 0;
+    for (const AbsEdit &edit : edits) {
+        if (!edit.primary && edit.start < primaryStart) {
+            shiftBeforePrimary += static_cast<long long>(edit.text.size()) -
+                                  (edit.end - edit.start);
+        }
+    }
+    const long long finalPrimaryStart = primaryStart + shiftBeforePrimary;
+
+    std::sort(edits.begin(), edits.end(), [](const AbsEdit &a, const AbsEdit &b) {
+        if (a.start != b.start) return a.start > b.start;
+        return a.primary;
+    });
+    const long long documentLength =
+        static_cast<long long>(SendMessageW(editor, SCI_GETLENGTH, 0, 0));
+    SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+    for (const AbsEdit &edit : edits) {
+        const long long start = std::clamp(edit.start, 0ll, documentLength);
+        const long long end = std::clamp(edit.end, start, documentLength);
+        SendMessageW(editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(start),
+                     static_cast<LPARAM>(end));
+        SendMessageW(editor, SCI_REPLACETARGET, static_cast<WPARAM>(edit.text.size()),
+                     reinterpret_cast<LPARAM>(edit.text.c_str()));
+    }
+    SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+
+    if (snippet && !expansion.tabstopOrder.empty()) {
+        g_snippet = ActiveSnippet{};
+        g_snippet.active = true;
+        g_snippet.order = expansion.tabstopOrder;
+        g_snippet.group = 0;
+        for (const nc::SnippetRange &range : expansion.ranges) {
+            ActiveSnippetRange absolute;
+            absolute.index = range.index;
+            absolute.start = finalPrimaryStart + range.start;
+            absolute.end = finalPrimaryStart + range.end;
+            g_snippet.ranges.push_back(absolute);
+        }
+        snippetStarted = true;
+        snippetSelectCurrentGroup();
+    } else {
+        snippetClearRanges();
+        SendMessageW(editor, SCI_GOTOPOS,
+                     static_cast<WPARAM>(finalPrimaryStart + static_cast<long long>(inserted.size())),
+                     0);
+        SendMessageW(editor, SCI_SCROLLCARET, 0, 0);
+    }
+    if (!g_filePath.empty() && g_lsp.running()) {
+        g_lsp.didChange(g_filePath, documentText());
+    }
+    return finalPrimaryStart + static_cast<long long>(inserted.size());
+}
+
+bool applyLspCompletionRow(HWND editor, int row) {
+    if (row < 0 || row >= static_cast<int>(g_suggestLspItems.size())) return false;
+    const nc::LspCompletionItem item = g_suggestLspItems[static_cast<size_t>(row)];
+    bool snippetStarted = false;
+    const long long result = applyCompletionText(editor, item, snippetStarted);
+    (void)result;
+    return true;
+}
+
+void updateSuggestDocsForSelection() {
+    if (!g_editor || g_suggestLspItems.empty() || !SendMessageW(g_editor, SCI_AUTOCACTIVE, 0, 0)) {
+        if (g_suggestDocs.visible()) g_suggestDocs.hide();
+        return;
+    }
+    const int row = static_cast<int>(SendMessageW(g_editor, SCI_AUTOCGETCURRENT, 0, 0));
+    if (row < 0 || row >= static_cast<int>(g_suggestLspItems.size())) {
+        if (g_suggestDocs.visible()) g_suggestDocs.hide();
+        return;
+    }
+    const nc::LspCompletionItem &item = g_suggestLspItems[static_cast<size_t>(row)];
+    // completionItem/resolve is requested when the item has focus, even when the
+    // docs panel is currently hidden (suggestWidget.ts:369-447).
+    if (item.documentation.empty() && g_lsp.completionResolveProvider() &&
+        !item.rawJson.empty() && g_suggestResolveToken == 0 &&
+        row < static_cast<int>(g_suggestResolveRequested.size()) &&
+        !g_suggestResolveRequested[static_cast<size_t>(row)]) {
+        g_suggestResolveRequested[static_cast<size_t>(row)] = true;
+        g_suggestResolveToken = ++g_suggestNextResolveToken;
+        g_suggestResolveRow = row;
+        g_lsp.requestCompletionResolve(g_suggestResolveToken, item.rawJson);
+    }
+    std::wstring markdown;
+    if (!item.detail.empty()) markdown += widen(item.detail);
+    if (!item.documentation.empty()) {
+        if (!markdown.empty()) markdown += L"\n\n";
+        markdown += widen(item.documentation);
+    }
+    if (markdown.empty()) {
+        if (g_suggestDocs.visible()) g_suggestDocs.hide();
+        return;
+    }
+    HWND popup = nc::suggestPopupWindow();
+    if (!popup) return;
+    RECT list{};
+    GetWindowRect(popup, &list);
+    g_suggestDocs.showSuggestionDocs(list, markdown);
 }
 
 void requestDefinition() {
@@ -11307,6 +12147,7 @@ void toggleSplit() {
         if (g_activeTab >= 0) {
             g_tabs[static_cast<size_t>(g_activeTab)].group = 1;
             g_groupActive[1] = g_activeTab;
+            g_activeGroup = 1;  // Split Editor focuses the new group.
         }
         // With a single tab the left group stays empty; opening a file while it
         // has focus puts the new document there.
@@ -11319,23 +12160,274 @@ void toggleSplit() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// Tab-order helpers shared by preview replacement and drag/drop. The vector is
+// reordered by a permutation while every active editor is tracked by its HWND,
+// so g_activeTab / g_groupActive cannot point at the wrong tab after a move.
+void applyTabOrder(const std::vector<int> &order) {
+    if (order.size() != g_tabs.size()) return;
+    HWND activeEditor = (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size()))
+                            ? g_tabs[static_cast<size_t>(g_activeTab)].editor
+                            : nullptr;
+    HWND groupEditor[2] = {nullptr, nullptr};
+    for (int group = 0; group < 2; ++group) {
+        const int index = g_groupActive[group];
+        if (index >= 0 && index < static_cast<int>(g_tabs.size())) {
+            groupEditor[group] = g_tabs[static_cast<size_t>(index)].editor;
+        }
+    }
+    std::vector<Tab> reordered;
+    reordered.reserve(g_tabs.size());
+    for (int oldIndex : order) reordered.push_back(std::move(g_tabs[static_cast<size_t>(oldIndex)]));
+    g_tabs = std::move(reordered);
+    auto indexOfEditor = [&](HWND editor) {
+        if (!editor) return -1;
+        for (size_t i = 0; i < g_tabs.size(); ++i) {
+            if (g_tabs[i].editor == editor) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    g_activeTab = indexOfEditor(activeEditor);
+    g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
+    for (int group = 0; group < 2; ++group) g_groupActive[group] = indexOfEditor(groupEditor[group]);
+}
+
+int tabPositionInGroup(int index) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return 0;
+    const int group = g_tabs[static_cast<size_t>(index)].group;
+    int position = 0;
+    for (int i = 0; i < index; ++i) {
+        if (g_tabs[static_cast<size_t>(i)].group == group) ++position;
+    }
+    return position;
+}
+
+void moveTabTo(int index, int targetGroup, int targetPosition) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+    targetGroup = std::clamp(targetGroup, 0, 1);
+    if (g_tabs[static_cast<size_t>(index)].group == targetGroup &&
+        tabPositionInGroup(index) == targetPosition) {
+        return;
+    }
+    g_tabs[static_cast<size_t>(index)].group = targetGroup;
+    std::vector<int> order;
+    order.reserve(g_tabs.size());
+    int seen = 0;
+    bool inserted = false;
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        if (i == index) continue;
+        if (!inserted && g_tabs[static_cast<size_t>(i)].group == targetGroup &&
+            seen == targetPosition) {
+            order.push_back(index);
+            inserted = true;
+        }
+        if (g_tabs[static_cast<size_t>(i)].group == targetGroup) ++seen;
+        order.push_back(i);
+    }
+    if (!inserted) {
+        int lastTarget = -1;
+        for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+            if (g_tabs[static_cast<size_t>(order[static_cast<size_t>(i)])].group == targetGroup) {
+                lastTarget = i;
+            }
+        }
+        const int insertAt = lastTarget >= 0 ? lastTarget + 1
+                                             : static_cast<int>(order.size());
+        order.insert(order.begin() + insertAt, index);
+    }
+    applyTabOrder(order);
+}
+
+struct OpenTabOptions {
+    bool preview = false;
+    int group = -1;       // -1 = the active group
+    bool focusEditor = true;
+};
+OpenTabOptions g_openTabOptions;
+
+int previewTabInGroup(int group) {
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        if (g_tabs[static_cast<size_t>(i)].group == group &&
+            g_tabs[static_cast<size_t>(i)].preview) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// A new tab has just been appended and made active. A preview tab replaces the
+// group's previous preview in place (editorGroupModel.ts:290-383): close the old
+// one (clean, because editing auto-pins it) and re-insert the new tab at the old
+// position. Non-preview opens leave the order alone.
+void finishOpenedTab(int index, bool preview, int previewSlot, bool focusEditor) {
+    if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+    const HWND created = g_tabs[static_cast<size_t>(index)].editor;
+    const int group = g_tabs[static_cast<size_t>(index)].group;
+    int current = index;
+    if (preview) {
+        g_tabs[static_cast<size_t>(current)].preview = true;
+        if (previewSlot >= 0 && previewSlot < static_cast<int>(g_tabs.size()) &&
+            previewSlot != current && !g_tabs[static_cast<size_t>(previewSlot)].dirty) {
+            const int oldPosition = tabPositionInGroup(previewSlot);
+            if (closeTab(previewSlot)) {
+                const int moved = tabIndexForEditor(created);
+                if (moved >= 0) {
+                    moveTabTo(moved, group, oldPosition);
+                    current = tabIndexForEditor(created);
+                }
+            }
+        }
+    }
+    if (current >= 0) {
+        if (g_activeTab != current || g_activeGroup != group) {
+            activateTab(current);
+        } else if (focusEditor) {
+            SetFocus(g_editor);
+        }
+        if (!focusEditor) focusShellForGraph();
+    }
+}
+
+int tabCountInGroup(int group) {
+    int count = 0;
+    for (const Tab &tab : g_tabs) {
+        if (tab.group == group) ++count;
+    }
+    return count;
+}
+
+void collapseEmptyGroup(int group) {
+    if (!g_split) return;
+    if (tabCountInGroup(group) != 0) return;
+    if (group == 1) {
+        g_split = false;
+        g_groupActive[1] = -1;
+        if (g_activeGroup == 1) {
+            g_activeGroup = 0;
+            g_activeTab = g_groupActive[0];
+            g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
+        }
+    } else {
+        // Group 0 emptied: move everything from the right group into the left.
+        HWND oldActive = (g_groupActive[1] >= 0 &&
+                          g_groupActive[1] < static_cast<int>(g_tabs.size()))
+                             ? g_tabs[static_cast<size_t>(g_groupActive[1])].editor
+                             : nullptr;
+        for (Tab &tab : g_tabs) tab.group = 0;
+        g_split = false;
+        g_groupActive[1] = -1;
+        g_groupActive[0] = -1;
+        for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+            if (g_tabs[static_cast<size_t>(i)].editor == oldActive) g_groupActive[0] = i;
+        }
+        if (g_groupActive[0] < 0 && !g_tabs.empty()) g_groupActive[0] = 0;
+        g_activeGroup = 0;
+        g_activeTab = g_groupActive[0];
+        g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
+    }
+    if (g_activeTab < 0) {
+        g_activeGroup = 0;
+        g_activeTab = g_groupActive[0];
+        g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
+    }
+}
+
+// Where a dragged tab would land: the left/right half of a tab, the empty end of
+// a tab strip, or a group's editor area (append). The 1 px marker is painted by
+// paintTabStrip.
+void updateTabDragTarget(POINT pt) {
+    g_tabDrag.targetGroup = -1;
+    g_tabDrag.targetPosition = -1;
+    g_tabDrag.indicatorValid = false;
+    const Layout layout = computeLayout(g_main);
+    for (size_t i = 0; i < g_tabRects.size(); ++i) {
+        if (!PtInRect(&g_tabRects[i], pt)) continue;
+        const int tabIndex = g_tabIndices[i];
+        if (tabIndex < 0 || tabIndex >= static_cast<int>(g_tabs.size())) return;
+        const Tab &tab = g_tabs[static_cast<size_t>(tabIndex)];
+        g_tabDrag.targetGroup = tab.group;
+        const int position = tabPositionInGroup(tabIndex);
+        const bool after = pt.x > (g_tabRects[i].left + g_tabRects[i].right) / 2;
+        g_tabDrag.targetPosition = position + (after ? 1 : 0);
+        const int x = after ? g_tabRects[i].right : g_tabRects[i].left;
+        g_tabDrag.indicator = RECT{x - S(1), layout.tabStrip.top, x + S(1),
+                                   layout.tabStrip.bottom};
+        g_tabDrag.indicatorValid = true;
+        return;
+    }
+    const RECT strips[2] = {layout.tabStrip, g_split ? layout.tabStrip2 : RECT{}};
+    const RECT editors[2] = {layout.editor, g_split ? layout.editor2 : RECT{}};
+    for (int group = 0; group < 2; ++group) {
+        if ((strips[group].right > strips[group].left && PtInRect(&strips[group], pt)) ||
+            (editors[group].right > editors[group].left && PtInRect(&editors[group], pt))) {
+            g_tabDrag.targetGroup = group;
+            g_tabDrag.targetPosition = tabCountInGroup(group);
+            int x = strips[group].left;
+            for (size_t i = 0; i < g_tabRects.size(); ++i) {
+                const int tabIndex = g_tabIndices[i];
+                if (tabIndex >= 0 && tabIndex < static_cast<int>(g_tabs.size()) &&
+                    g_tabs[static_cast<size_t>(tabIndex)].group == group) {
+                    x = std::max<int>(x, g_tabRects[i].right);
+                }
+            }
+            g_tabDrag.indicator = RECT{x - S(1), strips[group].top, x + S(1), strips[group].bottom};
+            g_tabDrag.indicatorValid = true;
+            return;
+        }
+    }
+}
+
+void finishTabDrag(bool commit) {
+    const int index = g_tabDrag.index;
+    int targetGroup = g_tabDrag.targetGroup;
+    int targetPosition = g_tabDrag.targetPosition;
+    const bool dragging = g_tabDrag.dragging;
+    g_tabDrag = TabDragState{};
+    if (GetCapture() == g_main) ReleaseCapture();
+    if (commit && dragging && index >= 0 && index < static_cast<int>(g_tabs.size()) &&
+        targetGroup >= 0 && targetPosition >= 0) {
+        const int sourceGroup = g_tabs[static_cast<size_t>(index)].group;
+        const int sourcePosition = tabPositionInGroup(index);
+        const HWND movedEditor = g_tabs[static_cast<size_t>(index)].editor;
+        if (sourceGroup == targetGroup && sourcePosition < targetPosition) --targetPosition;
+        if (!(sourceGroup == targetGroup && sourcePosition == targetPosition)) {
+            moveTabTo(index, targetGroup, targetPosition);
+            if (sourceGroup != targetGroup) {
+                const int moved = tabIndexForEditor(movedEditor);
+                if (moved >= 0) g_tabs[static_cast<size_t>(moved)].preview = false;
+                collapseEmptyGroup(sourceGroup);
+            }
+            g_showWelcome = false;
+            layoutChildren();
+            updateTitle();
+        }
+    }
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 // Creates a tab whose content is painted by HexViewer/ImageViewer instead of
 // Scintilla. The Scintilla child still exists (tab model, close, layout) but the
 // document is empty and the child is hidden by layoutChildren().
-void openViewerTab(const std::wstring &path, int mode) {
+void openViewerTab(const std::wstring &path, int mode, bool preview = false, int targetGroup = -1,
+                   int previewSlot = -1, bool focusEditor = true) {
     HWND editor = createTabEditor();
     if (!editor) return;
+    if (targetGroup < 0) targetGroup = g_activeGroup;
+    targetGroup = std::clamp(targetGroup, 0, 1);
     const wchar_t *base = PathFindFileNameW(path.c_str());
     const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
-    g_tabs.push_back({editor, path, title, false, g_activeGroup, mode,
+    g_tabs.push_back({editor, path, title, false, targetGroup, mode,
                       nc::languageIdForPath(path)});
-    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-    g_groupActive[g_activeGroup] = g_activeTab;
+    const int index = static_cast<int>(g_tabs.size()) - 1;
+    g_activeTab = index;
+    g_activeGroup = targetGroup;
+    g_groupActive[targetGroup] = index;
     g_filePath = path;
     g_fileName = title;
     g_dirty = false;
     g_showWelcome = false;
+    outlineActiveFileChanged(path);
     setEditorLanguage(editor, nc::LanguageId::PlainText);
+    finishOpenedTab(index, preview, previewSlot, focusEditor);
     updateActiveViewers();
     layoutChildren();
     updateTitle();
@@ -11343,13 +12435,21 @@ void openViewerTab(const std::wstring &path, int mode) {
 }
 
 void openFile(const std::wstring &path) {
+    const int optionsGroup = g_openTabOptions.group;
+    const int targetGroup =
+        (optionsGroup == 0 || (optionsGroup == 1 && g_split)) ? optionsGroup : g_activeGroup;
+    const bool preview = g_openTabOptions.preview;
+    const int previewSlot = preview ? previewTabInGroup(targetGroup) : -1;
+    const bool focusEditor = g_openTabOptions.focusEditor;
     // Already open: just raise its tab. A diff tab shares the path but holds no
     // document, so it is skipped here (opening the file from the explorer must still
-    // give a text editor).
+    // give a text editor). Opening normally pins a preview tab.
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         if (g_tabs[i].mode == EditorDiff) continue;
         if (g_tabs[i].path == path) {
             activateTab(static_cast<int>(i));
+            if (!preview) g_tabs[i].preview = false;
+            if (!focusEditor) focusShellForGraph();
             return;
         }
     }
@@ -11368,7 +12468,7 @@ void openFile(const std::wstring &path) {
     if (isImageViewerPath(path)) {
         // WIC decodes the file directly; do not load the bytes into Scintilla.
         CloseHandle(file);
-        openViewerTab(path, EditorImage);
+        openViewerTab(path, EditorImage, preview, targetGroup, previewSlot, focusEditor);
         return;
     }
     if (size.QuadPart <= 0) {
@@ -11377,13 +12477,17 @@ void openFile(const std::wstring &path) {
         HWND editor = createTabEditor();
         if (!editor) return;
         const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
-        g_tabs.push_back({editor, path, title, false, g_activeGroup});
-        g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-        g_groupActive[g_activeGroup] = g_activeTab;
+        g_tabs.push_back({editor, path, title, false, targetGroup});
+        const int newIndex = static_cast<int>(g_tabs.size()) - 1;
+        g_activeTab = newIndex;
+        g_activeGroup = targetGroup;
+        g_groupActive[targetGroup] = newIndex;
         g_filePath = path;
         g_fileName = title;
         g_dirty = false;
         g_showWelcome = false;
+        outlineActiveFileChanged(path);
+        finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
         layoutChildren();
         updateMarkdownPreview(true);
         updateTitle();
@@ -11416,7 +12520,7 @@ void openFile(const std::wstring &path) {
         UnmapViewOfFile(view);
         CloseHandle(mapping);
         CloseHandle(file);
-        openViewerTab(path, EditorHex);
+        openViewerTab(path, EditorHex, preview, targetGroup, previewSlot, focusEditor);
         return;
     }
 
@@ -11452,7 +12556,7 @@ void openFile(const std::wstring &path) {
     const wchar_t *base = PathFindFileNameW(path.c_str());
     const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
     const nc::LanguageId language = nc::languageIdForPath(path);
-    g_tabs.push_back({editor, path, title, false, g_activeGroup, EditorText, language});
+    g_tabs.push_back({editor, path, title, false, targetGroup, EditorText, language});
     g_tabs.back().encoding = encoding;
     g_tabs.back().eol = eol;
     // Per-editor indentation, like VS Code's model options: the language's
@@ -11478,11 +12582,14 @@ void openFile(const std::wstring &path) {
         applyEditorOptions(editor, tabSize, insertSpaces);
     }
     recordDiskState(g_tabs.back());
-    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-    g_groupActive[g_activeGroup] = g_activeTab;
+    const int newIndex = static_cast<int>(g_tabs.size()) - 1;
+    g_activeTab = newIndex;
+    g_activeGroup = targetGroup;
+    g_groupActive[targetGroup] = newIndex;
 
     g_filePath = path;
     g_fileName = title;
+    outlineActiveFileChanged(path);
 
     // Below the threshold the doc is tokenised; above it the tab runs without a
     // lexer and with a styleless document (see createTabEditor). Unknown
@@ -11521,6 +12628,7 @@ void openFile(const std::wstring &path) {
         }
     }
 
+    finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
     layoutChildren();
     updateMarkdownPreview(true);
     updateTitle();
@@ -11529,6 +12637,15 @@ void openFile(const std::wstring &path) {
     UnmapViewOfFile(view);
     CloseHandle(mapping);
     CloseHandle(file);
+}
+
+void openFileWithOptions(const std::wstring &path, bool preview, int group, bool focusEditor) {
+    const OpenTabOptions previous = g_openTabOptions;
+    g_openTabOptions.preview = preview;
+    g_openTabOptions.group = group;
+    g_openTabOptions.focusEditor = focusEditor;
+    openFile(path);
+    g_openTabOptions = previous;
 }
 
 // ---------------------------------------------------------------- find in files
@@ -12564,6 +13681,7 @@ void newDocument() {
     g_fileName = title;
     g_dirty = false;
     g_showWelcome = false;
+    outlineActiveFileChanged(L"");
 
     layoutChildren();
     updateTitle();
@@ -13473,6 +14591,80 @@ void explorerCheckProbe() {
     PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+void tabsCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring buildDir = module;
+    const std::wstring root = buildDir + L"\\tabs-check";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    const std::wstring a = root + L"\\a.txt";
+    const std::wstring b = root + L"\\b.txt";
+    const std::wstring c = root + L"\\c.txt";
+    for (const std::wstring &path : {a, b, c}) {
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+            std::fputs("one\ntwo\n", file);
+            std::fclose(file);
+        }
+    }
+    auto pathOf = [](int index) {
+        return index >= 0 && index < static_cast<int>(g_tabs.size())
+                   ? g_tabs[static_cast<size_t>(index)].path
+                   : std::wstring();
+    };
+    auto indexOf = [](const std::wstring &path) {
+        for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+            if (g_tabs[static_cast<size_t>(i)].path == path) return i;
+        }
+        return -1;
+    };
+
+    openFileWithOptions(a, true, 0, false);
+    const bool previewA = g_tabs.size() == 1 && g_tabs[0].preview && pathOf(0) == a;
+    openFileWithOptions(b, true, 0, false);
+    const bool previewReplaced = g_tabs.size() == 1 && g_tabs[0].preview && pathOf(0) == b &&
+                                 indexOf(a) < 0;
+    openFileWithOptions(c, false, 0, true);
+    const bool pinnedC = g_tabs.size() == 2 && !g_tabs[static_cast<size_t>(indexOf(c))].preview;
+    toggleSplit();
+    const bool split = g_split;
+    openFileWithOptions(a, true, 0, false);
+    const bool previewInSplit = g_tabs.size() == 2 && pathOf(indexOf(a)) == a &&
+                                g_tabs[static_cast<size_t>(indexOf(a))].preview &&
+                                g_tabs[static_cast<size_t>(indexOf(c))].group == 1;
+    const int aIndex = indexOf(a);
+    g_tabDrag = TabDragState{};
+    g_tabDrag.index = aIndex;
+    g_tabDrag.dragging = true;
+    g_tabDrag.targetGroup = 1;
+    g_tabDrag.targetPosition = 1;
+    finishTabDrag(true);
+    const bool collapsed = !g_split && g_tabs.size() == 2;
+    const bool movedPinned = indexOf(a) >= 0 && !g_tabs[static_cast<size_t>(indexOf(a))].preview;
+    const std::wstring firstBefore = pathOf(0);
+    const std::wstring secondBefore = pathOf(1);
+    moveTabTo(1, 0, 0);
+    const bool reordered = !firstBefore.empty() && !secondBefore.empty() &&
+                           pathOf(0) == secondBefore && pathOf(1) == firstBefore;
+
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, (buildDir + L"\\tabs-check.txt").c_str(), L"w") == 0 && file) {
+        std::fprintf(file,
+                     "previewA=%d previewReplaced=%d pinnedC=%d split=%d previewInSplit=%d "
+                     "collapsed=%d movedPinned=%d reordered=%d tabs=%d\n",
+                     previewA ? 1 : 0, previewReplaced ? 1 : 0, pinnedC ? 1 : 0, split ? 1 : 0,
+                     previewInSplit ? 1 : 0, collapsed ? 1 : 0, movedPinned ? 1 : 0,
+                     reordered ? 1 : 0, static_cast<int>(g_tabs.size()));
+        std::fclose(file);
+    }
+    closeAllTabs();
+    std::filesystem::remove_all(root, ec);
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
@@ -13685,6 +14877,25 @@ void applyTouchEvents(HWND hwnd, TouchTargetState &state,
                 break;
             case nc::TouchEventType::ContextMenu: {
                 ++g_touchContextMenus;
+                if (editor) {
+                    // Touch selection: a long press or two-finger tap selects the
+                    // word under the finger before the context menu opens (the
+                    // browser's touch model; there are no DOM selection handles in
+                    // a Scintilla window).
+                    const Sci_Position hit = static_cast<Sci_Position>(SendMessageW(
+                        hwnd, SCI_POSITIONFROMPOINTCLOSE, static_cast<WPARAM>(event.x),
+                        static_cast<LPARAM>(event.y)));
+                    if (hit >= 0) {
+                        const Sci_Position wordStart = static_cast<Sci_Position>(
+                            SendMessageW(hwnd, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(hit), 1));
+                        const Sci_Position wordEnd = static_cast<Sci_Position>(
+                            SendMessageW(hwnd, SCI_WORDENDPOSITION, static_cast<WPARAM>(hit), 1));
+                        if (wordEnd > wordStart) {
+                            SendMessageW(hwnd, SCI_SETSEL, static_cast<WPARAM>(wordStart),
+                                         static_cast<LPARAM>(wordEnd));
+                        }
+                    }
+                }
                 // --touch-check cannot open a modal menu and keep running.
                 if (g_touchCheck) break;
                 if (editor) {
@@ -14251,6 +15462,13 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         handleTouchMessage(hwnd, wParam, lParam);
         return 0;
     }
+    if (msg == WM_DROPFILES) {
+        // The top-level window is the drop target for files; a Scintilla child
+        // that accepted the drop forwards it so there is one open path and one
+        // group hit test.
+        SendMessageW(g_main, WM_DROPFILES, wParam, lParam);
+        return 0;
+    }
     // Links: Ctrl underlines them (VS Code's LinkDetector) and Ctrl+Click opens
     // one. The modifier key is the only state that changes the decoration.
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP ||
@@ -14262,7 +15480,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_KILLFOCUS) {
         clearEditorLinks();
         hideSuggestPreview();
+        signatureHelpHide();
+        if (g_suggestDocs.visible()) g_suggestDocs.hide();
     }
+    if (msg == WM_LBUTTONDOWN && g_signatureVisible) signatureHelpHide();
     if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && ctrlHeld()) {
         POINT point{};
         GetCursorPos(&point);
@@ -14313,6 +15534,27 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SendMessageW(hwnd, SCI_WORDSTARTPOSITION, static_cast<WPARAM>(caret), 1));
             g_suggestDismissTo = caret;
         }
+        // Escape closes Signature Help next, before snippet mode.
+        if (wParam == VK_ESCAPE && g_signatureVisible &&
+            SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0) == 0) {
+            signatureHelpHide();
+            return 0;
+        }
+        // While several overloads are available, Up/Down picks the previous/next
+        // signature without another server request (parameterHints.ts:101-141).
+        if (!ctrl && !shift && (wParam == VK_UP || wParam == VK_DOWN) && g_signatureVisible &&
+            g_signatureHelp && g_signatureHelp->signatures.size() > 1 &&
+            SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0) == 0) {
+            const int count = static_cast<int>(g_signatureHelp->signatures.size());
+            const int next = g_signatureSelected + (wParam == VK_DOWN ? 1 : -1);
+            if (next < 0 || next >= count) {
+                signatureHelpHide();
+            } else {
+                g_signatureSelected = next;
+                signatureHelpShow();
+            }
+            return 0;
+        }
 
         if (g_ghost.visible() && !g_suggestPreviewActive) {
             if (wParam == VK_TAB) {
@@ -14324,6 +15566,21 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             g_ghost.hide();
+        }
+
+        // Snippet tabstops. An open suggestion list wins (Tab accepts the
+        // suggestion); the signature-help widget will also take precedence once it
+        // is visible. Shift+Tab is the reverse overload.
+        if (!ctrl && !(GetKeyState(VK_MENU) & 0x8000)) {
+            if (wParam == VK_TAB && g_snippet.active &&
+                SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0) == 0) {
+                if (snippetAdvance(!shift)) return 0;
+            }
+            if (wParam == VK_ESCAPE && g_snippet.active &&
+                SendMessageW(hwnd, SCI_AUTOCACTIVE, 0, 0) == 0) {
+                snippetClearRanges();
+                return 0;
+            }
         }
 
         if (ctrl && wParam == 'F' && shift) {
@@ -15269,6 +16526,8 @@ void applyDisplayLanguage(nc::Language language) {
     g_palette.setTheme(g_theme);
     g_modelDialog.setTheme(g_theme);
     g_hover.setTheme(g_theme);
+    g_suggestDocs.setTheme(g_theme);
+    g_signaturePanel.setTheme(g_theme);
     g_markdownPreview.setTheme(g_theme);
     // Open Settings tabs carry a title that was resolved when they were opened.
     for (Tab &tab : g_tabs) {
@@ -16166,6 +17425,150 @@ void replaceDocumentText(const std::wstring &path, const std::string &text) {
     if (lspHandlesPath(path)) g_lsp.didChange(path, text);
 }
 
+bool writeFileAtomic(const std::wstring &path, const std::string &content, std::wstring &error) {
+    const std::wstring temporary = path + L".nightcode-restore";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = L"cannot create " + path;
+        return false;
+    }
+    DWORD written = 0;
+    bool ok = content.empty() ||
+              (WriteFile(file, content.data(), static_cast<DWORD>(content.size()), &written,
+                         nullptr) &&
+               written == content.size());
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(temporary.c_str());
+        error = L"cannot write " + path;
+        return false;
+    }
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temporary.c_str());
+        error = L"cannot replace " + path;
+        return false;
+    }
+    return true;
+}
+
+bool reviewAiEditSet(nc::EditReview &review) {
+    struct ChoiceRef {
+        int file = -1;
+        int hunk = -1;
+    };
+    std::vector<ChoiceRef> refs;
+    std::vector<nc::DialogChoice> choices;
+    int totalHunks = 0;
+    for (const nc::ReviewFile &file : review.files) {
+        if (!file.isNew && !file.isDelete && !file.binary) {
+            totalHunks += static_cast<int>(file.hunks.size());
+        }
+    }
+    const bool perHunk = totalHunks <= 12;
+    std::wstring detail;
+    int detailLines = 0;
+    auto appendDiffLine = [&](const wchar_t *prefix, const std::string &raw) {
+        if (detailLines >= 12) return;
+        std::string line = raw;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        std::wstring wide = widen(line);
+        if (wide.size() > 100) wide = wide.substr(0, 99) + L"\u2026";
+        detail += prefix;
+        detail += wide;
+        detail += L"\n";
+        ++detailLines;
+    };
+    for (int fileIndex = 0; fileIndex < static_cast<int>(review.files.size()); ++fileIndex) {
+        const nc::ReviewFile &file = review.files[static_cast<size_t>(fileIndex)];
+        if (!file.isNew && !file.isDelete && !file.binary && file.hunks.empty() &&
+            file.baseText == file.proposedText) {
+            continue;
+        }
+        const std::wstring display = relativeToRoot(file.path);
+        auto addFileLevelChoice = [&]() {
+            nc::DialogChoice choice;
+            choice.label = display;
+            if (file.isNew) choice.description = nc::T(nc::Str::AiNewFile);
+            else if (file.isDelete) choice.description = nc::T(nc::Str::AiDeleteFile);
+            else if (file.binary) choice.description = nc::T(nc::Str::AiBinaryFile);
+            else {
+                wchar_t counts[64]{};
+                swprintf_s(counts, L"+%zu -%zu", static_cast<size_t>(review.added),
+                           static_cast<size_t>(review.removed));
+                choice.description = counts;
+            }
+            choice.checked = file.accepted;
+            choices.push_back(std::move(choice));
+            refs.push_back(ChoiceRef{fileIndex, -1});
+            if (file.isNew || file.isDelete || file.binary) {
+                const int limit = file.isDelete ? 0 : 1;
+                if (limit && detailLines < 12) {
+                    detail += L"--- " + display + L"\n";
+                    ++detailLines;
+                    for (const nc::ReviewHunk &hunk : file.hunks) {
+                        for (const std::string &line : hunk.newLines) {
+                            appendDiffLine(L"+ ", line);
+                        }
+                        if (detailLines >= 12) break;
+                    }
+                }
+            }
+        };
+        if (!perHunk || file.isNew || file.isDelete || file.binary || file.hunks.empty()) {
+            addFileLevelChoice();
+            continue;
+        }
+        if (detailLines < 12) {
+            detail += L"--- " + display + L"\n";
+            ++detailLines;
+        }
+        for (int hunkIndex = 0; hunkIndex < static_cast<int>(file.hunks.size()); ++hunkIndex) {
+            const nc::ReviewHunk &hunk = file.hunks[static_cast<size_t>(hunkIndex)];
+            nc::DialogChoice choice;
+            wchar_t change[64]{};
+            swprintf_s(change, nc::T(nc::Str::AiChange), hunkIndex + 1);
+            choice.label = display + L" \u00b7 " + change;
+            wchar_t counts[64]{};
+            swprintf_s(counts, L"+%zu -%zu", hunk.newLines.size(), hunk.oldLines.size());
+            choice.description = counts;
+            choice.checked = hunk.accepted;
+            choices.push_back(std::move(choice));
+            refs.push_back(ChoiceRef{fileIndex, hunkIndex});
+            for (const std::string &line : hunk.oldLines) appendDiffLine(L"- ", line);
+            for (const std::string &line : hunk.newLines) appendDiffLine(L"+ ", line);
+        }
+    }
+    if (choices.empty()) return true;
+    g_dialog.setTheme(g_theme);
+    g_dialog.setDpi(g_dpi);
+    g_dialog.setAssetDir(g_assetDir);
+    g_dialog.setAutoCloseMs(0);
+    g_dialog.setChoices(std::move(choices), /*multiSelect=*/true);
+    const std::vector<nc::DialogButton> buttons{
+        {nc::T(nc::Str::AiKeep), IDYES, true, false},
+        {nc::T(nc::Str::AiUndoAllEdits), IDCANCEL, false, true},
+    };
+    const int result = g_dialog.showModal(g_main, nc::T(nc::Str::AiReviewTitle), detail,
+                                          nc::DialogIcon::Info, buttons, IDYES, IDCANCEL);
+    const std::vector<nc::DialogChoice> &rows = g_dialog.choices();
+    if (result != IDYES) return false;
+    bool anyAccepted = false;
+    for (size_t i = 0; i < refs.size() && i < rows.size(); ++i) {
+        const bool accepted = rows[i].checked;
+        anyAccepted = anyAccepted || accepted;
+        const ChoiceRef &ref = refs[i];
+        nc::ReviewFile &file = review.files[static_cast<size_t>(ref.file)];
+        if (ref.hunk >= 0 && ref.hunk < static_cast<int>(file.hunks.size())) {
+            file.hunks[static_cast<size_t>(ref.hunk)].accepted = accepted;
+        } else {
+            file.accepted = accepted;
+            for (nc::ReviewHunk &hunk : file.hunks) hunk.accepted = accepted;
+        }
+    }
+    return anyAccepted;
+}
+
 class EditorAiHost : public nc::AiHost {
 public:
     std::wstring workspaceRoot() const override {
@@ -16293,6 +17696,53 @@ public:
         request.detail = detail;
         SendMessageW(g_main, nc::kAiConfirmMessage, 0, reinterpret_cast<LPARAM>(&request));
         return request.ok;
+    }
+
+    bool reviewEdits(nc::EditReview &review) override {
+        if (!g_main) return true;
+        return reviewAiEditSet(review);
+    }
+
+    void recordAiCheckpoint(const std::vector<nc::AiCheckpointFile> &files) override {
+        if (files.empty()) return;
+        std::lock_guard<std::mutex> lock(g_aiCheckpointMutex);
+        g_aiCheckpoints.push_back(files);
+        if (g_aiCheckpoints.size() > 20) g_aiCheckpoints.erase(g_aiCheckpoints.begin());
+    }
+
+    bool undoLastAiCheckpoint(std::wstring &message) override {
+        std::vector<nc::AiCheckpointFile> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(g_aiCheckpointMutex);
+            if (g_aiCheckpoints.empty()) {
+                message = nc::T(nc::Str::AiUndoUnavailable);
+                return false;
+            }
+            snapshot = std::move(g_aiCheckpoints.back());
+            g_aiCheckpoints.pop_back();
+        }
+        for (const nc::AiCheckpointFile &file : snapshot) {
+            if (file.existed) {
+                std::wstring error;
+                if (!writeFileAtomic(file.path, file.content, error)) {
+                    wchar_t text[1024]{};
+                    swprintf_s(text, nc::T(nc::Str::AiUndoFailed), error.c_str());
+                    message = text;
+                    return false;
+                }
+                replaceDocumentText(file.path, file.content);
+            } else {
+                DeleteFileW(file.path.c_str());
+                const int tab = findTabByPath(file.path);
+                if (tab >= 0 && !g_tabs[static_cast<size_t>(tab)].dirty) closeTab(tab);
+            }
+        }
+        message = nc::T(nc::Str::AiCheckpointRestored);
+        if (g_main) {
+            layoutChildren();
+            InvalidateRect(g_main, nullptr, FALSE);
+        }
+        return true;
     }
 
     // ask_user_question: the options become the dialog's buttons, which is the
@@ -16564,6 +18014,42 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return TRUE;
         case WM_NCPAINT:
             return 0;
+        case WM_DROPFILES: {
+            HDROP drop = reinterpret_cast<HDROP>(wParam);
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            const Layout layout = computeLayout(hwnd);
+            int group = g_activeGroup;
+            if (g_split) {
+                if (PtInRect(&layout.editor2, pt) || PtInRect(&layout.tabStrip2, pt)) group = 1;
+                else if (PtInRect(&layout.editor, pt) || PtInRect(&layout.tabStrip, pt)) group = 0;
+            } else {
+                group = 0;
+            }
+            const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+            std::vector<std::wstring> paths;
+            for (UINT i = 0; i < count; ++i) {
+                const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+                if (length == 0) continue;
+                std::wstring path(length + 1, L'\0');
+                DragQueryFileW(drop, i, path.data(), length + 1);
+                path.resize(length);
+                if (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_DIRECTORY) continue;
+                paths.push_back(std::move(path));
+            }
+            DragFinish(drop);
+            for (const std::wstring &path : paths) {
+                openFileWithOptions(path, false, group, true);
+            }
+            if (!paths.empty()) {
+                g_showWelcome = false;
+                layoutChildren();
+                updateTitle();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_CREATE: {
             SetWindowSubclass(g_editor, editorSubclass, 1, 0);
             // The shell answers WM_TOUCH itself: taps are replayed as clicks so
@@ -16679,6 +18165,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
             g_hover.setDpi(g_dpi);
+            g_suggestDocs.setDpi(g_dpi);
+            g_signaturePanel.setDpi(g_dpi);
             g_dialog.setDpi(g_dpi);
             g_infobar.setDpi(g_dpi);
             g_minimap.setDpi(g_dpi);
@@ -16871,14 +18359,37 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     // order explicit avoids a second edit inside one notification.
                     applyEnterIndentation(nm->hwndFrom, scn->ch);
                     handleCharAdded(nm->hwndFrom, scn->ch);
+                    if (nm->hwndFrom == g_editor) signatureHelpForChar(scn->ch);
+                } else if (nm->code == SCN_AUTOCSELECTION) {
+                    // Scintilla is about to insert the list label. Snippet,
+                    // textEdit, insertText and additionalTextEdits items are done by
+                    // the shell instead; cancelling the list here makes Scintilla
+                    // skip its own insertion (ScintillaBase.cxx:476).
+                    if (g_editor && !g_suggestLspItems.empty()) {
+                        const int row = static_cast<int>(
+                            SendMessageW(g_editor, SCI_AUTOCGETCURRENT, 0, 0));
+                        if (row >= 0 && row < static_cast<int>(g_suggestLspItems.size()) &&
+                            lspCompletionNeedsCustom(g_suggestLspItems[static_cast<size_t>(row)])) {
+                            SendMessageW(g_editor, SCI_AUTOCCANCEL, 0, 0);
+                            hideSuggestPreview();
+                            applyLspCompletionRow(g_editor, row);
+                            updateSuggestDocsForSelection();
+                        }
+                    }
                 } else if (nm->code == SCN_AUTOCSELECTIONCHANGE) {
-                    // The focused item changed: update the inline preview.
+                    // The focused item changed: update the inline preview and the
+                    // completion docs/docs-resolve request.
                     updateSuggestPreview();
+                    updateSuggestDocsForSelection();
                 } else if (nm->code == SCN_AUTOCCANCELLED) {
                     hideSuggestPreview();
+                    if (g_suggestDocs.visible()) g_suggestDocs.hide();
+                    g_suggestResolveToken = 0;
+                    g_suggestResolveRow = -1;
                     resetAutocFillups(nm->hwndFrom);
                 } else if (nm->code == SCN_AUTOCCOMPLETED) {
                     hideSuggestPreview();
+                    if (g_suggestDocs.visible()) g_suggestDocs.hide();
                     resetAutocFillups(nm->hwndFrom);
                     // Accepting a directory from an attribute path list re-opens
                     // the list inside it, so slashes walk the tree like VS Code.
@@ -16909,6 +18420,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 } else if (nm->code == SCN_MODIFIED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     if (scn->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
+                        if (g_snippet.active && nm->hwndFrom == g_editor) {
+                            if (scn->modificationType & SC_MOD_DELETETEXT) {
+                                snippetApplyModification(scn->position, scn->length, false);
+                            }
+                            if (scn->modificationType & SC_MOD_INSERTTEXT) {
+                                snippetApplyModification(scn->position, scn->length, true);
+                            }
+                        }
                         // The suggest preview is re-rendered from the list's
                         // selection-change notification; hiding it here would
                         // flicker on every keystroke.
@@ -16926,6 +18445,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         InvalidateRect(g_main, &minimapLayout.minimap, FALSE);
                         // files.autoSave "afterDelay" measures from the last edit.
                         g_lastEditTick = GetTickCount64();
+                        outlineScheduleRefresh();
                         // Typing invalidates a hover: VS Code hides it on any edit.
                         g_hover.hide();
                         g_hoverAnchorIsCaret = false;
@@ -16936,7 +18456,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 } else if (nm->code == SCN_SAVEPOINTLEFT) {
                     const int tabIndex = tabIndexForEditor(nm->hwndFrom);
-                    if (tabIndex >= 0) g_tabs[static_cast<size_t>(tabIndex)].dirty = true;
+                    if (tabIndex >= 0) {
+                        g_tabs[static_cast<size_t>(tabIndex)].dirty = true;
+                        // editorGroupView.ts:835-842: making a preview editor dirty
+                        // pins it, so it stops being the replaceable italic tab.
+                        g_tabs[static_cast<size_t>(tabIndex)].preview = false;
+                    }
                     if (tabIndex == g_activeTab) g_dirty = true;
                     updateTitle();
                     InvalidateRect(g_main, nullptr, FALSE);
@@ -17738,6 +19263,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 51);
                 explorerCheckProbe();
             }
+            if (wParam == 52) {
+                KillTimer(hwnd, 52);
+                tabsCheckProbe();
+            }
+            if (wParam == 53) {
+                KillTimer(hwnd, 53);
+                outlineRequestSymbols();
+            }
             if (wParam == 33) {
                 // files.autoSave = afterDelay plus the external-change watch.
                 static unsigned long long tick = 0;
@@ -18009,6 +19542,21 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_mousePoint = pt;
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&track);
+            if (g_tabDrag.index >= 0) {
+                if (!g_tabDrag.dragging) {
+                    const int threshold = std::max(2, GetSystemMetrics(SM_CXDRAG));
+                    const int dx = std::abs(pt.x - g_tabDrag.start.x);
+                    const int dy = std::abs(pt.y - g_tabDrag.start.y);
+                    if (std::max(dx, dy) >= threshold) g_tabDrag.dragging = true;
+                }
+                if (g_tabDrag.dragging) {
+                    const Layout dropLayout = computeLayout(hwnd);
+                    updateTabDragTarget(pt);
+                    InvalidateRect(hwnd, &dropLayout.tabStrip, FALSE);
+                    if (g_split) InvalidateRect(hwnd, &dropLayout.tabStrip2, FALSE);
+                }
+                return 0;
+            }
             // Scrollbar / minimap slider drag: keep the thumb under the pointer for
             // as long as the button is held (the drag is captured on press).
             if (g_scrollDrag != 0) {
@@ -18308,11 +19856,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd, &layout.sidebar, FALSE);
                     return 0;
                 }
+                if (g_activityIndex == 0 && !g_showingResults &&
+                    layout.outlineBody.bottom > layout.outlineBody.top &&
+                    PtInRect(&layout.outlineBody, pt)) {
+                    const int rowHeight = S(g_theme.listRowHeight);
+                    const int viewHeight = layout.outlineBody.bottom - layout.outlineBody.top;
+                    const int maxScroll = std::max(
+                        0, static_cast<int>(g_outlineRows.size()) * rowHeight - viewHeight);
+                    const int step = rowHeight * 3 * (delta > 0 ? -1 : 1);
+                    g_outlineScroll = std::clamp(g_outlineScroll + step, 0, maxScroll);
+                    InvalidateRect(hwnd, &layout.outlineBody, FALSE);
+                    return 0;
+                }
                 const int rowCount = g_showingResults
                                          ? static_cast<int>(g_searchRows.size())
                                          : static_cast<int>(g_treeRows.size());
                 const int rowHeight = S(g_theme.listRowHeight);
-                const int viewHeight = layout.sidebar.bottom - sidebarRowsTop(layout);
+                const int viewHeight = sidebarListBottom(layout) - sidebarRowsTop(layout);
                 const int maxScroll = std::max(0, rowCount * rowHeight - viewHeight);
                 const int step = rowHeight * 3 * (delta > 0 ? -1 : 1);
                 g_listScroll = std::max(0, std::min(maxScroll, g_listScroll + step));
@@ -18643,7 +20203,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 for (size_t i = 0; i < g_tabRects.size(); ++i) {
                     if (PtInRect(&g_tabRects[i], pt)) {
-                        activateTab(g_tabIndices[i]);
+                        const int tabIndex = g_tabIndices[i];
+                        activateTab(tabIndex);
+                        g_tabDrag = TabDragState{};
+                        g_tabDrag.index = tabIndex;
+                        g_tabDrag.sourceGroup =
+                            tabIndex >= 0 && tabIndex < static_cast<int>(g_tabs.size())
+                                ? g_tabs[static_cast<size_t>(tabIndex)].group
+                                : 0;
+                        g_tabDrag.start = pt;
+                        SetCapture(hwnd);
                         return 0;
                     }
                 }
@@ -18730,6 +20299,54 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // The search view's own buttons (query toggles, replace all, the two
                 // twisties) sit above the result tree.
                 if (searchHandleClick(layout, pt)) return 0;
+                if (g_activityIndex == 0 && !g_showingResults &&
+                    layout.outlineHeader.bottom > layout.outlineHeader.top) {
+                    if (PtInRect(&layout.outlineHeader, pt)) {
+                        if (g_outlineActions.size() >= 2) {
+                            if (rectContains(g_outlineActions[0].box, pt)) {
+                                for (int i = 0; i < static_cast<int>(g_lspSymbols.size()); ++i) {
+                                    if (outlineHasChildren(i)) {
+                                        g_outlineCollapsed.insert(outlineSymbolKey(
+                                            g_lspSymbols[static_cast<size_t>(i)]));
+                                    }
+                                }
+                                rebuildOutlineRows();
+                                InvalidateRect(hwnd, &layout.outlineBody, FALSE);
+                            } else if (rectContains(g_outlineActions[1].box, pt)) {
+                                g_outlineCollapsed.clear();
+                                rebuildOutlineRows();
+                                InvalidateRect(hwnd, &layout.outlineBody, FALSE);
+                            }
+                        }
+                        return 0;
+                    }
+                    if (PtInRect(&layout.outlineSash, pt)) return 0;
+                    if (PtInRect(&layout.outlineBody, pt)) {
+                        const int rowHeight = S(g_theme.listRowHeight);
+                        const int row = (pt.y - layout.outlineBody.top + g_outlineScroll) /
+                                        std::max(1, rowHeight);
+                        if (row >= 0 && row < static_cast<int>(g_outlineRows.size())) {
+                            const int first = g_outlineScroll / std::max(1, rowHeight);
+                            const int rectIndex = row - first;
+                            if (rectIndex >= 0 &&
+                                rectIndex < static_cast<int>(g_outlineTwistyRects.size()) &&
+                                rectContains(g_outlineTwistyRects[static_cast<size_t>(rectIndex)], pt)) {
+                                const int symbolIndex = g_outlineRows[static_cast<size_t>(row)];
+                                const std::wstring key =
+                                    outlineSymbolKey(g_lspSymbols[static_cast<size_t>(symbolIndex)]);
+                                if (!g_outlineCollapsed.insert(key).second) {
+                                    g_outlineCollapsed.erase(key);
+                                }
+                                rebuildOutlineRows();
+                            } else {
+                                g_outlineSelectedRow = row;
+                                outlineOpenSymbol(g_outlineRows[static_cast<size_t>(row)], false);
+                            }
+                            InvalidateRect(hwnd, &layout.sidebar, FALSE);
+                        }
+                        return 0;
+                    }
+                }
                 const int row = S(g_theme.listRowHeight);
                 // The tree starts under the search inputs, not under the pane header.
                 const int top = sidebarRowsTop(layout);
@@ -18774,7 +20391,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             }
                             rebuildTree();
                         } else {
-                            openFile(node.path);
+                            // Explorer single-click opens a preview and keeps focus
+                            // in the Explorer (listService.ts:1385-1392).
+                            openFileWithOptions(node.path, true, g_activeGroup, false);
                             g_showWelcome = false;
                             layoutChildren();
                         }
@@ -18816,6 +20435,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_LBUTTONUP:
+            if (g_tabDrag.index >= 0) {
+                finishTabDrag(true);
+                return 0;
+            }
             if (g_scrollDrag != 0) {
                 const int dragged = g_scrollDrag;
                 g_scrollDrag = 0;
@@ -18884,6 +20507,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONDBLCLK: {
             POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const Layout layout = computeLayout(hwnd);
+            if (PtInRect(&layout.tabStrip, pt) || (g_split && PtInRect(&layout.tabStrip2, pt))) {
+                for (size_t i = 0; i < g_tabRects.size(); ++i) {
+                    if (!PtInRect(&g_tabRects[i], pt)) continue;
+                    const int tabIndex = g_tabIndices[i];
+                    if (tabIndex >= 0 && tabIndex < static_cast<int>(g_tabs.size()) &&
+                        g_tabs[static_cast<size_t>(tabIndex)].preview) {
+                        g_tabs[static_cast<size_t>(tabIndex)].preview = false;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
             if (PtInRect(&layout.sidebarSash, pt)) {
                 g_sideBarWidth = 0;
                 layoutChildren();
@@ -18896,14 +20531,26 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;
             }
-            // Double-clicking empty Explorer space starts a new file
-            // (explorerView.ts:562-568).
+            // Double-clicking an Explorer file pins the preview tab; double-clicking
+            // empty space starts a new file (explorerView.ts:562-568).
             if (g_activityIndex == 0 && g_sidebarVisible && !g_showingResults &&
                 PtInRect(&layout.sidebar, pt)) {
                 const int top = sidebarRowsTop(layout);
                 if (pt.y >= top) {
                     const int row = (pt.y - top + g_listScroll) / S(g_theme.listRowHeight);
-                    if (row >= static_cast<int>(g_treeRows.size())) {
+                    if (row >= 0 && row < static_cast<int>(g_treeRows.size())) {
+                        const TreeItem &node = g_treeRows[static_cast<size_t>(row)];
+                        if (!node.isDirectory) {
+                            for (Tab &tab : g_tabs) {
+                                if (tab.path == node.path) {
+                                    tab.preview = false;
+                                    break;
+                                }
+                            }
+                            InvalidateRect(g_main, nullptr, FALSE);
+                            return 0;
+                        }
+                    } else if (row >= static_cast<int>(g_treeRows.size())) {
                         explorerNewFile();
                         return 0;
                     }
@@ -18914,6 +20561,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CAPTURECHANGED:
             g_terminalSashDrag = false;
             g_sashDrag = 0;
+            if (g_tabDrag.index >= 0) {
+                g_tabDrag = TabDragState{};
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         case WM_SETCURSOR:
             if (g_terminalSashHover && LOWORD(lParam) == HTCLIENT) {
@@ -19412,6 +21063,8 @@ bool handleShortcut(WPARAM key) {
                 case VK_TAB: executeCommand(CmdPreviousTab); return true;
                 case VK_OEM_3: executeCommand(CmdNewTerminal); return true;
                 case VK_OEM_PLUS: executeCommand(CmdZoomIn); return true;
+                // editor.action.triggerParameterHints: Ctrl+Shift+Space.
+                case VK_SPACE: requestSignatureHelpExplicit(); return true;
                 default: break;
             }
         } else {
@@ -19574,6 +21227,12 @@ void writeDiagnostics(const std::wstring &path) {
     if (!g_lspLastError.empty()) {
         std::fprintf(f, "lsp error=%ls\n", g_lspLastError.c_str());
     }
+    std::fprintf(f, "outline file=%ls symbols=%zu rows=%zu collapsed=%zu\n",
+                 g_outlineFile.c_str(), g_lspSymbols.size(), g_outlineRows.size(),
+                 g_outlineCollapsed.size());
+    std::fprintf(f, "signature visible=%d pending=%d selected=%d signatures=%zu\n",
+                 g_signatureVisible ? 1 : 0, g_signaturePending ? 1 : 0, g_signatureSelected,
+                 g_signatureHelp ? g_signatureHelp->signatures.size() : 0);
     {
         const Layout dl = computeLayout(g_main);
         std::fprintf(f, "minimap left=%ld right=%ld width=%ld char=%dx%d lines=%lld visible=%lld ink=%d\n",
@@ -19880,6 +21539,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                              CW_USEDEFAULT, CW_USEDEFAULT, S(1180), S(760), nullptr, nullptr,
                              instance, nullptr);
     if (!g_main) return 1;
+    // Files dropped on the window: the top-level window and each Scintilla child
+    // accept drops; the child forwards WM_DROPFILES to the shell's one handler.
+    DragAcceptFiles(g_main, TRUE);
     // Keep the custom title bar: some Windows versions add WS_CAPTION back for
     // a top-level WS_THICKFRAME window, so strip it explicitly after creation.
     LONG_PTR windowStyle = GetWindowLongPtrW(g_main, GWL_STYLE);
@@ -19979,6 +21641,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_hover.create(g_main)) {
         g_hover.setTheme(g_theme);
         g_hover.setDpi(g_dpi);
+    }
+    if (g_suggestDocs.create(g_main)) {
+        g_suggestDocs.setTheme(g_theme);
+        g_suggestDocs.setDpi(g_dpi);
+    }
+    if (g_signaturePanel.create(g_main)) {
+        g_signaturePanel.setTheme(g_theme);
+        g_signaturePanel.setDpi(g_dpi);
     }
 
     std::wstring directory;
@@ -20106,6 +21776,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_sessionCheck = true;
                 } else if (arg == L"--explorer-check") {
                     g_explorerCheck = true;
+                } else if (arg == L"--tabs-check") {
+                    g_tabsCheck = true;
                 } else if (arg == L"--tab-check") {
                     g_tabCheck = true;
                 } else if (arg == L"--codeaction-check") {
@@ -21266,6 +22938,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_explorerCheck) {
         SetTimer(g_main, 51, 1200, nullptr);
     }
+    if (g_tabsCheck) {
+        SetTimer(g_main, 52, 1200, nullptr);
+    }
     if (g_formatCheck) {
         SetTimer(g_main, 46, 1200, nullptr);  // poll readiness, then format
     }
@@ -21316,6 +22991,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         int zoom = 0;
         int inertiaFrames = 0;
         bool holdOk = false;
+        bool twoFingerMenuOk = false;
+        std::string twoFingerWord;
         bool shellTapOk = false;
         long long clock = 5000;
 
@@ -21404,6 +23081,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             send(point(1, centreX, centreY, nc::TouchPoint::Phase::Up));
             holdOk = g_touchContextMenus == menusBefore + 1;
 
+            // Two-finger tap: both fingers lift inside the hold delay without
+            // spreading, which asks for the same context menu and selects the word
+            // under the midpoint.
+            const int menusBeforeTwo = g_touchContextMenus;
+            clock += 1000;
+            nc::TouchPoint pair[2] = {
+                point(1, wordX, lineY, nc::TouchPoint::Phase::Down),
+                point(2, wordX + 60, lineY, nc::TouchPoint::Phase::Down)};
+            dispatchTouch(g_editor, pair, 2, clock);
+            clock += 40;
+            const nc::TouchPoint firstUp =
+                point(1, wordX, lineY, nc::TouchPoint::Phase::Up);
+            dispatchTouch(g_editor, &firstUp, 1, clock);
+            clock += 40;
+            const nc::TouchPoint secondUp =
+                point(2, wordX + 60, lineY, nc::TouchPoint::Phase::Up);
+            dispatchTouch(g_editor, &secondUp, 1, clock);
+            twoFingerMenuOk = g_touchContextMenus == menusBeforeTwo + 1;
+            char twoFingerSelected[64]{};
+            SendMessageW(g_editor, SCI_GETSELTEXT, 0,
+                         reinterpret_cast<LPARAM>(twoFingerSelected));
+            twoFingerWord = twoFingerSelected;
+
             // Pinch: two fingers spread from 120 px to 200 px, which is more than
             // one 20 % step, and the zoom level must move with it.
             const int zoomBefore = static_cast<int>(SendMessageW(g_editor, SCI_GETZOOM, 0, 0));
@@ -21471,12 +23171,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                          "tap=%d line=%d\n"
                          "double_tap=%d word=%s\n"
                          "hold=%d\n"
+                         "two_finger_tap=%d word=%s\n"
                          "pinch=%d zoom=%d\n"
                          "inertia=%d frames=%d\n"
                          "shell_tap=%d activity=%d\n",
                          g_editor ? 1 : 0, panLines > 0 ? 1 : 0, panLines,
                          tapLine == 12 ? 1 : 0, tapLine,
                          doubleTapWord == "beta" ? 1 : 0, doubleTapWord.c_str(), holdOk ? 1 : 0,
+                         twoFingerMenuOk ? 1 : 0, twoFingerWord.c_str(),
                          zoom > 0 ? 1 : 0, zoom, inertiaFrames > 2 ? 1 : 0, inertiaFrames,
                          shellTapOk ? 1 : 0, g_activityIndex);
             std::fclose(file);
@@ -21552,6 +23254,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     Scintilla_ReleaseResources();
     discardRenderTarget();
     if (g_fmtUi) g_fmtUi->Release();
+    if (g_fmtUiItalic) g_fmtUiItalic->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
     if (g_fmtSection) g_fmtSection->Release();
     if (g_dwFactory) g_dwFactory->Release();
