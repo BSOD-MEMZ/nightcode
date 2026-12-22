@@ -25,9 +25,19 @@ struct GitCommit {
     std::vector<std::string> parents;
     std::string author;
     std::string date;      // ISO 8601, as git prints with %aI
+    long long timestamp = 0;  // author date in Unix seconds (%at)
     std::string subject;
+    std::string body;      // the message after the subject (%b), may be empty
     std::vector<std::string> refs;  // branch/tag names pointing at this commit
     int lane = 0;                    // assigned by assignLanes()
+};
+
+// The counts git's `--shortstat` reports, used by the Source Control Graph's
+// history-item hover (the git extension's shortStats).
+struct GitCommitStats {
+    int files = 0;
+    int insertions = 0;
+    int deletions = 0;
 };
 
 // One changed file from `git status --porcelain`. `staged` mirrors VS Code's
@@ -78,6 +88,11 @@ struct GitGraphRow {
 // vector when git is missing or the directory is not a repository; `error` then
 // carries the reason, which the view shows instead of an empty graph.
 std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error);
+
+// `git show --numstat` for one commit, summed into the file/insertion/deletion
+// counts the history-item hover shows. Reads only numbers, so it is independent
+// of git's translated output; a merge commit or a missing object yields zeros.
+GitCommitStats gitCommitStats(const std::wstring &repo, const std::string &hash);
 
 // Reads `git status --porcelain -b` in `repo`.
 std::vector<GitStatus> gitStatus(const std::wstring &repo, std::wstring *error);

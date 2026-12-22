@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <shlwapi.h>
 
+#include "gitgraph.hpp"
 #include "scm.hpp"
 
 namespace {
@@ -127,6 +128,21 @@ int main() {
     check(nc::gitCommit(repo, L"first commit\n\nwith a body").ok, "commit the staged file");
     changes = nc::scmChanges(repo);
     check(findChange(changes, L"a file.txt") == nullptr, "committed file leaves the list");
+
+    // The graph log and the history hover's data come from the same commit.
+    {
+        std::wstring logError;
+        const std::vector<nc::GitCommit> log = nc::gitLog(repo, 10, &logError);
+        check(log.size() == 1, "gitLog returns the new commit");
+        if (!log.empty()) {
+            check(log[0].subject == "first commit", "gitLog keeps the subject");
+            check(log[0].body == "with a body", "gitLog keeps the message body");
+            check(log[0].timestamp > 0, "gitLog carries the author timestamp");
+            const nc::GitCommitStats stats = nc::gitCommitStats(repo, log[0].hash);
+            check(stats.files == 1 && stats.insertions == 1 && stats.deletions == 0,
+                  "gitCommitStats sums the numstat");
+        }
+    }
 
     // Modify the tracked file: one staged-only and one worktree-only state.
     check(writeFile(tracked, "one\ntwo\n"), "modify tracked file");

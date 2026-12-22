@@ -214,6 +214,12 @@ void HoverPanel::show(const RECT &anchor, const std::wstring &markdown) {
     if (left < static_cast<int>(monitor.rcWork.left)) left = static_cast<int>(monitor.rcWork.left);
     (void)paddingY;
 
+    present(left, top);
+}
+
+// The shared show step: place the popup at a screen position, clip it to the
+// 3 px rounded region and paint it now so the first frame is not blank.
+void HoverPanel::present(int left, int top) {
     bounds_ = RECT{left, top, left + width_ + 1, top + height_ + 1};
     SetWindowPos(window_, HWND_TOPMOST, bounds_.left, bounds_.top, bounds_.right - bounds_.left,
                  bounds_.bottom - bounds_.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -225,6 +231,29 @@ void HoverPanel::show(const RECT &anchor, const std::wstring &markdown) {
     visible_ = true;
     InvalidateRect(window_, nullptr, TRUE);
     UpdateWindow(window_);
+}
+
+void HoverPanel::showHistoryItem(const RECT &rowScreen, const std::wstring &markdown) {
+    if (!window_ && !create(owner_)) return;
+    markdown_ = markdown;
+    scroll_ = 0;
+    layout();
+
+    MONITORINFO monitor{sizeof(monitor)};
+    GetMonitorInfoW(MonitorFromRect(&rowScreen, MONITOR_DEFAULTTONEAREST), &monitor);
+    const RECT work = monitor.rcWork;
+    const int gap = MulDiv(kGap, dpi_, 96);
+    // HoverPosition.RIGHT: beside the row, top-aligned with it. Flip to the
+    // left (then clamp) when the row is near the right edge of the monitor.
+    int left = rowScreen.right + gap;
+    int top = rowScreen.top;
+    if (left + width_ + 1 > work.right) left = rowScreen.left - gap - width_ - 1;
+    if (left < work.left) left = work.left;
+    if (top + height_ + 1 > work.bottom) top = work.bottom - height_ - 1;
+    if (top < work.top) top = work.top;
+    if (left + width_ + 1 > work.right) left = work.right - width_ - 1;
+    if (left < work.left) left = work.left;
+    present(left, top);
 }
 
 void HoverPanel::showSuggestionDocs(const RECT &listScreen, const std::wstring &markdown) {
@@ -253,17 +282,7 @@ void HoverPanel::showSuggestionDocs(const RECT &listScreen, const std::wstring &
     if (left < work.left) left = work.left;
     if (left + width_ + 1 > work.right) left = work.right - width_ - 1;
 
-    bounds_ = RECT{left, top, left + width_ + 1, top + height_ + 1};
-    SetWindowPos(window_, HWND_TOPMOST, bounds_.left, bounds_.top, bounds_.right - bounds_.left,
-                 bounds_.bottom - bounds_.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    HRGN region = CreateRoundRectRgn(0, 0, bounds_.right - bounds_.left + 1,
-                                     bounds_.bottom - bounds_.top + 1,
-                                     MulDiv(kRadius, dpi_, 96) * 2,
-                                     MulDiv(kRadius, dpi_, 96) * 2);
-    SetWindowRgn(window_, region, TRUE);
-    visible_ = true;
-    InvalidateRect(window_, nullptr, TRUE);
-    UpdateWindow(window_);
+    present(left, top);
 }
 
 void HoverPanel::hide() {

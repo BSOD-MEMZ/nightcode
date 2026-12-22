@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -327,6 +328,13 @@ bool g_syncingPreviewScroll = false;
 int g_graphScroll = 0;
 int g_hoverGraphRow = -1;
 int g_hoverGraphAction = -1;  // 0 = refresh, 1 = go to current
+// History-item hover (scmHistoryViewPane.ts setupDelayedHover). The workbench
+// hover delay on Windows is 500 ms (workbench.contribution.ts
+// workbench.hover.delay). The tooltip is the shared HoverPanel, so keep track
+// of whether it currently belongs to the graph before hiding it.
+constexpr UINT_PTR kGraphHoverTimer = 57;
+bool g_graphHoverVisible = false;
+std::map<std::string, nc::GitCommitStats> g_commitStatsCache;
 bool g_hoverSidebar = false;
 bool g_graphCollapsed = false;
 // One-shot: the next WM_SETFOCUS belongs to a sidebar click and must not be
@@ -5867,6 +5875,209 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
     }
 }
 
+// ------------------------------------------------- Source Control Graph hover
+//
+// scmHistoryViewPane.ts:481-502 installs a delayed hover on each history row
+// whose content is toHistoryItemHoverContent() (scmHistory.ts:610-670), built
+// by the git extension's getHistoryItemHover() (extensions/git/src/hover.ts):
+// author + relative/absolute date, the full commit message, the shortstat
+// line, the reference badges and the commit-hash commands, separated by rules.
+// NightCode renders the same sections through the shared HoverPanel markdown
+// widget and places it beside the row (HoverPosition.RIGHT).
+std::wstring formatHoverDate(long long timestamp) {
+    if (timestamp <= 0) return {};
+    const time_t t = static_cast<time_t>(timestamp);
+    tm local{};
+    if (localtime_s(&local, &t) != 0) return {};
+    SYSTEMTIME st{};
+    st.wYear = static_cast<WORD>(local.tm_year + 1900);
+    st.wMonth = static_cast<WORD>(local.tm_mon + 1);
+    st.wDay = static_cast<WORD>(local.tm_mday);
+    st.wHour = static_cast<WORD>(local.tm_hour);
+    st.wMinute = static_cast<WORD>(local.tm_min);
+    wchar_t date[128]{};
+    wchar_t time[128]{};
+    // toLocaleString(undefined, { year:'numeric', month:'long', day:'numeric' })
+    // is "December 22, 2026" in English and "2026年12月22日" in CJK. Windows'
+    // DATE_LONGDATE adds the weekday, and its ja-JP "yyyy" picture prints the
+    // era year (08年); build the CJK date from the fields instead.
+    const bool cjk = nc::isCjk();
+    if (cjk) {
+        swprintf_s(date, L"%04d年%u月%u日", static_cast<int>(st.wYear),
+                   static_cast<unsigned>(st.wMonth), static_cast<unsigned>(st.wDay));
+    } else if (GetDateFormatEx(L"en-US", 0, &st, L"MMMM d, yyyy", date,
+                               static_cast<int>(std::size(date)), nullptr) == 0) {
+        return {};
+    }
+    const wchar_t *timeLocale = cjk ? LOCALE_NAME_USER_DEFAULT : L"en-US";
+    if (GetTimeFormatEx(timeLocale, TIME_NOSECONDS, &st, nullptr, time,
+                        static_cast<int>(std::size(time))) == 0) {
+        return {};
+    }
+    return std::wstring(date) + (cjk ? L" " : L" at ") + time;
+}
+
+// The git extension's fromNow(date, true, true): full words, "ago" suffix,
+// thresholds minute/hour/day/week/month(30d)/year(365d) (util.ts).
+std::wstring hoverRelativeTime(long long timestamp, long long now) {
+    if (timestamp <= 0) return {};
+    const long long seconds = now - timestamp;
+    if (seconds < 30) return nc::T(nc::Str::GitHoverNow);
+    const long long minute = 60;
+    const long long hour = minute * 60;
+    const long long day = hour * 24;
+    const long long week = day * 7;
+    const long long month = day * 30;
+    const long long year = day * 365;
+    long long value = seconds;
+    const wchar_t *one = nullptr;
+    const wchar_t *many = nullptr;
+    if (seconds < minute) {
+        one = nc::T(nc::Str::GitHoverSecondAgo);
+        many = nc::T(nc::Str::GitHoverSecondsAgo);
+    } else if (seconds < hour) {
+        value = seconds / minute;
+        one = nc::T(nc::Str::GitHoverMinuteAgo);
+        many = nc::T(nc::Str::GitHoverMinutesAgo);
+    } else if (seconds < day) {
+        value = seconds / hour;
+        one = nc::T(nc::Str::GitHoverHourAgo);
+        many = nc::T(nc::Str::GitHoverHoursAgo);
+    } else if (seconds < week) {
+        value = seconds / day;
+        one = nc::T(nc::Str::GitHoverDayAgo);
+        many = nc::T(nc::Str::GitHoverDaysAgo);
+    } else if (seconds < month) {
+        value = seconds / week;
+        one = nc::T(nc::Str::GitHoverWeekAgo);
+        many = nc::T(nc::Str::GitHoverWeeksAgo);
+    } else if (seconds < year) {
+        value = seconds / month;
+        one = nc::T(nc::Str::GitHoverMonthAgo);
+        many = nc::T(nc::Str::GitHoverMonthsAgo);
+    } else {
+        value = seconds / year;
+        one = nc::T(nc::Str::GitHoverYearAgo);
+        many = nc::T(nc::Str::GitHoverYearsAgo);
+    }
+    wchar_t buffer[96]{};
+    swprintf_s(buffer, value == 1 ? one : many, static_cast<int>(value));
+    return buffer;
+}
+
+// "N files changed, N insertions(+), N deletions(-)" (appendShortStats()).
+std::wstring hoverStatsText(const nc::GitCommitStats &stats) {
+    if (stats.files <= 0 && stats.insertions <= 0 && stats.deletions <= 0) return {};
+    wchar_t buffer[96]{};
+    swprintf_s(buffer,
+               stats.files == 1 ? nc::T(nc::Str::GitHoverFileChanged)
+                                : nc::T(nc::Str::GitHoverFilesChanged),
+               stats.files);
+    std::wstring text = buffer;
+    if (stats.insertions > 0) {
+        swprintf_s(buffer,
+                   stats.insertions == 1 ? nc::T(nc::Str::GitHoverInsertion)
+                                         : nc::T(nc::Str::GitHoverInsertions),
+                   stats.insertions);
+        text += L", ";
+        text += buffer;
+    }
+    if (stats.deletions > 0) {
+        swprintf_s(buffer,
+                   stats.deletions == 1 ? nc::T(nc::Str::GitHoverDeletion)
+                                        : nc::T(nc::Str::GitHoverDeletions),
+                   stats.deletions);
+        text += L", ";
+        text += buffer;
+    }
+    return text;
+}
+
+// The references section: one inline-code pill per branch/tag, the way the
+// history hover injects its badges before the command row. The git extension
+// skips refs/remotes/<remote>/HEAD (historyProvider.ts _resolveHistoryItemRefs).
+std::wstring hoverRefsText(const nc::GitCommit &commit) {
+    std::wstring text;
+    for (const std::string &raw : commit.refs) {
+        std::string name = raw;
+        if (name.rfind("HEAD -> ", 0) == 0) name = name.substr(8);
+        else if (name == "HEAD") name = commit.shortHash;
+        if (name.size() > 5 && name.rfind("/HEAD") == name.size() - 5) continue;
+        if (name.empty()) continue;
+        if (!text.empty()) text += L"  ";
+        text += L"`" + widen(name) + L"`";
+    }
+    return text;
+}
+
+std::wstring graphHoverMarkdown(const nc::GitCommit &commit, const nc::GitCommitStats &stats,
+                                long long now) {
+    std::wstring markdown;
+    const std::wstring author = widen(commit.author);
+    if (!author.empty()) {
+        markdown += L"**" + author + L"**";
+        const std::wstring relative = hoverRelativeTime(commit.timestamp, now);
+        if (!relative.empty()) {
+            markdown += L", ";
+            markdown += relative;
+            const std::wstring absolute = formatHoverDate(commit.timestamp);
+            if (!absolute.empty()) markdown += L" (" + absolute + L")";
+        }
+        markdown += L"\n\n";
+    }
+    std::wstring message = widen(commit.subject);
+    if (!commit.body.empty()) message += L"\n\n" + widen(commit.body);
+    markdown += message;
+    markdown += L"\n\n---\n\n";
+    const std::wstring statsText = hoverStatsText(stats);
+    if (!statsText.empty()) markdown += statsText + L"\n\n---\n\n";
+    const std::wstring refsText = hoverRefsText(commit);
+    if (!refsText.empty()) markdown += refsText + L"\n\n---\n\n";
+    markdown += L"**" + widen(commit.shortHash) + L"**";
+    return markdown;
+}
+
+void hideGraphHover() {
+    if (g_main) KillTimer(g_main, kGraphHoverTimer);
+    if (g_graphHoverVisible) {
+        g_graphHoverVisible = false;
+        g_hover.hide();
+    }
+}
+
+// Shows the row's hover immediately. The 500 ms delay lives in the timer that
+// calls this; a probe may call it directly to prove the widget rendered.
+bool showGraphHoverForRow(HWND hwnd, int row) {
+    if (!hwnd || row < 0 || row >= static_cast<int>(g_gitGraph.commits().size()) ||
+        row >= static_cast<int>(g_gitGraph.rows().size())) {
+        return false;
+    }
+    if (g_activityIndex != 2 || g_graphCollapsed) return false;
+    const Layout l = computeLayout(hwnd);
+    if (l.sidebar.right <= l.sidebar.left || l.sidebar.bottom <= l.sidebar.top) return false;
+    const int rowHeight = graphRowHeight();
+    const int graphTop = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+    const int screenY = graphTop + row * rowHeight - g_graphScroll;
+    if (screenY + rowHeight <= graphTop || screenY >= l.sidebar.bottom) return false;
+
+    const nc::GitCommit &commit = g_gitGraph.commits()[static_cast<size_t>(row)];
+    auto cached = g_commitStatsCache.find(commit.hash);
+    if (cached == g_commitStatsCache.end()) {
+        const nc::GitCommitStats stats = nc::gitCommitStats(g_gitGraph.repo(), commit.hash);
+        cached = g_commitStatsCache.emplace(commit.hash, stats).first;
+    }
+    POINT topLeft{l.sidebar.left, screenY};
+    POINT bottomRight{l.sidebar.right, screenY + rowHeight};
+    ClientToScreen(hwnd, &topLeft);
+    ClientToScreen(hwnd, &bottomRight);
+    const RECT rowScreen{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+    const std::wstring markdown = graphHoverMarkdown(
+        commit, cached->second, static_cast<long long>(std::time(nullptr)));
+    g_hover.showHistoryItem(rowScreen, markdown);
+    g_graphHoverVisible = g_hover.visible();
+    return g_graphHoverVisible;
+}
+
 // ------------------------------------------------------- Source Control view
 //
 // The commit message input, its Commit button and the change groups are one list in
@@ -8787,6 +8998,7 @@ void updateContextHoverCard(const POINT &pt) {
     ClientToScreen(g_main, &origin);
     ClientToScreen(g_main, &farPoint);
     anchor = RECT{origin.x, origin.y, farPoint.x, farPoint.y};
+    g_graphHoverVisible = false;
     g_hover.show(anchor, contextHoverMarkdown(context));
     g_contextCardVisible = g_hover.visible();
 }
@@ -10784,6 +10996,7 @@ void lspPump() {
                 ClientToScreen(g_editor, &origin);
                 ClientToScreen(g_editor, &farPoint);
                 anchor = RECT{origin.x, origin.y, farPoint.x, farPoint.y};
+                g_graphHoverVisible = false;
                 g_hover.show(anchor, g_lastHoverText);
             }
         } else {
@@ -16398,6 +16611,7 @@ void toggleChat() {
 // not an overlay over the editor. The repository is loaded once per folder; the
 // refresh action and `reload` re-run `git log`.
 void showSourceControlView(bool reload) {
+    hideGraphHover();
     g_activityIndex = 2;
 
     std::wstring root = g_rootDir;
@@ -16430,6 +16644,7 @@ void showSourceControlView(bool reload) {
 }
 
 void refreshSourceControlView() {
+    hideGraphHover();
     // Also (re)loads the change list: --git-check opens the container without going
     // through the activity-bar click that normally calls scmReload().
     scmReload();
@@ -16799,6 +17014,7 @@ void showDisplayLanguagePicker() {
 // new table immediately for everything painted.
 void applyDisplayLanguage(nc::Language language) {
     if (nc::language() == language) return;
+    hideGraphHover();
     nc::setLanguage(language);
     nc::saveLanguagePreference(language);
     g_uiFontFamily.clear();
@@ -18783,6 +18999,28 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd, &progressLayout.sidebar, FALSE);
                 }
             }
+            if (wParam == kGraphHoverTimer) {
+                // The history-row hover delay elapsed: show the details only if
+                // the pointer is still on that row (VS Code's hover group does
+                // the same check by disposing the pending hover on leave).
+                KillTimer(hwnd, kGraphHoverTimer);
+                if (g_activityIndex == 2 && !g_graphCollapsed && g_hoverGraphRow >= 0) {
+                    // Confirm against the real cursor: moving into the Scintilla
+                    // child stops the shell's WM_MOUSEMOVE without necessarily
+                    // clearing g_hoverGraphRow.
+                    POINT cursor{};
+                    GetCursorPos(&cursor);
+                    ScreenToClient(hwnd, &cursor);
+                    const Layout l = computeLayout(hwnd);
+                    const int graphTop = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+                    const int index =
+                        (cursor.y - graphTop + g_graphScroll) / std::max(1, graphRowHeight());
+                    if (PtInRect(&l.sidebar, cursor) && cursor.y >= graphTop &&
+                        index == g_hoverGraphRow) {
+                        showGraphHoverForRow(hwnd, g_hoverGraphRow);
+                    }
+                }
+            }
             if (wParam == kTouchInertiaTimer) {
                 // The flick after a touch drag, ~60 Hz; it kills itself.
                 if (!touchInertiaStep(static_cast<long long>(GetTickCount64()))) {
@@ -18952,6 +19190,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // found. No window is created: the graph is painted in the sidebar.
                 KillTimer(hwnd, 31);
                 showSourceControlView(true);
+                // One real paint, so the SCM row boxes and the input rect below
+                // are the ones the next hit test would use.
+                UpdateWindow(hwnd);
                 wchar_t directory[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, directory, MAX_PATH);
                 PathRemoveFileSpecW(directory);
@@ -18971,6 +19212,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     // The SCM action button state (actionButton.ts precedence):
                     // kind is commit / publish / sync, which is what the button
                     // shows once everything is committed.
+                    // The commit box sits directly under the Changes pane header:
+                    // its top should be only the input row's 5 px padding below
+                    // the header, not a whole input+button band further down.
+                    const Layout scmLayout = computeLayout(hwnd);
+                    std::fprintf(file,
+                                 "scm_header_bottom=%ld scm_input_top=%ld scm_list_top=%ld "
+                                 "input_gap=%ld\n",
+                                 static_cast<long>(g_scmHeaderRect.bottom),
+                                 static_cast<long>(g_scmInputRect.top),
+                                 static_cast<long>(scmListTop(scmLayout)),
+                                 static_cast<long>(g_scmInputRect.top - g_scmHeaderRect.bottom));
                     std::fprintf(file,
                                  "button=%s enabled=%d label=%s branch=%s upstream=%d ahead=%d "
                                  "behind=%d\n",
@@ -18991,6 +19243,36 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                      commit.refs.empty()
                                          ? ""
                                          : (" [" + commit.refs.front() + "]").c_str());
+                    }
+                    // History-item hover: show row 0's tooltip through the real
+                    // HoverPanel and dump its geometry and markdown, so the delayed
+                    // hover path is verifiable without synthesising a mouse dwell.
+                    if (!g_gitGraph.commits().empty()) {
+                        const bool shown = showGraphHoverForRow(hwnd, 0);
+                        const RECT bounds = g_hover.bounds();
+                        const nc::GitCommit &commit = g_gitGraph.commits()[0];
+                        auto cached = g_commitStatsCache.find(commit.hash);
+                        const nc::GitCommitStats stats =
+                            cached != g_commitStatsCache.end()
+                                ? cached->second
+                                : nc::gitCommitStats(g_gitGraph.repo(), commit.hash);
+                        const std::wstring markdown = graphHoverMarkdown(
+                            commit, stats, static_cast<long long>(std::time(nullptr)));
+                        std::fprintf(file,
+                                     "hover=%d row=0 w=%ld h=%ld chars=%zu files=%d ins=%d del=%d\n",
+                                     shown ? 1 : 0, static_cast<long>(bounds.right - bounds.left),
+                                     static_cast<long>(bounds.bottom - bounds.top),
+                                     markdown.size(), stats.files, stats.insertions,
+                                     stats.deletions);
+                        const std::wstring hoverLog =
+                            std::wstring(directory) + L"\\git-hover.txt";
+                        FILE *hoverFile = nullptr;
+                        if (_wfopen_s(&hoverFile, hoverLog.c_str(), L"w") == 0 && hoverFile) {
+                            const std::string utf8 = narrow(markdown);
+                            std::fwrite(utf8.data(), 1, utf8.size(), hoverFile);
+                            std::fclose(hoverFile);
+                        }
+                        hideGraphHover();
                     }
                     std::fclose(file);
                 }
@@ -19849,6 +20131,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         case WM_MOUSELEAVE:
+            hideGraphHover();
             g_hoverMenu = -1;
             g_hoverTab = -1;
             g_hoverTabClose = false;
@@ -20199,9 +20482,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_hoverSidebar = overSidebar;
                 g_hoverGraphAction = hoverGraphAction;
                 if (g_activityIndex == 2) {
-                    g_hoverGraphRow = hoverRow;
+                    if (hoverRow != g_hoverGraphRow) {
+                        // Entering another row starts the 500 ms hover delay over;
+                        // leaving the row cancels the pending hover and hides the
+                        // current one, like the history hover's groupId lifecycle.
+                        hideGraphHover();
+                        g_hoverGraphRow = hoverRow;
+                        if (hoverRow >= 0 && !g_graphCollapsed) {
+                            SetTimer(hwnd, kGraphHoverTimer, 500, nullptr);
+                        }
+                    }
                 } else {
                     g_hoverTreeRow = hoverRow;
+                    if (g_graphHoverVisible) hideGraphHover();
                 }
                 RECT list = layout.sidebar;
                 InvalidateRect(hwnd, &list, FALSE);
@@ -20217,6 +20510,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (PtInRect(&layout.sidebar, pt) && !g_showWelcome) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 if (g_activityIndex == 2) {
+                    hideGraphHover();
                     if (pt.y < scmSectionEnd(layout)) {
                         const int step = scmRowHeight() * 3 * (delta > 0 ? -1 : 1);
                         g_scmScroll = std::max(0, g_scmScroll + step);
@@ -20273,6 +20567,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // Clicking the shell dismisses the quick input (clicks on Scintilla
             // are handled by the editor focus path).
             if (g_palette.visible()) g_palette.hide();
+            hideGraphHover();
 
             // Editor title actions button at the right end of the tab strip (the
             // editor mode picker: Text Editor / Markdown Preview / Markdown Editor).

@@ -2463,6 +2463,31 @@ constexpr Entry kStrings[] = {
     {L"AI edit undone.", L"已撤销 AI 编辑。", L"已復原 AI 編輯。", L"AI 編集を元に戻しました。"},
     {L"Could not undo AI edit: %s", L"无法撤销 AI 编辑：%s", L"無法復原 AI 編輯：%s",
      L"AI 編集を元に戻せませんでした: %s"},
+    // Source Control Graph history-item hover. Same wording as the git
+    // extension's fromNow()/appendShortStats()/appendContent().
+    {L"now", L"刚刚", L"剛剛", L"たった今"}, // GitHoverNow
+    {L"%d second ago", L"%d 秒前", L"%d 秒前", L"%d 秒前"}, // GitHoverSecondAgo
+    {L"%d seconds ago", L"%d 秒前", L"%d 秒前", L"%d 秒前"}, // GitHoverSecondsAgo
+    {L"%d minute ago", L"%d 分钟前", L"%d 分鐘前", L"%d 分前"}, // GitHoverMinuteAgo
+    {L"%d minutes ago", L"%d 分钟前", L"%d 分鐘前", L"%d 分前"}, // GitHoverMinutesAgo
+    {L"%d hour ago", L"%d 小时前", L"%d 小時前", L"%d 時間前"}, // GitHoverHourAgo
+    {L"%d hours ago", L"%d 小时前", L"%d 小時前", L"%d 時間前"}, // GitHoverHoursAgo
+    {L"%d day ago", L"%d 天前", L"%d 天前", L"%d 日前"}, // GitHoverDayAgo
+    {L"%d days ago", L"%d 天前", L"%d 天前", L"%d 日前"}, // GitHoverDaysAgo
+    {L"%d week ago", L"%d 周前", L"%d 週前", L"%d 週間前"}, // GitHoverWeekAgo
+    {L"%d weeks ago", L"%d 周前", L"%d 週前", L"%d 週間前"}, // GitHoverWeeksAgo
+    {L"%d month ago", L"%d 个月前", L"%d 個月前", L"%d か月前"}, // GitHoverMonthAgo
+    {L"%d months ago", L"%d 个月前", L"%d 個月前", L"%d か月前"}, // GitHoverMonthsAgo
+    {L"%d year ago", L"%d 年前", L"%d 年前", L"%d 年前"}, // GitHoverYearAgo
+    {L"%d years ago", L"%d 年前", L"%d 年前", L"%d 年前"}, // GitHoverYearsAgo
+    {L"%d file changed", L"%d 个文件已更改", L"%d 個檔案已變更",
+     L"%d 個のファイルを変更"}, // GitHoverFileChanged
+    {L"%d files changed", L"%d 个文件已更改", L"%d 個檔案已變更",
+     L"%d 個のファイルを変更"}, // GitHoverFilesChanged
+    {L"%d insertion(+)", L"%d 处插入(+)", L"%d 處插入(+)", L"%d 行の追加(+)"}, // GitHoverInsertion
+    {L"%d insertions(+)", L"%d 处插入(+)", L"%d 處插入(+)", L"%d 行の追加(+)"}, // GitHoverInsertions
+    {L"%d deletion(-)", L"%d 处删除(-)", L"%d 處刪除(-)", L"%d 行の削除(-)"}, // GitHoverDeletion
+    {L"%d deletions(-)", L"%d 处删除(-)", L"%d 處刪除(-)", L"%d 行の削除(-)"}, // GitHoverDeletions
 };
 
 Language g_language = Language::English;

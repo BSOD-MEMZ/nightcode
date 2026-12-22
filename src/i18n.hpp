@@ -629,6 +629,29 @@ enum class Str {
     AiUndoUnavailable,
     AiCheckpointRestored,
     AiUndoFailed,
+    // Source Control Graph history-item hover (the git extension's
+    // toHistoryItemHoverContent / getHistoryItemHover strings).
+    GitHoverNow,
+    GitHoverSecondAgo,
+    GitHoverSecondsAgo,
+    GitHoverMinuteAgo,
+    GitHoverMinutesAgo,
+    GitHoverHourAgo,
+    GitHoverHoursAgo,
+    GitHoverDayAgo,
+    GitHoverDaysAgo,
+    GitHoverWeekAgo,
+    GitHoverWeeksAgo,
+    GitHoverMonthAgo,
+    GitHoverMonthsAgo,
+    GitHoverYearAgo,
+    GitHoverYearsAgo,
+    GitHoverFileChanged,
+    GitHoverFilesChanged,
+    GitHoverInsertion,
+    GitHoverInsertions,
+    GitHoverDeletion,
+    GitHoverDeletions,
     Count
 };
 

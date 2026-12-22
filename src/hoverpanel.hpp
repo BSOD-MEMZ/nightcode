@@ -36,6 +36,10 @@ public:
     // placed just below it (or above when there is no room). `markdown` is the
     // hover text; `codeFont` selects the monospace face used for fenced blocks.
     void show(const RECT &anchor, const std::wstring &markdown);
+    // Source Control Graph history-item hover (scmHistoryViewPane.ts
+    // setupDelayedHover, HoverPosition.RIGHT): placed beside the commit row
+    // rather than under a word, clamped to the monitor.
+    void showHistoryItem(const RECT &rowScreen, const std::wstring &markdown);
     // Completion documentation side panel (suggestWidgetDetails.ts:46): fixed
     // 330 DIP width, placed east/west/south of the suggest list, clamped to the
     // monitor. Shares the hover widget's GDI markdown renderer.
@@ -52,6 +56,7 @@ private:
     void ensureFonts();
     void destroyFonts();
     void layout(int fixedWidth = 0);
+    void present(int left, int top);
     void paint(HDC dc);
     int contentHeight();
 

@@ -4,6 +4,7 @@
 #include <shlwapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <sstream>
@@ -143,7 +144,8 @@ std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring 
     // unit separator between records, record separator between fields: neither can
     // appear in a commit message, so the split is unambiguous.
     const wchar_t *format =
-        L"log --topo-order -n %d --pretty=format:%%x1e%%H%%x1f%%h%%x1f%%P%%x1f%%an%%x1f%%aI%%x1f%%s%%x1f%%D";
+        L"log --topo-order -n %d --pretty=format:%%x1e%%H%%x1f%%h%%x1f%%P%%x1f%%an%%x1f%%aI"
+        L"%%x1f%%at%%x1f%%s%%x1f%%b%%x1f%%D";
     wchar_t args[128];
     swprintf_s(args, format, count);
 
@@ -176,7 +178,7 @@ std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring 
             fields.push_back(record.substr(start, end - start));
             start = end + 1;
         }
-        if (fields.size() < 6) continue;
+        if (fields.size() < 8) continue;
 
         GitCommit commit;
         commit.hash = fields[0];
@@ -189,10 +191,16 @@ std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring 
         }
         commit.author = fields[3];
         commit.date = fields[4];
-        commit.subject = fields[5];
-        if (fields.size() > 6 && !fields[6].empty()) {
+        commit.timestamp = std::atoll(fields[5].c_str());
+        commit.subject = fields[6];
+        commit.body = fields[7];
+        while (!commit.body.empty() &&
+               (commit.body.back() == '\n' || commit.body.back() == '\r')) {
+            commit.body.pop_back();
+        }
+        if (fields.size() > 8 && !fields[8].empty()) {
             // refs look like "HEAD -> master, origin/master, tag: v1"
-            std::stringstream refs(fields[6]);
+            std::stringstream refs(fields[8]);
             std::string ref;
             while (std::getline(refs, ref, ',')) {
                 while (!ref.empty() && ref.front() == ' ') ref.erase(ref.begin());
@@ -207,6 +215,36 @@ std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring 
     }
     assignLanes(commits);
     return commits;
+}
+
+GitCommitStats gitCommitStats(const std::wstring &repo, const std::string &hash) {
+    GitCommitStats stats;
+    if (hash.empty()) return stats;
+    const std::wstring hashWide(hash.begin(), hash.end());
+    std::string text;
+    std::wstring error;
+    if (!runGit(repo, L"show --numstat --format= --no-color " + hashWide, &text, &error)) {
+        return stats;
+    }
+    // Numstat lines are "added<TAB>deleted<TAB>path"; binary files use "-".
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = text.substr(start, end - start);
+        start = end + 1;
+        if (line.empty()) continue;
+        const size_t firstTab = line.find('\t');
+        const size_t secondTab = firstTab == std::string::npos ? std::string::npos
+                                                               : line.find('\t', firstTab + 1);
+        if (firstTab == std::string::npos || secondTab == std::string::npos) continue;
+        const std::string added = line.substr(0, firstTab);
+        const std::string removed = line.substr(firstTab + 1, secondTab - firstTab - 1);
+        ++stats.files;
+        if (added != "-") stats.insertions += std::atoi(added.c_str());
+        if (removed != "-") stats.deletions += std::atoi(removed.c_str());
+    }
+    return stats;
 }
 
 void assignLanes(std::vector<GitCommit> &commits) {
