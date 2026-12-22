@@ -6531,7 +6531,11 @@ int paintScmBody(const Layout &l) {
     const int rowRight = l.sidebar.right - S(g_theme.graphContentPaddingRight);
     const int inputHeight = scmInputRowHeight();
     const int editorHeight = inputHeight - S(10);
-    int y = scmListTop(l);
+    // The input box is the first thing in the view, directly under the "Changes"
+    // pane header (scmViewPane.ts renders the input + action bar before the
+    // tree). scmListTop() is where the change rows start, *after* the input and
+    // button; starting the input there left a 70 px empty band under the header.
+    int y = scmContentTop(l);
     g_scmRowBoxes.clear();
 
     // --- commit message box ---------------------------------------------------
