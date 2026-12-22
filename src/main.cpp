@@ -461,8 +461,16 @@ PaletteMode g_paletteMode = PaletteCommands;
 constexpr int kLayoutCommandBase = 41000;
 // Command prefix for a generic quick pick (encoding, EOL, indentation, mode).
 constexpr int kChoiceCommandBase = 42000;
+// One row of a generic quick pick. `icon` is a codicon name drawn before the
+// label (the check on the active language / editor mode); it is an icon, not
+// "$(check)" text, because this widget does not parse label markup.
+struct ChoiceQuickPickRow {
+    std::wstring label;
+    std::string icon;
+    std::function<void()> run;
+};
 // The choice list behind the current PaletteChoice palette, in paint order.
-std::vector<std::pair<std::wstring, std::function<void()>>> g_choiceEntries;
+std::vector<ChoiceQuickPickRow> g_choiceEntries;
 // The rows behind the current "Customize Layout" palette.
 struct CustomizeLayoutRow {
     std::wstring label;
@@ -13691,7 +13699,7 @@ int showEncodingPicker(POINT anchor) {
 // does for the status bar's encoding / EOL / indentation items, for the
 // "Customize Layout..." picker and for the editor-mode picker.
 void showChoiceQuickPick(const std::wstring &placeholder,
-                         std::vector<std::pair<std::wstring, std::function<void()>>> entries);
+                         std::vector<ChoiceQuickPickRow> entries);
 
 // ---------------------------------------------------------- encode / EOL pickers
 //
@@ -13715,17 +13723,17 @@ void showEncodingStatusPicker() {
     // The second step: the encoding list. Chained from the first pick's action so
     // the choice needs no mutable state and a dismiss simply stops the chain.
     auto pickEncoding = [](bool save) {
-        std::vector<std::pair<std::wstring, std::function<void()>>> encodings;
+        std::vector<ChoiceQuickPickRow> encodings;
         encodings.reserve(static_cast<size_t>(kTextEncodingCount));
         for (int i = 0; i < kTextEncodingCount; ++i) {
-            encodings.emplace_back(encodingName(i), [i, save] {
+            encodings.push_back({encodingName(i), "", [i, save] {
                 if (save) {
                     saveWithEncoding(i);
                 } else {
                     reopenWithEncoding(i);
                 }
                 if (g_editor) SetFocus(g_editor);
-            });
+            }});
         }
         showChoiceQuickPick(nc::T(save ? nc::Str::SelectFileEncodingToSave
                                        : nc::Str::SelectFileEncodingToReopen),
@@ -13733,11 +13741,11 @@ void showEncodingStatusPicker() {
     };
 
     if (canReopen && canSave) {
-        std::vector<std::pair<std::wstring, std::function<void()>>> actions;
-        actions.emplace_back(nc::T(nc::Str::ReopenWithEncoding),
-                             [pickEncoding] { pickEncoding(false); });
-        actions.emplace_back(nc::T(nc::Str::SaveWithEncoding),
-                             [pickEncoding] { pickEncoding(true); });
+        std::vector<ChoiceQuickPickRow> actions;
+        actions.push_back({nc::T(nc::Str::ReopenWithEncoding), "",
+                           [pickEncoding] { pickEncoding(false); }});
+        actions.push_back({nc::T(nc::Str::SaveWithEncoding), "",
+                           [pickEncoding] { pickEncoding(true); }});
         showChoiceQuickPick(nc::T(nc::Str::SelectAction), std::move(actions));
         return;
     }
@@ -13746,10 +13754,10 @@ void showEncodingStatusPicker() {
 
 void showEolStatusPicker() {
     if (g_activeTab < 0) return;
-    std::vector<std::pair<std::wstring, std::function<void()>>> entries;
-    entries.emplace_back(L"LF", [] { changeLineEnding(0); });
-    entries.emplace_back(L"CRLF", [] { changeLineEnding(1); });
-    entries.emplace_back(L"CR", [] { changeLineEnding(2); });
+    std::vector<ChoiceQuickPickRow> entries;
+    entries.push_back({L"LF", "", [] { changeLineEnding(0); }});
+    entries.push_back({L"CRLF", "", [] { changeLineEnding(1); }});
+    entries.push_back({L"CR", "", [] { changeLineEnding(2); }});
     showChoiceQuickPick(nc::T(nc::Str::SelectEndOfLineSequence), std::move(entries));
 }
 
@@ -16642,7 +16650,7 @@ void showPalette() {
 // picker VS Code implements as a quick pick (encoding, EOL, indentation, layout,
 // editor mode).
 void showChoiceQuickPick(const std::wstring &placeholder,
-                         std::vector<std::pair<std::wstring, std::function<void()>>> entries) {
+                         std::vector<ChoiceQuickPickRow> entries) {
     if (!ensurePalette()) return;
     g_paletteMode = PaletteChoice;
     g_choiceEntries = std::move(entries);
@@ -16653,7 +16661,8 @@ void showChoiceQuickPick(const std::wstring &placeholder,
     for (size_t i = 0; i < g_choiceEntries.size(); ++i) {
         nc::PaletteItem item;
         item.command = kChoiceCommandBase + static_cast<int>(i);
-        item.text = g_choiceEntries[i].first;
+        item.text = g_choiceEntries[i].label;
+        item.icon = g_choiceEntries[i].icon;
         items.push_back(std::move(item));
     }
     g_palette.setItems(std::move(items));
@@ -16737,12 +16746,14 @@ void showCustomizeLayoutQuickPick() {
 void showEditorModePicker() {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
     const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
-    std::vector<std::pair<std::wstring, std::function<void()>>> entries;
+    std::vector<ChoiceQuickPickRow> entries;
     const int mode = activeEditorMode();
     auto add = [&](int value, nc::Str label) {
-        std::wstring text = nc::T(label);
-        if (mode == value) text += L"    $(check)";
-        entries.emplace_back(std::move(text), [value] { setActiveEditorMode(value); });
+        // The check is the codicon the palette draws before the label; VS Code's
+        // quick pick labels use "$(check)" markup, but this widget takes an icon
+        // name and did not parse markup, so the literal text leaked into the row.
+        entries.push_back({nc::T(label), mode == value ? "check" : "",
+                           [value] { setActiveEditorMode(value); }});
     };
     add(EditorText, nc::Str::TextEditorMode);
     if (isMarkdownPath(tab.path)) {
@@ -16774,12 +16785,11 @@ void showDisplayLanguagePicker() {
         {nc::Language::TraditionalChinese, L"繁體中文"},
         {nc::Language::Japanese, L"日本語"},
     };
-    std::vector<std::pair<std::wstring, std::function<void()>>> entries;
+    std::vector<ChoiceQuickPickRow> entries;
     for (const Choice &choice : kChoices) {
-        std::wstring text = choice.label;
-        if (nc::language() == choice.language) text += L"    $(check)";
         const nc::Language language = choice.language;
-        entries.emplace_back(std::move(text), [language] { applyDisplayLanguage(language); });
+        entries.push_back({choice.label, nc::language() == choice.language ? "check" : "",
+                           [language] { applyDisplayLanguage(language); }});
     }
     showChoiceQuickPick(nc::T(nc::Str::SelectDisplayLanguage), std::move(entries));
 }
@@ -17300,7 +17310,7 @@ void executeCommand(int command) {
         if (index >= 0 && index < static_cast<int>(g_choiceEntries.size())) {
             // Copy first: the action may open another quick pick, which replaces the
             // list this entry came from.
-            std::function<void()> run = g_choiceEntries[static_cast<size_t>(index)].second;
+            std::function<void()> run = g_choiceEntries[static_cast<size_t>(index)].run;
             if (run) run();
         }
         return;
