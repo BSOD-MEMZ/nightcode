@@ -97,6 +97,7 @@
 #include "searchview.hpp"
 #include "settings.hpp"
 #include "fileencoding.hpp"
+#include "workspacewatch.hpp"
 #include "suggestlist.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
@@ -195,6 +196,7 @@ bool g_foldCheck = false;
 // --settings-check: writes build\settings-check.txt with the loaded settings and
 // every open tab's resolved indentation.
 bool g_settingsCheck = false;
+bool g_workspaceCheck = false;
 // --settings-ui-check: opens the Settings editor tab, searches, writes a value and
 // dumps the geometry and the resolved compaction policy to
 // build\settings-ui-check.txt.
@@ -632,6 +634,9 @@ struct Tab {
     // Disk timestamp at open/save, for "file changed on disk" detection.
     unsigned long long diskWriteTime = 0;
     unsigned long long diskSize = 0;
+    long long diskChangeTime = 0;
+    bool diskConflict = false;
+    bool diskMissing = false;
     // Pinned tabs (workbench.action.pinEditor). VS Code keeps pinned tabs in front
     // of the unpinned ones and shows a pin glyph instead of the close button.
     bool pinned = false;
@@ -1363,6 +1368,15 @@ struct TreeItem {
 
 std::vector<TreeItem> g_treeRows;
 std::wstring g_rootDir;
+nc::WorkspaceWatch g_workspaceWatch, g_settingsWatch;
+std::wstring g_watchedRoot;
+bool g_watchActive = false, g_refreshScmOnShow = false;
+void pollWorkspaceChanges(bool fallback);
+void ensureWorkspaceWatch() {
+    if (g_watchedRoot == g_rootDir) return;
+    g_watchedRoot = g_rootDir;
+    g_watchActive = g_workspaceWatch.start(g_rootDir);
+}
 std::set<std::wstring> g_expanded;
 
 // Inline explorer name editor (VS Code renderer's label input, explorerViewer.ts:
@@ -1404,6 +1418,7 @@ bool g_wrapLines = false;
 int g_activityIndex = 0;
 
 void rebuildTree() {
+    ensureWorkspaceWatch();
     g_treeRows.clear();
     if (g_rootDir.empty()) return;
 
@@ -4523,7 +4538,8 @@ bool replaceEditorRows(Tab &tab, const std::vector<nc::SearchMatch> &rows,
                        const std::string &replacement, bool regex, bool preserve, int *count) {
     const HWND editor = tab.editor;
     const bool dirty = tab.dirty || SendMessageW(editor, SCI_GETMODIFY, 0, 0);
-    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0) || (!dirty && diskChangedSince(tab))) return false;
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0) ||
+        (!dirty && (tab.diskConflict || diskChangedSince(tab)))) return false;
     std::vector<nc::SearchEdit> plan;
     if (!nc::planSearchEdits(editorText(editor), rows, replacement, regex, preserve, &plan)) return false;
     if (plan.empty()) return true;
@@ -13675,28 +13691,46 @@ void updateWindowIcon() {
 // Records the file's write timestamp and size so a later save (or an activation)
 // can tell whether another program changed the file behind the editor. VS Code
 // keeps the same etag pair per file model.
+// NTFS ChangeTime also advances when a tool restores the old last-write time.
+long long fileChangeTime(const std::wstring &path) {
+    HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FILE_BASIC_INFO info{};
+    GetFileInformationByHandleEx(h, FileBasicInfo, &info, sizeof(info));
+    CloseHandle(h);
+    return info.ChangeTime.QuadPart;
+}
+
 void recordDiskState(Tab &tab) {
     tab.diskWriteTime = 0;
     tab.diskSize = 0;
+    tab.diskChangeTime = 0;
+    tab.diskConflict = tab.diskMissing = false;
     if (tab.path.empty()) return;
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(tab.path.c_str(), GetFileExInfoStandard, &data)) return;
     tab.diskWriteTime = (static_cast<unsigned long long>(data.ftLastWriteTime.dwHighDateTime) << 32) |
                         data.ftLastWriteTime.dwLowDateTime;
     tab.diskSize = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    tab.diskChangeTime = fileChangeTime(tab.path);
 }
 
 // True when the file on disk no longer matches what the tab last read or wrote.
 bool diskChangedSince(const Tab &tab) {
     if (tab.path.empty()) return false;
     WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExW(tab.path.c_str(), GetFileExInfoStandard, &data)) return false;
+    if (!GetFileAttributesExW(tab.path.c_str(), GetFileExInfoStandard, &data)) return !tab.diskMissing;
+    if (tab.diskMissing) return true;
     const unsigned long long time =
         (static_cast<unsigned long long>(data.ftLastWriteTime.dwHighDateTime) << 32) |
         data.ftLastWriteTime.dwLowDateTime;
     const unsigned long long size =
         (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-    return time != tab.diskWriteTime || size != tab.diskSize;
+    if (time != tab.diskWriteTime || size != tab.diskSize) return true;
+    const auto change = fileChangeTime(tab.path);
+    return change && tab.diskChangeTime && change != tab.diskChangeTime;
 }
 
 // VS Code's "Failed to save 'x': <reason>" notification. A Save that returns
@@ -13929,6 +13963,15 @@ bool saveTabNow(int index, bool saveAs, bool interactive) {
         if (!GetSaveFileNameW(&ofn)) return false;
         target = buffer;
     }
+    // Check before modifying the buffer, including on focus loss and between watcher ticks.
+    if (!wasUnsaved && _wcsicmp(target.c_str(), tab.path.c_str()) == 0 &&
+        (tab.diskConflict || diskChangedSince(tab)) &&
+        g_settings.saveConflictResolution != nc::SaveConflictResolution::OverwriteFileOnDisk) {
+        if (!interactive || g_dialog.visible()) return false;
+        if (showDialog(nc::T(nc::Str::FileChangedOnDisk), target, nc::DialogIcon::Warning,
+                       {{nc::T(nc::Str::OverwriteFile), IDYES, false, false},
+                        {nc::T(nc::Str::Cancel), IDCANCEL, true, true}}, IDCANCEL, IDCANCEL) != IDYES) return false;
+    }
     // Save participants: trim trailing white space / final newlines per settings.
     runOnSaveEdits(tab.editor);
     if (!writeDocumentFor(tab.editor, target, tab.encoding, interactive)) return false;
@@ -14003,7 +14046,9 @@ bool confirmCloseTab(int index) {
     if (index != g_activeTab) activateTab(index);
     switch (askToSave(tab.title)) {
         case SavePrompt::Cancel: return false;
-        case SavePrompt::Save: return saveTab(index, false);
+        // A queued format response is not a successful write: never close a dirty
+        // buffer until its conflict and encoding checks and disk write have finished.
+        case SavePrompt::Save: return saveTabNow(index, false);
         case SavePrompt::DontSave: return true;
     }
     return true;
@@ -14038,6 +14083,7 @@ void autoSaveTick() {
 // onFocusChange / onWindowChange: save the dirty editors when this window stops
 // being the foreground one.
 void autoSaveOnDeactivate() {
+    if (!IsWindowEnabled(g_main) || g_dialog.visible()) return;
     if (g_settings.autoSave != nc::AutoSaveMode::OnFocusChange &&
         g_settings.autoSave != nc::AutoSaveMode::OnWindowChange) {
         return;
@@ -14084,8 +14130,15 @@ void reloadTabFromDisk(int index) {
 void checkDiskChanges() {
     for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
         Tab &tab = g_tabs[static_cast<size_t>(i)];
-        if (tab.mode != EditorText || tab.path.empty()) continue;
+        if (tab.mode > EditorMarkdownEditor || tab.path.empty() || !tab.editor) continue;
         if (!diskChangedSince(tab)) continue;
+        if (GetFileAttributesW(tab.path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            // Keep the editor, even if a file was temporarily removed during a checkout.
+            tab.diskMissing = tab.diskConflict = true;
+            g_statusMessage = tab.title + L" — " + nc::T(nc::Str::FileChangedOnDisk);
+            InvalidateRect(g_main, nullptr, FALSE);
+            continue;
+        }
         if (!tab.dirty) {
             reloadTabFromDisk(i);
             continue;
@@ -14103,8 +14156,9 @@ void checkDiskChanges() {
             reloadTabFromDisk(i);
         } else {
             // Keep the buffer; remember the new disk state so the prompt does not
-            // repeat on every timer tick.
+            // repeat on every timer tick. Keeping is not consent to overwrite.
             recordDiskState(tab);
+            tab.diskConflict = true;
         }
     }
 }
@@ -17005,6 +17059,8 @@ void showSourceControlView(bool reload) {
         root = dir;
     }
 
+    reload = reload || g_refreshScmOnShow;
+    g_refreshScmOnShow = false;
     const bool repositoryChanged = g_gitGraph.repo() != root;
     if (reload || repositoryChanged || g_scm.repository() != root || g_scm.rows().empty()) {
         // Activating the container loads both views: the change list and the graph.
@@ -17442,10 +17498,9 @@ void openPalette() {
 
 // ---------------------------------------------------------------- quick open
 //
-// Ctrl+P: the workspace file list scored by the palette's fuzzy matcher. The scan
-// is deliberately shallow/heavy-directory-free; VS Code's quick open uses a file
-// watcher and an index, which this build does not have yet.
-constexpr int kQuickOpenFileBase = 20000;
+// Quick Access: consume a snapshot of the background index. Allocate above all
+// closure commands so a workspace with >10,000 files cannot dispatch a symbol.
+constexpr int kQuickOpenFileBase = 100000;
 std::vector<std::wstring> g_quickOpenPaths;
 
 bool skipQuickOpenDirectory(const wchar_t *name) {
@@ -17461,7 +17516,8 @@ bool skipQuickOpenDirectory(const wchar_t *name) {
 }
 
 void collectQuickOpenFiles(const std::wstring &directory, int depth) {
-    if (depth > 24 || g_quickOpenPaths.size() >= 5000) return;
+    // Fallback for volumes that reject directory change notifications.
+    if (depth > 256) return;
     std::wstring pattern = directory + L"\\*";
     WIN32_FIND_DATAW data{};
     HANDLE find = FindFirstFileW(pattern.c_str(), &data);
@@ -17470,12 +17526,10 @@ void collectQuickOpenFiles(const std::wstring &directory, int depth) {
         if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
         const std::wstring path = directory + L"\\" + data.cFileName;
         if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (skipQuickOpenDirectory(data.cFileName)) continue;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || skipQuickOpenDirectory(data.cFileName)) continue;
             collectQuickOpenFiles(path, depth + 1);
-            if (g_quickOpenPaths.size() >= 5000) break;
         } else {
             g_quickOpenPaths.push_back(path);
-            if (g_quickOpenPaths.size() >= 5000) break;
         }
     } while (FindNextFileW(find, &data));
     FindClose(find);
@@ -17491,8 +17545,9 @@ std::wstring quickOpenLabel(const std::wstring &path) {
 }
 
 void buildQuickOpenPalette() {
-    g_quickOpenPaths.clear();
-    if (!g_rootDir.empty()) collectQuickOpenFiles(g_rootDir, 0);
+    ensureWorkspaceWatch();
+    g_quickOpenPaths = g_workspaceWatch.files();
+    if (!g_watchActive && !g_rootDir.empty()) collectQuickOpenFiles(g_rootDir, 0);
     // Open files outside the workspace stay reachable (the user opened them
     // explicitly, and VS Code's quick open also lists them).
     for (const Tab &tab : g_tabs) {
@@ -17904,6 +17959,11 @@ void executeCommand(int command) {
     // quick pick that ran through a closure — encoding, EOL, indentation, the
     // editor-mode picker, Customize Layout — was dispatched to the code-action
     // branch and silently did nothing.
+    if (command >= kQuickOpenFileBase) {
+        const size_t index = static_cast<size_t>(command - kQuickOpenFileBase);
+        if (index < g_quickOpenPaths.size()) openFile(g_quickOpenPaths[index]);
+        return;
+    }
     if (command >= kChoiceCommandBase) {
         const int index = command - kChoiceCommandBase;
         if (index >= 0 && index < static_cast<int>(g_choiceEntries.size())) {
@@ -17959,13 +18019,6 @@ void executeCommand(int command) {
                 SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
                 SetFocus(g_editor);
             }
-        }
-        return;
-    }
-    if (command >= kQuickOpenFileBase) {
-        const int index = command - kQuickOpenFileBase;
-        if (index >= 0 && index < static_cast<int>(g_quickOpenPaths.size())) {
-            openFile(g_quickOpenPaths[static_cast<size_t>(index)]);
         }
         return;
     }
@@ -19237,6 +19290,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_NOTIFY: {
             NMHDR *nm = reinterpret_cast<NMHDR *>(lParam);
+            // Bulk edits, Ctrl+Z in the other split and failed background writes
+            // must update the owning tab even when that HWND isn't the active one.
+            if (nm->hwndFrom != g_editor && (nm->code == SCN_SAVEPOINTLEFT || nm->code == SCN_SAVEPOINTREACHED)) {
+                const int index = tabIndexForEditor(nm->hwndFrom);
+                if (index >= 0) {
+                    auto &tab = g_tabs[index];
+                    tab.dirty = nm->code == SCN_SAVEPOINTLEFT;
+                    if (tab.dirty) tab.preview = false;
+                    InvalidateRect(g_main, nullptr, FALSE);
+                }
+            }
             if (nm->hwndFrom == g_editor) {
                 if (nm->code == SCN_UPDATEUI) {
                     updateStatusFromCaret();
@@ -19784,6 +19848,31 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::fclose(file);
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 57 && g_workspaceCheck) {
+                KillTimer(hwnd, 57);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const auto log = fs::path(directory) / L"workspace-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    const auto files = g_workspaceWatch.files();
+                    const auto added = (fs::path(g_rootDir) / L"watch-added.txt").wstring();
+                    std::fprintf(file, "watch=%d indexed=%zu added=%d explorer=%d tabSize=%d\n",
+                                 g_watchActive, files.size(), std::find(files.begin(), files.end(), added) != files.end(),
+                                 std::any_of(g_treeRows.begin(), g_treeRows.end(), [&](const auto &row) { return row.path == added; }),
+                                 g_settings.editor.tabSize);
+                    for (const auto &tab : g_tabs) {
+                        if (!tab.editor || tab.mode > EditorMarkdownEditor) continue;
+                        std::fprintf(file, "encoding=%s sciTabWidth=%lld updated=%d\n", nc::encodingSetting(tab.encoding),
+                                     SendMessageW(tab.editor, SCI_GETTABWIDTH, 0, 0),
+                                     SendMessageW(tab.editor, SCI_GETLENGTH, 0, 0) == 5 && editorText(tab.editor) == "after");
+                    }
+                    std::fclose(file);
+                }
+                DestroyWindow(hwnd);
+                return 0;
             }
             if (wParam == 35) {
                 // --settings-check: settings.json round trip evidence.
@@ -20388,8 +20477,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == 33) {
                 // files.autoSave = afterDelay plus the external-change watch.
                 static unsigned long long tick = 0;
-                autoSaveTick();
-                if (++tick % 4 == 0) checkDiskChanges();
+                if (IsWindowEnabled(hwnd) && !g_dialog.visible()) {
+                    pollWorkspaceChanges(++tick % 4 == 0);
+                    autoSaveTick();
+                }
             }
             if (wParam == 48) {
                 // --settings-ui-check: drive the Settings editor through its real
@@ -22042,6 +22133,70 @@ void applySettingsToEditors() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// ReadDirectoryChangesW is armed before the initial file walk. UI updates are
+// coalesced on timer 33; a directory rename or an overflow needs one tree rebuild.
+void pollWorkspaceChanges(bool fallback) {
+    ensureWorkspaceWatch();
+    const auto batch = g_workspaceWatch.poll();
+    const auto settings = g_settingsWatch.poll();
+    static bool refreshTree = false;
+    bool refreshGit = batch.resync, refreshGraph = batch.resync;
+    refreshTree |= batch.resync || (fallback && !g_watchActive && !g_rootDir.empty());
+    for (const auto &event : batch.changes) {
+        const auto relative = fs::path(event.path).lexically_relative(g_watchedRoot).wstring();
+        if (relative.starts_with(L".git\\")) {
+            // Ignore Git's transient index.lock and object writes. A status read
+            // itself may acquire the lock; treating that as a change loops forever.
+            if (relative == L".git\\HEAD" || relative.starts_with(L".git\\refs\\") ||
+                relative == L".git\\packed-refs") refreshGraph = true;
+            if (relative == L".git\\index") refreshGit = true;
+            continue;
+        }
+        if (event.kind != nc::WorkspaceChangeKind::Modified) refreshTree = true;
+        refreshGit = true;
+    }
+    if (refreshTree && g_explorerEdit.kind == ExplorerEditNone) {
+        refreshTree = false;
+        rebuildTree();
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
+    if (batch.indexChanged && g_palette.visible() && g_paletteMode == PaletteQuickOpen)
+        buildQuickOpenPalette();
+    if (fallback || batch.resync || !batch.changes.empty()) checkDiskChanges();
+    if (refreshGit || refreshGraph) {
+        if (g_activityIndex == 2 && g_sidebarVisible) {
+            if (refreshGraph) refreshSourceControlView();
+            else scmReload();
+        } else g_refreshScmOnShow = true;
+    }
+    const auto path = nc::Settings::settingsPath();
+    const bool changed = settings.resync || std::any_of(settings.changes.begin(), settings.changes.end(),
+        [&](const auto &event) { return _wcsicmp(event.path.c_str(), path.c_str()) == 0; });
+    if (!changed) return;
+    nc::Settings next;
+    std::string error;
+    if (!next.loadFrom(path, &error)) {
+        g_statusMessage = nc::T(nc::Str::SettingsReloadError);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    if (next.rawRoot == g_settings.rawRoot) return;
+    for (auto &tab : g_tabs) {
+        const auto id = nc::language(tab.language).vscodeId;
+        const auto old = g_settings.forLanguage(id), updated = next.forLanguage(id);
+        if (old.tabSize != updated.tabSize) tab.tabSize = updated.tabSize;
+        if (old.insertSpaces != updated.insertSpaces) tab.insertSpaces = updated.insertSpaces;
+    }
+    g_settings = std::move(next);
+    loadTheme();
+    applyThemeEverywhere();
+    applySettingsToEditors();
+    if (g_settingsEditor.hwnd()) {
+        g_settingsEditor.setTheme(g_theme);
+        g_settingsEditor.reload();
+    }
+}
+
 // "Preferences: Open Settings (JSON)". Writes the current values first when the
 // file does not exist yet, so the editor never opens an empty document.
 void openSettingsFile() {
@@ -22847,6 +23002,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     // files.autoSave (afterDelay) and the disk-change watch. One 500 ms timer
     // serves both; the disk check runs every fourth tick (2 s).
+    const fs::path userSettingsPath = nc::Settings::settingsPath();
+    g_settingsWatch.start(fs::absolute(userSettingsPath).parent_path().wstring(), false);
     SetTimer(g_main, 33, 500, nullptr);
 
     if (g_findBar.create(g_main, g_editor)) {
@@ -23055,6 +23212,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_modelsCheck = true;
                 } else if (arg == L"--fold-check") {
                     g_foldCheck = true;
+                } else if (arg == L"--workspace-check") {
+                    g_workspaceCheck = true;
                 } else if (arg == L"--settings-check") {
                     g_settingsCheck = true;
                 } else if (arg == L"--settings-ui-check") {
@@ -24265,6 +24424,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_timelineCheck) SetTimer(g_main, 58, 1200, nullptr);
     if (g_foldCheck) SetTimer(g_main, 34, 900, nullptr);
     if (g_settingsCheck) SetTimer(g_main, 35, 900, nullptr);
+    if (g_workspaceCheck) SetTimer(g_main, 57, 3500, nullptr);
     if (g_settingsUiCheck) SetTimer(g_main, 48, 900, nullptr);
     if (g_tabCheck) SetTimer(g_main, 36, 900, nullptr);
     if (g_codeActionCheck) SetTimer(g_main, 37, 1200, nullptr);

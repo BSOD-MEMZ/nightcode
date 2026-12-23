@@ -43,7 +43,9 @@ bool readFileUtf8(const std::wstring &path, std::string *out) {
     if (file == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     std::string text;
-    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < (1LL << 24)) {
+    bool ok = GetFileSizeEx(file, &size) && size.QuadPart >= 0 && size.QuadPart < (1LL << 24);
+    if (ok && size.QuadPart > 0) {
+        ok = false;
         std::string raw(static_cast<size_t>(size.QuadPart), '\0');
         DWORD read = 0;
         if (ReadFile(file, raw.data(), static_cast<DWORD>(raw.size()), &read, nullptr) &&
@@ -55,11 +57,12 @@ bool readFileUtf8(const std::wstring &path, std::string *out) {
                 raw.erase(0, 3);
             }
             text = std::move(raw);
+            ok = true;
         }
     }
     CloseHandle(file);
     *out = std::move(text);
-    return true;
+    return ok;
 }
 
 bool writeFileUtf8(const std::wstring &path, const std::string &text) {
@@ -85,9 +88,9 @@ Json *mutableFind(Json &object, const std::string &key) {
     return it == object.objectValue.end() ? nullptr : &it->second;
 }
 
-// Resolves "editor.guides.indentation" inside the parsed file. VS Code stores
-// that key nested, so every prefix is tried as an object.
+// VS Code uses literal dotted keys. Accept older nested NightCode settings too.
 const Json *findDottedKey(const Json &root, const std::string &key) {
+    if (const auto *value = root.find(key)) return value;
     const Json *current = &root;
     size_t start = 0;
     while (start <= key.size()) {
@@ -341,8 +344,11 @@ bool Settings::load(std::string *error) { return loadFrom(settingsPath(), error)
 bool Settings::loadFrom(const std::wstring &path, std::string *error) {
     std::string text;
     if (!readFileUtf8(path, &text)) {
-        // Missing file: defaults.
-        return true;
+        // Missing file: defaults. A locked or truncated read is not a reset.
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) return true;
+        if (error) *error = "Could not read settings";
+        return false;
     }
     if (text.empty()) return true;
     std::string parseError;
@@ -355,15 +361,6 @@ bool Settings::loadFrom(const std::wstring &path, std::string *error) {
     // of it, so settings that belong to VS Code extensions are not deleted when
     // the Settings editor writes a value.
     rawRoot = root.dump();
-    // Apply every key the Settings editor exposes, through the same accessor the
-    // editor uses, so a value the UI can write is a value the loader reads.
-    for (const SettingDescriptor &descriptor : settingDescriptors()) {
-        const Json *value = findDottedKey(root, descriptor.key);
-        if (!value) continue;
-        const std::string scalar =
-            value->type == Json::Type::String ? value->stringValue : value->dump();
-        settingSet(this, descriptor.key, scalar);
-    }
     Json editorSection = Json::makeObject();
     for (const auto &entry : root.objectValue) {
         if (entry.first == "editor" && entry.second.isObject()) {
@@ -396,6 +393,15 @@ bool Settings::loadFrom(const std::wstring &path, std::string *error) {
         }
     }
     applyEditorSection(editorSection, &editor);
+    // Apply explicit VS Code keys last so stale nested defaults cannot mask them.
+    for (const auto &descriptor : settingDescriptors()) {
+        const Json *value = findDottedKey(root, descriptor.key);
+        if (!value) continue;
+        settingSet(this, descriptor.key, value->isString() ? value->stringValue : value->dump());
+    }
+    if (const auto *v = root.find("files.saveConflictResolution"); v && v->isString())
+        saveConflictResolution = v->stringValue == "overwriteFileOnDisk"
+            ? SaveConflictResolution::OverwriteFileOnDisk : SaveConflictResolution::AskUser;
     // `languageOverrides` is derived from the raw sections so the same code path
     // (forLanguage) is used by the loader and by the editor.
     languageOverrides.clear();
@@ -449,8 +455,9 @@ bool Settings::saveTo(const std::wstring &path) const {
     for (const SettingDescriptor &descriptor : settingDescriptors()) {
         std::string value;
         if (!settingGet(*this, descriptor.key, &value)) continue;
-        std::string leaf;
-        Json *parent = ensureDottedParent(root, descriptor.key, &leaf);
+        std::string leaf = descriptor.key;
+        Json *parent = root.find(leaf) || !findDottedKey(root, leaf)
+                           ? &root : ensureDottedParent(root, descriptor.key, &leaf);
         if (!parent || leaf.empty()) continue;
         // The accessor stores every value as the scalar the editor shows: a bare
         // "afterDelay" is not JSON, so the type decides how it is serialised.

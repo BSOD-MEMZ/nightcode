@@ -197,6 +197,7 @@ enum class Str {
     FileChangedOnDisk,
     ReloadFromDisk,
     KeepChanges,
+    OverwriteFile, SettingsReloadError,
     Fold,
     Unfold,
     ToggleFold,

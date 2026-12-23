@@ -81,6 +81,21 @@ int main() {
     check(reloaded.forLanguage("cpp").encoding == "gbk" && !reloaded.forLanguage("cpp").autoGuessEncoding,
           "other languages keep the global encoding");
 
+    {
+        const std::string flat = R"({"editor":{"tabSize":2},"editor.tabSize":7,"files.encoding":"utf32le","files.autoGuessEncoding":true})";
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD written = 0;
+        WriteFile(h, flat.data(), static_cast<DWORD>(flat.size()), &written, nullptr);
+        CloseHandle(h);
+        nc::Settings flatSettings;
+        check(flatSettings.loadFrom(path) && flatSettings.editor.tabSize == 7 && flatSettings.editor.autoGuessEncoding &&
+              flatSettings.editor.encoding == "utf32le", "VS Code dotted settings override legacy nested keys");
+        flatSettings.editor.tabSize = 6;
+        nc::Settings roundTrip;
+        check(flatSettings.saveTo(path) && roundTrip.loadFrom(path) && roundTrip.editor.tabSize == 6,
+              "editing a flat key does not leave a stale duplicate");
+    }
+
     // Missing file is not an error.
     nc::Settings missing;
     check(missing.loadFrom(path + L".nope"), "missing settings file is not an error");

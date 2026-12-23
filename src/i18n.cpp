@@ -857,6 +857,9 @@ constexpr Entry kStrings[] = {
      L"保留更改",
      L"保留變更",
      L"変更を保持"}, // KeepChanges
+    {L"Overwrite", L"覆盖", L"覆寫", L"上書き"},
+    {L"Unable to reload settings. The previous settings are still active.", L"无法重新加载设置，已保留原设置。",
+     L"無法重新載入設定，已保留原設定。", L"設定を再読み込みできません。以前の設定を引き続き使用します。"},
     {L"Fold",
      L"折叠",
      L"摺疊",
