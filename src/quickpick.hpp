@@ -29,6 +29,10 @@ public:
     // without it entries simply draw their label only.
     void setAssetDir(std::wstring dir) { assetDir_ = std::move(dir); }
     void setItems(std::vector<PaletteItem> items);
+    // One-shot QuickInput box. Escape discards the callback; Enter may submit
+    // an empty value (e.g. Git's optional stash message).
+    void setInputHandler(std::function<void(std::wstring)> handler);
+    bool inputActive() const { return visible() && static_cast<bool>(inputHandler_); }
 
     // Called with the command id when the user accepts an entry.
     void setAcceptHandler(std::function<void(int)> handler);
@@ -79,6 +83,7 @@ private:
     Theme theme_{};
     PaletteModel model_;
     std::function<void(int)> acceptHandler_;
+    std::function<void(std::wstring)> inputHandler_;
     std::function<void()> closeHandler_;
 
     int dpi_ = 96;

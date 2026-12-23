@@ -115,11 +115,17 @@ void CommandPalette::setTheme(const Theme &theme) {
 }
 
 void CommandPalette::setItems(std::vector<PaletteItem> items) {
+    inputHandler_ = {};
     model_.setItems(std::move(items));
     if (window_) {
         relayout();
         InvalidateRect(window_, nullptr, FALSE);
     }
+}
+
+void CommandPalette::setInputHandler(std::function<void(std::wstring)> handler) {
+    model_.setItems({});
+    inputHandler_ = std::move(handler);
 }
 
 void CommandPalette::setAcceptHandler(std::function<void(int)> handler) {
@@ -156,6 +162,8 @@ void CommandPalette::show() {
 void CommandPalette::hide() {
     if (!window_) return;
     ShowWindow(window_, SW_HIDE);
+    if (inputHandler_ && edit_) SetWindowTextW(edit_, L"");
+    inputHandler_ = {};
     if (owner_) SetForegroundWindow(owner_);
 }
 
@@ -199,6 +207,7 @@ void CommandPalette::reposition(const RECT &containerRect) {
 }
 
 int CommandPalette::visibleRows() const {
+    if (inputHandler_) return 0;
     const int count = static_cast<int>(model_.results().size());
     // quickInputController.updateLayout(): the list is laid out at 40 % of the
     // container height, and quickInput.css caps it at 20 rows of 22 px.
@@ -261,6 +270,16 @@ void CommandPalette::ensureSelectionVisible() {
 }
 
 void CommandPalette::accept() {
+    if (inputHandler_) {
+        // Move it before hide(): the handler may immediately open another step.
+        auto submit = std::move(inputHandler_);
+        std::wstring text(static_cast<size_t>(GetWindowTextLengthW(edit_)) + 1, L'\0');
+        text.resize(GetWindowTextW(edit_, text.data(), static_cast<int>(text.size())));
+        SetWindowTextW(edit_, L"");
+        hide();
+        submit(std::move(text));
+        return;
+    }
     const PaletteItem *item = model_.selected();
     const int command = item ? item->command : 0;
     hide();
@@ -348,7 +367,7 @@ void CommandPalette::paint(HDC dc) {
     // After the header (input + its 2 px bottom padding).
     const int listTop = headerTop + inputHeight + px(kHeaderPadBottomDip);
 
-    if (results.empty()) {
+    if (results.empty() && !inputHandler_) {
         RECT row{px(1) + px(kRowInsetDip) + px(kInputListPadDip), listTop,
                  width - px(1) - px(kRowInsetDip), listTop + rowHeight};
         SetTextColor(target, toColor(theme_.descriptionForeground));
@@ -536,6 +555,7 @@ LRESULT CommandPalette::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_COMMAND:
             if (reinterpret_cast<HWND>(lParam) == edit_ && HIWORD(wParam) == EN_CHANGE) {
+                if (inputHandler_) return 0;
                 wchar_t buffer[512]{};
                 const int length = GetWindowTextW(edit_, buffer, static_cast<int>(std::size(buffer)));
                 model_.setQuery(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))

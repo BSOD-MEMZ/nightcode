@@ -22471,6 +22471,8 @@ void showThemePicker() {
 }
 
 bool handleShortcut(WPARAM key) {
+    // Free-text QuickInput owns editing shortcuts (particularly paste).
+    if (g_palette.inputActive() && IsChild(g_palette.hwnd(), GetFocus())) return false;
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
