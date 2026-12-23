@@ -159,6 +159,13 @@ void CommandPalette::hide() {
     if (owner_) SetForegroundWindow(owner_);
 }
 
+void CommandPalette::cycle(int delta) {
+    if (!visible()) return;
+    model_.moveSelection(delta);
+    ensureSelectionVisible();
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
 void CommandPalette::setQuery(const std::wstring &query) {
     if (!edit_) return;
     SetWindowTextW(edit_, query.c_str());

@@ -42,6 +42,8 @@ public:
     bool created() const { return window_ != nullptr; }
     HWND hwnd() const { return window_; }
     void setQuery(const std::wstring &query);
+    void cycle(int delta);
+    void acceptSelection() { if (visible()) accept(); }
 
     // The command palette prefixes its input with ">"; Quick Open has no prefix
     // and shows a placeholder inside the empty input instead. Both reset when the

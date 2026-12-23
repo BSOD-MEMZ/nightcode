@@ -27,11 +27,6 @@ WelcomeEntry makeEntry(Str title, Str description, WelcomeAction action, const c
 
 // The window state is not persisted across launches yet, so a folder is "open"
 // only when the caller says so.
-std::vector<std::wstring> &recentCache() {
-    static std::vector<std::wstring> cache;
-    return cache;
-}
-
 bool samePath(const std::wstring &a, const std::wstring &b) {
     return _wcsicmp(a.c_str(), b.c_str()) == 0;
 }
@@ -60,11 +55,14 @@ std::wstring recentFoldersPath() {
     return directory + L"\\recent.json";
 }
 
-std::vector<std::wstring> loadRecentFolders() {
-    std::vector<std::wstring> &cache = recentCache();
-    cache.clear();
+static std::wstring recentFilesPath() {
+    const auto folders = recentFoldersPath();
+    return folders.substr(0, folders.find_last_of(L"\\/") + 1) + L"recent-files.txt";
+}
 
-    HANDLE file = CreateFileW(recentFoldersPath().c_str(), GENERIC_READ, FILE_SHARE_READ,
+static std::vector<std::wstring> readRecent(const std::wstring &source) {
+    std::vector<std::wstring> cache;
+    HANDLE file = CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return cache;
 
@@ -102,10 +100,13 @@ std::vector<std::wstring> loadRecentFolders() {
     return cache;
 }
 
-void rememberRecentFolder(const std::wstring &path) {
+std::vector<std::wstring> loadRecentFolders() { return readRecent(recentFoldersPath()); }
+std::vector<std::wstring> loadRecentFiles() { return readRecent(recentFilesPath()); }
+
+static void remember(const std::wstring &target, const std::wstring &path) {
     if (path.empty()) return;
-    std::vector<std::wstring> &cache = recentCache();
-    if (cache.empty()) loadRecentFolders();
+    auto cache = readRecent(target);
+    if (!cache.empty() && cache.front() == path) return;
     cache.erase(std::remove_if(cache.begin(), cache.end(),
                                [&](const std::wstring &item) { return samePath(item, path); }),
                 cache.end());
@@ -125,7 +126,6 @@ void rememberRecentFolder(const std::wstring &path) {
         text.push_back('\n');
     }
 
-    const std::wstring target = recentFoldersPath();
     const size_t slash = target.find_last_of(L'\\');
     if (slash != std::wstring::npos) CreateDirectoryW(target.substr(0, slash).c_str(), nullptr);
     HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
@@ -135,6 +135,9 @@ void rememberRecentFolder(const std::wstring &path) {
     WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
     CloseHandle(file);
 }
+
+void rememberRecentFolder(const std::wstring &path) { remember(recentFoldersPath(), path); }
+void rememberRecentFile(const std::wstring &path) { remember(recentFilesPath(), path); }
 
 std::vector<WelcomeEntry> welcomeStartEntries(bool hasWorkspace) {
     std::vector<WelcomeEntry> entries;

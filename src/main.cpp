@@ -492,6 +492,7 @@ enum PaletteMode {
     PaletteCodeActions = 4,
     PaletteLayout = 5,
     PaletteChoice = 6,
+    PaletteRecentEditors = 7,
 };
 PaletteMode g_paletteMode = PaletteCommands;
 // Command prefix for the "Customize Layout..." quick pick entries.
@@ -611,6 +612,7 @@ int tabIndexForEditor(HWND editor);
 void scheduleGhost();
 void showMockGhost();
 
+uint64_t g_editorUseSerial = 0;
 struct Tab {
     HWND editor = nullptr;
     std::wstring path;
@@ -653,6 +655,7 @@ struct Tab {
     std::wstring diffCommit;     // commit hash for history diffs
     std::wstring diffParent;     // previous commit (timeline) or empty
     bool diffMulti = false;      // commit "Open Changes" (multi-diff page)
+    uint64_t lastUsed = ++g_editorUseSerial; // follows the tab through reorder and split moves
 };
 
 std::vector<Tab> g_tabs;
@@ -733,6 +736,7 @@ void restoreEditorSession();
 void sessionCheckProbe();
 void explorerCheckProbe();
 void tabsCheckProbe();
+void cycleRecentEditors(bool reverse);
 void explorerBeginNew(bool folder);
 void explorerBeginRename(int row);
 bool explorerCommitEdit(bool fromBlur);
@@ -9929,6 +9933,7 @@ void activateTab(int index) {
     g_activeGroup = target.group;
     g_groupActive[target.group] = index;
     g_activeTab = index;
+    g_tabs[index].lastUsed = ++g_editorUseSerial;
     g_editor = target.editor;
 
     g_filePath = target.path;
@@ -12625,28 +12630,33 @@ void reopenClosedTab() {
     }
 }
 
-// "Open Recent..." on the welcome page: reopen the most recent folder, or the first
-// one that still exists (a deleted folder should not be opened).
+void showChoiceQuickPick(const std::wstring &placeholder, std::vector<ChoiceQuickPickRow> entries);
+
 void openRecentFolder() {
-    const std::vector<std::wstring> recents = nc::loadRecentFolders();
-    for (const std::wstring &folder : recents) {
-        const DWORD attributes = GetFileAttributesW(folder.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES ||
-            (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            continue;
-        }
-        g_rootDir = folder;
-        g_expanded.clear();
-        rebuildTree();
-        g_showingResults = false;
-        g_activityIndex = 0;
-        g_showWelcome = false;
-        layoutChildren();
-        InvalidateRect(g_main, nullptr, TRUE);
-        return;
+    std::vector<ChoiceQuickPickRow> rows;
+    for (const auto &folder : nc::loadRecentFolders()) {
+        if (!PathIsDirectoryW(folder.c_str())) continue;
+        rows.push_back({folder, "folder", [folder] {
+            g_rootDir = folder;
+            if (!g_sessionDisabled) nc::rememberRecentFolder(folder);
+            g_expanded.clear();
+            rebuildTree();
+            g_showingResults = false;
+            g_activityIndex = 0;
+            g_showWelcome = false;
+            layoutChildren();
+            InvalidateRect(g_main, nullptr, TRUE);
+        }});
     }
-    g_statusMessage = nc::T(nc::Str::NoRecentFolderToOpen);
-    InvalidateRect(g_main, nullptr, FALSE);
+    for (const auto &path : nc::loadRecentFiles()) {
+        if (!PathFileExistsW(path.c_str()) || PathIsDirectoryW(path.c_str())) continue;
+        rows.push_back({path, "seti-" + setiDefinitionFor(path), [path] { openFile(path); }});
+    }
+    if (!rows.empty()) showChoiceQuickPick(nc::T(nc::Str::WelcomeOpenRecentTitle), std::move(rows));
+    else {
+        g_statusMessage = nc::T(nc::Str::NoRecentFolderToOpen);
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
 }
 
 // ------------------------------------------------------- symbol navigation
@@ -13132,6 +13142,7 @@ int previewTabInGroup(int group) {
 // position. Non-preview opens leave the order alone.
 void finishOpenedTab(int index, bool preview, int previewSlot, bool focusEditor) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+    if (!g_sessionDisabled) nc::rememberRecentFile(g_tabs[index].path);
     const HWND created = g_tabs[static_cast<size_t>(index)].editor;
     const int group = g_tabs[static_cast<size_t>(index)].group;
     int current = index;
@@ -15594,6 +15605,15 @@ void tabsCheckProbe() {
                      previewA ? 1 : 0, previewReplaced ? 1 : 0, pinnedC ? 1 : 0, split ? 1 : 0,
                      previewInSplit ? 1 : 0, collapsed ? 1 : 0, movedPinned ? 1 : 0,
                      reordered ? 1 : 0, static_cast<int>(g_tabs.size()));
+        openFile(b);
+        activateTab(indexOf(c));
+        activateTab(indexOf(a));
+        cycleRecentEditors(false);
+        g_palette.acceptSelection();
+        const bool previous = pathOf(g_activeTab) == c;
+        cycleRecentEditors(true);
+        g_palette.acceptSelection();
+        std::fprintf(file, "mruPrevious=%d mruLeastRecent=%d\n", previous, pathOf(g_activeTab) == b);
         std::fclose(file);
     }
     closeAllTabs();
@@ -16837,6 +16857,7 @@ void openFolderDialog() {
     if (path.empty()) return;
 
     g_rootDir = path;
+    if (!g_sessionDisabled) nc::rememberRecentFolder(path);
     g_expanded.clear();
     rebuildTree();
     g_showingResults = false;
@@ -17572,6 +17593,32 @@ void buildQuickOpenPalette() {
         items.push_back(std::move(item));
     }
     g_palette.setItems(std::move(items));
+}
+
+// editorActions.ts:1828-1859. Freeze the current group's MRU until Ctrl is
+// released, so the second Tab advances instead of toggling the same pair.
+void cycleRecentEditors(bool reverse) {
+    if (!g_palette.visible() || g_paletteMode != PaletteRecentEditors) {
+        std::vector<const Tab *> tabs;
+        for (const auto &tab : g_tabs) if (tab.group == g_activeGroup) tabs.push_back(&tab);
+        if (tabs.size() < 2) return;
+        std::stable_sort(tabs.begin(), tabs.end(), [](const Tab *a, const Tab *b) {
+            if ((a->editor == g_editor) != (b->editor == g_editor)) return a->editor == g_editor;
+            return a->lastUsed > b->lastUsed;
+        });
+        std::vector<ChoiceQuickPickRow> rows;
+        for (const auto *tab : tabs) {
+            const HWND editor = tab->editor;
+            rows.push_back({tab->path.empty() || tab->mode == EditorDiff ? tab->title : quickOpenLabel(tab->path),
+                            "seti-" + setiDefinitionFor(tab->title), [editor] {
+                                const int index = tabIndexForEditor(editor);
+                                if (index >= 0) activateTab(index);
+                            }});
+        }
+        showChoiceQuickPick(nc::T(nc::Str::QuickOpenPlaceholder), std::move(rows));
+        g_paletteMode = PaletteRecentEditors;
+    }
+    g_palette.cycle(reverse ? -1 : 1);
 }
 
 void openQuickOpen() {
@@ -22415,6 +22462,8 @@ bool handleShortcut(WPARAM key) {
 
     // Ctrl+P: Quick Open. Do not steal it while the palette itself is open (the
     // EDIT field owns the keystroke then).
+    if (ctrl && !alt && key == VK_TAB) { cycleRecentEditors(shift); return true; }
+    if (ctrl && !shift && !alt && key == 'R' && !g_palette.visible()) { openRecentFolder(); return true; }
     if (ctrl && !shift && !alt && key == 'P' && !g_palette.visible()) {
         openQuickOpen();
         return true;
@@ -22608,6 +22657,11 @@ void jumpToAdjacentProblem(bool forward) {
 int runMessageLoop() {
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYUP && msg.wParam == VK_CONTROL && g_palette.visible() &&
+            g_paletteMode == PaletteRecentEditors) {
+            g_palette.acceptSelection();
+            continue;
+        }
         if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
             handleShortcut(msg.wParam)) {
             continue;
@@ -23280,6 +23334,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
 
     if (!g_rootDir.empty()) {
+        if (!g_sessionDisabled) nc::rememberRecentFolder(g_rootDir);
         g_expanded.insert(g_rootDir);
         rebuildTree();
     }

@@ -70,6 +70,8 @@ WelcomeRecentEmpty welcomeRecentEmptyText();
 
 // Recent folders, most recent first. Empty when the file does not exist yet.
 std::vector<std::wstring> loadRecentFolders();
+std::vector<std::wstring> loadRecentFiles();
+void rememberRecentFile(const std::wstring &path);
 // Moves `path` to the front (de-duplicated, case-insensitive) and persists it.
 void rememberRecentFolder(const std::wstring &path);
 // Where the list is stored; exposed for the tests and for --diag.
