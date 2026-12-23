@@ -285,6 +285,36 @@ int main() {
               "refuse empty selections and incompatible stash modes");
     }
 
+    {
+        std::wstring error;
+        const auto rootBlame = nc::gitBlame(repo, L"a file.txt", &error, L"main");
+        check(error.empty() && rootBlame.size() == 1 && rootBlame[0].subject == L"first commit" &&
+                  rootBlame[0].authorName == L"NightCode Test" &&
+                  rootBlame[0].authorEmail == L"nightcode@example.invalid" && rootBlame[0].timestamp > 0,
+              "blame follows a root commit in a named revision");
+        const std::wstring name = L"-line & attribution.txt";
+        const std::wstring file = repo + L"\\" + name;
+        check(writeFile(file, "a\nb\nc\nd\ne\n") && nc::gitStage(repo, {name}).ok &&
+                  nc::gitCommit(repo, L"首个版本").ok, "commit baseline blame fixture");
+        check(writeFile(file, "a\nb\nchanged\nd\ne\n") && nc::gitStage(repo, {name}).ok &&
+                  nc::gitCommit(repo, L"修改中间行").ok, "commit one changed line");
+        check(writeFile(file, "a\nb\nchanged\nd\ne\nunsaved on disk\n"), "prepare uncommitted line");
+        const auto blame = nc::gitBlame(repo, name, &error);
+        const auto *first = nc::gitBlameAt(blame, 1);
+        const auto *middle = nc::gitBlameAt(blame, 3);
+        const auto *last = nc::gitBlameAt(blame, 6);
+        check(error.empty() && blame.size() == 3 && first && first->ranges.size() == 2 &&
+                  first->subject == L"首个版本" && !first->uncommitted() &&
+                  nc::gitBlameAt(blame, 2) == first && nc::gitBlameAt(blame, 4) == first &&
+                  nc::gitBlameAt(blame, 5) == first, "disjoint inclusive ranges share metadata");
+        check(middle && middle->subject == L"修改中间行" && last && last->uncommitted(),
+              "attribute changed and not-yet-committed lines");
+        check(!nc::gitBlameAt(blame, 0) && !nc::gitBlameAt(blame, 7), "out-of-bounds lines have no author");
+        check(nc::gitBlame(repo, L"missing", &error).empty() && !error.empty(), "blame reports Git failure");
+        check(nc::gitBlame(repo, name, &error, L"--help").empty() && !error.empty(),
+              "refuse options as blame revisions");
+    }
+
     // A failing command must report git's own words, not just an exit code.
     const nc::GitResult nothing = nc::gitCommit(repo, L"  ");
     check(!nothing.ok, "an empty message is refused before git runs");

@@ -115,6 +115,24 @@ std::wstring gitCurrentBranch(const std::wstring &repo);
 // `git switch <name>` (falls back to `git checkout <name>`).
 GitResult gitCheckout(const std::wstring &repo, const std::wstring &branch);
 
+// ---- blame ---------------------------------------------------------------
+
+struct GitBlameRange {
+    int startLine = 0, endLine = 0; // 1-based inclusive final worktree lines
+};
+struct GitBlame {
+    std::string hash;
+    std::wstring authorName, authorEmail, subject;
+    long long timestamp = 0; // author time, Unix seconds as in GitCommit
+    std::vector<GitBlameRange> ranges;
+    bool uncommitted() const { return !hash.empty() && hash.find_first_not_of('0') == std::string::npos; }
+};
+// Like Repository.blame2: one record per commit, including noncontiguous
+// ranges. Empty ref uses the working tree on disk (not an unsaved editor).
+std::vector<GitBlame> gitBlame(const std::wstring &repo, const std::wstring &relativePath,
+                               std::wstring *error = nullptr, const std::wstring &ref = {});
+const GitBlame *gitBlameAt(const std::vector<GitBlame> &blames, int line);
+
 // ---- diff contents --------------------------------------------------------
 
 // `git show <rev>:<path>` — the committed side of a diff. Returns false when the

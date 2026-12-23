@@ -7,8 +7,10 @@
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 #include "gitgraph.hpp"
 #include "i18n.hpp"
@@ -510,6 +512,66 @@ GitResult gitCheckout(const std::wstring &repo, const std::wstring &branch) {
     if (result.ok) return result;
     // `git switch` is 2.23+; fall back to checkout.
     return gitRun(repo, {L"checkout", branch}, 60000);
+}
+
+std::vector<GitBlame> gitBlame(const std::wstring &repo, const std::wstring &relativePath,
+                               std::wstring *error, const std::wstring &ref) {
+    if (error) error->clear();
+    if (relativePath.empty() || relativePath.find(L'\0') != std::wstring::npos ||
+        (!ref.empty() && !validGitOperand(ref))) {
+        if (error) *error = localFailure().error;
+        return {};
+    }
+    std::vector<std::wstring> args{L"blame", L"--root", L"--incremental"};
+    if (!ref.empty()) args.push_back(ref);
+    const GitResult result = runWithPaths(repo, std::move(args), {relativePath}, 60000);
+    if (!result.ok) {
+        if (error) *error = result.error.empty() ? toUtf8Narrow(result.output) : result.error;
+        return {};
+    }
+    // git.ts:1101-1157. Incremental blame sends no source text. Each hunk
+    // ends with `filename`; a repeated commit usually omits all metadata.
+    std::vector<GitBlame> commits;
+    std::unordered_map<std::string, size_t> byHash;
+    GitBlame block;
+    GitBlameRange range;
+    std::istringstream input(result.output);
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (block.hash.empty()) {
+            std::istringstream header(line);
+            std::string hash;
+            int original = 0, start = 0, count = 0;
+            if (!(header >> hash >> original >> start >> count) || !isObjectId(hash) ||
+                start < 1 || count < 1 || count - 1 > std::numeric_limits<int>::max() - start)
+                continue;
+            block.hash = std::move(hash);
+            range = {start, start + (count - 1)};
+        } else if (line.starts_with("author ")) {
+            block.authorName = toUtf8Narrow(line.substr(7));
+        } else if (line.starts_with("author-mail <") && line.ends_with('>')) {
+            block.authorEmail = toUtf8Narrow(line.substr(13, line.size() - 14));
+        } else if (line.starts_with("author-time ")) {
+            std::from_chars(line.data() + 12, line.data() + line.size(), block.timestamp);
+        } else if (line.starts_with("summary ")) {
+            block.subject = toUtf8Narrow(line.substr(8));
+        } else if (line.starts_with("filename ")) {
+            const auto [it, added] = byHash.emplace(block.hash, commits.size());
+            if (added) commits.push_back(std::move(block));
+            commits[it->second].ranges.push_back(range);
+            block = {};
+        }
+    }
+    return commits;
+}
+
+const GitBlame *gitBlameAt(const std::vector<GitBlame> &blames, int line) {
+    for (const auto &commit : blames) {
+        for (const auto &range : commit.ranges) {
+            if (line >= range.startLine && line <= range.endLine) return &commit;
+        }
+    }
+    return nullptr;
 }
 
 bool gitShowFile(const std::wstring &repo, const std::wstring &rev, const std::wstring &path,
