@@ -23,6 +23,215 @@ struct Op {
     int right = -1;
 };
 
+// Myers' O((N+M)D) line diff for the differing middle of two files. Returns
+// false when the edit distance exceeds `maxEdits`; the caller then keeps the
+// coarse "everything replaced" fallback instead of allocating a huge trace.
+bool myersMiddle(const std::vector<std::string> &a, const std::vector<std::string> &b,
+                 size_t prefix, size_t n, size_t m, size_t maxEdits, std::vector<Op> *out) {
+    const int N = static_cast<int>(n);
+    const int M = static_cast<int>(m);
+    const int limit = static_cast<int>(std::min<size_t>(maxEdits, n + m));
+    if (limit < 0) return false;
+    const int width = 2 * limit + 3;
+    const int offset = limit + 1;
+    std::vector<int> v(static_cast<size_t>(width), 0);
+    std::vector<std::vector<int>> trace;
+    trace.reserve(static_cast<size_t>(limit) + 1);
+    int done = -1;
+    for (int d = 0; d <= limit; ++d) {
+        trace.push_back(v);
+        for (int k = -d; k <= d; k += 2) {
+            int x = 0;
+            if (k == -d || (k != d && v[static_cast<size_t>(offset + k - 1)] <
+                                         v[static_cast<size_t>(offset + k + 1)])) {
+                x = v[static_cast<size_t>(offset + k + 1)];
+            } else {
+                x = v[static_cast<size_t>(offset + k - 1)] + 1;
+            }
+            int y = x - k;
+            while (x < N && y >= 0 && y < M && a[prefix + static_cast<size_t>(x)] ==
+                                                 b[prefix + static_cast<size_t>(y)]) {
+                ++x;
+                ++y;
+            }
+            v[static_cast<size_t>(offset + k)] = x;
+            if (x >= N && y >= M) {
+                done = d;
+                break;
+            }
+        }
+        if (done >= 0) break;
+    }
+    if (done < 0) return false;
+
+    std::vector<Op> reversed;
+    int x = N;
+    int y = M;
+    for (int d = done; d >= 0; --d) {
+        const std::vector<int> &pv = trace[static_cast<size_t>(d)];
+        const int k = x - y;
+        int prevK = 0;
+        if (k == -d || (k != d && pv[static_cast<size_t>(offset + k - 1)] <
+                                      pv[static_cast<size_t>(offset + k + 1)])) {
+            prevK = k + 1;
+        } else {
+            prevK = k - 1;
+        }
+        const int prevX = pv[static_cast<size_t>(offset + prevK)];
+        const int prevY = prevX - prevK;
+        while (x > prevX && y > prevY) {
+            --x;
+            --y;
+            reversed.push_back(
+                {Op::Kind::Equal, static_cast<int>(prefix) + x, static_cast<int>(prefix) + y});
+        }
+        if (d > 0) {
+            if (x == prevX) {
+                reversed.push_back(
+                    {Op::Kind::Added, -1, static_cast<int>(prefix) + prevY});
+            } else {
+                reversed.push_back(
+                    {Op::Kind::Removed, static_cast<int>(prefix) + prevX, -1});
+            }
+        }
+        x = prevX;
+        y = prevY;
+    }
+    out->assign(reversed.rbegin(), reversed.rend());
+    return true;
+}
+
+struct InlineToken {
+    std::string text;
+    int start = 0;
+    int end = 0;
+};
+
+bool isAsciiWordByte(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_';
+}
+
+std::vector<InlineToken> tokenizeInline(const std::string &line) {
+    std::vector<InlineToken> tokens;
+    size_t i = 0;
+    while (i < line.size()) {
+        const size_t start = i;
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (isAsciiWordByte(c)) {
+            while (i < line.size() && isAsciiWordByte(static_cast<unsigned char>(line[i]))) ++i;
+        } else if (c == ' ' || c == '\t') {
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        } else if (c >= 0x80) {
+            // One UTF-8 code point. Non-ASCII text is common in this codebase;
+            // treating each code point as a token avoids splitting a byte
+            // sequence into invalid UTF-8 for the indicator range.
+            ++i;
+            while (i < line.size() &&
+                   (static_cast<unsigned char>(line[i]) & 0xC0) == 0x80) {
+                ++i;
+            }
+        } else {
+            ++i;
+        }
+        tokens.push_back(InlineToken{line.substr(start, i - start), static_cast<int>(start),
+                                     static_cast<int>(i)});
+    }
+    return tokens;
+}
+
+void mergeSpans(std::vector<DiffSpan> *spans) {
+    if (!spans || spans->empty()) return;
+    std::sort(spans->begin(), spans->end(),
+              [](const DiffSpan &a, const DiffSpan &b) { return a.start < b.start; });
+    std::vector<DiffSpan> merged;
+    for (const DiffSpan &span : *spans) {
+        if (span.end <= span.start) continue;
+        if (!merged.empty() && span.start <= merged.back().end) {
+            merged.back().end = std::max(merged.back().end, span.end);
+        } else {
+            merged.push_back(span);
+        }
+    }
+    *spans = std::move(merged);
+}
+
+// Character-level (token-level, matching Monaco's word diff closely enough for
+// code) spans for a Changed row. Falls back to the changed byte middle when the
+// token diff itself would be too large.
+void computeInlineSpans(const std::string &left, const std::string &right,
+                        std::vector<DiffSpan> *leftSpans, std::vector<DiffSpan> *rightSpans) {
+    const std::vector<InlineToken> a = tokenizeInline(left);
+    const std::vector<InlineToken> b = tokenizeInline(right);
+    std::vector<std::string> aText;
+    std::vector<std::string> bText;
+    aText.reserve(a.size());
+    bText.reserve(b.size());
+    for (const InlineToken &token : a) aText.push_back(token.text);
+    for (const InlineToken &token : b) bText.push_back(token.text);
+
+    size_t prefix = 0;
+    while (prefix < a.size() && prefix < b.size() && aText[prefix] == bText[prefix]) ++prefix;
+    size_t suffix = 0;
+    while (suffix < a.size() - prefix && suffix < b.size() - prefix &&
+           aText[a.size() - 1 - suffix] == bText[b.size() - 1 - suffix]) {
+        ++suffix;
+    }
+    const size_t n = a.size() - prefix - suffix;
+    const size_t m = b.size() - prefix - suffix;
+    std::vector<Op> ops;
+    if (n == 0 || m == 0) {
+        // Pure token insertion/deletion within the line.
+        auto mark = [](const std::vector<InlineToken> &tokens, size_t start, size_t count,
+                       std::vector<DiffSpan> *spans) {
+            for (size_t i = start; i < start + count && i < tokens.size(); ++i) {
+                spans->push_back(DiffSpan{tokens[i].start, tokens[i].end});
+            }
+        };
+        mark(a, prefix, n, leftSpans);
+        mark(b, prefix, m, rightSpans);
+        mergeSpans(leftSpans);
+        mergeSpans(rightSpans);
+        return;
+    }
+    if (!myersMiddle(aText, bText, prefix, n, m, 1024, &ops)) {
+        // Whole changed middle (after the common byte prefix/suffix).
+        size_t bytePrefix = 0;
+        while (bytePrefix < left.size() && bytePrefix < right.size() &&
+               left[bytePrefix] == right[bytePrefix]) {
+            ++bytePrefix;
+        }
+        size_t byteSuffix = 0;
+        while (byteSuffix < left.size() - bytePrefix &&
+               byteSuffix < right.size() - bytePrefix &&
+               left[left.size() - 1 - byteSuffix] == right[right.size() - 1 - byteSuffix]) {
+            ++byteSuffix;
+        }
+        if (left.size() > bytePrefix + byteSuffix) {
+            leftSpans->push_back(DiffSpan{static_cast<int>(bytePrefix),
+                                          static_cast<int>(left.size() - byteSuffix)});
+        }
+        if (right.size() > bytePrefix + byteSuffix) {
+            rightSpans->push_back(DiffSpan{static_cast<int>(bytePrefix),
+                                           static_cast<int>(right.size() - byteSuffix)});
+        }
+        return;
+    }
+    for (const Op &op : ops) {
+        if (op.kind == Op::Kind::Removed && op.left >= 0 &&
+            op.left < static_cast<int>(a.size())) {
+            leftSpans->push_back(DiffSpan{a[static_cast<size_t>(op.left)].start,
+                                          a[static_cast<size_t>(op.left)].end});
+        } else if (op.kind == Op::Kind::Added && op.right >= 0 &&
+                   op.right < static_cast<int>(b.size())) {
+            rightSpans->push_back(DiffSpan{b[static_cast<size_t>(op.right)].start,
+                                           b[static_cast<size_t>(op.right)].end});
+        }
+    }
+    mergeSpans(leftSpans);
+    mergeSpans(rightSpans);
+}
+
 }  // namespace
 
 std::vector<std::string> splitLines(const std::string &text) {
@@ -67,15 +276,14 @@ DiffResult diffLines(const std::string &left, const std::string &right, std::siz
         ops.push_back({Op::Kind::Equal, static_cast<int>(i), static_cast<int>(i)});
     }
 
-    if (n == 0 || m == 0 || n * m > maxCells) {
-        if (n > 0 && m > 0) result.approximate = true;
+    if (n == 0 || m == 0) {
         for (size_t i = 0; i < n; ++i) {
             ops.push_back({Op::Kind::Removed, static_cast<int>(prefix + i), -1});
         }
         for (size_t j = 0; j < m; ++j) {
             ops.push_back({Op::Kind::Added, -1, static_cast<int>(prefix + j)});
         }
-    } else {
+    } else if (n * m <= maxCells) {
         // LCS lengths for the differing middle, filled bottom-up so the walk can
         // run forward and emit the ops in document order.
         std::vector<int> table((n + 1) * (m + 1), 0);
@@ -113,6 +321,25 @@ DiffResult diffLines(const std::string &left, const std::string &right, std::siz
         }
         for (; j < m; ++j) {
             ops.push_back({Op::Kind::Added, -1, static_cast<int>(prefix + j)});
+        }
+    } else {
+        // The LCS table would be too large, but the edit distance can still be
+        // small: a large file with a few dozen scattered hunks has a huge middle
+        // and only O(changes) edits. Myers' O((N+M)D) algorithm handles exactly
+        // that; the old coarse fallback turned every such file into "all removed,
+        // all added" (a 24k-line file with ten hunks reported 20k changed lines).
+        const size_t maxEdits = std::min<size_t>(maxCells, 2048);
+        std::vector<Op> middle;
+        if (!myersMiddle(a, b, prefix, n, m, maxEdits, &middle)) {
+            result.approximate = true;
+            for (size_t i = 0; i < n; ++i) {
+                ops.push_back({Op::Kind::Removed, static_cast<int>(prefix + i), -1});
+            }
+            for (size_t j = 0; j < m; ++j) {
+                ops.push_back({Op::Kind::Added, -1, static_cast<int>(prefix + j)});
+            }
+        } else {
+            ops.insert(ops.end(), middle.begin(), middle.end());
         }
     }
     for (size_t k = 0; k < suffix; ++k) {
@@ -162,6 +389,7 @@ DiffResult diffLines(const std::string &left, const std::string &right, std::siz
             row.rightText = lineTextB(row.rightLine);
             if (row.leftLine >= 0 && row.rightLine >= 0) {
                 row.kind = DiffRow::Kind::Changed;
+                computeInlineSpans(row.text, row.rightText, &row.leftSpans, &row.rightSpans);
             } else if (row.leftLine >= 0) {
                 row.kind = DiffRow::Kind::Removed;
             } else {

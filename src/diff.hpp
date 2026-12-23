@@ -17,6 +17,14 @@
 
 namespace nc {
 
+// A byte range inside one line that differs word-by-word. The diff viewer paints
+// these with diffEditor.insertedTextBackground / removedTextBackground, like
+// Monaco's character-level diff.
+struct DiffSpan {
+    int start = 0;
+    int end = 0;
+};
+
 struct DiffRow {
     enum class Kind {
         Equal,    // same line on both sides
@@ -31,6 +39,9 @@ struct DiffRow {
     // The text of each side without its EOL (empty string for the missing side).
     std::string text;
     std::string rightText;
+    // Byte ranges of the word-level differences within Changed rows.
+    std::vector<DiffSpan> leftSpans;
+    std::vector<DiffSpan> rightSpans;
 };
 
 struct DiffResult {
