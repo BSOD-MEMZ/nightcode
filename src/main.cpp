@@ -39,6 +39,7 @@
 #include <ctime>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <set>
 #include <string>
@@ -657,6 +658,7 @@ struct Tab {
     std::wstring diffCommit;     // commit hash for history diffs
     std::wstring diffParent;     // previous commit (timeline) or empty
     bool diffMulti = false;      // commit "Open Changes" (multi-diff page)
+    std::wstring diffUntracked;  // stash's optional third parent
     uint64_t lastUsed = ++g_editorUseSerial; // follows the tab through reorder and split moves
     bool lspModified = false;
     bool providerFolds = false;
@@ -727,6 +729,7 @@ void scmUnstageAll();
 void scmPush();
 void scmPull();
 void scmShowBranchMenu();
+namespace gitUi { void showMenu(RECT anchor); }
 void scmShowRowMenu(const nc::ScmRow &row, POINT screen);
 void scmApplyThemeToEdit();
 void togglePinActiveTab();
@@ -933,20 +936,25 @@ void showDiffForTab(const Tab &tab) {
     if (!g_diffViewer.hwnd()) return;
     if (tab.diffMulti) {
         const std::wstring commit = tab.diffCommit;
-        const nc::GitCommitChanges changes =
-            nc::gitCommitChanges(tab.diffRepo, narrow(commit));
+        nc::GitCommitChanges changes = nc::gitCommitChanges(tab.diffRepo, narrow(commit));
+        const size_t tracked = changes.files.size();
+        if (!tab.diffUntracked.empty()) {
+            const auto extra = nc::gitCommitChanges(tab.diffRepo, narrow(tab.diffUntracked));
+            changes.files.insert(changes.files.end(), extra.files.begin(), extra.files.end());
+        }
         std::vector<nc::DiffFileEntry> entries;
         const std::wstring parent = widen(changes.parent);
         for (const nc::GitCommitFileChange &change : changes.files) {
+            const bool untracked = entries.size() >= tracked;
             std::string original;
             std::string modified;
-            if (!parent.empty()) {
+            if (!untracked && !parent.empty()) {
                 const std::wstring leftPath =
                     change.oldPath.empty() ? change.path : change.oldPath;
                 gitBlobText(tab.diffRepo, parent, leftPath, &original);
             }
             if (change.status != L'D') {
-                gitBlobText(tab.diffRepo, commit, change.path, &modified);
+                gitBlobText(tab.diffRepo, untracked ? tab.diffUntracked : commit, change.path, &modified);
             }
             if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
                 original.clear();
@@ -1051,14 +1059,13 @@ void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
-void openCommitDiffTab(const nc::GitCommit &commit) {
-    const std::wstring repo = g_gitGraph.repo();
-    if (repo.empty() || commit.hash.empty()) return;
-    const std::wstring hash = widen(commit.hash);
+void openMultiDiffTab(const std::wstring &repo, const std::wstring &hash,
+                      const std::wstring &title, const std::wstring &untracked = {}) {
+    if (repo.empty() || hash.empty()) return;
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         Tab &tab = g_tabs[i];
         if (tab.mode == EditorDiff && tab.diffMulti && tab.diffCommit == hash &&
-            tab.diffRepo == repo) {
+            tab.diffRepo == repo && tab.diffUntracked == untracked && tab.title == title) {
             activateTab(static_cast<int>(i));
             return;
         }
@@ -1066,15 +1073,13 @@ void openCommitDiffTab(const nc::GitCommit &commit) {
     recordNavLocation();
     HWND editor = createTabEditor();
     if (!editor) return;
-    const std::wstring title = widen(commit.shortHash) + L" - " + widen(commit.subject);
     const std::wstring tabPath = repo + L"\\commit-" + hash;
     g_tabs.push_back({editor, tabPath, title, false, g_activeGroup, EditorDiff,
                       nc::LanguageId::PlainText});
     Tab &tab = g_tabs.back();
     tab.diffRepo = repo;
     tab.diffCommit = hash;
-    tab.diffParent = commit.parents.empty() ? std::wstring() : widen(commit.parents[0]);
-    tab.diffPath = widen(commit.subject);
+    tab.diffUntracked = untracked;
     tab.diffMulti = true;
     setEditorLanguage(editor, nc::LanguageId::PlainText);
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
@@ -1090,6 +1095,11 @@ void openCommitDiffTab(const nc::GitCommit &commit) {
     layoutChildren();
     updateTitle();
     InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void openCommitDiffTab(const nc::GitCommit &commit) {
+    openMultiDiffTab(g_gitGraph.repo(), widen(commit.hash),
+                     widen(commit.shortHash) + L" - " + widen(commit.subject));
 }
 
 void openCommitFileDiffTab(const std::wstring &repo, const std::wstring &commit,
@@ -7289,7 +7299,7 @@ void paintSourceControlSidebar(const Layout &l) {
     const RECT changesBody{l.sidebar.left, changesHeader.top + headerHeight, l.sidebar.right,
                            l.sidebar.bottom};
     paintViewPaneHeader(changesHeader, changesBody, nc::T(nc::Str::Changes),
-                        {"list-flat", "collapse-all"}, &g_scmPaneActions, true);
+                        {"list-flat", "collapse-all", "more"}, &g_scmPaneActions, true);
 
     const int paneBottom = paintScmBody(l);
     if (paneBottom + headerHeight >= l.sidebar.bottom) return;
@@ -7364,6 +7374,10 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
     // "Changes" pane header: collapse all groups.
     for (const TitleAction &action : g_scmPaneActions) {
         if (!rectContains(action.box, pt)) continue;
+        if (!rightClick && !std::strcmp(action.icon, "more")) {
+            gitUi::showMenu(action.box);
+            return true;
+        }
         if (!rightClick) {
             const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
             g_scm.setStagedCollapsed(collapse);
@@ -16852,7 +16866,7 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 // ---------------------------------------------------------------- menu actions
 
-void openFolderDialog() {
+std::wstring pickFolderPath(const wchar_t *title, const wchar_t *ok = nullptr) {
     // Vista+ folder picker. SHBrowseForFolder falls back to the Windows XP tree
     // dialog even on Windows 11; IFileOpenDialog is the same modern shell dialog
     // Explorer and VS Code's own native picker use (FOS_PICKFOLDERS).
@@ -16865,7 +16879,8 @@ void openFolderDialog() {
             dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
                                FOS_PATHMUSTEXIST);
         }
-        dialog->SetTitle(nc::T(nc::Str::WelcomeOpenFolder));
+        dialog->SetTitle(title);
+        if (ok) dialog->SetOkButtonLabel(ok);
         if (SUCCEEDED(dialog->Show(g_main))) {
             IShellItem *item = nullptr;
             if (SUCCEEDED(dialog->GetResult(&item)) && item) {
@@ -16879,6 +16894,10 @@ void openFolderDialog() {
         }
         dialog->Release();
     }
+    return path;
+}
+
+void openWorkspaceFolder(const std::wstring &path) {
     if (path.empty()) return;
 
     g_rootDir = path;
@@ -17204,6 +17223,8 @@ void scheduleGhost() {
 
 // Every command in the menu bar, flattened. Categories are the menu names, so the
 // palette reads "文件: 新建文件" exactly like VS Code's "File: New File".
+#include "scmcommands.inc"
+
 void buildPalette() {
     std::vector<nc::PaletteItem> items;
     for (const MenuDef &menu : kMenus) {
@@ -17255,6 +17276,7 @@ void buildPalette() {
         {CmdScmBranches, nc::Str::Branches, L""},
         {CmdScmRefresh, nc::Str::RefreshSourceControl, L""},
     };
+    gitUi::addCommands(items);
     for (const ScmPaletteEntry &entry : scmEntries) {
         nc::PaletteItem item;
         item.command = entry.command;
@@ -18087,10 +18109,11 @@ void executeCommand(int command) {
         applyLanguageToActiveTab(static_cast<nc::LanguageId>(command - kLanguageCommandBase));
         return;
     }
+    if (command >= gitUi::Clone && command < gitUi::End) return gitUi::run(command);
     switch (command) {
         case CmdNew: newDocument(); break;
         case CmdOpenFile: openDocumentDialog(); break;
-        case CmdOpenFolder: openFolderDialog(); break;
+        case CmdOpenFolder: openWorkspaceFolder(pickFolderPath(nc::T(nc::Str::WelcomeOpenFolder))); break;
         case CmdQuickOpen: openQuickOpen(); break;
         case CmdGoToSymbol: openGoToSymbol(); break;
         case CmdScmCommit: scmCommit(); break;
@@ -19513,6 +19536,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER:
+            if (wParam == gitUi::transferTimer) {
+                gitUi::finishTransfer();
+                return 0;
+            }
             if (wParam == kExtensionProgressTimer) {
                 // Advance the indeterminate progress bar. The sweep phase is derived
                 // from the clock at paint time, so the timer only has to trigger
@@ -21564,7 +21591,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             case nc::WelcomeAction::SearchInFiles:
                                 executeCommand(CmdFindInFiles);
                                 break;
-                            case nc::WelcomeAction::CloneRepository:
+                            case nc::WelcomeAction::CloneRepository: executeCommand(gitUi::Clone); break;
                             case nc::WelcomeAction::ConnectTo:
                             case nc::WelcomeAction::GenerateWorkspace:
                                 // These need the git/remote/chat-workspace features this
