@@ -20,7 +20,7 @@ enum class Str {
     // Edit menu
     Undo, Redo, Cut, Copy, Paste, SelectAll, Find, Replace,
     // Selection
-    AddNextOccurrence, SelectAllOccurrences,
+    AddNextOccurrence, SelectAllOccurrences, ColumnSelectionMode,
     // View
     Explorer, SearchResults, WordWrap, Terminal, SplitEditor, ZoomIn, ZoomOut, ResetZoom,
     // Go

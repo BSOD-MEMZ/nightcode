@@ -737,6 +737,7 @@ void sessionCheckProbe();
 void explorerCheckProbe();
 void tabsCheckProbe();
 void cycleRecentEditors(bool reverse);
+bool beginMultiDrag(HWND hwnd, Sci_Position pos, bool alt, bool shift);
 void explorerBeginNew(bool folder);
 void explorerBeginRename(int row);
 bool explorerCommitEdit(bool fromBlur);
@@ -1584,6 +1585,7 @@ enum Command {
     CmdExplorerDelete = 135,      // moveFileToTrash
     CmdExplorerDeletePermanent = 136,  // deleteFile (Shift+Delete)
     CmdExplorerReveal = 137,      // revealFileInOS from the Explorer context menu
+    CmdColumnSelection = 138,
 };
 
 struct MenuEntry {
@@ -1619,7 +1621,8 @@ const MenuEntry kEditMenu[] = {
 };
 const MenuEntry kSelectionMenu[] = {
     {CmdAddNext, nc::Str::AddNextOccurrence, L"Ctrl+D"},
-    {CmdSelectAllOccurrences, nc::Str::SelectAllOccurrences, L""},
+    {CmdSelectAllOccurrences, nc::Str::SelectAllOccurrences, L"Ctrl+Shift+L"},
+    {CmdColumnSelection, nc::Str::ColumnSelectionMode, L""},
 };
 const MenuEntry kViewMenu[] = {
     {CmdToggleExplorer, nc::Str::Explorer, L"Ctrl+E"},
@@ -15614,6 +15617,18 @@ void tabsCheckProbe() {
         cycleRecentEditors(true);
         g_palette.acceptSelection();
         std::fprintf(file, "mruPrevious=%d mruLeastRecent=%d\n", previous, pathOf(g_activeTab) == b);
+        SendMessageW(g_editor, SCI_SETEMPTYSELECTION, 1, 0);
+        const auto second = SendMessageW(g_editor, SCI_POSITIONFROMLINE, 1, 0) + 2;
+        beginMultiDrag(g_editor, second, true, false);
+        SendMessageW(g_editor, WM_LBUTTONUP, 0, 0);
+        const auto added = SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0);
+        beginMultiDrag(g_editor, second, true, false);
+        const auto removed = SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0);
+        beginMultiDrag(g_editor, second, true, true);
+        SendMessageW(g_editor, WM_LBUTTONUP, 0, 0);
+        std::fprintf(file, "altAdd=%lld altRemove=%lld rect=%lld rows=%lld\n", added, removed,
+                     SendMessageW(g_editor, SCI_SELECTIONISRECTANGLE, 0, 0),
+                     SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
         std::fclose(file);
     }
     closeAllTabs();
@@ -16409,8 +16424,67 @@ void autoSuggestAfterDelete(HWND editor) {
     requestLspCompletion();
 }
 
+// VS Code viewController.ts:187-211: pure Alt adds a cursor, Shift+Alt
+// extends a rectangle from the existing anchor, not from the click location.
+bool g_columnSelection = false;
+HWND g_multiDrag = nullptr;
+bool g_dragRectangle = false;
+
+bool beginMultiDrag(HWND hwnd, Sci_Position pos, bool alt, bool shift) {
+    if (pos < 0 || (!alt && !g_columnSelection)) return false;
+    SetFocus(hwnd);
+    g_dragRectangle = shift || !alt;
+    if (g_dragRectangle) {
+        const auto anchor = shift ? SendMessageW(hwnd, SCI_GETANCHOR, 0, 0) : pos;
+        SendMessageW(hwnd, SCI_SETSELECTIONMODE, SC_SEL_RECTANGLE, 0);
+        SendMessageW(hwnd, SCI_SETRECTANGULARSELECTIONANCHOR, anchor, 0);
+        SendMessageW(hwnd, SCI_SETRECTANGULARSELECTIONCARET, pos, 0);
+    } else {
+        const int count = static_cast<int>(SendMessageW(hwnd, SCI_GETSELECTIONS, 0, 0));
+        for (int i = 0; i < count; ++i) {
+            if (SendMessageW(hwnd, SCI_GETSELECTIONNCARET, i, 0) == pos &&
+                SendMessageW(hwnd, SCI_GETSELECTIONNANCHOR, i, 0) == pos) {
+                if (count > 1) SendMessageW(hwnd, SCI_DROPSELECTIONN, i, 0);
+                return true;
+            }
+        }
+        SendMessageW(hwnd, SCI_ADDSELECTION, pos, pos);
+    }
+    g_multiDrag = hwnd;
+    SetCapture(hwnd);
+    return true;
+}
+
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
+    if (g_multiDrag == hwnd) {
+        if (msg == WM_MOUSEMOVE && (wParam & MK_LBUTTON)) {
+            const auto pos = SendMessageW(hwnd, SCI_CHARPOSITIONFROMPOINT, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (pos >= 0) {
+                if (g_dragRectangle) SendMessageW(hwnd, SCI_SETRECTANGULARSELECTIONCARET, pos, 0);
+                else SendMessageW(hwnd, SCI_SETSELECTIONNCARET, SendMessageW(hwnd, SCI_GETMAINSELECTION, 0, 0), pos);
+            }
+            return 0;
+        }
+        if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE || msg == WM_NCDESTROY) {
+            g_multiDrag = nullptr;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (msg == WM_LBUTTONUP) return 0;
+        }
+    }
+    if (msg == WM_LBUTTONDOWN && !(wParam & MK_CONTROL)) {
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        if (alt || g_columnSelection) {
+            const auto pos = SendMessageW(hwnd, SCI_CHARPOSITIONFROMPOINTCLOSE, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            if (beginMultiDrag(hwnd, pos, alt, (wParam & MK_SHIFT) != 0)) return 0;
+        }
+    }
+    if (msg == WM_KEYDOWN && (GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_CONTROL) & 0x8000) && g_columnSelection) {
+        const int command = wParam == VK_UP ? SCI_LINEUPRECTEXTEND : wParam == VK_DOWN ? SCI_LINEDOWNRECTEXTEND :
+                            wParam == VK_LEFT ? SCI_CHARLEFTRECTEXTEND : wParam == VK_RIGHT ? SCI_CHARRIGHTRECTEXTEND :
+                            wParam == VK_HOME ? SCI_VCHOMERECTEXTEND : wParam == VK_END ? SCI_LINEENDRECTEXTEND : 0;
+        if (command) return SendMessageW(hwnd, command, 0, 0);
+    }
     // Touch is opt-in per window (RegisterTouchWindow in createTabEditor), so the
     // child gets its own WM_TOUCH and no promoted mouse drag: the finger scrolls
     // and a tap is replayed as the click Scintilla expects.
@@ -18153,6 +18227,12 @@ void executeCommand(int command) {
 
         case CmdAddNext: addNextOccurrence(); break;
         case CmdSelectAllOccurrences: selectAllOccurrences(); break;
+        case CmdColumnSelection:
+            g_columnSelection = !g_columnSelection;
+            if (!g_columnSelection && g_editor) SendMessageW(g_editor, SCI_SETSELECTIONMODE, SC_SEL_STREAM, 0);
+            g_statusMessage = g_columnSelection ? nc::T(nc::Str::ColumnSelectionMode) : L"";
+            InvalidateRect(g_main, nullptr, FALSE);
+            break;
 
         case CmdToggleExplorer:
             g_showingResults = false;

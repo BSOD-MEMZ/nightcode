@@ -120,6 +120,7 @@ constexpr Entry kStrings[] = {
      L"选择所有找到的查找匹配项",
      L"選取所有找到的相符項目",
      L"一致するすべての出現箇所を選択します"}, // SelectAllOccurrences
+    {L"Column Selection Mode", L"列选择模式", L"欄選取模式", L"列選択モード"},
     {L"Explorer",
      L"资源管理器",
      L"總管",
