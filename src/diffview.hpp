@@ -24,6 +24,17 @@
 
 namespace nc {
 
+// One file of a multi-file diff (a commit's "Open Changes" page). The list on
+// the left mirrors VS Code's multi-diff editor file list: file icon, name,
+// dimmed directory and the A/D/M/R status letter.
+struct DiffFileEntry {
+    std::wstring title;
+    std::wstring description;
+    std::string icon;
+    wchar_t status = L'M';
+    DiffResult diff;
+};
+
 class DiffViewer {
 public:
     DiffViewer() = default;
@@ -37,6 +48,10 @@ public:
     // Fills the viewer with one diff. `title` is the file name shown in the header,
     // and `subtitle` the two sides' labels ("HEAD" and "Working Tree", say).
     void open(const std::wstring &title, const std::wstring &subtitle, const DiffResult &diff);
+    // A commit's changes: a 260 px file list on the left and the selected file's
+    // diff on the right (multiDiffEditorWithFileListWidget.ts).
+    void openFiles(const std::wstring &title, const std::wstring &subtitle,
+                   std::vector<DiffFileEntry> files);
 
     void layout(const RECT &area);
     void show();
@@ -51,6 +66,9 @@ public:
     int rowCount() const { return static_cast<int>(diff_.rows.size()); }
     bool approximate() const { return diff_.approximate; }
     const std::wstring &title() const { return title_; }
+    int fileCount() const { return static_cast<int>(files_.size()); }
+    int selectedFile() const { return selectedFile_; }
+    bool multiFile() const { return !files_.empty(); }
 
 private:
     struct Pane {
@@ -66,6 +84,10 @@ private:
     void applyPaneConfig(Pane &pane, bool modified);
     void fillPane(Pane &pane, bool modified);
     void paintHeader(HDC dc);
+    void paintFileList(HDC dc);
+    void selectFile(int index);
+    int fileListWidth() const;
+    RECT fileListRect() const;
     void syncScrollFrom(HWND source);
     RECT headerRect() const;
     RECT paneRect(int index) const;
@@ -82,6 +104,11 @@ private:
     DiffResult diff_;
     int added_ = 0;
     int removed_ = 0;
+
+    std::vector<DiffFileEntry> files_;
+    int selectedFile_ = 0;
+    int fileHover_ = -1;
+    std::vector<RECT> fileRowRects_;
 
     Theme theme_{};
     int dpi_ = 96;

@@ -136,6 +136,17 @@ void DiffViewer::applyPaneConfig(Pane &pane, bool modified) {
     SendMessageW(pane.editor, SCI_MARKERSETBACK, kMarkerLine,
                  static_cast<LPARAM>(line.colorref()));
     SendMessageW(pane.editor, SCI_MARKERSETALPHA, kMarkerLine, 255);
+
+    // Word-level highlights inside changed lines: Monaco paints these with
+    // diffEditor.insertedTextBackground / removedTextBackground. A Scintilla
+    // INDIC_ROUNDBOX with no outline is the closest match.
+    const Rgba text = modified ? theme_.diffInsertedTextBackground
+                               : theme_.diffRemovedTextBackground;
+    SendMessageW(pane.editor, SCI_INDICSETSTYLE, 0, INDIC_ROUNDBOX);
+    SendMessageW(pane.editor, SCI_INDICSETFORE, 0, static_cast<LPARAM>(text.colorref()));
+    SendMessageW(pane.editor, SCI_INDICSETUNDER, 0, 1);
+    SendMessageW(pane.editor, SCI_INDICSETALPHA, 0, text.a);
+    SendMessageW(pane.editor, SCI_INDICSETOUTLINEALPHA, 0, 0);
 }
 
 void DiffViewer::fillPane(Pane &pane, bool modified) {
@@ -154,16 +165,31 @@ void DiffViewer::fillPane(Pane &pane, bool modified) {
     SendMessageW(pane.editor, SCI_EMPTYUNDOBUFFER, 0, 0);
     SendMessageW(pane.editor, SCI_SETREADONLY, 1, 0);
     SendMessageW(pane.editor, SCI_MARKERDELETEALL, kMarkerLine, 0);
+    SendMessageW(pane.editor, SCI_SETINDICATORCURRENT, 0, 0);
+    SendMessageW(pane.editor, SCI_INDICATORCLEARRANGE, 0,
+                 static_cast<LPARAM>(text.size()));
 
+    size_t rowOffset = 0;
     for (size_t index = 0; index < diff_.rows.size(); ++index) {
         const DiffRow &row = diff_.rows[index];
         const bool mark = modified ? (row.kind == DiffRow::Kind::Added ||
                                       row.kind == DiffRow::Kind::Changed)
                                    : (row.kind == DiffRow::Kind::Removed ||
                                       row.kind == DiffRow::Kind::Changed);
-        if (!mark) continue;
-        SendMessageW(pane.editor, SCI_MARKERADD,
-                     static_cast<WPARAM>(index), kMarkerLine);
+        if (mark) {
+            SendMessageW(pane.editor, SCI_MARKERADD,
+                         static_cast<WPARAM>(index), kMarkerLine);
+        }
+        if (row.kind == DiffRow::Kind::Changed) {
+            const std::vector<DiffSpan> &spans = modified ? row.rightSpans : row.leftSpans;
+            for (const DiffSpan &span : spans) {
+                if (span.end <= span.start) continue;
+                SendMessageW(pane.editor, SCI_INDICATORFILLRANGE,
+                             static_cast<WPARAM>(rowOffset + static_cast<size_t>(span.start)),
+                             static_cast<LPARAM>(span.end - span.start));
+            }
+        }
+        rowOffset += (modified ? row.rightText.size() : row.text.size()) + 1;
     }
     SendMessageW(pane.editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
     SendMessageW(pane.editor, SCI_GOTOPOS, 0, 0);
@@ -175,6 +201,10 @@ void DiffViewer::open(const std::wstring &title, const std::wstring &subtitle,
                       const DiffResult &diff) {
     title_ = title;
     subtitle_ = subtitle;
+    files_.clear();
+    selectedFile_ = 0;
+    fileHover_ = -1;
+    fileRowRects_.clear();
     diff_ = diff;
     added_ = diff.added;
     removed_ = diff.removed;
@@ -183,15 +213,164 @@ void DiffViewer::open(const std::wstring &title, const std::wstring &subtitle,
     if (window_) InvalidateRect(window_, nullptr, TRUE);
 }
 
+void DiffViewer::openFiles(const std::wstring &title, const std::wstring &subtitle,
+                           std::vector<DiffFileEntry> files) {
+    title_ = title;
+    subtitle_ = subtitle;
+    files_ = std::move(files);
+    selectedFile_ = 0;
+    fileHover_ = -1;
+    fileRowRects_.clear();
+    diff_ = files_.empty() ? DiffResult{} : files_[0].diff;
+    added_ = diff_.added;
+    removed_ = diff_.removed;
+    fillPane(left_, false);
+    fillPane(right_, true);
+    if (window_) InvalidateRect(window_, nullptr, TRUE);
+}
+
+void DiffViewer::selectFile(int index) {
+    if (index < 0 || index >= static_cast<int>(files_.size())) return;
+    if (index == selectedFile_) return;
+    selectedFile_ = index;
+    diff_ = files_[static_cast<size_t>(index)].diff;
+    added_ = diff_.added;
+    removed_ = diff_.removed;
+    fillPane(left_, false);
+    fillPane(right_, true);
+    if (window_) InvalidateRect(window_, nullptr, TRUE);
+}
+
+int DiffViewer::fileListWidth() const {
+    if (files_.empty()) return 0;
+    const int total = std::max(0, static_cast<int>(area_.right - area_.left));
+    const int defaultWidth = MulDiv(theme_.multiDiffFileListWidth, dpi_, 96);
+    const int minWidth = MulDiv(theme_.multiDiffFileListMinWidth, dpi_, 96);
+    const int minEditor = MulDiv(theme_.multiDiffMinEditorWidth, dpi_, 96);
+    if (total < minWidth) return 0;
+    // The diffs give way down to their minimum before the list does
+    // (multiDiffEditorWithFileListWidget.ts:88-100).
+    const int limit = total - std::min(minEditor, std::max(0, total - minWidth));
+    return std::clamp(limit, minWidth, defaultWidth);
+}
+
+RECT DiffViewer::fileListRect() const {
+    const RECT header = headerRect();
+    return RECT{0, header.bottom, fileListWidth(), area_.bottom - area_.top};
+}
+
+void DiffViewer::paintFileList(HDC dc) {
+    if (files_.empty()) return;
+    const int listWidth = fileListWidth();
+    if (listWidth <= 0) return;
+    const RECT list = fileListRect();
+    if (list.bottom <= list.top) return;
+
+    HBRUSH background = CreateSolidBrush(RGB(theme_.editorBackground.r, theme_.editorBackground.g,
+                                             theme_.editorBackground.b));
+    FillRect(dc, &list, background);
+    DeleteObject(background);
+    RECT separator{list.right, list.top, list.right + MulDiv(1, dpi_, 96), list.bottom};
+    HBRUSH separatorBrush = CreateSolidBrush(RGB(theme_.panelBorder.r, theme_.panelBorder.g,
+                                                theme_.panelBorder.b));
+    FillRect(dc, &separator, separatorBrush);
+    DeleteObject(separatorBrush);
+
+    const int rowHeight = MulDiv(theme_.listRowHeight, dpi_, 96);
+    const int pad = MulDiv(theme_.multiDiffFileListPadding, dpi_, 96);
+    const int iconSize = MulDiv(16, dpi_, 96);
+    const int gap = MulDiv(6, dpi_, 96);
+    HFONT font = CreateFontW(-MulDiv(theme_.uiFontSizePx, dpi_, 96), 0, 0, 0, FW_NORMAL, FALSE,
+                             FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, uiFontFamily());
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    fileRowRects_.clear();
+    int y = list.top;
+    for (size_t i = 0; i < files_.size(); ++i) {
+        if (y + rowHeight > list.bottom) break;
+        RECT row{list.left, y, list.right, y + rowHeight};
+        fileRowRects_.push_back(row);
+        const DiffFileEntry &entry = files_[i];
+        const bool selected = static_cast<int>(i) == selectedFile_;
+        const bool hovered = static_cast<int>(i) == fileHover_ && !selected;
+        if (selected) {
+            HBRUSH brush = CreateSolidBrush(RGB(theme_.listActiveSelectionBackground.r,
+                                                theme_.listActiveSelectionBackground.g,
+                                                theme_.listActiveSelectionBackground.b));
+            FillRect(dc, &row, brush);
+            DeleteObject(brush);
+        } else if (hovered) {
+            HBRUSH brush = CreateSolidBrush(RGB(theme_.listHoverBackground.r,
+                                                theme_.listHoverBackground.g,
+                                                theme_.listHoverBackground.b));
+            FillRect(dc, &row, brush);
+            DeleteObject(brush);
+        }
+        RECT icon{row.left + pad, row.top + (rowHeight - iconSize) / 2, row.left + pad + iconSize,
+                  row.top + (rowHeight + iconSize) / 2};
+        const std::string iconName = entry.icon.empty() ? std::string("file") : entry.icon;
+        drawAssetIcon(dc, assetDir_, iconName.c_str(), selected ? "active" : "normal", icon, 16,
+                      dpi_);
+        const int labelLeft = icon.right + gap;
+        const Rgba foreground = selected ? theme_.listActiveSelectionForeground
+                                         : theme_.editorForeground;
+        const wchar_t status = entry.status ? entry.status : L'M';
+        Rgba statusColour = theme_.gitModified;
+        switch (status) {
+            case L'A': statusColour = theme_.gitAdded; break;
+            case L'D': statusColour = theme_.gitDeleted; break;
+            case L'R':
+            case L'C': statusColour = theme_.gitRenamed; break;
+            default: break;
+        }
+        RECT statusRect{row.right - pad - MulDiv(16, dpi_, 96), row.top, row.right - pad,
+                        row.bottom};
+        SetTextColor(dc, RGB(statusColour.r, statusColour.g, statusColour.b));
+        DrawTextW(dc, &status, 1, &statusRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        const int textRight = statusRect.left - gap;
+        if (labelLeft >= textRight) {
+            y += rowHeight;
+            continue;
+        }
+        SetTextColor(dc, RGB(foreground.r, foreground.g, foreground.b));
+        const int available = textRight - labelLeft;
+        SIZE nameSize{};
+        if (!entry.title.empty()) {
+            GetTextExtentPoint32W(dc, entry.title.c_str(), static_cast<int>(entry.title.size()),
+                                  &nameSize);
+        }
+        RECT nameRect{labelLeft, row.top, textRight, row.bottom};
+        DrawTextW(dc, entry.title.c_str(), static_cast<int>(entry.title.size()), &nameRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (!entry.description.empty() && nameSize.cx + gap < available) {
+            SetTextColor(dc, RGB(theme_.descriptionForeground.r, theme_.descriptionForeground.g,
+                                 theme_.descriptionForeground.b));
+            RECT descriptionRect{labelLeft + nameSize.cx + gap, row.top, textRight, row.bottom};
+            DrawTextW(dc, entry.description.c_str(), static_cast<int>(entry.description.size()),
+                      &descriptionRect,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        y += rowHeight;
+    }
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+}
+
 RECT DiffViewer::headerRect() const {
-    RECT header = area_;
-    header.bottom = std::min<LONG>(area_.bottom, area_.top + MulDiv(kHeaderHeight, dpi_, 96));
+    // `area_` is the window's rectangle in the parent's coordinates (the caller
+    // passes the editor band). Painting and the child Scintilla windows use this
+    // window's own client coordinates, which start at 0,0.
+    RECT header{0, 0, area_.right - area_.left, area_.bottom - area_.top};
+    header.bottom = std::min<LONG>(header.bottom, header.top + MulDiv(kHeaderHeight, dpi_, 96));
     return header;
 }
 
 RECT DiffViewer::paneRect(int index) const {
     const RECT header = headerRect();
-    RECT body{area_.left, header.bottom, area_.right, area_.bottom};
+    RECT body{0, header.bottom, area_.right - area_.left, area_.bottom - area_.top};
+    const int listWidth = fileListWidth();
+    if (listWidth > 0) body.left += listWidth + MulDiv(kPaneGap, dpi_, 96);
     const LONG gap = MulDiv(kPaneGap, dpi_, 96);
     const LONG middle = body.left + (body.right - body.left) / 2;
     if (index == 0) {
@@ -343,6 +522,7 @@ LRESULT DiffViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 FillRect(dc, &client, background);
                 DeleteObject(background);
                 paintHeader(dc);
+                paintFileList(dc);
                 EndPaint(window_, &ps);
             }
             return 0;
@@ -351,18 +531,28 @@ LRESULT DiffViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const bool over = point.x >= closeRect_.left && point.x < closeRect_.right &&
                               point.y >= closeRect_.top && point.y < closeRect_.bottom;
-            if (over != hoverClose_) {
+            int fileHover = -1;
+            for (size_t i = 0; i < fileRowRects_.size(); ++i) {
+                if (point.x >= fileRowRects_[i].left && point.x < fileRowRects_[i].right &&
+                    point.y >= fileRowRects_[i].top && point.y < fileRowRects_[i].bottom) {
+                    fileHover = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (over != hoverClose_ || fileHover != fileHover_) {
                 hoverClose_ = over;
-                InvalidateRect(window_, &closeRect_, FALSE);
+                fileHover_ = fileHover;
+                InvalidateRect(window_, nullptr, FALSE);
                 TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
                 TrackMouseEvent(&track);
             }
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (hoverClose_) {
+            if (hoverClose_ || fileHover_ != -1) {
                 hoverClose_ = false;
-                InvalidateRect(window_, &closeRect_, FALSE);
+                fileHover_ = -1;
+                InvalidateRect(window_, nullptr, FALSE);
             }
             return 0;
         case WM_LBUTTONDOWN: {
@@ -371,6 +561,13 @@ LRESULT DiffViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 point.y >= closeRect_.top && point.y < closeRect_.bottom) {
                 if (closeHandler_) closeHandler_();
                 return 0;
+            }
+            for (size_t i = 0; i < fileRowRects_.size(); ++i) {
+                if (point.x >= fileRowRects_[i].left && point.x < fileRowRects_[i].right &&
+                    point.y >= fileRowRects_[i].top && point.y < fileRowRects_[i].bottom) {
+                    selectFile(static_cast<int>(i));
+                    return 0;
+                }
             }
             return 0;
         }
