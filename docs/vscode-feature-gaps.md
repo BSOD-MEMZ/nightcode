@@ -140,11 +140,11 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
-| Source Control Graph | 已有（侧边栏只读），下面新增了 SCM 变更/提交区 | 没有仓库选择、引用过滤、提交详情/文件列表、hover 操作、Outdated 徽章 | P2 |
+| Source Control Graph | 已有（侧边栏只读），下面新增了 SCM 变更/提交区；点击提交打开多文件 diff 页（文件列表 + 逐文件 diff），悬停显示提交详情 | 没有仓库选择、引用过滤、可展开的提交文件树、hover 操作、Outdated 徽章 | P2 |
 | 暂存 / 取消暂存 / 提交框 / 提交 | **已有**：侧边栏 SCM 视图的输入框 + Commit 按钮，逐文件与全部暂存/取消暂存，Ctrl+Enter 提交 | 输入框是普通 EDIT，没有引用补全 | — |
-| 更改列表与 diff 编辑器 | **已有**：Staged Changes / Changes 两组 + 并排只读 diff 编辑器（行背景、同步滚动） | 没有行内（词级）高亮、没有忽略空白 | — |
-| 分支操作、stash、同步、blame | **分支切换 / 推送 / 拉取已有**（凭据交给 Git Credential Manager） | 没有 stash、blame、时间线、冲突解决 UI | P2 |
-| 时间线（文件历史） | 没有 | 需要 per-file log | P2 |
+| 更改列表与 diff 编辑器 | **已有**：Staged Changes / Changes 两组 + 并排只读 diff 编辑器（行背景、词级高亮、同步滚动） | 没有忽略空白、逐文件折叠/跳转 | — |
+| 分支操作、stash、同步、blame | **分支切换 / 推送 / 拉取已有**（凭据交给 Git Credential Manager） | 没有 stash、blame、冲突解决 UI | P2 |
+| 时间线（文件历史） | **已有**：当前文件的 `git log --follow` 历史、提交图标、相对时间、作者、点击对比上一提交、暂存项 | 没有 workspace 时间线、固定/筛选来源、Compare Selected、分页加载 | P2 |
 
 ## 7. 终端 / 调试 / 任务
 
@@ -182,7 +182,7 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 3. **文件操作与标签管理**：~~Explorer 新建/重命名/删除~~、~~标签拖拽重排/跨组拖动/文件拖放/预览标签~~ 已完成；仍缺超过两个编辑组。
 4. ~~折叠~~ + ~~Breadcrumbs~~ + ~~Outline 视图~~ 已完成；Outline 点击不加防抖、没有选择手柄。
 5. **语言功能**：~~Code Actions~~、~~Signature Help~~、~~补全文档/snippet 展开~~、~~Outline~~、~~折叠~~ 已完成；剩 Semantic Tokens/Inlay Hints/Call Hierarchy、LSP foldingRanges、snippet transform。
-6. **源代码管理**：暂存/提交/diff 视图已补上；仍缺 ref 过滤、提交详情、stash、blame、冲突 UI。
+6. **源代码管理**：暂存/提交/diff/多文件 commit diff/文件时间线已补上；仍缺 ref 过滤、stash、blame、冲突 UI、workspace 时间线。
 7. **调试器/远程/代码插件**：与"原生、低内存、不嵌入 Chromium"的硬约束冲突最大，放在最后单独设计。
 8. ~~AI diff 审核~~：Workspace Edit 现在有 hunk 审核 + 文本 diff 预览 + 文件检查点；仍缺并排 diff 编辑器和 chat 回滚。
 9. ~~搜索视图的真实输入框 + 替换 + include/exclude UI~~：已完成；剩替换预览和搜索历史。

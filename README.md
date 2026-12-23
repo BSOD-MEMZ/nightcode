@@ -30,7 +30,8 @@ primary development machine has 4 GB of RAM.
 | Hover (Quick Info) on mouse dwell or `Ctrl+K Ctrl+I`: the server's `textDocument/hover` markdown rendered in a VS Code-styled tooltip | ✅ |
 | Find / Replace / Go to line overlay (`Ctrl+F` / `Ctrl+H` / `Ctrl+G`) with case, whole-word, regex toggles, all-match highlighting, `1 of N` counts, replace one/all, wrap-around | ✅ |
 | Find in files (`Ctrl+Shift+F`): workspace-scoped, 8-thread engine, mmap; results are a file → match tree with the matched span highlighted and the `N results in M files` summary | ✅ |
-| Commit graph (Source Control activity item / `Ctrl+Shift+G`): parents, lanes coloured with VS Code's `charts.*`, refs, short hash and author, click + wheel/arrow navigation | ✅ read-only |
+| Commit graph (Source Control activity item / `Ctrl+Shift+G`): parents, lanes coloured with VS Code's `charts.*`, refs, short hash and author, click opens the commit's multi-file diff, commit hover details + wheel/arrow navigation | ✅ read-only |
+| File timeline (Explorer, under Outline): the active file's `git log --follow` history, commit icon, message + author, relative timestamps, staged copy, click opens a diff against the previous commit, refresh action | ✅ |
 | Welcome page matching VS Code 1.104.0's getting-started index (1200 px grid, Start list, Recent, "Show welcome page on startup"); closing the last tab leaves the empty editor group with the NightCode logo watermark (assets/svg/logo.svg, same black-at-30% tone as the old letterpress image) | ✅ |
 | Languages: 30 Lexilla modes + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake), status-bar mode, Ctrl+K M picker | ✅ |
 | LSP client: per-language server discovery and start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua, Ruby, PHP, CMake, TOML, HTML/CSS/JSON/YAML servers); diagnostics, Ctrl+Space semantic completion, F12 definition, `Shift+Alt+F` formatting | ✅ when the server is installed |
@@ -44,7 +45,7 @@ primary development machine has 4 GB of RAM.
 | Chinese / English UI, follows the Windows display language, switchable | ✅ |
 | Multiple tabs, one Scintilla window per tab (Notepad++ model), Ctrl+W / Ctrl+Tab | ✅ |
 | Real VS Code icons: codicon.ttf for chrome, Seti font + official theme JSON for file types | ✅ |
-| Design tokens pinned to VS Code 1.104.0 (Sept 2025) + 1.148.0 search/SCM/chat surfaces, read from themes/tokens.json | ✅ 249 metrics / 136 colours |
+| Design tokens pinned to VS Code 1.104.0 (Sept 2025) + 1.148.0 search/SCM/chat surfaces, read from themes/tokens.json | ✅ 273 metrics / 136 colours |
 | Tokenised: activity bar (48/24/indicator), pane header (22/11), list rows (22), tree indent (8), twisty/icon/gap (16/16/4), tab (35/22, padding 10, min/max 50/160, close 16, border 1), status bar (22/12/5/7), scrollbar (14/12/10/20/2/r0), panel title (35, tabs 11px/pad 10/indicator inset 10, actions 22/16/gap 4), terminal tabs (120/22), terminal find (419, 20px buttons, 73px count) | ✅ |
 | Hardcoded literals remain only inside NightCode's own screens (the welcome page's prose and the commit graph's row geometry), marked as such in the source | ✅ by design |
 | Line height ratio 1.35 is in tokens but unapplied: Scintilla 5.6.9 ignores extra ascent/descent here | ⚠️ |
@@ -70,7 +71,7 @@ primary development machine has 4 GB of RAM.
 | Editor session restore (tabs, active group/tab, caret, scroll, folds, mixed indentation, dirty/untitled buffers) | ✅ |
 | Explorer file operations (New File/New Folder, Rename, Delete to Recycle Bin, Shift+Delete permanent) | ✅ |
 | Preview tabs, tab drag/reorder, cross-group move (two groups) and file drop | ✅ |
-| Outline view, Signature Help, completion documentation (`completionItem/resolve`) and snippet expansion | ✅ |
+| Outline view, Timeline, Signature Help, completion documentation (`completionItem/resolve`) and snippet expansion | ✅ |
 | AI Workspace Edit review: per-hunk review dialog, compact diff preview, Undo Last AI Edit checkpoints | ✅ |
 
 ## Keyboard

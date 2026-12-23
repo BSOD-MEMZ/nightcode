@@ -139,21 +139,10 @@ std::wstring gitRepositoryRoot(const std::wstring &dir) {
     return wide;
 }
 
-std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error) {
+std::vector<GitCommit> parseGitLog(const std::string &text) {
     std::vector<GitCommit> commits;
-    // unit separator between records, record separator between fields: neither can
-    // appear in a commit message, so the split is unambiguous.
-    const wchar_t *format =
-        L"log --topo-order -n %d --pretty=format:%%x1e%%H%%x1f%%h%%x1f%%P%%x1f%%an%%x1f%%aI"
-        L"%%x1f%%at%%x1f%%s%%x1f%%b%%x1f%%D";
-    wchar_t args[128];
-    swprintf_s(args, format, count);
-
-    std::string text;
-    if (!runGit(repo, args, &text, error)) return commits;
-
-    // Field 0 after \x1e is the hash itself; the pretty string starts with \x1e,
-    // so drop the leading byte.
+    // Field separator \x1f and record separator \x1e: neither can appear in a
+    // commit message, so the split is unambiguous.
     std::stringstream stream(text);
     std::string record;
     while (std::getline(stream, record, '\x1e')) {
@@ -178,7 +167,7 @@ std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring 
             fields.push_back(record.substr(start, end - start));
             start = end + 1;
         }
-        if (fields.size() < 8) continue;
+        if (fields.size() < 9) continue;
 
         GitCommit commit;
         commit.hash = fields[0];
@@ -192,15 +181,16 @@ std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring 
         commit.author = fields[3];
         commit.date = fields[4];
         commit.timestamp = std::atoll(fields[5].c_str());
-        commit.subject = fields[6];
-        commit.body = fields[7];
+        commit.committedTimestamp = std::atoll(fields[6].c_str());
+        commit.subject = fields[7];
+        commit.body = fields[8];
         while (!commit.body.empty() &&
                (commit.body.back() == '\n' || commit.body.back() == '\r')) {
             commit.body.pop_back();
         }
-        if (fields.size() > 8 && !fields[8].empty()) {
+        if (fields.size() > 9 && !fields[9].empty()) {
             // refs look like "HEAD -> master, origin/master, tag: v1"
-            std::stringstream refs(fields[8]);
+            std::stringstream refs(fields[9]);
             std::string ref;
             while (std::getline(refs, ref, ',')) {
                 while (!ref.empty() && ref.front() == ' ') ref.erase(ref.begin());
@@ -213,6 +203,16 @@ std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring 
         }
         commits.push_back(std::move(commit));
     }
+    return commits;
+}
+
+std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error) {
+    std::vector<GitCommit> commits;
+    std::wstring args = L"log --topo-order -n " + std::to_wstring(count) +
+                        L" --pretty=format:" + kGitLogPrettyFormat;
+    std::string text;
+    if (!runGit(repo, args, &text, error)) return commits;
+    commits = parseGitLog(text);
     assignLanes(commits);
     return commits;
 }

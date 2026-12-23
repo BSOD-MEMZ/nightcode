@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "gitgraph.hpp"
+
 namespace nc {
 
 // Result of one git invocation. Git writes failures to stderr, so both streams are
@@ -90,6 +92,35 @@ GitResult gitCheckout(const std::wstring &repo, const std::wstring &branch);
 // file is not in that revision (a newly staged file, for instance).
 bool gitShowFile(const std::wstring &repo, const std::wstring &rev, const std::wstring &path,
                  std::string *out);
+
+// One path in a commit's diff, from `git diff --name-status`. `oldPath` is set
+// for renames and copies; `path` is the new/current name (`path` for a deletion
+// is the deleted file).
+struct GitCommitFileChange {
+    std::wstring path;
+    std::wstring oldPath;
+    wchar_t status = L'M';
+};
+
+// The first parent and the changed files of one commit. `parent` is empty for
+// a root commit. Mirrors the git extension's diffBetweenWithStats(parent, commit)
+// used by the Source Control Graph and Timeline.
+struct GitCommitChanges {
+    std::string parent;
+    std::vector<GitCommitFileChange> files;
+};
+GitCommitChanges gitCommitChanges(const std::wstring &repo, const std::string &commit);
+
+// One commit in a single file's history, with the path the file had at that
+// commit (following renames) so a diff against the older entry can open the
+// right blobs. Newest first.
+struct GitFileHistoryEntry {
+    GitCommit commit;
+    std::wstring path;
+};
+std::vector<GitFileHistoryEntry> gitFileHistory(const std::wstring &repo,
+                                                const std::wstring &path, int count,
+                                                std::wstring *error = nullptr);
 
 // One changed file, as the Source Control view groups it.
 struct ScmChange {

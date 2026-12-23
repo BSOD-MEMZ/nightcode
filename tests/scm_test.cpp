@@ -138,9 +138,20 @@ int main() {
             check(log[0].subject == "first commit", "gitLog keeps the subject");
             check(log[0].body == "with a body", "gitLog keeps the message body");
             check(log[0].timestamp > 0, "gitLog carries the author timestamp");
+            check(log[0].committedTimestamp > 0, "gitLog carries the commit timestamp");
             const nc::GitCommitStats stats = nc::gitCommitStats(repo, log[0].hash);
             check(stats.files == 1 && stats.insertions == 1 && stats.deletions == 0,
                   "gitCommitStats sums the numstat");
+            const nc::GitCommitChanges rootChanges = nc::gitCommitChanges(repo, log[0].hash);
+            check(rootChanges.parent.empty(), "the root commit has no parent");
+            check(rootChanges.files.size() == 1 && rootChanges.files[0].status == L'A' &&
+                      rootChanges.files[0].path == L"a file.txt",
+                  "gitCommitChanges lists the root commit's added file");
+            const std::vector<nc::GitFileHistoryEntry> history =
+                nc::gitFileHistory(repo, L"a file.txt", 10);
+            check(history.size() == 1 && history[0].path == L"a file.txt" &&
+                      history[0].commit.hash == log[0].hash,
+                  "gitFileHistory returns the file's commit and path");
         }
     }
 
@@ -177,6 +188,20 @@ int main() {
     check(nc::gitCommit(repo, L"second commit").ok, "commit everything");
     check(nc::scmChanges(repo).empty(), "a clean tree reports no changes");
 
+    {
+        std::wstring logError;
+        const std::vector<nc::GitCommit> log = nc::gitLog(repo, 10, &logError);
+        check(log.size() == 2, "two commits in the graph log");
+        if (log.size() == 2) {
+            const nc::GitCommitChanges second = nc::gitCommitChanges(repo, log[0].hash);
+            check(!second.parent.empty() && second.parent == log[1].hash,
+                  "the second commit's parent is the first commit");
+            check(second.files.size() == 1 && second.files[0].status == L'A' &&
+                      second.files[0].path == L"fresh.txt",
+                  "gitCommitChanges lists the second commit's added file");
+        }
+    }
+
     // Show a committed file at a revision (the diff editor's left side).
     std::string shown;
     check(nc::gitShowFile(repo, L"HEAD", L"a file.txt", &shown) && shown == "one\n",
@@ -199,6 +224,18 @@ int main() {
     check(nc::gitCurrentBranch(repo) == L"main", "current branch name");
     check(nc::gitCheckout(repo, L"feature/x").ok, "switch branch");
     check(nc::gitCurrentBranch(repo) == L"feature/x", "the switch took effect");
+
+    // Following a rename gives the path the file had at each commit, so the
+    // Timeline can diff two different names across the rename.
+    check(git({L"mv", L"a file.txt", L"renamed.txt"}).ok, "rename the tracked file");
+    check(nc::gitCommit(repo, L"rename file").ok, "commit the rename");
+    {
+        const std::vector<nc::GitFileHistoryEntry> history =
+            nc::gitFileHistory(repo, L"renamed.txt", 10);
+        check(history.size() >= 2 && history[0].path == L"renamed.txt" &&
+                  history[1].path == L"a file.txt",
+              "gitFileHistory follows a rename and reports each path");
+    }
 
     // A failing command must report git's own words, not just an exit code.
     const nc::GitResult nothing = nc::gitCommit(repo, L"  ");

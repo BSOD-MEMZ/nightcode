@@ -2488,6 +2488,34 @@ constexpr Entry kStrings[] = {
     {L"%d insertions(+)", L"%d 处插入(+)", L"%d 處插入(+)", L"%d 行の追加(+)"}, // GitHoverInsertions
     {L"%d deletion(-)", L"%d 处删除(-)", L"%d 處刪除(-)", L"%d 行の削除(-)"}, // GitHoverDeletion
     {L"%d deletions(-)", L"%d 处删除(-)", L"%d 處刪除(-)", L"%d 行の削除(-)"}, // GitHoverDeletions
+    // Timeline view and its short relative timestamps (date.ts fromNow()).
+    {L"Timeline", L"时间线", L"時間軸", L"タイムライン"}, // Timeline
+    {L"No timeline information was provided.",
+     L"未提供时间线信息。",
+     L"未提供時間軸資訊。",
+     L"タイムライン情報が提供されませんでした。"}, // TimelineNoInfo
+    {L"The active editor cannot provide timeline information.",
+     L"活动编辑器无法提供时间线信息。",
+     L"作用中的編輯器無法提供時間軸資訊。",
+     L"アクティブなエディターはタイムライン情報を提供できません。"}, // TimelineCannotProvide
+    {L"Source Control has not been configured.",
+     L"尚未配置源代码管理。",
+     L"尚未設定原始檔控制。",
+     L"ソース管理が構成されていません。"}, // TimelineNoSourceControl
+    {L"%d sec", L"%d 秒", L"%d 秒", L"%d 秒"}, // TimelineSec
+    {L"%d secs", L"%d 秒", L"%d 秒", L"%d 秒"}, // TimelineSecs
+    {L"%d min", L"%d 分钟", L"%d 分鐘", L"%d 分"}, // TimelineMin
+    {L"%d mins", L"%d 分钟", L"%d 分鐘", L"%d 分"}, // TimelineMins
+    {L"%d hr", L"%d 小时", L"%d 小時", L"%d 時間"}, // TimelineHr
+    {L"%d hrs", L"%d 小时", L"%d 小時", L"%d 時間"}, // TimelineHrs
+    {L"%d day", L"%d 天", L"%d 天", L"%d 日"}, // TimelineDay
+    {L"%d days", L"%d 天", L"%d 天", L"%d 日"}, // TimelineDays
+    {L"%d wk", L"%d 周", L"%d 週", L"%d 週間"}, // TimelineWk
+    {L"%d wks", L"%d 周", L"%d 週", L"%d 週間"}, // TimelineWks
+    {L"%d mo", L"%d 个月", L"%d 個月", L"%d か月"}, // TimelineMo
+    {L"%d mos", L"%d 个月", L"%d 個月", L"%d か月"}, // TimelineMos
+    {L"%d yr", L"%d 年", L"%d 年", L"%d 年"}, // TimelineYr
+    {L"%d yrs", L"%d 年", L"%d 年", L"%d 年"}, // TimelineYrs
 };
 
 Language g_language = Language::English;

@@ -598,6 +598,13 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("touchPinchStepPercent", &touchPinchStepPercent);
     metric("treeIndent", &treeIndent);
     metric("outlineHeight", &outlineHeight);
+    metric("timelineHeight", &timelineHeight);
+    metric("multiDiffFileListWidth", &multiDiffFileListWidth);
+    metric("multiDiffFileListMinWidth", &multiDiffFileListMinWidth);
+    metric("multiDiffMinEditorWidth", &multiDiffMinEditorWidth);
+    metric("multiDiffFileListPadding", &multiDiffFileListPadding);
+    metric("timelineMessagePaddingTop", &timelineMessagePaddingTop);
+    metric("timelineMessagePaddingX", &timelineMessagePaddingX);
     metric("listTwistySize", &listTwistySize);
     metric("listIconSize", &listIconSize);
     metric("listIconGap", &listIconGap);

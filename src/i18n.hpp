@@ -652,6 +652,26 @@ enum class Str {
     GitHoverInsertions,
     GitHoverDeletion,
     GitHoverDeletions,
+    // Timeline view (timelinePane.ts) and the short relative timestamps it
+    // borrows from base/common/date.ts fromNow().
+    Timeline,
+    TimelineNoInfo,
+    TimelineCannotProvide,
+    TimelineNoSourceControl,
+    TimelineSec,
+    TimelineSecs,
+    TimelineMin,
+    TimelineMins,
+    TimelineHr,
+    TimelineHrs,
+    TimelineDay,
+    TimelineDays,
+    TimelineWk,
+    TimelineWks,
+    TimelineMo,
+    TimelineMos,
+    TimelineYr,
+    TimelineYrs,
     Count
 };
 

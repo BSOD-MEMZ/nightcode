@@ -274,6 +274,15 @@ struct Theme {
     int titleBarHeight = 35;
     int sideBarWidth = 300;
     int outlineHeight = 200;         // initial Outline view height (inferred SplitView share)
+    int timelineHeight = 200;        // initial Timeline view height (inferred SplitView share)
+    // Multi-diff editor file list (multiDiffEditorWithFileListWidget.ts:34-36).
+    int multiDiffFileListWidth = 260;
+    int multiDiffFileListMinWidth = 160;
+    int multiDiffMinEditorWidth = 400;
+    int multiDiffFileListPadding = 8;  // multiDiffEditorWithFileList.css:20 spacing-size80
+    // Timeline empty-message position (timelinePane.css:12).
+    int timelineMessagePaddingTop = 10;
+    int timelineMessagePaddingX = 22;
     int spacingUnit = 4;
     int chatWidth = 300;             // secondary sidebar default
     int chatHeaderHeight = 35;       // part.css .part > .title

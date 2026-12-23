@@ -1135,11 +1135,17 @@ so the cheap path stays an opt-in env var rather than a silent flip.
   discard all, stage/unstage all), and 22 px file rows with icon, name, dimmed folder and the
   git status letter in its `gitDecoration.*` colour. Below it the read-only **GRAPH** view
   (scmHistoryViewPane swimlanes: 11 px lanes, 22 px rows, HEAD ring, merge rings, ref badges
-  as pills) shows at most 300 commits. Missing: ref filtering (`scm.graph.badges = filter` only
-  formalised as "current + upstream"), the graph's tree/list toggle and commit detail/file
-  list, expanding a commit into its changes, "Outdated" badge, structural-change rows, the
-  Stash/Timeline views, conflict resolution, no incoming/outgoing counts, and the diff editor
-  has no intra-line (word level) highlighting.
+  as pills) shows at most 300 commits. Clicking a commit opens the git extension's multi-file
+  diff page (260 px file list plus the selected file's diff); the full commit message and
+  shortstat come from `git show --numstat`. A file **Timeline** view under Outline follows
+  the active file's `git log --follow` history. Missing: ref filtering
+  (`scm.graph.badges = filter` only formalised as "current + upstream"), the graph's
+  tree/list toggle and expandable commit file tree, "Outdated" badge, structural-change
+  rows, the Stash view, conflict resolution, incoming/outgoing counts, workspace timeline
+  pinning/filtering, and a `diff editor` "ignore whitespace" toggle. Intra-line
+  (word level) highlighting uses `diffEditor.*TextBackground` indicators and Myers line
+  alignment; the diff editor's approximate fallback remains for diffs whose edit distance
+  exceeds the Myers budget.
 - **GitHub sign-in is deliberately not implemented.** `git push`/`git pull` run through
   the user's credential helper (Git Credential Manager on Windows), which opens the
   browser and keeps the token in Windows Credential Manager. NightCode must never store

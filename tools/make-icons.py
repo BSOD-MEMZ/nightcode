@@ -20,6 +20,10 @@ CODICONS = {
     # SCM hover action (stage) and the Extensions generic row icon.
     "add": 0xEA60,
     "extensions-large": 0xEC48,
+    # Timeline commit rows (gitTimelineProvider uses ThemeIcon('git-commit'),
+    # codiconsLibrary.ts gitCommit 0xeafc) and the generic file fallback.
+    "git-commit": 0xEAFC,
+    "file": 0xEA7B,
     # Configure/Manage extension action in the list footer (extensionsIcons.ts:8,
     # Codicon.gear = 0xeaf8 in codiconsLibrary.ts).
     "gear": 0xEAF8,

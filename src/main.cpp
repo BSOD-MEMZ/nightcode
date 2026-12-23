@@ -185,6 +185,9 @@ bool g_chordCheck = false;
 // --git-check: opens the Source Control Graph view at startup and writes
 // build\git-check.txt.
 bool g_gitCheck = false;
+// --timeline-check: builds the Timeline for the opened file, opens its first
+// commit diff and a graph commit's multi-file diff, writing build\timeline-check.txt.
+bool g_timelineCheck = false;
 // --fold-check: folds every foldable region, then dumps the contracted count to
 // build\fold-check.txt (the folding margin is state, not pixels).
 bool g_foldCheck = false;
@@ -416,6 +419,29 @@ RECT g_outlineExpandRect{};
 std::vector<RECT> g_outlineRowRects;
 std::vector<RECT> g_outlineTwistyRects;
 bool g_outlineVisible = true;
+// Timeline view (Explorer container, below Outline): the active file's git
+// history, newest first (gitTimelineProvider.ts / timelinePane.ts ItemHeight 22).
+struct TimelineRow {
+    enum class Kind { Commit, Staged };
+    Kind kind = Kind::Commit;
+    std::string hash;              // commit hash for Commit rows
+    std::wstring parentHash;       // next older commit in this file's history
+    std::wstring path;             // path at this commit (or the working path)
+    std::wstring previousPath;     // path at the previous (older) commit
+    std::wstring label;            // commit subject / "Staged Changes"
+    std::wstring description;      // author
+    long long timestamp = 0;       // commit timestamp (Unix seconds)
+};
+std::vector<TimelineRow> g_timelineRows;
+std::wstring g_timelineFile;
+std::wstring g_timelineRepo;
+std::wstring g_timelineMessage;
+int g_timelineScroll = 0;
+int g_timelineSelected = -1;
+int g_timelineHover = -1;
+std::vector<RECT> g_timelineRowRects;
+bool g_timelineVisible = true;
+bool g_timelineCollapsed = false;
 int g_diagnosticErrors = 0;
 int g_diagnosticWarnings = 0;
 std::vector<nc::TerminalPanel::Problem> g_problems;
@@ -524,7 +550,12 @@ void scmPublish();
 void scmSync();
 void openFile(const std::wstring &path);
 void openFileWithOptions(const std::wstring &path, bool preview, int group, bool focusEditor);
+std::string setiDefinitionFor(const std::wstring &name);
 void openDiffTab(const std::wstring &root, const std::wstring &path, bool staged);
+void openCommitDiffTab(const nc::GitCommit &commit);
+void openCommitFileDiffTab(const std::wstring &repo, const std::wstring &commit,
+                           const std::wstring &parent, const std::wstring &path,
+                           const std::wstring &previousPath);
 void clampGraphScroll();
 void revealGraphRow(int row);
 void showInlineChat();
@@ -541,6 +572,8 @@ void outlineScheduleRefresh();
 void outlineRequestSymbols();
 void outlineOpenSymbol(int index, bool selectFullRange);
 std::wstring outlineSymbolKey(const nc::LspSymbol &symbol);
+void outlineActiveFileChanged(const std::wstring &path);
+void refreshTimeline();
 void syncLspToActiveTab();
 bool requestLspHover();
 bool requestLspHoverAt(long long documentPosition);
@@ -606,6 +639,14 @@ struct Tab {
     // VS Code preview tab: a single-click open is italic and is replaced by the
     // next single-click open in the same group; a double click pins it.
     bool preview = false;
+    // Diff tabs carry what the viewer needs, not the computed diff, so switching
+    // back to the tab rebuilds the real content (worktree, commit or file history).
+    std::wstring diffRepo;
+    std::wstring diffPath;       // repo-relative path on the right side
+    std::wstring diffOldPath;    // repo-relative path on the left (renames)
+    std::wstring diffCommit;     // commit hash for history diffs
+    std::wstring diffParent;     // previous commit (timeline) or empty
+    bool diffMulti = false;      // commit "Open Changes" (multi-diff page)
 };
 
 std::vector<Tab> g_tabs;
@@ -713,6 +754,7 @@ enum EditorMode {
 };
 
 std::wstring widen(const std::string &s);
+std::string narrow(const std::wstring &w);
 extern std::wstring g_statusMessage;
 extern std::wstring g_filePath;
 
@@ -856,14 +898,120 @@ std::string readTextFileUtf8(const std::wstring &path) {
     return decodeToUtf8(bytes.data() + offset, bytes.size() - offset, encoding);
 }
 
+std::wstring shortCommitText(const std::wstring &hash) {
+    return hash.size() > 7 ? hash.substr(0, 7) : hash;
+}
+
+// GitTimelineItem.shortenRef(): eight characters and a trailing ^ is kept.
+// The empty tree (a root commit's "previous ref") has this well-known SHA-1.
+std::wstring shortTimelineRef(const std::wstring &ref) {
+    if (ref.size() > 8 && ref.back() == L'^') return ref.substr(0, 8) + L"^";
+    return ref.size() > 8 ? ref.substr(0, 8) : ref;
+}
+
+bool looksBinaryBlob(const std::string &text) {
+    const size_t limit = std::min<size_t>(text.size(), 8192);
+    for (size_t i = 0; i < limit; ++i) {
+        if (text[i] == '\0') return true;
+    }
+    return false;
+}
+
+// Rebuilds the diff viewer from the active diff tab. The tab stores where the
+// two sides come from, not the computed diff, so activating another diff tab
+// (or reopening one after a history refresh) shows that tab's real content.
+void showDiffForTab(const Tab &tab) {
+    if (!g_diffViewer.hwnd()) return;
+    if (tab.diffMulti) {
+        const std::wstring commit = tab.diffCommit;
+        const nc::GitCommitChanges changes =
+            nc::gitCommitChanges(tab.diffRepo, narrow(commit));
+        std::vector<nc::DiffFileEntry> entries;
+        const std::wstring parent = widen(changes.parent);
+        for (const nc::GitCommitFileChange &change : changes.files) {
+            std::string original;
+            std::string modified;
+            if (!parent.empty()) {
+                const std::wstring leftPath =
+                    change.oldPath.empty() ? change.path : change.oldPath;
+                gitBlobText(tab.diffRepo, parent, leftPath, &original);
+            }
+            if (change.status != L'D') {
+                gitBlobText(tab.diffRepo, commit, change.path, &modified);
+            }
+            if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
+                original.clear();
+                modified.clear();
+            }
+            nc::DiffFileEntry entry;
+            std::wstring name;
+            std::wstring directory;
+            nc::splitScmPath(change.path, &name, &directory);
+            entry.title = name;
+            entry.description = directory;
+            entry.icon = "seti-" + setiDefinitionFor(name);
+            entry.status = change.status;
+            entry.diff = nc::diffLines(original, modified);
+            entries.push_back(std::move(entry));
+        }
+        const std::wstring subtitle =
+            changes.parent.empty()
+                ? shortCommitText(commit)
+                : shortCommitText(widen(changes.parent)) + L" \u2194 " +
+                      shortCommitText(commit);
+        if (entries.empty()) {
+            g_diffViewer.open(tab.title, subtitle, nc::DiffResult{});
+        } else {
+            g_diffViewer.openFiles(tab.title, subtitle, std::move(entries));
+        }
+        return;
+    }
+    std::string original;
+    std::string modified;
+    if (!tab.diffCommit.empty()) {
+        if (!tab.diffParent.empty()) {
+            const std::wstring leftPath =
+                tab.diffOldPath.empty() ? tab.diffPath : tab.diffOldPath;
+            gitBlobText(tab.diffRepo, tab.diffParent, leftPath, &original);
+        }
+        gitBlobText(tab.diffRepo, tab.diffCommit, tab.diffPath, &modified);
+        if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
+            original.clear();
+            modified.clear();
+        }
+        const nc::DiffResult diff = nc::diffLines(original, modified);
+        std::wstring subtitle = shortCommitText(tab.diffCommit);
+        if (!tab.diffParent.empty()) {
+            subtitle = shortCommitText(tab.diffParent) + L" \u2194 " + subtitle;
+        }
+        g_diffViewer.open(PathFindFileNameW(tab.path.c_str()), subtitle, diff);
+        return;
+    }
+    const std::wstring fullPath = tab.diffRepo + L"\\" + tab.diffPath;
+    if (tab.diffStaged) {
+        gitBlobText(tab.diffRepo, L"HEAD", tab.diffPath, &original);
+        gitBlobText(tab.diffRepo, L"", tab.diffPath, &modified);
+    } else {
+        gitBlobText(tab.diffRepo, L"", tab.diffPath, &original);  // index side
+        modified = readTextFileUtf8(fullPath);
+    }
+    const nc::DiffResult diff = nc::diffLines(original, modified);
+    std::wstring subtitle = tab.diffStaged
+                                ? std::wstring(L"HEAD \u2194 ") + nc::T(nc::Str::Index)
+                                : std::wstring(nc::T(nc::Str::Index)) + L" \u2194 " +
+                                      nc::T(nc::Str::WorkingTree);
+    if (!tab.diffStaged && original.empty()) subtitle = nc::T(nc::Str::NewFileSubtitle);
+    g_diffViewer.open(tab.title, subtitle, diff);
+}
+
 // Opens (or re-uses) the diff tab for one changed file. `staged` picks which pair of
 // sides to compare, exactly like clicking the file in the two SCM groups.
 void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged) {
     const std::wstring fullPath = repo + L"\\" + path;
     for (size_t i = 0; i < g_tabs.size(); ++i) {
         Tab &tab = g_tabs[i];
-        if (tab.mode == EditorDiff && _wcsicmp(tab.path.c_str(), fullPath.c_str()) == 0 &&
-            tab.diffStaged == staged) {
+        if (tab.mode == EditorDiff && tab.diffCommit.empty() && !tab.diffMulti &&
+            tab.diffStaged == staged && _wcsicmp(tab.path.c_str(), fullPath.c_str()) == 0) {
             activateTab(static_cast<int>(i));
             return;
         }
@@ -871,23 +1019,14 @@ void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged
     // A diff tab is an editor switch too, so it belongs in the navigation history.
     recordNavLocation();
 
-    std::string original;
-    std::string modified;
-    if (staged) {
-        gitBlobText(repo, L"HEAD", path, &original);
-        gitBlobText(repo, L"", path, &modified);
-    } else {
-        gitBlobText(repo, L"", path, &original);  // index side; empty for an untracked file
-        modified = readTextFileUtf8(fullPath);
-    }
-    const nc::DiffResult diff = nc::diffLines(original, modified);
-
     HWND editor = createTabEditor();
     if (!editor) return;
     g_tabs.push_back({editor, fullPath, PathFindFileNameW(fullPath.c_str()), false,
                       g_activeGroup, EditorDiff, nc::LanguageId::PlainText});
     Tab &tab = g_tabs.back();
     tab.diffStaged = staged;
+    tab.diffRepo = repo;
+    tab.diffPath = path;
     // A diff tab has no document of its own; its Scintilla window stays empty, which
     // is also why saveTab() refuses it.
     setEditorLanguage(editor, nc::LanguageId::PlainText);
@@ -897,13 +1036,90 @@ void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged
     g_fileName = tab.title;
     g_dirty = false;
     g_showWelcome = false;
+    updateActiveViewers();
+    layoutChildren();
+    updateTitle();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
 
-    std::wstring subtitle = staged
-                                ? std::wstring(L"HEAD \u2194 ") + nc::T(nc::Str::Index)
-                                : std::wstring(nc::T(nc::Str::Index)) + L" \u2194 " +
-                                      nc::T(nc::Str::WorkingTree);
-    if (!staged && original.empty()) subtitle = nc::T(nc::Str::NewFileSubtitle);
-    g_diffViewer.open(tab.title, subtitle, diff);
+void openCommitDiffTab(const nc::GitCommit &commit) {
+    const std::wstring repo = g_gitGraph.repo();
+    if (repo.empty() || commit.hash.empty()) return;
+    const std::wstring hash = widen(commit.hash);
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        Tab &tab = g_tabs[i];
+        if (tab.mode == EditorDiff && tab.diffMulti && tab.diffCommit == hash &&
+            tab.diffRepo == repo) {
+            activateTab(static_cast<int>(i));
+            return;
+        }
+    }
+    recordNavLocation();
+    HWND editor = createTabEditor();
+    if (!editor) return;
+    const std::wstring title = widen(commit.shortHash) + L" - " + widen(commit.subject);
+    const std::wstring tabPath = repo + L"\\commit-" + hash;
+    g_tabs.push_back({editor, tabPath, title, false, g_activeGroup, EditorDiff,
+                      nc::LanguageId::PlainText});
+    Tab &tab = g_tabs.back();
+    tab.diffRepo = repo;
+    tab.diffCommit = hash;
+    tab.diffParent = commit.parents.empty() ? std::wstring() : widen(commit.parents[0]);
+    tab.diffPath = widen(commit.subject);
+    tab.diffMulti = true;
+    setEditorLanguage(editor, nc::LanguageId::PlainText);
+    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+    g_groupActive[g_activeGroup] = g_activeTab;
+    g_filePath = tabPath;
+    g_fileName = title;
+    g_dirty = false;
+    g_showWelcome = false;
+    // A commit diff has no active file resource, so the file Outline and
+    // Timeline must not run against the synthetic tab path.
+    outlineActiveFileChanged(L"");
+    updateActiveViewers();
+    layoutChildren();
+    updateTitle();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+void openCommitFileDiffTab(const std::wstring &repo, const std::wstring &commit,
+                           const std::wstring &parent, const std::wstring &path,
+                           const std::wstring &previousPath) {
+    if (repo.empty() || commit.empty() || path.empty()) return;
+    const std::wstring fullPath = repo + L"\\" + path;
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        Tab &tab = g_tabs[i];
+        if (tab.mode == EditorDiff && !tab.diffMulti && tab.diffRepo == repo &&
+            tab.diffCommit == commit && _wcsicmp(tab.diffPath.c_str(), path.c_str()) == 0) {
+            activateTab(static_cast<int>(i));
+            return;
+        }
+    }
+    recordNavLocation();
+    HWND editor = createTabEditor();
+    if (!editor) return;
+    const std::wstring name = PathFindFileNameW(fullPath.c_str());
+    const std::wstring shortParent =
+        parent.empty() ? std::wstring(L"4b825dc") : shortTimelineRef(parent);
+    // commands.ts resolveTimelineOpenDiffCommand: "{0} ({1}) ↔ {0} ({2})".
+    const std::wstring title = name + L" (" + shortParent + L") \u2194 " + name + L" (" +
+                               shortTimelineRef(commit) + L")";
+    g_tabs.push_back({editor, fullPath, title, false, g_activeGroup, EditorDiff,
+                      nc::LanguageId::PlainText});
+    Tab &tab = g_tabs.back();
+    tab.diffRepo = repo;
+    tab.diffCommit = commit;
+    tab.diffParent = parent;
+    tab.diffPath = path;
+    tab.diffOldPath = previousPath;
+    setEditorLanguage(editor, nc::LanguageId::PlainText);
+    g_activeTab = static_cast<int>(g_tabs.size()) - 1;
+    g_groupActive[g_activeGroup] = g_activeTab;
+    g_filePath = fullPath;
+    g_fileName = title;
+    g_dirty = false;
+    g_showWelcome = false;
     updateActiveViewers();
     layoutChildren();
     updateTitle();
@@ -913,7 +1129,7 @@ void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged
 void updateActiveViewers() {
     if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size()) &&
         g_tabs[static_cast<size_t>(g_activeTab)].mode == EditorDiff) {
-        // The diff viewer keeps its content; nothing to re-read on activation.
+        showDiffForTab(g_tabs[static_cast<size_t>(g_activeTab)]);
         return;
     }
     if (!g_hexViewer.hwnd() || g_filePath.empty()) return;
@@ -1651,6 +1867,9 @@ struct Layout {
     RECT outlineHeader;  // Explorer container's Outline pane header (22 px)
     RECT outlineBody;    // Outline rows
     RECT outlineSash;    // divider between the file tree and Outline
+    RECT timelineHeader; // Explorer container's Timeline pane header (22 px)
+    RECT timelineBody;   // Timeline rows
+    RECT timelineSash;   // divider between Outline and Timeline
     RECT chatSash;       // drag handle between editor and chat
     RECT tabStrip2;      // split group tab strip
     RECT editor2;        // split group editor area
@@ -1682,19 +1901,59 @@ Layout computeLayout(HWND hwnd) {
                          std::max<int>(S(170), rc.right / 3))
             : 0;
     l.sidebar = {l.activityBar.right, bodyTop, l.activityBar.right + sideWidth, statusTop};
-    // Explorer container: the file tree plus a second view (Outline) at the bottom,
-    // with the standard 22 px pane header and a split sash above it.
-    if (sideWidth > 0 && g_outlineVisible && g_activityIndex == 0 && !g_showingResults) {
+    // Explorer container: the file tree plus the Outline and Timeline views at
+    // the bottom, each with the standard 22 px pane header and a split sash.
+    if (sideWidth > 0 && g_activityIndex == 0 && !g_showingResults &&
+        (g_outlineVisible || g_timelineVisible)) {
         const int title = S(g_theme.titleBarHeight);
         const int header = S(g_theme.paneHeaderHeight);
-        const int body = S(g_theme.outlineHeight);
+        const int sash = S(g_theme.splitSashWidth);
+        const int rowHeight = S(g_theme.listRowHeight);
         const int available = statusTop - bodyTop - title;
-        if (available >= body + header + S(g_theme.splitSashWidth) + S(g_theme.listRowHeight) * 2) {
-            l.outlineHeader = {l.sidebar.left, statusTop - body - header, l.sidebar.right,
-                               statusTop - body};
-            l.outlineBody = {l.sidebar.left, l.outlineHeader.bottom, l.sidebar.right, statusTop};
-            l.outlineSash = {l.sidebar.left, l.outlineHeader.top - sashWidth, l.sidebar.right,
-                             l.outlineHeader.top};
+        const int minTree = rowHeight * 2;
+        bool showOutline = g_outlineVisible;
+        bool showTimeline = g_timelineVisible;
+        auto chrome = [&](bool outline, bool timeline) {
+            return (outline ? header + sash : 0) + (timeline ? header + sash : 0);
+        };
+        // Drop the lower view (Timeline) before the Outline when the sidebar is
+        // too short to hold both plus the file tree.
+        if (showTimeline && available < chrome(showOutline, true) + minTree) {
+            showTimeline = false;
+        }
+        if (showOutline && available < chrome(true, showTimeline) + minTree) {
+            showOutline = false;
+        }
+        if (showOutline || showTimeline) {
+            int outlineBody = showOutline ? S(g_theme.outlineHeight) : 0;
+            int timelineBody =
+                showTimeline ? (g_timelineCollapsed ? 0 : S(g_theme.timelineHeight)) : 0;
+            const int flex = available - chrome(showOutline, showTimeline) - minTree;
+            const int desired = outlineBody + timelineBody;
+            if (desired > flex && desired > 0) {
+                // SplitView shrinks both views together when the container is
+                // shorter than their initial shares.
+                outlineBody = static_cast<int>(static_cast<long long>(outlineBody) *
+                                               std::max(0, flex) / desired);
+                timelineBody = static_cast<int>(static_cast<long long>(timelineBody) *
+                                                std::max(0, flex) / desired);
+            }
+            int cursor = statusTop;
+            if (showTimeline) {
+                l.timelineBody = {l.sidebar.left, cursor - timelineBody, l.sidebar.right, cursor};
+                l.timelineHeader = {l.sidebar.left, l.timelineBody.top - header, l.sidebar.right,
+                                    l.timelineBody.top};
+                l.timelineSash = {l.sidebar.left, l.timelineHeader.top - sash, l.sidebar.right,
+                                  l.timelineHeader.top};
+                cursor = l.timelineSash.top;
+            }
+            if (showOutline) {
+                l.outlineBody = {l.sidebar.left, cursor - outlineBody, l.sidebar.right, cursor};
+                l.outlineHeader = {l.sidebar.left, l.outlineBody.top - header, l.sidebar.right,
+                                   l.outlineBody.top};
+                l.outlineSash = {l.sidebar.left, l.outlineHeader.top - sash, l.sidebar.right,
+                                 l.outlineHeader.top};
+            }
         }
     }
     const int editorLeft = l.sidebar.right + (sideWidth > 0 ? sashWidth : 0);
@@ -4485,9 +4744,9 @@ int sidebarRowsTop(const Layout &l) {
 // The Explorer list ends at the Outline sash; Search and the other views use the
 // whole sidebar.
 int sidebarListBottom(const Layout &l) {
-    if (g_activityIndex == 0 && !g_showingResults && g_outlineVisible &&
-        l.outlineSash.bottom > l.outlineSash.top) {
-        return l.outlineSash.top;
+    if (g_activityIndex == 0 && !g_showingResults) {
+        if (l.outlineSash.bottom > l.outlineSash.top) return l.outlineSash.top;
+        if (l.timelineSash.bottom > l.timelineSash.top) return l.timelineSash.top;
     }
     return l.sidebar.bottom;
 }
@@ -5595,6 +5854,7 @@ void paintExplorerTree(const Layout &l, int top) {
 std::vector<TitleAction> g_scmPaneActions;
 std::vector<TitleAction> g_graphPaneActions;
 std::vector<TitleAction> g_outlineActions;
+std::vector<TitleAction> g_timelineActions;
 RECT g_graphBodyRect{};
 RECT g_scmHeaderRect{};
 RECT g_graphHeaderRect{};
@@ -6400,6 +6660,7 @@ void scmReload() {
     if (!root.empty()) g_scm.refresh();
     g_scmBranch = readScmBranchState(root);
     scmSyncMessageEdit();
+    refreshTimeline();
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -6576,13 +6837,14 @@ void scmShowRowMenu(const nc::ScmRow &row, POINT screen) {
 // actions that VS Code only shows while the pane is hovered (paneview.css:22-84).
 void paintViewPaneHeader(const RECT &header, const RECT &pane, const std::wstring &title,
                          std::initializer_list<const char *> icons,
-                         std::vector<TitleAction> *actions, bool showActions) {
+                         std::vector<TitleAction> *actions, bool showActions,
+                         bool collapsed = false) {
     const int height = header.bottom - header.top;
     const int twistyLeft = header.left + S(2);
     RECT twisty{twistyLeft + S(g_theme.listTwistyInset), header.top,
                 twistyLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
                 header.top + height};
-    drawIconVariant("chevron-down", twisty, "normal", 16);
+    drawIconVariant(collapsed ? "chevron-right" : "chevron-down", twisty, "normal", 16);
 
     std::wstring text = title;
     if (!nc::isCjk()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
@@ -6598,7 +6860,9 @@ void paintViewPaneHeader(const RECT &header, const RECT &pane, const std::wstrin
     const int groupWidth = count * box + std::max(0, count - 1) * gap;
     int left = header.right - S(g_theme.graphHeaderActionsMarginRight) - groupWidth;
     actions->clear();
-    const bool hovered = rectContains(pane, g_mousePoint);
+    // paneview.css:79-84 shows the actions on `.pane:hover`, which includes the
+    // header, not only the body rows.
+    const bool hovered = rectContains(pane, g_mousePoint) || rectContains(header, g_mousePoint);
     for (const char *icon : icons) {
         RECT action{left, header.top + (height - box) / 2, left + box,
                     header.top + (height - box) / 2 + box};
@@ -6738,6 +7002,150 @@ void paintOutlinePane(const Layout &l) {
                  static_cast<float>(l.outlineBody.top),
                  static_cast<float>(l.outlineBody.right - l.outlineBody.left),
                  static_cast<float>(rowHeight));
+    }
+}
+
+// --------------------------------------------------------------- Timeline view
+//
+// timelinePane.ts ItemHeight = 22 and fromNow() relative timestamps; the git
+// extension's GitTimelineProvider labels a commit with its message and the
+// author (git.timeline.showAuthor defaults to true) and opens a diff against
+// the previous commit of the file when clicked.
+std::wstring timelineRelativeTime(long long timestamp, long long now) {
+    if (timestamp <= 0) return {};
+    long long seconds = now - timestamp;
+    if (seconds < 30) return nc::T(nc::Str::GitHoverNow);
+    if (seconds < 0) seconds = 0;
+    const long long minute = 60;
+    const long long hour = minute * 60;
+    const long long day = hour * 24;
+    const long long week = day * 7;
+    const long long month = day * 30;
+    const long long year = day * 365;
+    long long value = seconds;
+    const wchar_t *one = nullptr;
+    const wchar_t *many = nullptr;
+    if (seconds < minute) {
+        one = nc::T(nc::Str::TimelineSec);
+        many = nc::T(nc::Str::TimelineSecs);
+    } else if (seconds < hour) {
+        value = (seconds + minute / 2) / minute;
+        one = nc::T(nc::Str::TimelineMin);
+        many = nc::T(nc::Str::TimelineMins);
+    } else if (seconds < day) {
+        value = (seconds + hour / 2) / hour;
+        one = nc::T(nc::Str::TimelineHr);
+        many = nc::T(nc::Str::TimelineHrs);
+    } else if (seconds < week) {
+        value = (seconds + day / 2) / day;
+        one = nc::T(nc::Str::TimelineDay);
+        many = nc::T(nc::Str::TimelineDays);
+    } else if (seconds < month) {
+        value = (seconds + week / 2) / week;
+        one = nc::T(nc::Str::TimelineWk);
+        many = nc::T(nc::Str::TimelineWks);
+    } else if (seconds < year) {
+        value = (seconds + month / 2) / month;
+        one = nc::T(nc::Str::TimelineMo);
+        many = nc::T(nc::Str::TimelineMos);
+    } else {
+        value = (seconds + year / 2) / year;
+        one = nc::T(nc::Str::TimelineYr);
+        many = nc::T(nc::Str::TimelineYrs);
+    }
+    wchar_t buffer[64]{};
+    swprintf_s(buffer, value == 1 ? one : many, static_cast<int>(value));
+    return buffer;
+}
+
+void paintTimelinePane(const Layout &l) {
+    if (l.timelineHeader.bottom <= l.timelineHeader.top) return;
+    fillRect(l.timelineHeader, g_theme.sideBarBackground);
+    fillRect(l.timelineBody, g_theme.sideBarBackground);
+    fillRect(l.timelineSash, g_theme.sideBarBackground);
+    RECT sashLine{l.timelineSash.left, l.timelineSash.bottom - 1, l.timelineSash.right,
+                  l.timelineSash.bottom};
+    fillRect(sashLine, g_theme.border);
+    paintViewPaneHeader(l.timelineHeader, l.timelineBody, nc::T(nc::Str::Timeline),
+                        {"refresh"}, &g_timelineActions, true, g_timelineCollapsed);
+    g_timelineRowRects.clear();
+    if (g_timelineCollapsed) return;
+
+    const int rowHeight = S(g_theme.listRowHeight);
+    const int first = rowHeight > 0 ? g_timelineScroll / rowHeight : 0;
+    const int offset = rowHeight > 0 ? g_timelineScroll % rowHeight : 0;
+    int y = l.timelineBody.top - offset;
+    const long long now = static_cast<long long>(std::time(nullptr));
+    std::wstring lastRelative;
+    for (int row = first; row < static_cast<int>(g_timelineRows.size()); ++row) {
+        if (y + rowHeight > l.timelineBody.bottom) break;
+        const TimelineRow &entry = g_timelineRows[static_cast<size_t>(row)];
+        RECT item{l.timelineBody.left, y, l.timelineBody.right, y + rowHeight};
+        g_timelineRowRects.push_back(item);
+        const bool selected = row == g_timelineSelected;
+        if (selected) {
+            fillRect(item, g_theme.listActiveSelectionBackground);
+        } else if (row == g_timelineHover) {
+            fillRect(item, g_theme.listHoverBackground);
+        }
+        const int pad = S(g_theme.spacingUnit) * 2;
+        const int iconSize = S(g_theme.listIconSize);
+        RECT icon{l.timelineBody.left + pad, y + (rowHeight - iconSize) / 2,
+                  l.timelineBody.left + pad + iconSize, y + (rowHeight + iconSize) / 2};
+        drawIconVariant("git-commit", icon, selected ? "active" : "normal", 16);
+        const int labelLeft = icon.right + S(g_theme.listIconGap);
+        const int timeRight =
+            l.timelineBody.right - S(g_theme.graphContentPaddingRight);
+        const std::wstring relative = timelineRelativeTime(entry.timestamp, now);
+        const bool hideRelative = !relative.empty() && relative == lastRelative;
+        if (!relative.empty()) lastRelative = relative;
+        int textRight = timeRight;
+        if (!hideRelative && !relative.empty()) {
+            const float timeWidth = measureText(g_fmtUiDescription, relative);
+            nc::Rgba timeColor = g_theme.descriptionForeground;
+            timeColor.a = 128;
+            drawText(relative, g_fmtUiDescription, timeColor,
+                     static_cast<float>(timeRight) - timeWidth, static_cast<float>(y),
+                     timeWidth + 2.0f, static_cast<float>(rowHeight));
+            textRight -= static_cast<int>(timeWidth) + S(g_theme.spacingUnit) * 2;
+        } else if (hideRelative) {
+            textRight -= 10;
+        }
+        if (labelLeft >= textRight) {
+            y += rowHeight;
+            continue;
+        }
+        const nc::Rgba labelColor = selected ? g_theme.listActiveSelectionForeground
+                                             : g_theme.foreground;
+        const float labelWidth = measureText(g_fmtUi, entry.label);
+        drawText(elideText(entry.label, g_fmtUi,
+                           static_cast<float>(textRight - labelLeft)),
+                 g_fmtUi, labelColor, static_cast<float>(labelLeft), static_cast<float>(y),
+                 static_cast<float>(textRight - labelLeft), static_cast<float>(rowHeight));
+        const int descriptionLeft = labelLeft + static_cast<int>(labelWidth) + S(6);
+        if (!entry.description.empty() && descriptionLeft < textRight) {
+            nc::Rgba descriptionColor = selected ? g_theme.listActiveSelectionForeground
+                                                 : g_theme.descriptionForeground;
+            if (!selected) descriptionColor.a = 179;
+            drawText(elideText(entry.description, g_fmtUiDescription,
+                               static_cast<float>(textRight - descriptionLeft)),
+                     g_fmtUiDescription, descriptionColor, static_cast<float>(descriptionLeft),
+                     static_cast<float>(y), static_cast<float>(textRight - descriptionLeft),
+                     static_cast<float>(rowHeight));
+        }
+        y += rowHeight;
+    }
+    if (g_timelineRows.empty() && !g_timelineMessage.empty()) {
+        const int messageTop = l.timelineBody.top + S(g_theme.timelineMessagePaddingTop);
+        const int messageLeft = l.timelineBody.left + S(g_theme.timelineMessagePaddingX);
+        const int messageWidth =
+            std::max(1, static_cast<int>(l.timelineBody.right - l.timelineBody.left) -
+                            2 * S(g_theme.timelineMessagePaddingX));
+        drawText(elideText(g_timelineMessage, g_fmtUi, static_cast<float>(messageWidth)),
+                 g_fmtUi, g_theme.descriptionForeground, static_cast<float>(messageLeft),
+                 static_cast<float>(messageTop),
+                 static_cast<float>(l.timelineBody.right - messageLeft),
+                 static_cast<float>(l.timelineBody.bottom - messageTop));
     }
 }
 
@@ -8294,6 +8702,7 @@ void paintSidebar(const Layout &l) {    if (!g_sidebarVisible) {
         paintExplorerTree(l, contentTop);
         explorerPositionEdit();
         paintOutlinePane(l);
+        paintTimelinePane(l);
     }
 
     RECT sep = {l.sidebar.right - 1, l.sidebar.top, l.sidebar.right, l.sidebar.bottom};
@@ -8862,9 +9271,29 @@ void paintSidebarScrollbar(const Layout &l) {
                                              : static_cast<int>(g_treeRows.size());
         const int rowHeight = S(g_theme.listRowHeight);
         const int top = sidebarRowsTop(l);
-        const int viewport = std::max(0, static_cast<int>(l.sidebar.bottom - top));
+        const int viewport = std::max(0, sidebarListBottom(l) - top);
         if (rowCount * rowHeight > viewport && viewport > 0) {
             thumbs.push_back(Thumb{top, viewport, rowCount * rowHeight, g_listScroll});
+        }
+        if (g_activityIndex == 0 && !g_showingResults) {
+            if (l.outlineBody.bottom > l.outlineBody.top && !g_outlineRows.empty()) {
+                const int outlineViewport = l.outlineBody.bottom - l.outlineBody.top;
+                const int outlineContent =
+                    static_cast<int>(g_outlineRows.size()) * rowHeight;
+                if (outlineContent > outlineViewport) {
+                    thumbs.push_back(Thumb{l.outlineBody.top, outlineViewport, outlineContent,
+                                           g_outlineScroll});
+                }
+            }
+            if (l.timelineBody.bottom > l.timelineBody.top && !g_timelineRows.empty()) {
+                const int timelineViewport = l.timelineBody.bottom - l.timelineBody.top;
+                const int timelineContent =
+                    static_cast<int>(g_timelineRows.size()) * rowHeight;
+                if (timelineContent > timelineViewport) {
+                    thumbs.push_back(Thumb{l.timelineBody.top, timelineViewport, timelineContent,
+                                           g_timelineScroll});
+                }
+            }
         }
     }
 
@@ -9660,6 +10089,7 @@ void outlineActiveFileChanged(const std::wstring &path) {
         g_lspSymbols.clear();
     }
     outlineScheduleRefresh();
+    refreshTimeline();
 }
 
 void activateTab(int index) {
@@ -9688,7 +10118,11 @@ void activateTab(int index) {
     g_dirty = target.dirty;
     g_minimap.invalidate();
     syncLspToActiveTab();
-    outlineActiveFileChanged(g_filePath);
+    if (target.mode == EditorDiff && target.diffMulti) {
+        outlineActiveFileChanged(L"");
+    } else {
+        outlineActiveFileChanged(g_filePath);
+    }
 
     layoutChildren();
     updateMarkdownPreview(true);
@@ -11047,6 +11481,10 @@ void rebuildOutlineRows() {
 
 void outlineRequestSymbols() {
     if (!g_lspReady || !g_lsp.running() || !g_editor || g_filePath.empty()) return;
+    if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
+        const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+        if (tab.mode == EditorDiff && tab.diffMulti) return;
+    }
     g_lsp.requestDocumentSymbols(g_filePath);
 }
 
@@ -11054,6 +11492,123 @@ void outlineScheduleRefresh() {
     if (!g_main) return;
     KillTimer(g_main, 53);
     SetTimer(g_main, 53, 350, nullptr);
+}
+
+// ---------------------------------------------------------------- timeline view
+
+std::wstring timelineRelativePath(const std::wstring &repo, const std::wstring &full) {
+    if (repo.empty() || full.size() <= repo.size() + 1) return {};
+    if (_wcsnicmp(full.c_str(), repo.c_str(), repo.size()) != 0) return {};
+    if (full[repo.size()] != L'\\' && full[repo.size()] != L'/') return {};
+    std::wstring relative = full.substr(repo.size() + 1);
+    std::replace(relative.begin(), relative.end(), L'/', L'\\');
+    return relative;
+}
+
+void clampTimelineScroll() {
+    if (!g_main) return;
+    const Layout layout = computeLayout(g_main);
+    const int rowHeight = std::max(1, S(g_theme.listRowHeight));
+    const int viewHeight =
+        std::max(0, static_cast<int>(layout.timelineBody.bottom - layout.timelineBody.top));
+    const int maxScroll = std::max(
+        0, static_cast<int>(g_timelineRows.size()) * rowHeight - viewHeight);
+    g_timelineScroll = std::clamp(g_timelineScroll, 0, maxScroll);
+}
+
+// Rebuilds the Timeline for the active editor. Git's file history is the source
+// (gitTimelineProvider.ts); a staged copy of the file is the first item when the
+// Source Control view knows about one (showUncommitted is off by default).
+void refreshTimeline() {
+    const std::wstring previousFile = g_timelineFile;
+    g_timelineRows.clear();
+    g_timelineMessage.clear();
+    g_timelineFile.clear();
+    g_timelineRepo.clear();
+
+    std::wstring file;
+    if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
+        const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+        if ((tab.mode == EditorText || tab.mode == EditorMarkdownPreview ||
+             tab.mode == EditorMarkdownEditor) &&
+            !tab.path.empty()) {
+            file = tab.path;
+        } else if (tab.mode == EditorDiff && !tab.diffMulti && !tab.diffRepo.empty() &&
+                   !tab.diffPath.empty()) {
+            file = tab.diffRepo + L"\\" + tab.diffPath;
+        }
+    }
+    if (file.empty()) {
+        g_timelineMessage = nc::T(nc::Str::TimelineCannotProvide);
+    } else {
+        g_timelineFile = file;
+        wchar_t directory[MAX_PATH]{};
+        wcscpy_s(directory, file.c_str());
+        PathRemoveFileSpecW(directory);
+        g_timelineRepo = nc::gitRepositoryRoot(directory);
+        if (g_timelineRepo.empty()) {
+            g_timelineMessage = std::wstring(nc::T(nc::Str::TimelineNoInfo)) + L" " +
+                                nc::T(nc::Str::TimelineNoSourceControl);
+        } else {
+            const std::wstring relative = timelineRelativePath(g_timelineRepo, file);
+            if (relative.empty()) {
+                g_timelineMessage = nc::T(nc::Str::TimelineNoInfo);
+            } else {
+                std::wstring error;
+                // timeline.pageSize defaults to 50 (timeline.contribution.ts).
+                const std::vector<nc::GitFileHistoryEntry> history =
+                    nc::gitFileHistory(g_timelineRepo, relative, 50, &error);
+                const size_t count = history.size();
+                g_timelineRows.reserve(count + 1);
+                for (size_t i = 0; i < count; ++i) {
+                    const nc::GitFileHistoryEntry &entry = history[i];
+                    TimelineRow row;
+                    row.kind = TimelineRow::Kind::Commit;
+                    row.hash = entry.commit.hash;
+                    row.parentHash = i + 1 < count ? widen(history[i + 1].commit.hash)
+                                                   : std::wstring();
+                    row.path = entry.path;
+                    row.previousPath = i + 1 < count ? history[i + 1].path : std::wstring();
+                    row.label = widen(entry.commit.subject);
+                    row.description = widen(entry.commit.author);
+                    row.timestamp = entry.commit.committedTimestamp > 0
+                                        ? entry.commit.committedTimestamp
+                                        : entry.commit.timestamp;
+                    g_timelineRows.push_back(std::move(row));
+                }
+                if (!g_scm.repository().empty() &&
+                    _wcsicmp(g_scm.repository().c_str(), g_timelineRepo.c_str()) == 0) {
+                    for (const nc::ScmChange &change : g_scm.changes()) {
+                        if (!change.staged() || _wcsicmp(change.path.c_str(), relative.c_str()) != 0) {
+                            continue;
+                        }
+                        TimelineRow staged;
+                        staged.kind = TimelineRow::Kind::Staged;
+                        staged.label = nc::T(nc::Str::StagedChanges);
+                        staged.path = relative;
+                        staged.timestamp = static_cast<long long>(std::time(nullptr));
+                        g_timelineRows.insert(g_timelineRows.begin(), std::move(staged));
+                        break;
+                    }
+                }
+                if (g_timelineRows.empty()) g_timelineMessage = nc::T(nc::Str::TimelineNoInfo);
+            }
+        }
+    }
+    if (previousFile != g_timelineFile) {
+        g_timelineScroll = 0;
+        g_timelineSelected = -1;
+        g_timelineHover = -1;
+    }
+    if (g_timelineSelected >= static_cast<int>(g_timelineRows.size())) {
+        g_timelineSelected = g_timelineRows.empty() ? -1 : 0;
+    }
+    clampTimelineScroll();
+    if (g_main) {
+        const Layout layout = computeLayout(g_main);
+        InvalidateRect(g_main, &layout.timelineHeader, FALSE);
+        InvalidateRect(g_main, &layout.timelineBody, FALSE);
+    }
 }
 
 // ---------------------------------------------------------------- signature help
@@ -18653,6 +19208,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_SIZE: {
             layoutChildren();
+            clampTimelineScroll();
             // The toast is anchored to the bottom-right of the client area.
             if (g_infobar.visible()) g_infobar.reposition();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -19277,6 +19833,82 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::fclose(file);
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+            }
+            if (wParam == 58) {
+                // --timeline-check: the active file's Timeline, a click on a
+                // history row (single-file git diff), and a graph click on a
+                // commit (multi-file "Open Changes" diff).
+                KillTimer(hwnd, 58);
+                g_activityIndex = 0;
+                g_showingResults = false;
+                refreshTimeline();
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                UpdateWindow(hwnd);
+                wchar_t directory[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, directory, MAX_PATH);
+                PathRemoveFileSpecW(directory);
+                const std::wstring log = std::wstring(directory) + L"\\timeline-check.txt";
+                FILE *file = nullptr;
+                if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+                    const Layout timelineLayout = computeLayout(hwnd);
+                    std::fprintf(file,
+                                 "rows=%zu message=%s file=%s repo=%s header_h=%ld body_h=%ld "
+                                 "actions=%zu\n",
+                                 g_timelineRows.size(), narrow(g_timelineMessage).c_str(),
+                                 narrow(g_timelineFile).c_str(), narrow(g_timelineRepo).c_str(),
+                                 static_cast<long>(timelineLayout.timelineHeader.bottom -
+                                                   timelineLayout.timelineHeader.top),
+                                 static_cast<long>(timelineLayout.timelineBody.bottom -
+                                                   timelineLayout.timelineBody.top),
+                                 g_timelineActions.size());
+                    if (!g_timelineRows.empty()) {
+                        const TimelineRow &row = g_timelineRows.front();
+                        std::fprintf(file,
+                                     "first kind=%s hash=%s parent=%s path=%s prev=%s label=%s\n",
+                                     row.kind == TimelineRow::Kind::Commit ? "commit" : "staged",
+                                     row.hash.c_str(), narrow(row.parentHash).c_str(),
+                                     narrow(row.path).c_str(), narrow(row.previousPath).c_str(),
+                                     narrow(row.label).c_str());
+                    }
+                    bool openedHistory = false;
+                    for (const TimelineRow &row : g_timelineRows) {
+                        if (row.kind != TimelineRow::Kind::Commit) continue;
+                        openCommitFileDiffTab(g_timelineRepo, widen(row.hash), row.parentHash,
+                                              row.path, row.previousPath);
+                        openedHistory = true;
+                        break;
+                    }
+                    if (openedHistory) {
+                        layoutChildren();
+                        std::fprintf(file,
+                                     "timeline_diff=%d title=%s tab_title=%s rows=%d added=%d "
+                                     "removed=%d files=%d selected=%d visible=%d\n",
+                                     activeEditorMode() == EditorDiff ? 1 : 0,
+                                     narrow(g_diffViewer.title()).c_str(),
+                                     narrow(g_tabs[static_cast<size_t>(g_activeTab)].title).c_str(),
+                                     g_diffViewer.rowCount(), g_diffViewer.addedLines(),
+                                     g_diffViewer.removedLines(), g_diffViewer.fileCount(),
+                                     g_diffViewer.selectedFile(), g_diffViewer.visible() ? 1 : 0);
+                    }
+                    showSourceControlView(true);
+                    if (!g_gitGraph.commits().empty()) {
+                        openCommitDiffTab(g_gitGraph.commits()[0]);
+                        layoutChildren();
+                        std::fprintf(file,
+                                     "commit_diff=%d files=%d selected=%d multi=%d title=%s "
+                                     "rows=%d added=%d removed=%d visible=%d\n",
+                                     activeEditorMode() == EditorDiff ? 1 : 0,
+                                     g_diffViewer.fileCount(), g_diffViewer.selectedFile(),
+                                     g_diffViewer.multiFile() ? 1 : 0,
+                                     narrow(g_diffViewer.title()).c_str(), g_diffViewer.rowCount(),
+                                     g_diffViewer.addedLines(), g_diffViewer.removedLines(),
+                                     g_diffViewer.visible() ? 1 : 0);
+                    }
+                    std::fclose(file);
+                }
+                writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
             if (wParam == 34) {
                 // --fold-check: fold everything, then dump the contraction state.
@@ -20151,6 +20783,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverGraphRow = -1;
             g_hoverGraphAction = -1;
             g_hoverSidebar = false;
+            g_timelineHover = -1;
             g_mousePoint = POINT{-1, -1};
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -20248,6 +20881,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Row hover in the explorer / results list, like VS Code's list.
             const Layout layout = computeLayout(hwnd);
+            {
+                int timelineHover = -1;
+                if (g_activityIndex == 0 && !g_showingResults && !g_timelineCollapsed &&
+                    layout.timelineBody.bottom > layout.timelineBody.top &&
+                    PtInRect(&layout.timelineBody, pt)) {
+                    const int rowHeight = std::max(1, S(g_theme.listRowHeight));
+                    const int row =
+                        (pt.y - layout.timelineBody.top + g_timelineScroll) / rowHeight;
+                    if (row >= 0 && row < static_cast<int>(g_timelineRows.size())) {
+                        timelineHover = row;
+                    }
+                }
+                if (timelineHover != g_timelineHover) {
+                    g_timelineHover = timelineHover;
+                    InvalidateRect(hwnd, &layout.timelineBody, FALSE);
+                }
+            }
             // The context gauge's hover card (the status-bar ring's tooltip).
             updateContextHoverCard(pt);
             // Menu bar hover (also covers the command centre area, which is not
@@ -20532,6 +21182,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd, &layout.sidebar, FALSE);
                     return 0;
                 }
+                if (g_activityIndex == 0 && !g_showingResults && !g_timelineCollapsed &&
+                    layout.timelineBody.bottom > layout.timelineBody.top &&
+                    PtInRect(&layout.timelineBody, pt)) {
+                    const int rowHeight = S(g_theme.listRowHeight);
+                    const int viewHeight = layout.timelineBody.bottom - layout.timelineBody.top;
+                    const int maxScroll = std::max(
+                        0, static_cast<int>(g_timelineRows.size()) * rowHeight - viewHeight);
+                    const int step = rowHeight * 3 * (delta > 0 ? -1 : 1);
+                    g_timelineScroll = std::clamp(g_timelineScroll + step, 0, maxScroll);
+                    InvalidateRect(hwnd, &layout.timelineBody, FALSE);
+                    return 0;
+                }
                 if (g_activityIndex == 0 && !g_showingResults &&
                     layout.outlineBody.bottom > layout.outlineBody.top &&
                     PtInRect(&layout.outlineBody, pt)) {
@@ -20680,6 +21342,35 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     return 0;
                 }
+                if (g_activityIndex == 0 && !g_showingResults) {
+                    const int rowHeight = S(g_theme.listRowHeight);
+                    auto jump = [&](const RECT &body, int count, int *scroll) {
+                        const int viewport = body.bottom - body.top;
+                        const int content = count * rowHeight;
+                        if (viewport <= 0 || content <= viewport) return false;
+                        const double ratio = static_cast<double>(pt.y - body.top) /
+                                             static_cast<double>(viewport);
+                        *scroll = std::max(
+                            0, std::min(content - viewport,
+                                        static_cast<int>(ratio * (content - viewport))));
+                        return true;
+                    };
+                    if (layout.timelineBody.bottom > layout.timelineBody.top &&
+                        PtInRect(&layout.timelineBody, pt) &&
+                        jump(layout.timelineBody, static_cast<int>(g_timelineRows.size()),
+                             &g_timelineScroll)) {
+                        clampTimelineScroll();
+                        InvalidateRect(hwnd, &layout.timelineBody, FALSE);
+                        return 0;
+                    }
+                    if (layout.outlineBody.bottom > layout.outlineBody.top &&
+                        PtInRect(&layout.outlineBody, pt) &&
+                        jump(layout.outlineBody, static_cast<int>(g_outlineRows.size()),
+                             &g_outlineScroll)) {
+                        InvalidateRect(hwnd, &layout.outlineBody, FALSE);
+                        return 0;
+                    }
+                }
                 const bool graph = g_activityIndex == 2;
                 const int rowCount =
                     graph ? static_cast<int>(g_gitGraph.rows().size())
@@ -20687,7 +21378,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                               : static_cast<int>(g_treeRows.size()));
                 const int rowHeight = graph ? graphRowHeight() : S(g_theme.listRowHeight);
                 const int rowsTop = sidebarRowsTop(layout);
-                const int viewHeight = layout.sidebar.bottom - rowsTop;
+                const int viewHeight = sidebarListBottom(layout) - rowsTop;
                 const int contentHeight = rowCount * rowHeight;
                 if (contentHeight > viewHeight && viewHeight > 0) {
                     const double ratio =
@@ -20948,6 +21639,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     g_activityIndex = index;
                     if (index == 0) {
                         g_showingResults = false;
+                        refreshTimeline();
                     } else if (index == 1) {
                         g_showingResults = true;
                     } else if (index == 5) {
@@ -20981,6 +21673,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         if (index >= 0 && index < static_cast<int>(g_gitGraph.rows().size())) {
                             g_gitGraph.select(index);
                             g_hoverGraphRow = index;
+                            // Clicking a history item opens its multi-file
+                            // "Open Changes" diff page (the git extension's
+                            // workbench.scm.action.graph.viewChanges path).
+                            openCommitDiffTab(g_gitGraph.commits()[static_cast<size_t>(index)]);
                             InvalidateRect(hwnd, &layout.sidebar, FALSE);
                         }
                         focusShellForGraph();
@@ -20994,6 +21690,41 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // The search view's own buttons (query toggles, replace all, the two
                 // twisties) sit above the result tree.
                 if (searchHandleClick(layout, pt)) return 0;
+                if (g_activityIndex == 0 && !g_showingResults &&
+                    layout.timelineHeader.bottom > layout.timelineHeader.top) {
+                    if (PtInRect(&layout.timelineHeader, pt)) {
+                        if (!g_timelineActions.empty() &&
+                            rectContains(g_timelineActions[0].box, pt)) {
+                            refreshTimeline();
+                        } else {
+                            g_timelineCollapsed = !g_timelineCollapsed;
+                            if (!g_timelineCollapsed) refreshTimeline();
+                            layoutChildren();
+                            clampTimelineScroll();
+                            InvalidateRect(g_main, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
+                    if (PtInRect(&layout.timelineSash, pt)) return 0;
+                    if (!g_timelineCollapsed && PtInRect(&layout.timelineBody, pt)) {
+                        const int rowHeight = std::max(1, S(g_theme.listRowHeight));
+                        const int row = (pt.y - layout.timelineBody.top + g_timelineScroll) /
+                                        rowHeight;
+                        if (row >= 0 && row < static_cast<int>(g_timelineRows.size())) {
+                            g_timelineSelected = row;
+                            const TimelineRow &entry = g_timelineRows[static_cast<size_t>(row)];
+                            if (entry.kind == TimelineRow::Kind::Staged) {
+                                openDiffTab(g_timelineRepo, entry.path, true);
+                            } else {
+                                openCommitFileDiffTab(g_timelineRepo, widen(entry.hash),
+                                                      entry.parentHash, entry.path,
+                                                      entry.previousPath);
+                            }
+                            InvalidateRect(g_main, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
+                }
                 if (g_activityIndex == 0 && !g_showingResults &&
                     layout.outlineHeader.bottom > layout.outlineHeader.top) {
                     if (PtInRect(&layout.outlineHeader, pt)) {
@@ -22426,6 +23157,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_ctxCheck = true;
                 } else if (arg == L"--git-check") {
                     g_gitCheck = true;
+                } else if (arg == L"--timeline-check") {
+                    g_timelineCheck = true;
                 } else if (arg == L"--language") {
                     if (k + 1 < argc) g_startupLanguage = narrow(argv[++k]);
                 } else if (arg == L"--demo-chat") {
@@ -23671,6 +24404,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         // a timer gives the shell a chance to lay the window out first.
         SetTimer(g_main, 31, 900, nullptr);
     }
+    if (g_timelineCheck) SetTimer(g_main, 58, 1200, nullptr);
     if (g_foldCheck) SetTimer(g_main, 34, 900, nullptr);
     if (g_settingsCheck) SetTimer(g_main, 35, 900, nullptr);
     if (g_settingsUiCheck) SetTimer(g_main, 48, 900, nullptr);

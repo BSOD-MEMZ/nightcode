@@ -4,6 +4,8 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <sstream>
 #include <thread>
 
 #include "gitgraph.hpp"
@@ -321,6 +323,191 @@ wchar_t scmDecoration(const ScmChange &change) {
     if (change.staged()) return change.index;
     if (change.untracked()) return L'U';
     return change.worktree;
+}
+
+namespace {
+
+std::wstring gitPathField(const std::string &utf8) {
+    std::wstring path = toUtf8Narrow(utf8);
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    return path;
+}
+
+std::vector<std::string> splitFields(const std::string &record) {
+    std::vector<std::string> fields;
+    size_t start = 0;
+    for (;;) {
+        const size_t end = record.find('\x1f', start);
+        if (end == std::string::npos) {
+            fields.push_back(record.substr(start));
+            break;
+        }
+        fields.push_back(record.substr(start, end - start));
+        start = end + 1;
+    }
+    return fields;
+}
+
+GitCommit commitFromFields(const std::vector<std::string> &fields) {
+    GitCommit commit;
+    if (fields.size() < 9) return commit;
+    commit.hash = fields[0];
+    commit.shortHash = fields[1];
+    std::stringstream parents(fields[2]);
+    std::string parent;
+    while (parents >> parent) commit.parents.push_back(parent);
+    commit.author = fields[3];
+    commit.date = fields[4];
+    commit.timestamp = std::atoll(fields[5].c_str());
+    commit.committedTimestamp = std::atoll(fields[6].c_str());
+    commit.subject = fields[7];
+    commit.body = fields[8];
+    while (!commit.body.empty() &&
+           (commit.body.back() == '\n' || commit.body.back() == '\r')) {
+        commit.body.pop_back();
+    }
+    return commit;
+}
+
+std::string trimLineEnds(std::string text) {
+    while (!text.empty() && (text.front() == '\n' || text.front() == '\r')) {
+        text.erase(text.begin());
+    }
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    return text;
+}
+
+// Parses the NUL-separated `git diff --name-status -z` stream.
+std::vector<GitCommitFileChange> parseNameStatusZ(const std::string &text) {
+    std::vector<GitCommitFileChange> files;
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\0', start);
+        if (end == std::string::npos) end = text.size();
+        const std::string status = text.substr(start, end - start);
+        start = end + 1;
+        if (status.empty()) continue;
+        const char code = status[0];
+        auto next = [&]() -> std::string {
+            size_t itemEnd = text.find('\0', start);
+            if (itemEnd == std::string::npos) itemEnd = text.size();
+            std::string item = text.substr(start, itemEnd - start);
+            start = itemEnd + 1;
+            return item;
+        };
+        GitCommitFileChange change;
+        change.status = static_cast<wchar_t>(code);
+        if (code == 'R' || code == 'C') {
+            change.oldPath = gitPathField(next());
+            change.path = gitPathField(next());
+        } else {
+            change.path = gitPathField(next());
+        }
+        if (!change.path.empty()) files.push_back(std::move(change));
+    }
+    return files;
+}
+
+}  // namespace
+
+GitCommitChanges gitCommitChanges(const std::wstring &repo, const std::string &commit) {
+    GitCommitChanges changes;
+    if (commit.empty()) return changes;
+    const std::wstring commitWide(commit.begin(), commit.end());
+    // The first parent is what VS Code's history provider compares against
+    // (`historyItem.parentIds[0] ?? emptyTree`).
+    const GitResult parents = gitRun(repo, {L"rev-list", L"--parents", L"-n", L"1", commitWide},
+                                     20000);
+    if (!parents.ok) return changes;
+    std::string line = trimLineEnds(parents.output);
+    std::vector<std::string> hashes;
+    {
+        std::stringstream stream(line);
+        std::string hash;
+        while (stream >> hash) hashes.push_back(hash);
+    }
+    if (hashes.empty()) return changes;
+    if (hashes.size() > 1) changes.parent = hashes[1];
+    const std::wstring parentWide(changes.parent.begin(), changes.parent.end());
+
+    GitResult diff;
+    if (changes.parent.empty()) {
+        // Root commit: every file is added.
+        diff = gitRun(repo, {L"diff-tree", L"-r", L"--no-commit-id", L"--root",
+                             L"--name-status", L"-M", L"-z", commitWide},
+                      30000);
+    } else {
+        diff = gitRun(repo, {L"diff", L"--name-status", L"-M", L"-z", parentWide, commitWide},
+                      30000);
+    }
+    if (!diff.ok) {
+        changes.files.clear();
+        return changes;
+    }
+    changes.files = parseNameStatusZ(diff.output);
+    return changes;
+}
+
+std::vector<GitFileHistoryEntry> gitFileHistory(const std::wstring &repo,
+                                                const std::wstring &path, int count,
+                                                std::wstring *error) {
+    std::vector<GitFileHistoryEntry> entries;
+    std::wstring normalized = path;
+    std::replace(normalized.begin(), normalized.end(), L'\\', L'/');
+    std::vector<std::wstring> args{L"log", L"--follow", L"-n", std::to_wstring(count),
+                                   L"--name-status",
+                                   L"--pretty=format:" + std::wstring(nc::kGitLogPrettyFormat),
+                                   L"--", normalized};
+    const GitResult result = gitRun(repo, args, 30000);
+    if (!result.ok) {
+        if (error) *error = result.error.empty() ? toUtf8Narrow(result.output) : result.error;
+        return entries;
+    }
+    // Each record is the pretty fields followed by the name-status lines of that
+    // commit (the path filter leaves at most one file entry per commit).
+    std::stringstream stream(result.output);
+    std::string record;
+    while (std::getline(stream, record, '\x1e')) {
+        record = trimLineEnds(record);
+        if (record.empty()) continue;
+        std::vector<std::string> fields = splitFields(record);
+        if (fields.size() < 9) continue;
+        GitCommit commit = commitFromFields(fields);
+        // `--name-status` appends lines after the format; the last pretty field
+        // carries its own line plus those lines.
+        std::string tail = fields.size() > 9 ? fields[9] : std::string();
+        std::wstring filePath;
+        size_t lineStart = 0;
+        bool firstLine = true;
+        while (lineStart <= tail.size()) {
+            size_t lineEnd = tail.find('\n', lineStart);
+            if (lineEnd == std::string::npos) lineEnd = tail.size();
+            std::string statusLine = tail.substr(lineStart, lineEnd - lineStart);
+            while (!statusLine.empty() && statusLine.back() == '\r') statusLine.pop_back();
+            lineStart = lineEnd + 1;
+            if (firstLine) {
+                firstLine = false;
+                // The first line is the %D refs field; name-status follows.
+                if (statusLine.find('\t') == std::string::npos) continue;
+            }
+            if (statusLine.empty() || statusLine.find('\t') == std::string::npos) continue;
+            const size_t firstTab = statusLine.find('\t');
+            const std::string status = statusLine.substr(0, firstTab);
+            const size_t secondTab = statusLine.find('\t', firstTab + 1);
+            std::string pathField;
+            if (!status.empty() && (status[0] == 'R' || status[0] == 'C') &&
+                secondTab != std::string::npos) {
+                pathField = statusLine.substr(secondTab + 1);
+            } else {
+                pathField = statusLine.substr(firstTab + 1);
+            }
+            filePath = gitPathField(pathField);
+            break;
+        }
+        if (filePath.empty()) filePath = normalized;
+        entries.push_back(GitFileHistoryEntry{std::move(commit), std::move(filePath)});
+    }
+    return entries;
 }
 
 std::vector<ScmChange> scmChanges(const std::wstring &repo, std::wstring *error) {

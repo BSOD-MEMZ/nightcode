@@ -25,7 +25,8 @@ struct GitCommit {
     std::vector<std::string> parents;
     std::string author;
     std::string date;      // ISO 8601, as git prints with %aI
-    long long timestamp = 0;  // author date in Unix seconds (%at)
+    long long timestamp = 0;          // author date in Unix seconds (%at)
+    long long committedTimestamp = 0; // commit date in Unix seconds (%ct)
     std::string subject;
     std::string body;      // the message after the subject (%b), may be empty
     std::vector<std::string> refs;  // branch/tag names pointing at this commit
@@ -87,6 +88,16 @@ struct GitGraphRow {
 // Reads `git log --topo-order -n count --pretty=...` in `repo`. Returns an empty
 // vector when git is missing or the directory is not a repository; `error` then
 // carries the reason, which the view shows instead of an empty graph.
+// The pretty format shared by gitLog() and the file-history log: record
+// separator, then hash, short hash, parents, author, author ISO date, author
+// Unix time, commit Unix time, subject, body, refs. Neither the separators nor
+// the field order may change without updating parseGitLog().
+inline constexpr wchar_t kGitLogPrettyFormat[] =
+    L"%x1e%H%x1f%h%x1f%P%x1f%an%x1f%aI%x1f%at%x1f%ct%x1f%s%x1f%b%x1f%D";
+
+// Decodes the output of `git log --pretty=format:<kGitLogPrettyFormat>`.
+std::vector<GitCommit> parseGitLog(const std::string &text);
+
 std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error);
 
 // `git show --numstat` for one commit, summed into the file/insertion/deletion
