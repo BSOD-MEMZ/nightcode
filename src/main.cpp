@@ -20212,6 +20212,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::fclose(file);
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
+                DestroyWindow(hwnd);
+                return 0;
             }
             if (wParam == 40) {
                 // Debounced search: the user stopped typing.
