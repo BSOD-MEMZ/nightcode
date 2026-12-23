@@ -35,6 +35,13 @@ int runFakeServer() {
     char buffer[4096];
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    auto send = [output](const std::string &json) {
+        const auto framed = nc::LspClient::frame(json);
+        DWORD written = 0;
+        WriteFile(output, framed.data(), static_cast<DWORD>(framed.size()), &written, nullptr);
+    };
+    int editReplies = 0;
+    bool good = true;
     for (;;) {
         DWORD read = 0;
         if (!ReadFile(input, buffer, sizeof(buffer), &read, nullptr) || read == 0) break;
@@ -42,29 +49,52 @@ int runFakeServer() {
         std::vector<std::string> messages;
         nc::LspClient::parseFrames(inbox, messages);
         for (const std::string &raw : messages) {
-            if (raw.find("\"initialize\"") == std::string::npos) continue;
-            // Echo the caller's id back: a client that hardcodes the id cannot pass.
-            std::string id = "1";
-            const size_t idPos = raw.find("\"id\":");
-            if (idPos != std::string::npos) {
-                size_t begin = raw.find_first_of("0123456789", idPos);
-                if (begin != std::string::npos) {
-                    size_t end = raw.find_first_not_of("0123456789", begin);
-                    id = raw.substr(begin, end == std::string::npos ? std::string::npos
-                                                                   : end - begin);
-                }
+            const auto msg = nc::Json::parse(raw);
+            const auto *id = msg.find("id"), *method = msg.find("method");
+            if (!id) continue;
+            if (!method) {
+                const auto *result = msg.find("result");
+                const auto *applied = result ? result->find("applied") : nullptr;
+                const bool expected = id->asString() == "apply";
+                good &= applied && applied->type == nc::Json::Type::Bool && applied->boolValue == expected;
+                if (!expected) good &= result && result->find("failureReason");
+                ++editReplies;
+                continue;
             }
-            // Advertise both providers so the capability-capture case below can
-            // assert what pump() reads out of an initialize result.
-            const std::string result =
-                R"j({"capabilities":{"completionProvider":{"triggerCharacters":[".","::","<",">","\"","/","@"],"resolveProvider":true},"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[")"]}}})j";
-            const std::string reply =
-                "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}";
-            const std::string framed = nc::LspClient::frame(reply);
-            DWORD written = 0;
-            WriteFile(output, framed.data(), static_cast<DWORD>(framed.size()), &written,
-                      nullptr);
-            FlushFileBuffers(output);
+            const std::string prefix = "{\"jsonrpc\":\"2.0\",\"id\":" + id->dump();
+            auto reply = [&](const std::string &result) { send(prefix + ",\"result\":" + result + "}"); };
+            auto fail = [&](const std::string &error) {
+                send(prefix + ",\"error\":{\"code\":-32602,\"message\":\"" + error + "\"}}");
+            };
+            const std::string name = method->asString();
+            const auto *params = msg.find("params");
+            if (name == "initialize") {
+                reply(R"j({"capabilities":{"completionProvider":{"triggerCharacters":[".","::","<",">","\"","/","@"],"resolveProvider":true},"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[")"]},"codeActionProvider":{"resolveProvider":true},"documentOnTypeFormattingProvider":{"firstTriggerCharacter":";","moreTriggerCharacter":["}","\n"]},"foldingRangeProvider":{}}})j");
+            } else if (name == "textDocument/codeAction") {
+                if (!params || params->find("only") || raw.find(R"("only":["quickfix"])" ) == std::string::npos ||
+                    raw.find(R"("triggerKind":2)") == std::string::npos ||
+                    raw.find(R"("code":"missingName")") == std::string::npos) fail("bad context");
+                else reply(R"([{"title":"Fix","data":{"handle":42}},{"title":"Other","command":"server.only","arguments":["xyz",true]}])");
+            } else if (name == "codeAction/resolve") {
+                if (!params || params->dump() != R"({"data":{"handle":42},"title":"Fix"})") fail("lost handle");
+                else reply(R"({"edit":{"changes":{"file:///D:/a.cpp":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"b"}]}},"command":{"title":"Post","command":"server.post","arguments":[{"id":23}]}})");
+            } else if (name == "workspace/executeCommand") {
+                if (params && params->dump() == R"({"arguments":[{"id":23}],"command":"server.post"})") {
+                    send(R"({"jsonrpc":"2.0","method":"workspace/applyEdit","id":"apply","params":{"label":"server fix","edit":{"changes":{"file:///D:/a.cpp":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"c"}]}}}})");
+                    send(R"({"jsonrpc":"2.0","method":"workspace/applyEdit","id":32,"params":{"edit":{"documentChanges":[{"kind":"delete","uri":"file:///D:/a.cpp"}]}}})");
+                    send(R"({"jsonrpc":"2.0","method":"workspace/applyEdit","id":33,"params":{"edit":{"documentChanges":[{"textDocument":{"uri":"file:///D:/a.cpp","version":0},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"c"}]}]}}})");
+                    send(R"({"jsonrpc":"2.0","method":"workspace/applyEdit","id":34,"params":{"edit":{"changes":{}}}})");
+                    reply("null");
+                } else if (params && params->dump() == R"({"arguments":["xyz",true],"command":"server.only"})") {
+                    fail(editReplies == 4 && good ? "test complete" : "bad applyEdit replies");
+                } else fail("bad command arguments");
+            } else if (name == "textDocument/onTypeFormatting") {
+                if (!params || params->dump() != R"({"ch":";","options":{"insertSpaces":true,"tabSize":2},"position":{"character":2,"line":0},"textDocument":{"uri":"file:///D:/a.cpp"}})") fail("bad onTypeFormatting");
+                else reply(R"([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"  "}])");
+            } else if (name == "textDocument/foldingRange") {
+                if (!params || params->dump() != R"({"textDocument":{"uri":"file:///D:/a.cpp"}})") fail("bad foldingRange");
+                else reply(R"([{"startLine":4,"endLine":6},{"startLine":0,"endLine":8,"kind":"region"},{"startLine":4,"endLine":5},{"startLine":-1,"endLine":10},{"startLine":2,"endLine":2}])");
+            }
         }
     }
     return 0;
@@ -105,6 +135,97 @@ bool stringArrayContains(const nc::Json *array, const char *expected) {
         if (entry.isString() && entry.stringValue == expected) return true;
     }
     return false;
+}
+
+template<class Done>
+nc::LspEvents waitFor(nc::LspClient &client, Done done, const char *label) {
+    for (int i = 0; i < 300; ++i) {
+        auto events = client.pump();
+        if (done(events)) return events;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(false, label);
+    return {};
+}
+
+void exerciseActions(nc::LspClient &client) {
+    using namespace nc;
+    const std::wstring path = L"D:\\a.cpp";
+    check(client.codeActionResolveProvider() && client.foldingRangeProvider(), "resolve/fold capabilities");
+    check(client.onTypeFormattingTriggerCharacters() == std::vector<std::string>{";", "}", "\n"},
+          "first and more trigger characters");
+    client.didOpen(path, "cpp", "a;\n");
+    check(client.documentVersion(path) == 1, "version on open");
+    check(!client.requestOnTypeFormatting(path, 0, 2, "x", 2, true), "ignore non-trigger");
+    check(client.requestOnTypeFormatting(path, 0, 2, ";", 2, true), "send on-type format");
+    const auto formatted = waitFor(client, [](auto &e) { return e.onTypeFormattingAnswered; }, "on-type reply");
+    check(formatted.onTypeFormattingPath == path && formatted.onTypeFormattingVersion == 1 &&
+          formatted.onTypeFormatting.size() == 1 && formatted.onTypeFormatting.front().newText == "  ",
+          "on-type edits bound to document version");
+    check(client.requestFoldingRanges(path), "send foldingRange");
+    const auto folds = waitFor(client, [](auto &e) { return e.foldingRangesAnswered; }, "fold reply");
+    check(folds.foldingRangesPath == path && folds.foldingRangesVersion == 1 &&
+          folds.foldingRanges.size() == 2 && folds.foldingRanges[0].kind == "region" &&
+          folds.foldingRanges[1].startLine == 4 && folds.foldingRanges[1].endLine == 6,
+          "fold ranges validated, sorted and deduplicated");
+    LspDiagnostic diagnostic;
+    diagnostic.rawJson = R"({"code":"missingName","message":"missing","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}})";
+    auto request = [&] { client.requestCodeActions(path, 0, 0, 0, 1, {diagnostic}, "quickfix", 2); };
+    request();
+    const auto list = waitFor(client, [](auto &e) { return e.codeActionsAnswered; }, "action list reply");
+    check(list.codeActionsPath == path && list.codeActionsVersion == 1 &&
+          list.codeActionsTriggerKind == 2 && list.codeActions.size() == 2, "automatic quick fixes");
+    if (list.codeActions.size() != 2) return;
+    const auto &lazy = list.codeActions.front(), &plain = list.codeActions.back();
+    check(!plain.needsResolve && plain.plainCommand && !client.requestCodeActionResolve(plain),
+          "do not resolve a Command");
+    check(lazy.needsResolve && client.requestCodeActionResolve(lazy), "resolve lazy action");
+    const auto resolved = waitFor(client, [](auto &e) { return e.codeActionResolveAnswered; }, "resolve reply");
+    check(resolved.codeActionResolved.has_value(), "resolve yields an action");
+    if (!resolved.codeActionResolved) return;
+    const auto &action = *resolved.codeActionResolved;
+    check(action.title == "Fix" && !action.needsResolve && action.command == "server.post" &&
+          action.edits.size() == 1 && action.edits[0].newText == "b" && action.edits[0].version == 1,
+          "resolve merges edit + command over original");
+    check(!client.executeCommand(action), "command not dispatched before edit");
+    client.didChange(path, "b;\n");
+    check(!client.isCurrent(lazy) && !client.requestCodeActionResolve(lazy) && !client.executeCommand(plain),
+          "old action and command invalidated by didChange");
+    check(client.executeCommand(action, true), "successfully applied edit dispatches server command");
+    int requests = 0;
+    waitFor(client, [&](auto &e) {
+        for (const auto &edit : e.applyEdits) {
+            ++requests;
+            if (edit.idJson == "\"apply\"") {
+                check(edit.label == "server fix" && edit.edits.size() == 1 &&
+                      edit.edits[0].version == 2 && edit.edits[0].path == path &&
+                      client.editsCurrent(edit.edits), "server edit keeps id/label/path and target version");
+                check(client.replyApplyEdit(edit, true), "applyEdit success");
+            } else {
+                check(edit.idJson == "34", "malformed/stale changes never reach host");
+                check(client.replyApplyEdit(edit, false, "declined"), "applyEdit failure");
+            }
+            check(!client.replyApplyEdit(edit, false), "never acknowledge an edit twice");
+        }
+        return requests >= 2;
+    }, "applyEdit requests");
+    // Responses are ordered by this fake server: the next code action is a
+    // barrier proving that stale on-type/folding results did not escape pump().
+    client.requestFoldingRanges(path);
+    client.requestOnTypeFormatting(path, 0, 2, ";", 2, true);
+    client.didClose(path);
+    check(client.documentVersion(path) == -1, "closed document has no live version");
+    client.didOpen(path, "cpp", "a;\n");
+    request();
+    const auto fresh = waitFor(client, [](auto &e) {
+        check(!e.onTypeFormattingAnswered && !e.foldingRangesAnswered, "no stale results on reopen");
+        return e.codeActionsAnswered;
+    }, "reopened action reply");
+    check(fresh.codeActions.size() == 2 && client.executeCommand(fresh.codeActions.back()),
+          "command-only request");
+    const auto done = waitFor(client, [](auto &e) { return !e.commandErrors.empty(); }, "command reply");
+    check(done.commandErrors == std::vector<std::string>{"test complete"},
+          "server received all applyEdit replies with proper ids and results");
 }
 
 }  // namespace
@@ -318,6 +439,15 @@ int main(int argc, char **argv) {
         check(LspClient::parseCodeActions("[]").empty(), "code actions: empty array");
         check(LspClient::parseCodeActions("null").empty(), "code actions: null result");
         check(LspClient::parseCodeActions("{}").empty(), "code actions: object result is ignored");
+        check(LspClient::parseCodeActions(R"([
+            {"title":"unsupported","edit":{"documentChanges":[{"kind":"create"}]},"command":"do.not.run"},
+            {"title":"invalid range","edit":{"changes":{"file:///D:/a.cpp":[{"range":{},"newText":"x"}]}}},
+            {"title":"disabled","disabled":{"reason":"unavailable"},"command":"do.not.run"},
+            {"title":"bad arguments","command":{"command":"bad","arguments":{}}},
+            {"title":"wrong scheme","edit":{"changes":{"untitled:test":[]}}}
+        ])").empty(), "unsafe, malformed and disabled actions are not executable");
+        if (!actions.empty() && !actions.front().edits.empty())
+            check(actions.front().edits.front().version == 3, "versioned edit retains the server version");
     }
 
     {
@@ -328,6 +458,17 @@ int main(int argc, char **argv) {
         check(error.empty() && caps.isObject(), "client capabilities is a JSON object");
         const nc::Json *textDocument = caps.find("textDocument");
         check(textDocument != nullptr, "client capabilities carry textDocument");
+        const auto *workspace = caps.find("workspace");
+        check(workspace && isTrue(workspace->find("applyEdit")) && workspace->find("executeCommand") &&
+              workspace->find("workspaceEdit") && isTrue(workspace->find("workspaceEdit")->find("documentChanges")),
+              "workspace advertises applyEdit, versioned text edits and executeCommand");
+        const auto *action = textDocument ? textDocument->find("codeAction") : nullptr;
+        const auto *resolve = action ? action->find("resolveSupport") : nullptr;
+        check(action && isTrue(action->find("dataSupport")) && action->find("codeActionLiteralSupport") &&
+              resolve && stringArrayContains(resolve->find("properties"), "edit") &&
+              stringArrayContains(resolve->find("properties"), "command"), "lazy action negotiation");
+        check(textDocument && textDocument->find("onTypeFormatting") && textDocument->find("foldingRange") &&
+              isTrue(textDocument->find("foldingRange")->find("lineFoldingOnly")), "format and folding capabilities");
         const nc::Json *completion =
             textDocument ? textDocument->find("completion") : nullptr;
         const nc::Json *completionItem =
@@ -777,6 +918,7 @@ int main(int argc, char **argv) {
                           "capabilities: signatureHelp triggerCharacters come from the getter");
                     check(client.signatureHelpRetriggerCharacters() == expectedRetrigger,
                           "capabilities: signatureHelp retriggerCharacters come from the getter");
+                    exerciseActions(client);
                 }
                 client.stop();
             } else {

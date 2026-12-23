@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -39,6 +40,7 @@ struct LspDiagnostic {
     int endChar = 0;
     int severity = 1;   // 1 error, 2 warning, 3 info, 4 hint
     std::string message;
+    std::string rawJson; // preserve code, source, data and multiline ranges for quick fixes
 };
 
 // One `TextEdit` from textDocument/formatting or a completion item's `textEdit` /
@@ -149,6 +151,21 @@ struct LspRenameEdit {
     int endLine = 0;
     int endChar = 0;
     std::string newText;
+    int version = -1; // null/unversioned WorkspaceEdit
+};
+
+// A server request, not a notification: the host must reply on the originating
+// client after deciding whether it can apply the entire edit.
+struct LspApplyEdit {
+    std::string idJson; // JSON-RPC allows both numeric and string request ids
+    std::string label;
+    std::vector<LspRenameEdit> edits;
+    uint64_t session = 0;
+};
+
+struct LspFoldingRange {
+    int startLine = 0, endLine = 0; // zero based, inclusive (lineFoldingOnly)
+    std::string kind;
 };
 
 // One `DocumentSymbol` / `SymbolInformation` from textDocument/documentSymbol.
@@ -174,15 +191,19 @@ struct LspSymbol {
 
 // One `CodeAction` from textDocument/codeAction. `edits` is flattened from
 // `edit.changes` (uri -> TextEdit[]) so it can be applied by the same code path as
-// a rename. An action with no edits but a `command` cannot be executed natively
-// (the command runs inside the server's own client), so it is reported and shown
-// but not applied — VS Code shows such an action only when its command resolves.
+// a rename. The command is an opaque language-server id, never an executable.
 struct LspCodeAction {
     std::string title;
     std::string kind;
     bool isPreferred = false;
     std::vector<LspRenameEdit> edits;
     std::string command;
+    std::string rawJson, argumentsJson;
+    bool needsResolve = false;
+    bool plainCommand = false;
+    std::wstring path;
+    int version = -1;
+    uint64_t session = 0;
     bool appliesEdit() const { return !edits.empty(); }
 };
 
@@ -235,6 +256,21 @@ struct LspEvents {
     // list, so the picker can say "no code actions available".
     bool codeActionsAnswered = false;
     std::vector<LspCodeAction> codeActions;
+    std::wstring codeActionsPath;
+    int codeActionsVersion = -1, codeActionsTriggerKind = 1;
+    bool codeActionResolveAnswered = false;
+    std::optional<LspCodeAction> codeActionResolved;
+    std::string codeActionError;
+    std::vector<std::string> commandErrors;
+    std::vector<LspApplyEdit> applyEdits;
+    bool onTypeFormattingAnswered = false;
+    std::wstring onTypeFormattingPath;
+    int onTypeFormattingVersion = -1;
+    std::vector<LspTextEdit> onTypeFormatting;
+    bool foldingRangesAnswered = false;
+    std::wstring foldingRangesPath;
+    int foldingRangesVersion = -1;
+    std::vector<LspFoldingRange> foldingRanges;
     // Server capabilities read from the initialize result and delivered with
     // `serverReady`: completionProvider.triggerCharacters / resolveProvider and
     // signatureHelpProvider.triggerCharacters / retriggerCharacters. The same
@@ -313,7 +349,25 @@ public:
     // LspEvents::codeActions.
     void requestCodeActions(const std::wstring &path, int startLine, int startChar, int endLine,
                             int endChar, const std::vector<LspDiagnostic> &diagnostics,
-                            const std::string &only);
+                            const std::string &only, int triggerKind = 1);
+    int documentVersion(const std::wstring &path) const;
+    bool editsCurrent(const std::vector<LspRenameEdit> &edits) const;
+    bool isCurrent(const LspCodeAction &action) const;
+    bool codeActionResolveProvider() const { return codeActionResolveProvider_; }
+    bool requestCodeActionResolve(const LspCodeAction &action);
+    // VS Code codeAction.ts:300-323: resolve -> apply all edits -> command.
+    // Check isCurrent before editing. Only set editsApplied after a successful
+    // edit, which may itself advance the version via didChange.
+    bool executeCommand(const LspCodeAction &action, bool editsApplied = false);
+    bool replyApplyEdit(const LspApplyEdit &request, bool applied,
+                        const std::string &failureReason = {});
+    const std::vector<std::string> &onTypeFormattingTriggerCharacters() const {
+        return onTypeFormattingTriggerCharacters_;
+    }
+    bool requestOnTypeFormatting(const std::wstring &path, int line, int character,
+                                 const std::string &ch, int tabSize, bool insertSpaces);
+    bool foldingRangeProvider() const { return foldingRangeProvider_; }
+    bool requestFoldingRanges(const std::wstring &path);
 
     // Moves whatever arrived on the wire into `events` (call from the UI thread).
     LspEvents pump();
@@ -416,7 +470,22 @@ private:
     int pendingNavigationKind_ = 0;
     int pendingFormatting_ = -1;
     int pendingSymbols_ = -1;
-    int pendingCodeActions_ = -1;
+    struct DocumentRequest {
+        int id = -1;
+        std::wstring path;
+        int version = -1;
+    };
+    int sendRequest(const std::string &method, class Json params);
+    DocumentRequest pendingCodeActions_, pendingOnType_, pendingFolding_;
+    int pendingActionTriggerKind_ = 1;
+    int pendingResolveAction_ = -1;
+    LspCodeAction resolvingAction_;
+    std::set<int> pendingCommands_;
+    std::set<std::string> pendingApplyEditIds_;
+    uint64_t session_ = 0;
+    bool codeActionResolveProvider_ = false;
+    bool foldingRangeProvider_ = false;
+    std::vector<std::string> onTypeFormattingTriggerCharacters_;
     int pendingSignatureHelp_ = -1;
     int pendingCompletionResolve_ = -1;
     int pendingCompletionResolveToken_ = 0;

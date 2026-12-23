@@ -1,6 +1,8 @@
 #include "lsp.hpp"
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -221,7 +223,26 @@ std::string LspClient::clientCapabilitiesJson() {
     textDocument.set("hover", hover);
     textDocument.set("signatureHelp", signatureHelp);
 
+    Json kinds = Json::makeArray();
+    for (const char *kind : {"", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                             "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"})
+        kinds.push(Json::makeString(kind));
+    Json action = Json::makeObject();
+    action.set("codeActionLiteralSupport", Json::makeObject().set(
+        "codeActionKind", Json::makeObject().set("valueSet", std::move(kinds))));
+    action.set("isPreferredSupport", Json::makeBool(true));
+    action.set("dataSupport", Json::makeBool(true));
+    action.set("resolveSupport", Json::makeObject().set("properties",
+               Json::makeArray().push(Json::makeString("edit")).push(Json::makeString("command"))));
+    textDocument.set("codeAction", std::move(action));
+    textDocument.set("onTypeFormatting", Json::makeObject());
+    textDocument.set("foldingRange", Json::makeObject().set("lineFoldingOnly", Json::makeBool(true)));
+    Json workspace = Json::makeObject();
+    workspace.set("applyEdit", Json::makeBool(true));
+    workspace.set("workspaceEdit", Json::makeObject().set("documentChanges", Json::makeBool(true)));
+    workspace.set("executeCommand", Json::makeObject());
     Json capabilities = Json::makeObject();
+    capabilities.set("workspace", std::move(workspace));
     capabilities.set("textDocument", textDocument);
     return capabilities.dump();
 }
@@ -243,7 +264,16 @@ bool LspClient::start(const std::wstring &root, const std::wstring &commandLine)
     pendingRename_ = -1;
     pendingFormatting_ = -1;
     pendingSymbols_ = -1;
-    pendingCodeActions_ = -1;
+    static std::atomic<uint64_t> sessions{0};
+    session_ = ++sessions;
+    pendingCodeActions_ = pendingOnType_ = pendingFolding_ = {};
+    pendingActionTriggerKind_ = 1;
+    pendingResolveAction_ = -1;
+    resolvingAction_ = {};
+    pendingCommands_.clear();
+    pendingApplyEditIds_.clear();
+    codeActionResolveProvider_ = foldingRangeProvider_ = false;
+    onTypeFormattingTriggerCharacters_.clear();
     pendingSignatureHelp_ = -1;
     pendingCompletionResolve_ = -1;
     pendingCompletionResolveToken_ = 0;
@@ -361,6 +391,17 @@ void LspClient::send(const std::string &message) {
               nullptr);
 }
 
+int LspClient::sendRequest(const std::string &method, Json params) {
+    const int id = nextId();
+    Json request = Json::makeObject();
+    request.set("jsonrpc", Json::makeString("2.0"));
+    request.set("id", Json::makeNumber(id));
+    request.set("method", Json::makeString(method));
+    request.set("params", std::move(params));
+    send(frame(request.dump()));
+    return id;
+}
+
 void LspClient::sendNotification(const std::string &method, Json params) {
     Json notification = Json::makeObject();
     notification.set("jsonrpc", Json::makeString("2.0"));
@@ -404,8 +445,15 @@ void readPositionFields(const Json *position, int *line, int *character) {
     }
 }
 
-// Reads a TextEdit ({range, newText}) into the UTF-16 range shape. False when the
-// required members are absent, so malformed entries are skipped.
+bool nonnegativeInt(const Json *value, int *out) {
+    if (!value || value->type != Json::Type::Number || !std::isfinite(value->numberValue) ||
+        value->numberValue < 0 || value->numberValue > INT_MAX ||
+        std::trunc(value->numberValue) != value->numberValue) return false;
+    *out = static_cast<int>(value->numberValue);
+    return true;
+}
+
+// Missing positions must never default to a write at (0, 0).
 bool readTextEdit(const Json &item, LspTextEdit *out) {
     if (!item.isObject()) return false;
     const Json *range = item.find("range");
@@ -413,8 +461,13 @@ bool readTextEdit(const Json &item, LspTextEdit *out) {
     if (!range || !range->isObject() || !newText || !newText->isString()) return false;
     LspTextEdit edit;
     edit.newText = newText->stringValue;
-    readPositionFields(range->find("start"), &edit.startLine, &edit.startChar);
-    readPositionFields(range->find("end"), &edit.endLine, &edit.endChar);
+    const Json *start = range->find("start"), *end = range->find("end");
+    if (!start || !end || !nonnegativeInt(start->find("line"), &edit.startLine) ||
+        !nonnegativeInt(start->find("character"), &edit.startChar) ||
+        !nonnegativeInt(end->find("line"), &edit.endLine) ||
+        !nonnegativeInt(end->find("character"), &edit.endChar) ||
+        edit.endLine < edit.startLine ||
+        (edit.endLine == edit.startLine && edit.endChar < edit.startChar)) return false;
     *out = std::move(edit);
     return true;
 }
@@ -626,51 +679,49 @@ bool readLocation(const Json &item, LspLocation *out) {
 // Reads a WorkspaceEdit into `out`: either `changes` (map uri -> TextEdit[]) or
 // `documentChanges` (TextDocumentEdit[]). The latter is what clangd and pyright
 // send for a rename, and its edits are the same shape.
-void readWorkspaceEdit(const Json &edit, std::vector<LspRenameEdit> *out) {
-    auto pushEdits = [&](const std::string &uri, const Json &edits) {
-        if (!edits.isArray()) return;
+bool readWorkspaceEdit(const Json &edit, std::vector<LspRenameEdit> *out) {
+    // Never silently apply the text half of an unsupported resource operation.
+    // The host remains responsible for workspace boundaries and user consent.
+    if (!edit.isObject()) return false;
+    std::vector<LspRenameEdit> parsed;
+    auto pushEdits = [&](const std::string &uri, const Json &edits, int version) {
+        if (!edits.isArray() || !uri.starts_with("file://")) return false;
+        const auto path = LspClient::fromUri(uri);
+        if (path.empty() || path.find(L'\0') != std::wstring::npos ||
+            !(path.starts_with(L"\\\\") || (path.size() >= 3 && path[1] == L':' && path[2] == L'\\')))
+            return false;
         for (const Json &item : edits.arrayValue) {
-            const Json *range = item.find("range");
-            const Json *newText = item.find("newText");
-            if (!range || !newText) continue;
-            LspRenameEdit entry;
-            entry.path = LspClient::fromUri(uri);
-            entry.newText = newText->stringValue;
-            if (const Json *start = range->find("start")) {
-                if (const Json *line = start->find("line"))
-                    entry.startLine = static_cast<int>(line->numberValue);
-                if (const Json *character = start->find("character"))
-                    entry.startChar = static_cast<int>(character->numberValue);
-            }
-            if (const Json *end = range->find("end")) {
-                if (const Json *line = end->find("line"))
-                    entry.endLine = static_cast<int>(line->numberValue);
-                if (const Json *character = end->find("character"))
-                    entry.endChar = static_cast<int>(character->numberValue);
-            }
-            out->push_back(std::move(entry));
+            LspTextEdit text;
+            if (item.find("annotationId") || !readTextEdit(item, &text)) return false;
+            parsed.push_back({path, text.startLine, text.startChar, text.endLine, text.endChar,
+                              std::move(text.newText), version});
         }
+        return true;
     };
+    if (const Json *changes = edit.find("documentChanges")) {
+        if (!changes->isArray()) return false;
+        for (const Json &item : changes->arrayValue) {
+            const Json *doc = item.find("textDocument"), *edits = item.find("edits");
+            if (!doc || !edits || item.find("kind")) return false;
+            const Json *uri = doc->find("uri"), *version = doc->find("version");
+            int v = -1;
+            if (version && version->type != Json::Type::Null && !nonnegativeInt(version, &v)) return false;
+            if (!uri || !pushEdits(uri->asString(), *edits, v)) return false;
+        }
+    } else if (const Json *changes = edit.find("changes")) {
+        if (!changes->isObject()) return false;
+        for (const auto &[uri, edits] : changes->objectValue)
+            if (!pushEdits(uri, edits, -1)) return false;
+    } else if (!edit.objectValue.empty()) return false;
+    *out = std::move(parsed);
+    return true;
+}
 
-    if (const Json *changes = edit.find("changes")) {
-        if (changes->isObject()) {
-            for (const auto &entry : changes->objectValue) {
-                pushEdits(entry.first, entry.second);
-            }
-        }
-    }
-    if (const Json *documentChanges = edit.find("documentChanges")) {
-        if (documentChanges->isArray()) {
-            for (const Json &item : documentChanges->arrayValue) {
-                const Json *textDocument = item.find("textDocument");
-                const Json *edits = item.find("edits");
-                if (!textDocument || !edits) continue;
-                const Json *uri = textDocument->find("uri");
-                if (!uri) continue;
-                pushEdits(uri->stringValue, *edits);
-            }
-        }
-    }
+std::string responseError(const Json &message) {
+    const Json *error = message.find("error");
+    if (!error) return {};
+    const Json *text = error->find("message");
+    return text && text->isString() && !text->stringValue.empty() ? text->stringValue : error->dump();
 }
 
 // Reads a DocumentSymbol (nested `children`, `selectionRange`) or a flat
@@ -742,9 +793,11 @@ void LspClient::didOpen(const std::wstring &path, const std::string &languageId,
                         const std::string &text) {
     const std::string uri = toUri(path);
     Json params = Json::makeObject();
-    params.set("textDocument", textDocumentItem(path, languageId, text));
+    // Reopening the same URI must not revive requests for a previous buffer.
+    Json document = textDocumentItem(path, languageId, text);
+    document.set("version", Json::makeNumber(++documentVersions_[uri]));
+    params.set("textDocument", std::move(document));
     sendNotification("textDocument/didOpen", params);
-    documentVersions_[uri] = 1;
     openDocuments_.insert(uri);
 }
 
@@ -776,7 +829,7 @@ void LspClient::didClose(const std::wstring &path) {
     // servers, so only announce what was announced.
     if (openDocuments_.find(uri) == openDocuments_.end()) return;
     openDocuments_.erase(uri);
-    documentVersions_.erase(uri);
+    // Keep the high-water mark until the end of this server session.
     Json params = Json::makeObject();
     params.set("textDocument", Json::makeObject().set("uri", Json::makeString(uri)));
     sendNotification("textDocument/didClose", params);
@@ -938,7 +991,8 @@ void LspClient::requestFormatting(const std::wstring &path, int tabSize, bool in
 void LspClient::requestCodeActions(const std::wstring &path, int startLine, int startChar,
                                    int endLine, int endChar,
                                    const std::vector<LspDiagnostic> &diagnostics,
-                                   const std::string &only) {
+                                   const std::string &only, int triggerKind) {
+    if (!running() || !initialized_ || documentVersion(path) < 0) return;
     // textDocument/codeAction params (LSP 3.17): range + context.triggerKind.
     // TriggerKind 1 = Invoked (Ctrl+.), 2 = Automatic.
     Json range = Json::makeObject();
@@ -951,6 +1005,13 @@ void LspClient::requestCodeActions(const std::wstring &path, int startLine, int 
 
     Json diagnosticList = Json::makeArray();
     for (const LspDiagnostic &diagnostic : diagnostics) {
+        if (!diagnostic.rawJson.empty()) {
+            Json original = Json::parse(diagnostic.rawJson);
+            if (original.isObject()) {
+                diagnosticList.push(std::move(original));
+                continue;
+            }
+        }
         Json item = Json::makeObject();
         Json diagnosticRange = Json::makeObject();
         diagnosticRange.set("start", Json::makeObject()
@@ -966,23 +1027,100 @@ void LspClient::requestCodeActions(const std::wstring &path, int startLine, int 
     }
 
     Json context = Json::makeObject();
-    context.set("triggerKind", Json::makeNumber(1));
+    pendingActionTriggerKind_ = triggerKind == 2 ? 2 : 1;
+    context.set("triggerKind", Json::makeNumber(pendingActionTriggerKind_));
     context.set("diagnostics", std::move(diagnosticList));
+    if (!only.empty()) context.set("only", Json::makeArray().push(Json::makeString(only)));
 
     Json params = Json::makeObject();
     params.set("textDocument", Json::makeObject().set("uri", Json::makeString(toUri(path))));
     params.set("range", std::move(range));
     params.set("context", std::move(context));
-    if (!only.empty()) params.set("only", Json::makeArray().push(Json::makeString(only)));
+    pendingCodeActions_ = {sendRequest("textDocument/codeAction", std::move(params)), path,
+                           documentVersion(path)};
+}
 
-    Json request = Json::makeObject();
-    request.set("jsonrpc", Json::makeString("2.0"));
-    const int id = nextId();
-    request.set("id", Json::makeNumber(id));
-    request.set("method", Json::makeString("textDocument/codeAction"));
-    request.set("params", params);
-    pendingCodeActions_ = id;
-    send(frame(request.dump()));
+int LspClient::documentVersion(const std::wstring &path) const {
+    const std::string uri = toUri(path);
+    if (openDocuments_.contains(uri)) return documentVersions_.at(uri);
+    // Some servers normalize the drive letter. Keep UTF-8 paths intact.
+    for (const auto &open : openDocuments_)
+        if (_wcsicmp(path.c_str(), fromUri(open).c_str()) == 0) return documentVersions_.at(open);
+    return -1;
+}
+
+bool LspClient::editsCurrent(const std::vector<LspRenameEdit> &edits) const {
+    for (const auto &edit : edits)
+        if (edit.version >= 0 && documentVersion(edit.path) != edit.version) return false;
+    return true;
+}
+
+bool LspClient::isCurrent(const LspCodeAction &action) const {
+    return running() && initialized_ && session_ == action.session && action.version >= 0 &&
+           action.version == documentVersion(action.path) && editsCurrent(action.edits);
+}
+
+bool LspClient::requestCodeActionResolve(const LspCodeAction &action) {
+    if (!codeActionResolveProvider_ || !action.needsResolve || !isCurrent(action)) return false;
+    Json item = Json::parse(action.rawJson);
+    if (!item.isObject()) return false;
+    resolvingAction_ = action;
+    pendingResolveAction_ = sendRequest("codeAction/resolve", std::move(item));
+    return true;
+}
+
+bool LspClient::executeCommand(const LspCodeAction &action, bool editsApplied) {
+    if (!running() || !initialized_ || session_ != action.session || action.command.empty() ||
+        action.needsResolve || (action.appliesEdit() ? !editsApplied : !isCurrent(action))) return false;
+    Json params = Json::makeObject();
+    params.set("command", Json::makeString(action.command));
+    if (!action.argumentsJson.empty()) {
+        Json args = Json::parse(action.argumentsJson);
+        if (!args.isArray()) return false;
+        params.set("arguments", std::move(args));
+    }
+    // Server command names and arguments are data. No shell/child process dispatch.
+    pendingCommands_.insert(sendRequest("workspace/executeCommand", std::move(params)));
+    return true;
+}
+
+bool LspClient::replyApplyEdit(const LspApplyEdit &request, bool applied,
+                               const std::string &failureReason) {
+    if (!running() || request.session != session_ || !pendingApplyEditIds_.erase(request.idJson))
+        return false;
+    Json result = Json::makeObject();
+    result.set("applied", Json::makeBool(applied));
+    if (!applied && !failureReason.empty()) result.set("failureReason", Json::makeString(failureReason));
+    Json reply = Json::makeObject();
+    reply.set("jsonrpc", Json::makeString("2.0"));
+    reply.setRaw("id", request.idJson);
+    reply.set("result", std::move(result));
+    send(frame(reply.dump()));
+    return true;
+}
+
+bool LspClient::requestOnTypeFormatting(const std::wstring &path, int line, int character,
+                                        const std::string &ch, int tabSize, bool insertSpaces) {
+    const auto &triggers = onTypeFormattingTriggerCharacters_;
+    const int version = documentVersion(path);
+    if (!running() || !initialized_ || version < 0 || line < 0 || character < 0 ||
+        tabSize <= 0 || ch.empty() || std::find(triggers.begin(), triggers.end(), ch) == triggers.end())
+        return false;
+    Json params = positionParams(path, line, character);
+    params.set("ch", Json::makeString(ch));
+    params.set("options", Json::makeObject().set("tabSize", Json::makeNumber(tabSize))
+                                           .set("insertSpaces", Json::makeBool(insertSpaces)));
+    pendingOnType_ = {sendRequest("textDocument/onTypeFormatting", std::move(params)), path, version};
+    return true;
+}
+
+bool LspClient::requestFoldingRanges(const std::wstring &path) {
+    const int version = documentVersion(path);
+    if (!running() || !initialized_ || !foldingRangeProvider_ || version < 0) return false;
+    Json params = Json::makeObject();
+    params.set("textDocument", Json::makeObject().set("uri", Json::makeString(toUri(path))));
+    pendingFolding_ = {sendRequest("textDocument/foldingRange", std::move(params)), path, version};
+    return true;
 }
 
 std::vector<LspCodeAction> LspClient::parseCodeActions(const std::string &resultJson) {
@@ -990,37 +1128,6 @@ std::vector<LspCodeAction> LspClient::parseCodeActions(const std::string &result
     std::string error;
     const Json result = Json::parse(resultJson, &error);
     if (!result.isArray()) return actions;
-
-    // A TextEdit array inside a WorkspaceEdit. `changes` is
-    // { uri: TextEdit[] }; `documentChanges` is
-    // [{ textDocument: { uri }, edits: TextEdit[] }]. Both shapes occur:
-    // clangd/pyright use `changes`, servers that support versioned edits use
-    // `documentChanges`.
-    auto appendEditsForUri = [](const std::string &uri, const Json &list, LspCodeAction *action) {
-        if (!list.isArray()) return;
-        const std::wstring path = fromUri(uri);
-        for (const Json &editItem : list.arrayValue) {
-            const Json *range = editItem.find("range");
-            const Json *newText = editItem.find("newText");
-            if (!range || !newText) continue;
-            LspRenameEdit edit;
-            edit.path = path;
-            edit.newText = newText->stringValue;
-            if (const Json *start = range->find("start")) {
-                if (const Json *line = start->find("line"))
-                    edit.startLine = static_cast<int>(line->numberValue);
-                if (const Json *character = start->find("character"))
-                    edit.startChar = static_cast<int>(character->numberValue);
-            }
-            if (const Json *end = range->find("end")) {
-                if (const Json *line = end->find("line"))
-                    edit.endLine = static_cast<int>(line->numberValue);
-                if (const Json *character = end->find("character"))
-                    edit.endChar = static_cast<int>(character->numberValue);
-            }
-            action->edits.push_back(std::move(edit));
-        }
-    };
 
     for (const Json &item : result.arrayValue) {
         if (!item.isObject()) continue;
@@ -1036,35 +1143,24 @@ std::vector<LspCodeAction> LspClient::parseCodeActions(const std::string &result
             preferred && preferred->type == Json::Type::Bool) {
             action.isPreferred = preferred->boolValue;
         }
-        // A plain Command result carries `command` and no `edit`.
-        if (const Json *edit = item.find("edit"); edit && edit->isObject()) {
-            if (const Json *changes = edit->find("changes"); changes && changes->isObject()) {
-                for (const auto &entry : changes->objectValue) {
-                    appendEditsForUri(entry.first, entry.second, &action);
-                }
-            }
-            if (const Json *documentChanges = edit->find("documentChanges");
-                documentChanges && documentChanges->isArray()) {
-                for (const Json &change : documentChanges->arrayValue) {
-                    const Json *document = change.find("textDocument");
-                    const Json *edits = change.find("edits");
-                    if (!document || !edits) continue;
-                    const Json *uri = document->find("uri");
-                    if (!uri || !uri->isString()) continue;
-                    appendEditsForUri(uri->stringValue, *edits, &action);
-                }
+        if (item.find("disabled")) continue;
+        const Json *edit = item.find("edit");
+        if (edit && !readWorkspaceEdit(*edit, &action.edits)) continue;
+        action.rawJson = item.dump();
+        if (const Json *command = item.find("command")) {
+            action.plainCommand = command->isString();
+            const Json *payload = action.plainCommand ? &item : command;
+            const Json *name = payload->find("command");
+            if (!name || !name->isString() || name->stringValue.empty()) continue;
+            action.command = name->stringValue;
+            if (const Json *args = payload->find("arguments")) {
+                if (!args->isArray()) continue;
+                action.argumentsJson = args->dump();
             }
         }
-        const Json *command = item.find("command");
-        if (command) {
-            if (command->isString()) {
-                action.command = command->stringValue;
-            } else if (command->isObject()) {
-                if (const Json *id = command->find("command"); id && id->isString()) {
-                    action.command = id->stringValue;
-                }
-            }
-        }
+        // codeAction/common/types.ts:179-185 resolves only actions without an
+        // edit. A bare LSP Command is never a CodeAction/resolve candidate.
+        action.needsResolve = !edit && !action.plainCommand;
         actions.push_back(std::move(action));
     }
     // LSP says the client may return actions in any order. VS Code puts the
@@ -1215,6 +1311,7 @@ LspEvents LspClient::pump() {
                 std::vector<LspDiagnostic> list;
                 for (const Json &item : items->arrayValue) {
                     LspDiagnostic diagnostic;
+                    diagnostic.rawJson = item.dump();
                     if (const Json *range = item.find("range")) {
                         if (const Json *start = range->find("start")) {
                             if (const Json *line = start->find("line"))
@@ -1246,6 +1343,25 @@ LspEvents LspClient::pump() {
             // looked healthy.
             if (const Json *id = message.find("id")) {
                 const Json *params = message.find("params");
+                if (name == "workspace/applyEdit") {
+                    LspApplyEdit request;
+                    request.session = session_;
+                    request.idJson = id->dump();
+                    if (!pendingApplyEditIds_.insert(request.idJson).second) continue;
+                    const Json *edit = params ? params->find("edit") : nullptr;
+                    if (!initialized_ || !edit || !readWorkspaceEdit(*edit, &request.edits)) {
+                        replyApplyEdit(request, false, "Invalid or unsupported WorkspaceEdit");
+                    } else if (!editsCurrent(request.edits)) {
+                        replyApplyEdit(request, false, "Document version mismatch");
+                    } else {
+                        if (const Json *label = params->find("label")) request.label = label->asString();
+                        // Snapshot unversioned open targets across any approval dialog.
+                        for (auto &entry : request.edits)
+                            if (entry.version < 0) entry.version = documentVersion(entry.path);
+                        events.applyEdits.push_back(std::move(request));
+                    }
+                    continue;
+                }
                 bool known = false;
                 const std::string result =
                     serverRequestReply(name, params ? params->dump() : std::string(), &known);
@@ -1259,8 +1375,8 @@ LspEvents LspClient::pump() {
         }
 
         const Json *id = message.find("id");
-        if (!id) continue;
-        const int responseId = static_cast<int>(id->numberValue);
+        int responseId;
+        if (!nonnegativeInt(id, &responseId)) continue;
 
         if (responseId == pendingInitialize_ && pendingInitialize_ != -1) {
             // The initialize reply. Matched by the id this client actually sent
@@ -1284,6 +1400,21 @@ LspEvents LspClient::pump() {
             // the next server.
             if (const Json *result = message.find("result")) {
                 if (const Json *capabilities = result->find("capabilities")) {
+                    if (const Json *provider = capabilities->find("codeActionProvider")) {
+                        const Json *resolve = provider->find("resolveProvider");
+                        codeActionResolveProvider_ = resolve && resolve->boolValue;
+                    }
+                    if (const Json *provider = capabilities->find("foldingRangeProvider"))
+                        foldingRangeProvider_ = provider->isObject() || provider->boolValue;
+                    if (const Json *provider = capabilities->find("documentOnTypeFormattingProvider")) {
+                        const Json *first = provider->find("firstTriggerCharacter");
+                        if (first && first->isString() && !first->stringValue.empty()) {
+                            auto &triggers = onTypeFormattingTriggerCharacters_;
+                            triggers.push_back(first->stringValue);
+                            for (auto &trigger : readStringArray(provider->find("moreTriggerCharacter")))
+                                if (!trigger.empty()) triggers.push_back(std::move(trigger));
+                        }
+                    }
                     if (const Json *provider = capabilities->find("completionProvider");
                         provider && provider->isObject()) {
                         completionTriggerCharacters_ =
@@ -1405,13 +1536,11 @@ LspEvents LspClient::pump() {
                 continue;
             }
             std::vector<LspRenameEdit> edits;
-            readWorkspaceEdit(*result, &edits);
-            // Servers that implement rename/resolve return placeholders whose newText
-            // is empty and expect one resolve round-trip per edit. This client does not
-            // track those handles, so it applies whatever text arrived: clangd and
-            // pyright both fill newText in the first reply, and an empty edit is
-            // skipped by the caller instead of replacing text with nothing.
             events.renameAnswered = true;
+            if (!readWorkspaceEdit(*result, &edits) || !editsCurrent(edits)) {
+                events.renameError = "Invalid, unsupported or stale WorkspaceEdit";
+                continue;
+            }
             events.renameEdits = std::move(edits);
         } else if (responseId == pendingSymbols_ && pendingSymbols_ != -1) {
             pendingSymbols_ = -1;
@@ -1491,8 +1620,77 @@ LspEvents LspClient::pump() {
                 }
                 events.formatting.push_back(std::move(edit));
             }
-        } else if (responseId == pendingCodeActions_ && pendingCodeActions_ != -1) {
-            pendingCodeActions_ = -1;
+        } else if (responseId == pendingOnType_.id) {
+            pendingOnType_.id = -1;
+            if (documentVersion(pendingOnType_.path) != pendingOnType_.version) continue;
+            events.onTypeFormattingAnswered = true;
+            events.onTypeFormattingPath = pendingOnType_.path;
+            events.onTypeFormattingVersion = pendingOnType_.version;
+            const Json *result = message.find("result");
+            if (!result || !result->isArray() || message.find("error")) continue;
+            for (const Json &item : result->arrayValue) {
+                LspTextEdit edit;
+                if (!readTextEdit(item, &edit)) {
+                    events.onTypeFormatting.clear(); // never apply a partial format
+                    break;
+                }
+                events.onTypeFormatting.push_back(std::move(edit));
+            }
+        } else if (responseId == pendingFolding_.id) {
+            pendingFolding_.id = -1;
+            if (documentVersion(pendingFolding_.path) != pendingFolding_.version) continue;
+            events.foldingRangesAnswered = true;
+            events.foldingRangesPath = pendingFolding_.path;
+            events.foldingRangesVersion = pendingFolding_.version;
+            const Json *result = message.find("result");
+            if (!result || !result->isArray() || message.find("error")) continue;
+            // syntaxRangeProvider.ts:76-81,172-209. The editor must additionally
+            // validate endLine against its actual line count before using ranges.
+            auto &ranges = events.foldingRanges;
+            for (const Json &item : result->arrayValue) {
+                LspFoldingRange range;
+                if (!nonnegativeInt(item.find("startLine"), &range.startLine) ||
+                    !nonnegativeInt(item.find("endLine"), &range.endLine) ||
+                    range.startLine >= range.endLine) continue;
+                if (const Json *kind = item.find("kind")) range.kind = kind->asString();
+                ranges.push_back(std::move(range));
+            }
+            std::stable_sort(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) {
+                return a.startLine < b.startLine;
+            });
+            ranges.erase(std::unique(ranges.begin(), ranges.end(), [](const auto &a, const auto &b) {
+                return a.startLine == b.startLine;
+            }), ranges.end());
+        } else if (pendingCommands_.erase(responseId)) {
+            if (message.find("error")) events.commandErrors.push_back(responseError(message));
+        } else if (responseId == pendingResolveAction_) {
+            pendingResolveAction_ = -1;
+            LspCodeAction original = std::move(resolvingAction_);
+            if (!isCurrent(original)) continue;
+            events.codeActionResolveAnswered = true;
+            const Json *result = message.find("result");
+            if (!result || !result->isObject() || message.find("error")) {
+                events.codeActionError = responseError(message);
+                continue;
+            }
+            Json merged = Json::parse(original.rawJson);
+            for (const auto &[key, value] : result->objectValue) merged.set(key, value);
+            auto parsed = parseCodeActions(Json::makeArray().push(std::move(merged)).dump());
+            if (parsed.empty()) continue;
+            auto &action = parsed.front();
+            action.path = original.path;
+            action.version = original.version;
+            action.session = original.session;
+            action.needsResolve = false;
+            for (auto &edit : action.edits)
+                if (edit.version < 0) edit.version = documentVersion(edit.path);
+            if (isCurrent(action)) events.codeActionResolved = std::move(action);
+        } else if (responseId == pendingCodeActions_.id) {
+            pendingCodeActions_.id = -1;
+            if (documentVersion(pendingCodeActions_.path) != pendingCodeActions_.version) continue;
+            events.codeActionsPath = pendingCodeActions_.path;
+            events.codeActionsVersion = pendingCodeActions_.version;
+            events.codeActionsTriggerKind = pendingActionTriggerKind_;
             if (std::getenv("NIGHTCODE_LSP_TRACE")) {
                 FILE *trace = nullptr;
                 fopen_s(&trace, "D:\\\\Dev\\\\nightcode\\\\build\\\\lsp-codeactions.txt", "a");
@@ -1504,7 +1702,16 @@ LspEvents LspClient::pump() {
             events.codeActionsAnswered = true;
             const Json *result = message.find("result");
             if (!result || !result->isArray()) continue;
-            events.codeActions = parseCodeActions(result->dump());
+            for (auto &action : parseCodeActions(result->dump())) {
+                action.path = events.codeActionsPath;
+                action.version = events.codeActionsVersion;
+                action.session = session_;
+                action.needsResolve &= codeActionResolveProvider_;
+                for (auto &edit : action.edits)
+                    if (edit.version < 0) edit.version = documentVersion(edit.path);
+                if (isCurrent(action) && (action.appliesEdit() || !action.command.empty() || action.needsResolve))
+                    events.codeActions.push_back(std::move(action));
+            }
         }
     }
     return events;
