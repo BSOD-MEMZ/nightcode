@@ -19896,8 +19896,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");
             }
-            if (wParam == 57 && g_workspaceCheck) {
-                KillTimer(hwnd, 57);
+            if (wParam == 59 && g_workspaceCheck) {
+                KillTimer(hwnd, 59);
                 wchar_t directory[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, directory, MAX_PATH);
                 PathRemoveFileSpecW(directory);
@@ -24479,7 +24479,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_timelineCheck) SetTimer(g_main, 58, 1200, nullptr);
     if (g_foldCheck) SetTimer(g_main, 34, 900, nullptr);
     if (g_settingsCheck) SetTimer(g_main, 35, 900, nullptr);
-    if (g_workspaceCheck) SetTimer(g_main, 57, 3500, nullptr);
+    if (g_workspaceCheck) SetTimer(g_main, 59, 3500, nullptr);
     if (g_settingsUiCheck) SetTimer(g_main, 48, 900, nullptr);
     if (g_tabCheck) SetTimer(g_main, 36, 900, nullptr);
     if (g_codeActionCheck) SetTimer(g_main, 37, 1200, nullptr);
