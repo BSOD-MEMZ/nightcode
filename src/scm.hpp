@@ -83,6 +83,24 @@ GitResult gitPull(const std::wstring &repo);
 // `git fetch --all --prune`
 GitResult gitFetch(const std::wstring &repo);
 
+// ---- stash ---------------------------------------------------------------
+
+struct GitStash {
+    int index = -1;
+    std::string hash;
+    std::vector<std::string> parents; // base, index, optional untracked snapshot
+    std::wstring branchName;
+    std::wstring description;
+};
+// Keep the complete entry in the picker, not just the index. A concurrent push
+// can renumber every stash between listing them and accepting the selection.
+std::vector<GitStash> gitStashes(const std::wstring &repo, std::wstring *error = nullptr);
+GitResult gitStashPush(const std::wstring &repo, const std::wstring &message = {},
+                       bool includeUntracked = false, bool staged = false);
+GitResult gitStashApply(const std::wstring &repo, const GitStash &stash);
+GitResult gitStashPop(const std::wstring &repo, const GitStash &stash);
+GitResult gitStashDrop(const std::wstring &repo, const GitStash &stash);
+
 // ---- branches -------------------------------------------------------------
 
 struct GitBranch {

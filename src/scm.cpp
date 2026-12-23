@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <sstream>
@@ -384,6 +385,88 @@ GitResult gitPull(const std::wstring &repo) { return gitRun(repo, {L"pull"}, 300
 
 GitResult gitFetch(const std::wstring &repo) {
     return gitRun(repo, {L"fetch", L"--all", L"--prune"}, 300000);
+}
+
+namespace {
+
+bool isObjectId(const std::string &text) {
+    return (text.size() == 40 || text.size() == 64) &&
+           text.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+GitResult runStashAction(const std::wstring &repo, const std::wstring &action, const GitStash &stash) {
+    if (stash.index < 0 || !isObjectId(stash.hash)) return localFailure();
+    const std::wstring selector = L"stash@{" + std::to_wstring(stash.index) + L"}";
+    const GitResult current = gitRun(repo, {L"rev-parse", L"--verify", selector});
+    if (!current.ok) return current;
+    if (current.output != stash.hash + "\n" && current.output != stash.hash + "\r\n")
+        return localFailure(ERROR_REVISION_MISMATCH);
+    // Let Git perform pop, so a conflicted apply retains the original stash.
+    return gitRun(repo, {L"stash", action, selector}, 120000);
+}
+
+} // namespace
+
+std::vector<GitStash> gitStashes(const std::wstring &repo, std::wstring *error) {
+    // git.ts:373,1002-1026,2772-2774. NUL terminates each reflog entry; the
+    // selector itself (not its ordinal in the filtered result) is authoritative.
+    if (error) error->clear();
+    const GitResult result = gitRun(repo, {L"stash", L"list", L"--format=%H%n%P%n%gd%n%gs", L"-z"});
+    if (!result.ok) {
+        if (error) *error = result.error.empty() ? toUtf8Narrow(result.output) : result.error;
+        return {};
+    }
+    std::vector<GitStash> stashes;
+    std::istringstream records(result.output);
+    for (std::string record; std::getline(records, record, '\0');) {
+        std::istringstream fields(record);
+        std::string parents, selector, subject;
+        GitStash stash;
+        if (!std::getline(fields, stash.hash) || !isObjectId(stash.hash) ||
+            !std::getline(fields, parents) || !std::getline(fields, selector) ||
+            !selector.starts_with("stash@{") || !selector.ends_with('}')) continue;
+        const char *end = selector.data() + selector.size() - 1;
+        auto parsed = std::from_chars(selector.data() + 7, end, stash.index);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || stash.index < 0) continue;
+        std::istringstream parentList(parents);
+        for (std::string hash; parentList >> hash;) stash.parents.push_back(hash);
+        std::getline(fields, subject);
+        const bool wip = subject.starts_with("WIP on ");
+        const size_t colon = subject.find(':');
+        // Preserve custom reflog messages verbatim when there is no branch prefix.
+        if ((wip || subject.starts_with("On ")) && colon != std::string::npos) {
+            const size_t start = wip ? 7 : 3;
+            stash.branchName = toUtf8Narrow(subject.substr(start, colon - start));
+            subject.erase(0, colon + 1);
+            subject.erase(0, subject.find_first_not_of(" \t"));
+            if (wip) subject = "WIP (" + subject + ")";
+        }
+        stash.description = toUtf8Narrow(subject);
+        stashes.push_back(std::move(stash));
+    }
+    return stashes;
+}
+
+GitResult gitStashPush(const std::wstring &repo, const std::wstring &message,
+                       bool includeUntracked, bool staged) {
+    if ((includeUntracked && staged) || message.find(L'\0') != std::wstring::npos) return localFailure();
+    std::vector<std::wstring> args{L"stash", L"push"};
+    if (includeUntracked) args.push_back(L"-u");
+    if (staged) args.push_back(L"-S");
+    if (!message.empty()) args.insert(args.end(), {L"-m", message});
+    return gitRun(repo, args, 120000);
+}
+
+GitResult gitStashApply(const std::wstring &repo, const GitStash &stash) {
+    return runStashAction(repo, L"apply", stash);
+}
+
+GitResult gitStashPop(const std::wstring &repo, const GitStash &stash) {
+    return runStashAction(repo, L"pop", stash);
+}
+
+GitResult gitStashDrop(const std::wstring &repo, const GitStash &stash) {
+    return runStashAction(repo, L"drop", stash);
 }
 
 std::vector<GitBranch> gitBranches(const std::wstring &repo, std::wstring *error) {

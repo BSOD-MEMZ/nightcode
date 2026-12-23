@@ -241,6 +241,50 @@ int main() {
               "gitFileHistory follows a rename and reports each path");
     }
 
+    {
+        std::wstring error;
+        const std::wstring file = repo + L"\\renamed.txt";
+        const std::wstring extra = repo + L"\\local.txt";
+        check(nc::gitStashes(repo, &error).empty() && error.empty(), "new repository has no stashes");
+        check(writeFile(file, "edit one\n") && writeFile(extra, "untracked\n"), "prepare stash");
+        const std::wstring message = L"保留: a & b \"100%\"";
+        check(nc::gitStashPush(repo, message, true).ok && !std::filesystem::exists(extra) &&
+                  readFile(file).starts_with("one"), "stash tracked and untracked changes");
+        const auto initial = nc::gitStashes(repo, &error);
+        check(initial.size() == 1 && initial[0].index == 0 && initial[0].parents.size() == 3 &&
+                  initial[0].branchName == L"feature/x" && initial[0].description == message,
+              "parse branch, parents and literal UTF-8 stash message");
+        check(writeFile(file, "edit two\n") && nc::gitStashPush(repo).ok, "stash without a message");
+        const auto entries = nc::gitStashes(repo);
+        check(entries.size() == 2 && entries[0].description.starts_with(L"WIP (") &&
+                  entries[1].index == 1 && entries[1].description == message, "parse multiple NUL-separated stashes");
+        if (!initial.empty() && entries.size() == 2) {
+            check(!nc::gitStashDrop(repo, initial[0]).ok && nc::gitStashes(repo).size() == 2,
+                  "stale selection never drops the new top stash");
+            check(nc::gitStashApply(repo, entries[0]).ok && readFile(file).starts_with("edit two") &&
+                      nc::gitStashes(repo).size() == 2, "apply retains the stash");
+            check(!nc::gitStashPop(repo, entries[1]).ok && nc::gitStashes(repo).size() == 2 &&
+                      readFile(file).starts_with("edit two"),
+                  "pop refuses to overwrite a dirty file and keeps the stash");
+            // Git can still restore untracked files on a failed pop. Remove only
+            // the fixture we created before retrying the exact same selector.
+            if (std::filesystem::exists(extra)) {
+                check(readFile(extra).starts_with("untracked") && DeleteFileW(extra.c_str()),
+                      "clear partially restored untracked fixture");
+            }
+            check(nc::gitDiscard(repo, {L"renamed.txt"}).ok, "discard applied changes");
+            check(nc::gitStashPop(repo, entries[1]).ok && readFile(file).starts_with("edit one") &&
+                      readFile(extra).starts_with("untracked"), "pop by index restores both files");
+            check(nc::gitStashDrop(repo, entries[0]).ok && nc::gitStashes(repo).empty(),
+                  "drop removes the selected stash");
+            check(nc::gitStage(repo, {L"renamed.txt"}).ok && nc::gitStashPush(repo, L"staged", false, true).ok &&
+                      readFile(file).starts_with("one") && std::filesystem::exists(extra),
+                  "stash staged changes alone leaves the untracked file");
+        }
+        check(!nc::gitStashDrop(repo, {}).ok && !nc::gitStashPush(repo, {}, true, true).ok,
+              "refuse empty selections and incompatible stash modes");
+    }
+
     // A failing command must report git's own words, not just an exit code.
     const nc::GitResult nothing = nc::gitCommit(repo, L"  ");
     check(!nothing.ok, "an empty message is refused before git runs");
