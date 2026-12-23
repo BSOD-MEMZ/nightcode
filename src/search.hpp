@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -23,6 +25,8 @@ struct SearchRequest {
     bool useRegex = false;             // ECMAScript syntax via std::regex
     bool includeHidden = false;
     std::vector<std::string> includeExtensions;  // e.g. {".cpp", ".h"}; empty = all text
+    // Applied during enumeration, before the result limit. Called on the caller's thread.
+    std::function<bool(const std::wstring &)> acceptPath;
     size_t maxResults = 2000;
     size_t maxFileSize = 16u * 1024u * 1024u;    // skip bigger files
 };
@@ -32,7 +36,28 @@ struct SearchMatch {
     int line = 0;        // 1-based
     int column = 0;      // 1-based, in bytes
     std::string preview; // the matching line, trimmed to ~200 bytes
+    size_t offset = 0, length = 0, previewStart = 0;
+    uint64_t revision = 0; // reject a stale result even if the match still has the same offset
+    std::vector<std::string> captures; // whole match followed by $1 ... $9
 };
+
+// The same offsets, captures and preview for an open editor and a mapped disk file.
+// False means an invalid regex. The caller owns the text; no pointers escape.
+bool searchBuffer(const SearchRequest &request, const std::wstring &path, std::string_view text,
+                  std::vector<SearchMatch> *matches, size_t limit);
+std::string replacementFor(const SearchMatch &hit, const std::string &replacement,
+                           bool regex, bool preserveCase);
+struct SearchEdit {
+    size_t offset, length;
+    std::string text;
+};
+// Only the selected result rows may change. Edits are sorted in ascending byte order.
+bool planSearchEdits(std::string_view text, const std::vector<SearchMatch> &rows,
+                     const std::string &replacement, bool regex, bool preserveCase,
+                     std::vector<SearchEdit> *edits);
+bool applySearchEditsToFile(const std::wstring &path, const std::vector<SearchMatch> &rows,
+                            const std::string &replacement, bool regex, bool preserveCase,
+                            int *count);
 
 struct SearchResult {
     std::vector<SearchMatch> matches;

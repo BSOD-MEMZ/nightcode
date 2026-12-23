@@ -160,8 +160,8 @@ void scanLiteral(const char *haystack, size_t size, const std::string &needle,
                 equal = false;
         }
 
-        if (equal) onMatch(pos);
-        pos += 1;  // allow overlapping matches
+        if (equal && !onMatch(pos)) return;
+        pos += equal ? n : 1; // a replacement cannot consume the same bytes twice
     }
 }
 
@@ -240,7 +240,8 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
         uintmax_t size = entry.file_size(entryEc);
         if (entryEc || size == 0 || size > request.maxFileSize) continue;
 
-        files.push_back(entry.path().wstring());
+        if (!request.acceptPath || request.acceptPath(entry.path().native()))
+            files.push_back(entry.path().wstring());
     }
 
     if (files.empty()) {
@@ -277,37 +278,11 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
                 continue;
             }
 
-            // One matcher for search and replace: findMatchesInBuffer is what both
-            // use, so a hit here is exactly what replaceInFiles would rewrite.
-            std::vector<std::pair<size_t, size_t>> hits;
-            if (!findMatchesInBuffer(request, data, size, &hits, request.maxResults)) {
-                mapped.close();
-                return;  // invalid regex: caller sees an empty result
-            }
-
-            // Each worker owns one result vector; only this thread touches it.
-            std::vector<SearchMatch> &out = perWorker[workerId];
-            bool fileMatched = false;
-
-            auto record = [&](size_t offset) {
-                SearchMatch m;
-                m.path = path;
-                lineAndColumn(data, size, offset, &m.line, &m.column);
-                m.preview = linePreview(data, size, offset);
-                out.push_back(std::move(m));
-                fileMatched = true;
-                if (out.size() >= request.maxResults) truncated.store(true, std::memory_order_relaxed);
-            };
-
-            for (const auto &hit : hits) {
-                if (out.size() >= request.maxResults) {
-                    truncated.store(true, std::memory_order_relaxed);
-                    break;
-                }
-                record(hit.first);
-            }
-
-            if (fileMatched) matched.fetch_add(1, std::memory_order_relaxed);
+            auto &out = perWorker[workerId];
+            const size_t previous = out.size();
+            if (!searchBuffer(request, path, {data, size}, &out, request.maxResults)) return;
+            if (out.size() >= request.maxResults) truncated.store(true, std::memory_order_relaxed);
+            if (out.size() != previous) matched.fetch_add(1, std::memory_order_relaxed);
             mapped.close();
         }
     };
@@ -336,43 +311,81 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
     return result;
 }
 
-bool findMatchesInBuffer(const SearchRequest &request, const char *data, size_t size,
-                         std::vector<std::pair<size_t, size_t>> *out, size_t maxMatches) {
-    if (!out) return true;
-    out->clear();
-    if (request.query.empty() || size == 0) return true;
+namespace {
+using RegexMatch = std::match_results<const char *>;
+
+template<class Record>
+bool scanMatches(const SearchRequest &request, const char *data, size_t size, Record record) {
+    if (request.query.empty()) return true;
 
     if (request.useRegex) {
         std::string pattern = request.query;
         if (request.wholeWord) pattern = "\\b(?:" + pattern + ")\\b";
         auto flags = std::regex::ECMAScript;
         if (!request.caseSensitive) flags |= std::regex::icase;
-        std::regex re;
         try {
-            re = std::regex(pattern, flags);
+            const std::regex re(pattern, flags);
+            if (size == 0) return true;
+            for (std::cregex_iterator it(data, data + size, re), end; it != end; ++it) {
+                if (!record(static_cast<size_t>(it->position()), static_cast<size_t>(it->length()),
+                            &*it)) break;
+            }
         } catch (const std::regex_error &) {
             return false;
         }
-        const char *begin = data;
-        const char *end = data + size;
-        const char *search = begin;
-        std::match_results<const char *> match;
-        while (search < end && out->size() < maxMatches) {
-            if (!std::regex_search(search, end, match, re)) break;
-            const size_t offset = static_cast<size_t>(search - begin) +
-                                  static_cast<size_t>(match.position());
-            out->emplace_back(offset, static_cast<size_t>(match.length()));
-            const size_t advance = static_cast<size_t>(match.position() + match.length());
-            search += (advance > 0 ? advance : 1);
-        }
         return true;
     }
-
     scanLiteral(data, size, request.query, request.caseSensitive, request.wholeWord,
-                [&](size_t offset) {
-                    if (out->size() < maxMatches) out->emplace_back(offset, request.query.size());
-                });
+                [&](size_t offset) { return record(offset, request.query.size(), nullptr); });
     return true;
+}
+} // namespace
+
+bool findMatchesInBuffer(const SearchRequest &request, const char *data, size_t size,
+                         std::vector<std::pair<size_t, size_t>> *out, size_t maxMatches) {
+    if (!out) return true;
+    out->clear();
+    return scanMatches(request, data, size, [&](size_t pos, size_t len, const RegexMatch *) {
+        if (out->size() < maxMatches) out->emplace_back(pos, len);
+        return out->size() < maxMatches;
+    });
+}
+
+bool searchBuffer(const SearchRequest &request, const std::wstring &path, std::string_view text,
+                  std::vector<SearchMatch> *matches, size_t limit) {
+    size_t cursor = 0, lineStart = 0;
+    int line = 1;
+    const size_t first = matches->size();
+    uint64_t revision = 0;
+    return scanMatches(request, text.data(), text.size(), [&](size_t pos, size_t len, const RegexMatch *re) {
+        if (matches->size() >= limit) return false;
+        if (matches->size() == first) revision = std::hash<std::string_view>{}(text);
+        while (cursor < pos) {
+            if (text[cursor++] == '\n') { ++line; lineStart = cursor; }
+        }
+        SearchMatch m{path, line, static_cast<int>(pos - lineStart + 1)};
+        m.offset = pos;
+        m.length = len;
+        m.revision = revision;
+        size_t start = std::max(lineStart, pos > 100 ? pos - 100 : 0);
+        while (start < pos && (text[start] == ' ' || text[start] == '\t' ||
+                               (text[start] & 0xc0) == 0x80)) ++start;
+        size_t end = pos;
+        while (end < text.size() && end - start < 200 && text[end] != '\r' && text[end] != '\n') ++end;
+        m.preview = text.substr(start, end - start);
+        m.previewStart = pos - start;
+        // Avoid multiplying a large lookahead capture by the result limit.
+        if (re) {
+            size_t bytes = 0;
+            for (size_t i = 0; i < std::min<size_t>(10, re->size()); ++i) {
+                bytes += (*re)[i].length();
+                if (bytes > 4096) { m.captures.clear(); break; }
+                m.captures.push_back((*re)[i].str());
+            }
+        } else m.captures.emplace_back(text.substr(pos, len));
+        matches->push_back(std::move(m));
+        return matches->size() < limit;
+    });
 }
 
 namespace {
@@ -407,7 +420,8 @@ std::vector<std::wstring> collectSearchFiles(const SearchRequest &request,
         if (!extensionAllowed(entry.path(), request.includeExtensions)) continue;
         uintmax_t size = entry.file_size(entryEc);
         if (entryEc || size == 0 || size > request.maxFileSize) continue;
-        files.push_back(entry.path().wstring());
+        if (!request.acceptPath || request.acceptPath(entry.path().native()))
+            files.push_back(entry.path().wstring());
     }
     return files;
 }
@@ -434,8 +448,8 @@ bool readWholeFileBytes(const std::wstring &path, std::string *out) {
 // Writes through a sibling temp file and renames over the original, so an
 // interrupted replace cannot leave a truncated source file behind.
 bool writeFileAtomically(const std::wstring &path, const std::string &bytes) {
-    const std::wstring temp = path + L".ncreplace";
-    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    const std::wstring temp = path + L".ncreplace." + std::to_wstring(GetCurrentProcessId());
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
@@ -457,7 +471,7 @@ bool writeFileAtomically(const std::wstring &path, const std::string &bytes) {
 // Expands `$1`..`$9`, `$0` and `$$` from one regex match. Anything else after `$`
 // is copied verbatim, which is what JavaScript's String.replace does.
 std::string expandRegexReplacement(const std::string &replacement,
-                                   const std::match_results<const char *> &match) {
+                                   const std::vector<std::string> &match) {
     std::string out;
     out.reserve(replacement.size());
     for (size_t i = 0; i < replacement.size(); ++i) {
@@ -474,9 +488,8 @@ std::string expandRegexReplacement(const std::string &replacement,
         }
         if (next >= '0' && next <= '9') {
             const size_t group = static_cast<size_t>(next - '0');
-            if (group < match.size() && match[group].matched) {
-                out.append(match[group].first, match[group].second);
-            }
+            if (group < match.size()) out += match[group];
+            else { out.push_back('$'); out.push_back(next); }
             ++i;
             continue;
         }
@@ -487,6 +500,62 @@ std::string expandRegexReplacement(const std::string &replacement,
 
 }  // namespace
 
+std::string replacementFor(const SearchMatch &hit, const std::string &replacement,
+                           bool regex, bool preserveCase) {
+    std::string expanded = regex ? expandRegexReplacement(replacement, hit.captures) : replacement;
+    if (preserveCase && !hit.captures.empty()) return applyPreserveCase(hit.captures[0], expanded);
+    return expanded;
+}
+
+bool planSearchEdits(std::string_view text, const std::vector<SearchMatch> &rows,
+                     const std::string &replacement, bool regex, bool preserveCase,
+                     std::vector<SearchEdit> *edits) {
+    edits->clear();
+    std::vector<SearchEdit> plan;
+    const auto revision = std::hash<std::string_view>{}(text);
+    size_t end = 0;
+    for (const auto &m : rows) {
+        if (m.revision != revision || m.offset < end || m.offset > text.size() ||
+            m.length > text.size() - m.offset || m.captures.empty() ||
+            text.substr(m.offset, m.length) != m.captures.front()) return false;
+        end = m.offset + m.length;
+        auto expanded = replacementFor(m, replacement, regex, preserveCase);
+        if (expanded == m.captures.front()) continue;
+        // ECMAScript over bytes may match inside a UTF-8 character. Never write a split scalar.
+        auto boundary = [&](size_t p) { return p == text.size() || (text[p] & 0xc0) != 0x80; };
+        if (!boundary(m.offset) || !boundary(end) || (!expanded.empty() &&
+            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, expanded.data(),
+                                 static_cast<int>(expanded.size()), nullptr, 0))) return false;
+        plan.push_back({m.offset, m.length, std::move(expanded)});
+    }
+    *edits = std::move(plan);
+    return true;
+}
+
+bool applySearchEditsToFile(const std::wstring &path, const std::vector<SearchMatch> &rows,
+                            const std::string &replacement, bool regex, bool preserveCase,
+                            int *count) {
+    *count = 0;
+    std::string text;
+    if (!readWholeFileBytes(path, &text) || looksBinary(text.data(), text.size()) ||
+        (!text.empty() && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                                               static_cast<int>(text.size()), nullptr, 0))) return false;
+    std::vector<SearchEdit> plan;
+    if (!planSearchEdits(text, rows, replacement, regex, preserveCase, &plan)) return false;
+    if (plan.empty()) return true;
+    std::string output;
+    size_t cursor = 0;
+    for (const auto &edit : plan) {
+        output.append(text, cursor, edit.offset - cursor);
+        output += edit.text;
+        cursor = edit.offset + edit.length;
+    }
+    output.append(text, cursor);
+    if (!writeFileAtomically(path, output)) return false;
+    *count = static_cast<int>(plan.size());
+    return true;
+}
+
 ReplaceResult replaceInFiles(const SearchRequest &request, const std::string &replacement,
                              const ReplaceOptions &options) {
     ReplaceResult result;
@@ -496,108 +565,25 @@ ReplaceResult replaceInFiles(const SearchRequest &request, const std::string &re
     const std::vector<std::wstring> files = collectSearchFiles(request, nullptr, &cancelled);
     if (cancelled) return result;
 
-    // A bad pattern must be reported before any file is touched.
-    if (request.useRegex) {
-        std::string pattern = request.query;
-        if (request.wholeWord) pattern = "\\b(?:" + pattern + ")\\b";
-        auto flags = std::regex::ECMAScript;
-        if (!request.caseSensitive) flags |= std::regex::icase;
-        try {
-            std::regex probe(pattern, flags);
-            (void)probe;
-        } catch (const std::regex_error &) {
-            result.patternInvalid = true;
-            return result;
-        }
+    std::vector<SearchMatch> hits;
+    if (!searchBuffer(request, {}, {}, &hits, 0)) {
+        result.patternInvalid = true;
+        return result;
     }
-
-    for (const std::wstring &path : files) {
-        std::string bytes;
-        if (!readWholeFileBytes(path, &bytes) || bytes.empty()) continue;
-        if (looksBinary(bytes.data(), bytes.size())) continue;
-
-        std::string rewritten;
-        int replacedHere = 0;
-
-        if (request.useRegex) {
-            std::string pattern = request.query;
-            if (request.wholeWord) pattern = "\\b(?:" + pattern + ")\\b";
-            auto flags = std::regex::ECMAScript;
-            if (!request.caseSensitive) flags |= std::regex::icase;
-            std::regex re;
-            try {
-                re = std::regex(pattern, flags);
-            } catch (const std::regex_error &) {
-                result.patternInvalid = true;
-                return result;
-            }
-            const char *begin = bytes.data();
-            const char *end = begin + bytes.size();
-            const char *search = begin;
-            std::match_results<const char *> match;
-            std::string last;  // the tail copied verbatim
-            size_t copied = 0;
-            while (search < end) {
-                if (!std::regex_search(search, end, match, re)) break;
-                if (match.length() == 0) {
-                    // A zero-length match cannot be replaced sensibly: copy the byte
-                    // and move on, like the search path does.
-                    const size_t position = static_cast<size_t>(search - begin);
-                    rewritten.append(bytes, copied, position + 1 - copied);
-                    copied = position + 1;
-                    search = begin + copied;
-                    continue;
-                }
-                const size_t position =
-                    static_cast<size_t>(search - begin) + static_cast<size_t>(match.position());
-                if (position < copied) break;  // defensive: never go backwards
-                rewritten.append(bytes, copied, position - copied);
-                if (options.preserveCase) {
-                    const std::string matched(match[0].first, match[0].second);
-                    rewritten += nc::applyPreserveCase(matched, replacement);
-                } else {
-                    rewritten += options.regexCaptureGroups ? expandRegexReplacement(replacement, match)
-                                                            : replacement;
-                }
-                const size_t matchEnd =
-                    position + static_cast<size_t>(match.length());
-                copied = matchEnd;
-                search = begin + matchEnd;
-                ++replacedHere;
-            }
-            if (replacedHere == 0) continue;
-            rewritten.append(bytes, copied, bytes.size() - copied);
-        } else {
-            std::vector<std::pair<size_t, size_t>> hits;
-            if (!findMatchesInBuffer(request, bytes.data(), bytes.size(), &hits)) {
-                result.patternInvalid = true;
-                return result;
-            }
-            if (hits.empty()) continue;
-            rewritten.reserve(bytes.size() + hits.size() * replacement.size());
-            size_t copied = 0;
-            for (const auto &hit : hits) {
-                if (hit.first < copied) continue;  // overlapping match: skip it
-                rewritten.append(bytes, copied, hit.first - copied);
-                if (options.preserveCase) {
-                    rewritten += nc::applyPreserveCase(
-                        bytes.substr(hit.first, hit.second), replacement);
-                } else {
-                    rewritten += replacement;
-                }
-                copied = hit.first + hit.second;
-                ++replacedHere;
-            }
-            if (replacedHere == 0) continue;
-            rewritten.append(bytes, copied, bytes.size() - copied);
-        }
-
-        if (!writeFileAtomically(path, rewritten)) {
+    for (const auto &path : files) {
+        std::string text;
+        if (!readWholeFileBytes(path, &text) || looksBinary(text.data(), text.size())) continue;
+        hits.clear();
+        if (!searchBuffer(request, path, text, &hits, request.maxResults + 1) ||
+            hits.size() > request.maxResults) {
             result.failed.push_back(path);
             continue;
         }
-        result.replaced += replacedHere;
-        ++result.filesChanged;
+        if (hits.empty()) continue;
+        int count = 0;
+        if (!applySearchEditsToFile(path, hits, replacement, request.useRegex && options.regexCaptureGroups,
+                                    options.preserveCase, &count)) result.failed.push_back(path);
+        else if (count) { result.replaced += count; ++result.filesChanged; }
     }
     return result;
 }

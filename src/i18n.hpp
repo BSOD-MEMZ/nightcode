@@ -439,6 +439,7 @@ enum class Str {
     WordWrapOff,
     OpenFolderFirst,
     InvalidRegex,
+    ConfirmReplaceAll, ReplaceAllButton, ReplaceDirtyDetail, SearchResultsStale,
     ReplacedInFiles,
     SomeFilesFailed,
     Pushed,

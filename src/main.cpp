@@ -4441,7 +4441,9 @@ void searchSetEditMargins(HWND edit, int left, int right);
 // Search result row actions (defined below with the rest of the search view).
 void openSearchResultsInEditor();
 void dismissSearchFile(const SearchRow &entry);
-void replaceInSearchFile(const SearchRow &entry);
+void searchReplaceAll(const SearchRow *only = nullptr, bool confirmedByProbe = false);
+bool diskChangedSince(const Tab &tab);
+bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding);
 void buildSearchRows();
 // Defined further down, together with the rest of the find-in-files plumbing.
 void runFindInFilesWith(const std::string &query);
@@ -4569,8 +4571,9 @@ LRESULT CALLBACK searchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (wParam == VK_RETURN) return 0;
             break;
         case WM_KILLFOCUS:
-            searchRunFromEdits();
-            break;        case WM_PAINT: {
+            InvalidateRect(g_main, nullptr, FALSE);
+            break;
+        case WM_PAINT: {
             // Paint the control itself, then the placeholder over it, in one pass so
             // the field never flickers between the two.
             PAINTSTRUCT ps{};
@@ -4651,6 +4654,8 @@ void searchToggleCollapseAll() {
 }
 
 void searchRunFromEdits() {
+    KillTimer(g_main, 40);
+    g_searchDebounceArmed = false;
     searchEnsureEdits();
     const std::wstring query = searchEditText(g_searchQueryEdit);
     g_searchQuery.text = narrow(query);
@@ -4679,56 +4684,88 @@ void searchToggleFilterRows() {
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
-// Replace All: rewrites the files on disk, then re-runs the search so the tree
-// shows the new state (VS Code does the same).
-void searchReplaceAll() {
-    searchEnsureEdits();
-    const std::string query = narrow(searchEditText(g_searchQueryEdit));
-    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
-    if (query.empty()) return;
-    if (g_rootDir.empty()) {
-        g_statusMessage = nc::T(nc::Str::OpenFolderFirst);
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
+Tab *searchEditor(const std::wstring &path) {
+    for (Tab &tab : g_tabs) {
+        if (tab.mode <= EditorMarkdownEditor && tab.editor && !tab.path.empty() &&
+            _wcsicmp(tab.path.c_str(), path.c_str()) == 0) return &tab;
     }
+    return nullptr;
+}
 
-    nc::SearchRequest request;
-    g_searchQuery.text = query;
-    nc::applyQueryToRequest(g_searchQuery, &request);
-    request.query = query;
-    if (request.includeExtensions.empty()) {
-        request.includeExtensions = nc::sourceFileExtensions();
-        request.includeExtensions.push_back(".txt");
+// replaceService.ts: apply edits to the model, not an unrelated disk snapshot.
+// Unlike saving every model, a dirty buffer keeps its unsaved changes private.
+bool replaceEditorRows(Tab &tab, const std::vector<nc::SearchMatch> &rows,
+                       const std::string &replacement, bool regex, bool preserve, int *count) {
+    const HWND editor = tab.editor;
+    const bool dirty = tab.dirty || SendMessageW(editor, SCI_GETMODIFY, 0, 0);
+    if (SendMessageW(editor, SCI_GETREADONLY, 0, 0) || (!dirty && diskChangedSince(tab))) return false;
+    std::vector<nc::SearchEdit> plan;
+    if (!nc::planSearchEdits(editorText(editor), rows, replacement, regex, preserve, &plan)) return false;
+    if (plan.empty()) return true;
+    SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+    for (auto it = plan.rbegin(); it != plan.rend(); ++it) {
+        SendMessageW(editor, SCI_SETTARGETRANGE, it->offset, it->offset + it->length);
+        SendMessageW(editor, SCI_REPLACETARGET, it->text.size(), reinterpret_cast<LPARAM>(it->text.data()));
     }
-    request.root = g_rootDir;
+    SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+    *count = static_cast<int>(plan.size());
+    if (!dirty) {
+        if (diskChangedSince(tab) || !writeDocumentFor(editor, tab.path, tab.encoding)) return false;
+        recordDiskState(tab);
+    }
+    return true;
+}
 
-    nc::ReplaceOptions options;
-    options.preserveCase = false;
-    options.regexCaptureGroups = g_searchQuery.useRegex;
-    const nc::ReplaceResult result = nc::replaceInFiles(request, replacement, options);
-
-    if (result.patternInvalid) {
-        g_statusMessage = nc::T(nc::Str::InvalidRegex);
-    } else {
-        wchar_t message[200]{};
-        swprintf_s(message, nc::T(nc::Str::ReplacedInFiles), result.replaced,
-                   result.filesChanged);
-        g_statusMessage = message;
-        if (!result.failed.empty()) {
-            g_statusMessage += L"  (" + std::wstring(nc::T(nc::Str::SomeFilesFailed)) + L")";
+void searchReplaceAll(const SearchRow *only, bool confirmedByProbe) {
+    if (!g_searchReplaceVisible || searchEditText(g_searchQueryEdit).empty()) return;
+    if (g_searchDebounceArmed || g_searchQuery.text != narrow(searchEditText(g_searchQueryEdit))) {
+        searchRunFromEdits();
+        if (!g_searchFiles.empty()) g_statusMessage = nc::T(nc::Str::SearchResultsStale);
+        return; // do not use a stale row index after the refresh
+    }
+    if (g_searchFiles.empty()) return;
+    const std::wstring value = searchEditText(g_searchReplaceEdit);
+    const auto replacement = narrow(value);
+    const bool regex = g_searchQuery.useRegex, preserve = g_searchPreserveCase;
+    // Freeze exactly the reviewed rows before entering the modal's nested message loop.
+    std::vector<nc::SearchFileResult> files;
+    if (only) {
+        if (only->file < 0 || static_cast<size_t>(only->file) >= g_searchFiles.size()) return;
+        files.push_back(g_searchFiles[only->file]);
+        auto &matches = files.front().matches;
+        if (only->kind == SearchRow::Kind::Match) {
+            if (only->match < 0 || static_cast<size_t>(only->match) >= matches.size()) return;
+            matches = {matches[only->match]};
         }
+    } else files = g_searchFiles;
+    if (!only && !confirmedByProbe) {
+        wchar_t question[512]{};
+        const auto display = value.size() > 100 ? value.substr(0, 100) + L"…" : value;
+        swprintf_s(question, nc::T(nc::Str::ConfirmReplaceAll), nc::totalMatchCount(files),
+                   static_cast<int>(files.size()), display.c_str());
+        const bool dirty = std::any_of(files.begin(), files.end(), [](const auto &file) {
+            const Tab *tab = searchEditor(file.path);
+            return tab && tab->dirty;
+        });
+        if (showDialog(question, dirty ? nc::T(nc::Str::ReplaceDirtyDetail) : L"", nc::DialogIcon::Warning,
+                       {{nc::T(nc::Str::ReplaceAllButton), IDYES, true, false},
+                        {nc::T(nc::Str::Cancel), IDCANCEL, false, true}}, IDYES, IDCANCEL) != IDYES) return;
     }
-    // Reload any tab whose file just changed, so the editor never shows stale text.
-    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
-        Tab &tab = g_tabs[static_cast<size_t>(i)];
-        if (tab.mode != EditorText || tab.path.empty()) continue;
-        reloadTabFromDisk(i);
+    nc::ReplaceResult result;
+    for (const auto &file : files) {
+        int count = 0;
+        Tab *tab = searchEditor(file.path);
+        const bool ok = tab ? replaceEditorRows(*tab, file.matches, replacement, regex, preserve, &count)
+                            : nc::applySearchEditsToFile(file.path, file.matches, replacement, regex, preserve, &count);
+        if (!ok) result.failed.push_back(file.path);
+        else if (count) { result.replaced += count; ++result.filesChanged; }
     }
-    // Re-run the query first: refreshing sets its own status line, which would
-    // otherwise overwrite the "Replaced N in M files" report.
-    const std::wstring report = g_statusMessage;
     searchRunFromEdits();
-    g_statusMessage = report;
+    wchar_t message[200]{};
+    swprintf_s(message, nc::T(nc::Str::ReplacedInFiles), result.replaced, result.filesChanged);
+    g_statusMessage = message;
+    if (!result.failed.empty()) g_statusMessage += L" — " + std::wstring(nc::T(nc::Str::SomeFilesFailed)) +
+                                                 L": " + result.failed.front();
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -5044,12 +5081,14 @@ int paintSearchInputs(const Layout &l, int top) {
         if (g_searchIncludeEdit) {
             RECT field{g_searchFrame.include.left + S(1), g_searchFrame.include.top + S(1),
                        g_searchFrame.include.right - S(1), g_searchFrame.include.bottom - S(1)};
+            g_searchFrame.includeEdit = field;
             placeChild(g_searchIncludeEdit, field);
         }
         if (g_searchExcludeEdit) {
             RECT field{g_searchFrame.exclude.left + S(1), g_searchFrame.exclude.top + S(1),
                        g_searchFrame.excludeToggle.left - optionGap,
                        g_searchFrame.exclude.bottom - S(1)};
+            g_searchFrame.excludeEdit = field;
             placeChild(g_searchExcludeEdit, field);
         }
     }
@@ -5266,6 +5305,7 @@ void paintSearchRows(const Layout &l) {
         return;
     }
 
+    const std::string replacement = g_searchReplaceVisible ? narrow(searchEditText(g_searchReplaceEdit)) : "";
     int y = g_searchFrame.rowsTop - rowOffset;
     for (size_t k = static_cast<size_t>(firstRow); k < g_searchRows.size(); ++k) {
         if (y >= l.sidebar.bottom) break;
@@ -5352,32 +5392,19 @@ void paintSearchRows(const Layout &l) {
                              static_cast<float>(row));
                 }
 
-                if (showActions) {
-                    // Replace All in file (replace) and Dismiss (close), right
-                    // aligned: 20 px labels, 3 px apart (searchview.css:302-330).
-                    const int actionSize = S(g_theme.partTitleActionSize);
-                    const int actionTop = y + (row - actionSize) / 2;
-                    int x = rowRight - S(g_theme.searchActionBarPadRight);
-                    const char *icons[] = {"close", "replace"};
-                    for (const char *icon : icons) {
-                        RECT box{x - actionSize, actionTop, x, actionTop + actionSize};
-                        paintIconAction(box, icon, rectContains(box, g_mousePoint));
-                        g_searchRowActions.push_back(icon);
-                        g_searchRowActionRows.push_back(index);
-                        g_searchRowActionBoxes.push_back(box);
-                        x -= actionSize + S(3);
-                    }
-                }
             } else {
                 const nc::SearchFileResult &file =
                     g_searchFiles[static_cast<size_t>(entry.file)];
                 const nc::SearchMatch &match = file.matches[static_cast<size_t>(entry.match)];
                 const int contents = searchContentsLeft(l, entry.depth);
                 const std::wstring preview = widen(match.preview);
-                const int previewRight = rowRight - S(g_theme.searchBadgeMarginRight);
-                // The matched span is painted on editor.findMatchHighlightBackground
-                // (searchview.css:357-371), so draw the three runs separately.
-                const nc::PreviewSpan span = nc::findPreviewSpan(match.preview, g_searchQuery);
+                const int previewRight = rowRight - S(g_theme.searchBadgeMarginRight) -
+                    (hovered || selected ? (g_searchReplaceVisible ? 2 : 1) * (S(g_theme.partTitleActionSize) + S(3)) : 0);
+                g_renderTarget->PushAxisAlignedClip(D2D1::RectF(contents, y, std::max(contents, previewRight), y + row),
+                                                    D2D1_ANTIALIAS_MODE_ALIASED);
+                // searchResultsView.ts:456-463. Never re-find the first occurrence on a shared line.
+                const nc::PreviewSpan span{static_cast<int>(match.previewStart),
+                    static_cast<int>(std::min(match.length, match.preview.size() - match.previewStart)), true};
                 if (span.found && span.length > 0) {
                     const std::wstring before =
                         widen(match.preview.substr(0, static_cast<size_t>(span.start)));
@@ -5392,19 +5419,40 @@ void paintSearchRows(const Layout &l) {
                              beforeWidth + 1.0f, static_cast<float>(row));
                     RECT highlight{static_cast<int>(x + beforeWidth), y,
                                    static_cast<int>(x + beforeWidth + insideWidth), y + row};
-                    fillRect(highlight, g_theme.searchMatchHighlight);
+                    const bool replacing = !replacement.empty() && !match.captures.empty();
+                    fillRect(highlight, replacing ? g_theme.diffRemovedTextBackground : g_theme.searchMatchHighlight);
                     drawText(inside, g_fmtUi, labelColor, x + beforeWidth,
-                             static_cast<float>(y), insideWidth + 1.0f,
-                             static_cast<float>(row));
-                    drawText(after, g_fmtUi, labelColor, x + beforeWidth + insideWidth,
-                             static_cast<float>(y),
-                             std::max(0.0f, static_cast<float>(previewRight) - (x + beforeWidth +
-                                                                              insideWidth)),
-                             static_cast<float>(row));
+                             static_cast<float>(y), insideWidth + 1.0f, static_cast<float>(row));
+                    float next = x + beforeWidth + insideWidth;
+                    if (replacing) {
+                        fillRect(RECT{highlight.left, y + row / 2, highlight.right, y + row / 2 + S(1)}, labelColor);
+                        const auto inserted = widen(nc::replacementFor(match, replacement, g_searchQuery.useRegex,
+                                                                      g_searchPreserveCase));
+                        const float width = measureText(g_fmtUi, inserted);
+                        fillRect(RECT{highlight.right, y, static_cast<int>(next + width), y + row}, g_theme.diffInsertedTextBackground);
+                        drawText(inserted, g_fmtUi, labelColor, next, y, width + 1.0f, row);
+                        next += width;
+                    }
+                    drawText(after, g_fmtUi, labelColor, next, y, std::max(0.0f, previewRight - next), row);
                 } else {
                     drawText(preview, g_fmtUi, labelColor, static_cast<float>(contents),
                              static_cast<float>(y),
                              std::max(0, previewRight - contents), static_cast<float>(row));
+                }
+                g_renderTarget->PopAxisAlignedClip();
+            }
+            if ((hovered || selected) && entry.kind != SearchRow::Kind::Folder) {
+                const int actionSize = S(g_theme.partTitleActionSize);
+                const int actionTop = y + (row - actionSize) / 2;
+                int x = rowRight - S(g_theme.searchActionBarPadRight);
+                for (const char *icon : {"close", "replace"}) {
+                    RECT box{x - actionSize, actionTop, x, actionTop + actionSize};
+                    paintIconAction(box, icon, rectContains(box, g_mousePoint));
+                    g_searchRowActions.push_back(icon);
+                    g_searchRowActionRows.push_back(index);
+                    g_searchRowActionBoxes.push_back(box);
+                    if (!g_searchReplaceVisible) break;
+                    x -= actionSize + S(3); // searchview.css:324-326
                 }
             }
         }
@@ -5423,10 +5471,10 @@ bool searchHandleClick(const Layout &l, POINT pt) {
         RECT rect;
         HWND edit;
     };
-    const FieldSpec fields[] = {{g_searchFrame.query, g_searchQueryEdit},
-                                {g_searchFrame.replace, g_searchReplaceEdit},
-                                {g_searchFrame.include, g_searchIncludeEdit},
-                                {g_searchFrame.exclude, g_searchExcludeEdit}};
+    const FieldSpec fields[] = {{g_searchFrame.queryEdit, g_searchQueryEdit},
+                                {g_searchFrame.replaceEdit, g_searchReplaceEdit},
+                                {g_searchFrame.includeEdit, g_searchIncludeEdit},
+                                {g_searchFrame.excludeEdit, g_searchExcludeEdit}};
     for (const FieldSpec &field : fields) {
         if (field.rect.right <= field.rect.left) continue;
         if (!hit(field.rect)) continue;
@@ -5460,20 +5508,16 @@ bool searchHandleClick(const Layout &l, POINT pt) {
     } else if (g_searchFrame.messageVisible && hit(g_searchFrame.openInEditor)) {
         openSearchResultsInEditor();
         return true;
-    } else if (g_hoverSearchRowAction >= 0 && g_hoverSearchRowActionRow >= 0 &&
-               static_cast<size_t>(g_hoverSearchRowAction) < g_searchRowActions.size()) {
-        const std::string icon = g_searchRowActions[static_cast<size_t>(g_hoverSearchRowAction)];
-        const int row = g_hoverSearchRowActionRow;
-        if (row >= 0 && static_cast<size_t>(row) < g_searchRows.size()) {
-            const SearchRow &entry = g_searchRows[static_cast<size_t>(row)];
-            if (icon == "close") {
-                dismissSearchFile(entry);
-            } else if (icon == "replace") {
-                replaceInSearchFile(entry);
-            }
-        }
-        return true;
     } else {
+        for (size_t i = 0; i < g_searchRowActionBoxes.size(); ++i) {
+            if (!hit(g_searchRowActionBoxes[i])) continue;
+            const int row = g_searchRowActionRows[i];
+            if (row < 0 || static_cast<size_t>(row) >= g_searchRows.size()) return false;
+            const SearchRow entry = g_searchRows[row];
+            if (g_searchRowActions[i] == "close") dismissSearchFile(entry);
+            else if (g_searchRowActions[i] == "replace") searchReplaceAll(&entry);
+            return true;
+        }
         return false;
     }
     InvalidateRect(g_main, nullptr, FALSE);
@@ -5687,26 +5731,6 @@ void writeSidebarCheck() {
 
 // Writes `bytes` through a sibling temp file and renames over the original, so an
 // interrupted per-file replace cannot truncate a source file.
-bool writeTextFileAtomically(const std::wstring &path, const std::string &bytes) {
-    const std::wstring temp = path + L".ncreplace";
-    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    const BOOL ok = bytes.empty() || WriteFile(file, bytes.data(),
-                                               static_cast<DWORD>(bytes.size()), &written, nullptr);
-    CloseHandle(file);
-    if (!ok || written != bytes.size()) {
-        DeleteFileW(temp.c_str());
-        return false;
-    }
-    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(temp.c_str());
-        return false;
-    }
-    return true;
-}
-
 // "Open in editor": VS Code copies the current results into a new Search Editor.
 // Here that is an untitled buffer holding one "path:line: preview" per match.
 void openSearchResultsInEditor() {
@@ -5730,63 +5754,16 @@ void openSearchResultsInEditor() {
 // The Dismiss action of a file match row: drops that file from the tree.
 void dismissSearchFile(const SearchRow &entry) {
     if (entry.file < 0 || static_cast<size_t>(entry.file) >= g_searchFiles.size()) return;
-    g_searchFiles.erase(g_searchFiles.begin() + entry.file);
+    auto &matches = g_searchFiles[entry.file].matches;
+    if (entry.kind == SearchRow::Kind::Match && entry.match >= 0 && static_cast<size_t>(entry.match) < matches.size())
+        matches.erase(matches.begin() + entry.match);
+    else matches.clear();
+    if (matches.empty()) g_searchFiles.erase(g_searchFiles.begin() + entry.file);
+    g_searchSummary = nc::searchSummary(g_searchFiles, false);
     buildSearchRows();
     g_selectedTreeRow =
         std::clamp(g_selectedTreeRow, 0, std::max(0, static_cast<int>(g_searchRows.size()) - 1));
     g_listScroll = 0;
-    InvalidateRect(g_main, nullptr, FALSE);
-}
-
-// The Replace All action of a file match row: rewrites every match in that file with
-// the replace input's text. The matcher is the same one the search used
-// (findMatchesInBuffer), so the rows the tree showed are exactly what changes.
-void replaceInSearchFile(const SearchRow &entry) {
-    if (entry.file < 0 || static_cast<size_t>(entry.file) >= g_searchFiles.size()) return;
-    const std::wstring path = g_searchFiles[static_cast<size_t>(entry.file)].path;
-    std::vector<char> bytes;
-    if (!readWholeFile(path, &bytes)) {
-        g_statusMessage = nc::T(nc::Str::ReplaceFailed);
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
-    }
-    const std::string data(bytes.begin(), bytes.end());
-    nc::SearchRequest request;
-    nc::applyQueryToRequest(g_searchQuery, &request);
-    request.query = g_searchQuery.text;
-    std::vector<std::pair<size_t, size_t>> hits;
-    if (!nc::findMatchesInBuffer(request, data.data(), data.size(), &hits)) {
-        g_statusMessage = nc::T(nc::Str::InvalidRegex);
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
-    }
-    const std::string replacement = narrow(searchEditText(g_searchReplaceEdit));
-    std::string rewritten;
-    rewritten.reserve(data.size());
-    size_t copied = 0;
-    int replaced = 0;
-    for (const auto &hit : hits) {
-        if (hit.first < copied || hit.first + hit.second > data.size()) continue;
-        rewritten.append(data, copied, hit.first - copied);
-        rewritten += replacement;
-        copied = hit.first + hit.second;
-        ++replaced;
-    }
-    rewritten.append(data, copied, data.size() - copied);
-    if (replaced == 0 || rewritten == data) return;
-    if (!writeTextFileAtomically(path, rewritten)) {
-        g_statusMessage = nc::T(nc::Str::ReplaceFailed);
-        InvalidateRect(g_main, nullptr, FALSE);
-        return;
-    }
-    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
-        if (g_tabs[static_cast<size_t>(i)].path == path) reloadTabFromDisk(i);
-    }
-    wchar_t message[200]{};
-    swprintf_s(message, nc::T(nc::Str::Replaced), replaced);
-    const std::wstring report = message;
-    searchRunFromEdits();
-    g_statusMessage = report;
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -13763,25 +13740,34 @@ void runFindInFilesWith(const std::string &query) {
         request.root = cwd;
     }
 
-    const nc::SearchResult result = nc::findInFiles(request);
-    // Exclude globs and path-level include patterns are applied here: the scanner
-    // filters by extension and skips its own default directories, but a pattern like
-    // "src/*.cpp" or "*.min.js" cannot be expressed as an extension list.
-    std::vector<nc::SearchMatch> kept;
-    kept.reserve(result.matches.size());
-    for (const nc::SearchMatch &match : result.matches) {
-        if (!g_searchQuery.exclude.empty() &&
-            nc::globListMatches(g_searchQuery.exclude, match.path)) {
-            continue;
+    const fs::path root(request.root);
+    const auto included = [&](const std::wstring &path) {
+        const auto relative = fs::path(path).lexically_relative(root).wstring();
+        return !nc::globListMatches(g_searchQuery.exclude, relative) &&
+               (g_searchQuery.include.empty() || nc::globListMatches(g_searchQuery.include, relative));
+    };
+    request.includeHidden = !g_searchUseExcludes;
+    if (!g_searchQuery.include.empty()) request.includeExtensions.clear();
+    request.acceptPath = [&](const std::wstring &path) { return included(path) && !searchEditor(path); };
+    nc::SearchResult result;
+    bool valid = nc::searchBuffer(request, {}, {}, &result.matches, 0);
+    if (valid && !g_rootDir.empty()) result = nc::findInFiles(request);
+    if (valid) {
+        for (const auto &tab : g_tabs) {
+            if (tab.path.empty() || searchEditor(tab.path) != &tab || !included(tab.path)) continue;
+            if (!nc::searchBuffer(request, tab.path, editorText(tab.editor), &result.matches,
+                                  result.matches.size() + request.maxResults)) { valid = false; break; }
         }
-        if (!g_searchQuery.include.empty() &&
-            g_searchQuery.include.find('/') != std::string::npos &&
-            !nc::globListMatches(g_searchQuery.include, match.path)) {
-            continue;
-        }
-        kept.push_back(match);
     }
-    g_searchResults = std::move(kept);
+    if (!valid) result.matches.clear();
+    std::sort(result.matches.begin(), result.matches.end(), [](const auto &a, const auto &b) {
+        return a.path == b.path ? a.offset < b.offset : a.path < b.path;
+    });
+    if (result.matches.size() > request.maxResults) {
+        result.matches.resize(request.maxResults);
+        result.truncated = true;
+    }
+    g_searchResults = std::move(result.matches);
     g_showingResults = true;
     g_activityIndex = 1;
     g_selectedTreeRow = 0;
@@ -13792,10 +13778,10 @@ void runFindInFilesWith(const std::string &query) {
     // depth 1; the tree layout inserts folder rows (buildSearchRows).
     g_searchFiles = nc::groupSearchResults(g_searchResults);
     buildSearchRows();
-    g_searchSummary = nc::searchSummary(g_searchFiles, result.truncated);
+    g_searchSummary = valid ? nc::searchSummary(g_searchFiles, result.truncated) : nc::T(nc::Str::InvalidRegex);
 
     wchar_t status[200];
-    swprintf_s(status, L"%s  %d F  %.0f ms", g_searchSummary.c_str(), result.filesMatched,
+    swprintf_s(status, L"%s  %d F  %.0f ms", g_searchSummary.c_str(), static_cast<int>(g_searchFiles.size()),
                result.elapsedMs);
     g_statusMessage = status;
 
@@ -13834,7 +13820,7 @@ void openSearchResult(size_t fileIndex, size_t matchIndex) {
     const Sci_Position lineStart = static_cast<Sci_Position>(SendMessageW(
         g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(m.line - 1), 0));
     if (lineStart >= 0) {
-        const int length = static_cast<int>(g_searchQuery.text.size());
+        const int length = static_cast<int>(m.length);
         SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(lineStart + (m.column - 1)),
                      static_cast<LPARAM>(lineStart + (m.column - 1) + length));
     }
@@ -19378,9 +19364,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 if (source == g_searchQueryEdit || source == g_searchIncludeEdit ||
                     source == g_searchExcludeEdit || source == g_searchReplaceEdit) {
-                    // Debounce: typing must not spawn `git`-less directory walks on
-                    // every keystroke, so the search runs once the user pauses.
-                    if (!g_searchDebounceArmed) {
+                    if (source == g_searchReplaceEdit) {
+                        // Preview is computed from stored captures, never rescan dismissed hits.
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    } else {
                         g_searchDebounceArmed = true;
                         SetTimer(hwnd, 40, 350, nullptr);
                     }
@@ -20176,6 +20163,20 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     std::fprintf(file, "root=%s replace_visible=%d filters_visible=%d\n",
                                  narrow(g_rootDir).c_str(), g_searchReplaceVisible ? 1 : 0,
                                  g_searchFiltersVisible ? 1 : 0);
+                    // Optional throwaway fixtures exercise the real dirty-buffer/undo path.
+                    const auto probeTab = [](const wchar_t *name, const char *suffix) -> HWND {
+                        const auto path = (fs::path(g_rootDir) / name).wstring();
+                        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
+                        openFile(path);
+                        auto *tab = searchEditor(path);
+                        if (!tab || tab->dirty) return nullptr;
+                        if (*suffix) SendMessageW(tab->editor, SCI_APPENDTEXT, strlen(suffix), reinterpret_cast<LPARAM>(suffix));
+                        return tab->editor;
+                    };
+                    HWND dirty = probeTab(L"probe-dirty.txt", " alpha unsaved");
+                    HWND other = probeTab(L"probe-unrelated.txt", " unrelated unsaved");
+                    HWND clean = probeTab(L"probe-clean.txt", "");
+                    const auto before = editorText(dirty), unrelated = editorText(other), saved = editorText(clean);
                     SetWindowTextW(g_searchQueryEdit, L"alpha");
                     SetWindowTextW(g_searchIncludeEdit, L"*.txt");
                     g_searchReplaceVisible = true;
@@ -20192,9 +20193,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     // Replace All through the view's own button path.
                     SetWindowTextW(g_searchReplaceEdit, L"OMEGA");
-                    searchReplaceAll();
+                    searchReplaceAll(nullptr, true);
                     std::fprintf(file, "after_replace results=%zu status=%s\n",
                                  g_searchResults.size(), narrow(g_statusMessage).c_str());
+                    if (dirty && other && clean) {
+                        const bool applied = editorText(dirty).ends_with(" OMEGA unsaved") &&
+                            SendMessageW(dirty, SCI_GETMODIFY, 0, 0);
+                        const bool untouched = editorText(other) == unrelated && SendMessageW(other, SCI_GETMODIFY, 0, 0);
+                        const bool written = editorText(clean) != saved && !SendMessageW(clean, SCI_GETMODIFY, 0, 0);
+                        SendMessageW(dirty, SCI_UNDO, 0, 0);
+                        SendMessageW(clean, SCI_UNDO, 0, 0);
+                        std::fprintf(file, "dirty=%d unrelated=%d clean=%d dirtyUndo=%d cleanUndo=%d\n",
+                                     applied, untouched, written, editorText(dirty) == before, editorText(clean) == saved);
+                        SendMessageW(clean, SCI_REDO, 0, 0);
+                        SendMessageW(dirty, SCI_UNDO, 0, 0);
+                        SendMessageW(other, SCI_UNDO, 0, 0);
+                    }
                     std::fclose(file);
                 }
                 writeDiagnostics(std::wstring(directory) + L"\\nightcode-diag.txt");

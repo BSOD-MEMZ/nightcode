@@ -1786,6 +1786,13 @@ constexpr Entry kStrings[] = {
      L"正则表达式无效",
      L"規則運算式無效",
      L"正規表現が無効です"}, // InvalidRegex
+    {L"Replace %d occurrences across %d files with '%s'?", L"是否将 %d 个匹配项（共 %d 个文件）替换为“%s”？",
+     L"要將 %d 個相符項目（共 %d 個檔案）取代為「%s」嗎？", L"%d 件の一致（%d ファイル）を '%s' に置換しますか?"},
+    {L"Replace All", L"全部替换", L"全部取代", L"すべて置換"},
+    {L"Editors with unsaved changes will not be saved by Replace All.", L"已有未保存更改的编辑器只修改缓冲区，不会由“全部替换”保存。",
+     L"有未儲存變更的編輯器只修改緩衝區，不會由「全部取代」儲存。", L"未保存の変更があるエディターは、すべて置換を実行しても保存されません。"},
+    {L"Search results changed. Review the results and try again.", L"搜索结果已更改，请检查后重试。",
+     L"搜尋結果已變更，請檢查後重試。", L"検索結果が変更されました。確認してから再試行してください。"},
     {L"Replaced %d in %d files",
      L"已替换 %d 处，涉及 %d 个文件",
      L"已取代 %d 處，涉及 %d 個檔案",

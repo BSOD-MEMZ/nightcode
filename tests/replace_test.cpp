@@ -176,6 +176,42 @@ int main() {
               "a query with no match leaves everything alone");
     }
 
+    {
+        const auto path = root + L"\\review.txt";
+        const std::string original = "foo Foo FOO\r\n";
+        writeFile(path, original);
+        auto request = requestFor(root, "(foo)");
+        request.useRegex = true;
+        std::vector<nc::SearchMatch> rows;
+        check(nc::searchBuffer(request, path, original, &rows, 10) && rows.size() == 3,
+              "collect source ranges and captures");
+        if (rows.size() == 3) {
+            check(rows[1].previewStart == 4 && rows[2].offset == 8, "same-line ranges are distinct");
+            rows.erase(rows.begin() + 1);
+            int count = 0;
+            check(nc::applySearchEditsToFile(path, rows, "$1bar", true, true, &count) && count == 2,
+                  "replace only reviewed hits with both captures and preserve case");
+            check(readFile(path) == "foobar Foo FOOBAR\r\n", "preserve dismissed hit and EOL");
+            writeFile(path, original + "external change");
+            check(!nc::applySearchEditsToFile(path, rows, "x", true, false, &count) && count == 0 &&
+                  readFile(path) == original + "external change", "refuse stale disk results");
+            std::vector<nc::SearchEdit> edits;
+            check(!nc::planSearchEdits(original + "unsaved", rows, "x", true, false, &edits) &&
+                  edits.empty(), "refuse stale editor results without partial edits");
+        }
+        request.query = "(";
+        check(!nc::searchBuffer(request, {}, {}, &rows, 0), "reject invalid regex before enumeration");
+        request.query = "(?=Foo)";
+        request.caseSensitive = true;
+        rows.clear();
+        check(nc::searchBuffer(request, path, original, &rows, 10) && rows.size() == 1 &&
+              rows[0].offset == 4 && rows[0].length == 0, "zero-width assertions advance once");
+        request.query = "foo";
+        request.acceptPath = [&](const auto &p) { return p == path; };
+        const auto filtered = nc::findInFiles(request);
+        check(filtered.matches.size() == 1 && filtered.matches[0].path == path, "apply path filter before scanning");
+    }
+
     // Clean up.
     std::wstring cleanup = L"cmd.exe /c rmdir /s /q \"" + root + L"\"";
     {
