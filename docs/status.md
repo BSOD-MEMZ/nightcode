@@ -2,7 +2,21 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-Last updated after the "sidebar search + git" round: the search view and the Source Control
+## 2026-12-23 — P0/P1 handoff (`c62a145`)
+
+- **Search:** Replace All confirms the result set. File and match actions use the same stored ranges, regex captures and Preserve Case setting. Open editors get one undo group each. Existing dirty buffers are not saved by Replace All; normal auto-save still applies. Closed files are checked against the search snapshot; stale or non-UTF-8 files can be refused. This is not a workspace-wide atomic undo.
+- **Files:** the status bar can reopen/save UTF-32 and BOM-less UTF-16/32. Lossy manual saves require confirmation; unattended writes refuse loss. `files.encoding` and `files.autoGuessEncoding` support language overrides. Guessing is heuristic. Workspace notifications drive Explorer and the Ctrl+P index; user settings reload on external edits. Keeping a conflicting buffer does not authorize overwriting disk.
+- **Editor:** Ctrl+R lists recent files and folders. Ctrl+Tab / Ctrl+Shift+Tab cycle the active group's MRU until Ctrl is released. Alt+click adds/removes carets; Shift+Alt extends a rectangle. Selection → Column Selection Mode also supports Shift+arrow keys.
+- **LSP:** code actions can resolve, apply version-checked edits and execute server commands. Server-initiated edits require approval. `editor.formatOnType` is opt-in. `editor.foldingStrategy` supports `auto` (provider with lexer fallback) and `indentation`. Only one server runs at a time.
+- **Git:** clone, remote management and stash commands are wired through the command palette and SCM menu. Save and Stash waits for disk writes. Blame and conflict parsing are model-only on master.
+
+**Verification:** the full suite passed before the final integrations. Later targeted tests passed for settings, i18n, LSP and model ranges. `--tabs-check`, `--workspace-check`, `--search-check` and `python tests/lsp_ui_probe.py build/NightCode.exe` exercised the UI. Use a disposable folder for `--search-check` (rewrites files); `--workspace-check` observes externally supplied changes, not a self-contained test. Rebuild and rerun `tests/run.ps1` and the Git UI checks on a disposable repository before release. The final Git UI merge has not had a full build/regression run.
+
+**Resume:** inspect `git worktree list` and `git status` in both detached worktrees before cleanup. `build/git-ui-work` has unfinished conflict UI changes; its earlier commits were cherry-picked. `build/snippet-work` contains `d849a2e`, `0e4befb` and unfinished integration. Neither worktree is disposable. See [remaining gaps](vscode-feature-gaps.md). This section supersedes conflicting earlier notes below.
+
+## Earlier snapshot
+
+After the "sidebar search + git" round: the search view and the Source Control
 container were rebuilt against the VS Code **1.148.0** source tree (a local checkout under
 `build/vscode-ref/`, the same version as the installed build), because the user asked for a
 1:1 copy of both surfaces and the earlier versions were approximations. Concretely: the
