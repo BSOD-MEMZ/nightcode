@@ -65,6 +65,17 @@ GitResult gitCommit(const std::wstring &repo, const std::wstring &message,
 
 // ---- remote ---------------------------------------------------------------
 
+// VS Code's Clone chooses a new child of the selected parent, never an existing
+// directory. Returns its absolute path on success. Git handles authentication.
+GitResult gitClone(const std::wstring &url, const std::wstring &parentFolder,
+                   std::wstring *clonedPath, bool recursive = false, const std::wstring &ref = {});
+// Only names cross the UI boundary: never expose remote URLs from user config.
+std::vector<std::wstring> gitRemotes(const std::wstring &repo, std::wstring *error = nullptr);
+GitResult gitAddRemote(const std::wstring &repo, const std::wstring &name, const std::wstring &url);
+GitResult gitSetRemoteUrl(const std::wstring &repo, const std::wstring &name, const std::wstring &url);
+GitResult gitRenameRemote(const std::wstring &repo, const std::wstring &name, const std::wstring &newName);
+GitResult gitRemoveRemote(const std::wstring &repo, const std::wstring &name);
+
 // `git push`; `setUpstream` adds `--set-upstream origin <branch>` for a branch that
 // has no upstream yet (VS Code's "Publish Branch").
 GitResult gitPush(const std::wstring &repo, bool setUpstream);

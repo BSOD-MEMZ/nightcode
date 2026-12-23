@@ -7,6 +7,7 @@
 // unstage, commit, discard, branch. When git is missing the test reports that and
 // passes, because the missing binary is not a code defect.
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -92,8 +93,11 @@ int main() {
     GetTempPathW(MAX_PATH, tempRoot);
     wchar_t repoPath[MAX_PATH]{};
     swprintf_s(repoPath, L"%snc-scm-test-%lu", tempRoot, GetCurrentProcessId());
-    CreateDirectoryW(repoPath, nullptr);
-    const std::wstring repo = repoPath;
+    // Never reuse or remove a pre-existing folder left by another process.
+    if (!CreateDirectoryW(repoPath, nullptr)) return 1;
+    const std::wstring root = repoPath;
+    const std::wstring repo = root + L"\\sample & 100%.git";
+    if (!CreateDirectoryW(repo.c_str(), nullptr)) return 1;
 
     auto git = [&repo](std::vector<std::wstring> args, unsigned long timeout = 30000) {
         return nc::gitRun(repo, std::move(args), timeout);
@@ -246,23 +250,46 @@ int main() {
               !badRef.output.empty(),
           "git's stderr reaches the caller");
 
-    // Clean up: remove the temporary tree.
-    std::wstring cleanup = L"cmd.exe /c rmdir /s /q \"" + repo + L"\"";
     {
-        STARTUPINFOW startup{sizeof(startup)};
-        startup.dwFlags = STARTF_USESHOWWINDOW;
-        startup.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION process{};
-        std::vector<wchar_t> writable(cleanup.begin(), cleanup.end());
-        writable.push_back(L'\0');
-        if (CreateProcessW(nullptr, writable.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                           nullptr, nullptr, &startup, &process)) {
-            WaitForSingleObject(process.hProcess, 15000);
-            CloseHandle(process.hProcess);
-            CloseHandle(process.hThread);
-        }
+        // Only local paths: no transport, signing or Git credential interaction.
+        const std::wstring parent = root + L"\\clone target";
+        const std::wstring first = parent + L"\\sample & 100%";
+        std::wstring cloned;
+        check(nc::gitClone(repo, parent, &cloned).ok && cloned == first,
+              "clone derives an unquoted name without the .git suffix");
+        check(readFile(first + L"\\renamed.txt").starts_with("one"), "clone checks out the worktree");
+        check(nc::gitClone(repo + L"\\", parent, &cloned, false, L"main").ok &&
+                  cloned == first + L"-1" && nc::gitCurrentBranch(cloned) == L"main",
+              "clone skips an existing destination and honors the requested branch");
+        check(!nc::gitClone(L"--bare", parent, &cloned).ok && cloned.empty(),
+              "clone refuses an option instead of a repository");
+        check(!nc::gitClone(root + L"\\missing", parent, &cloned).ok && cloned.empty() &&
+                  !std::filesystem::exists(parent + L"\\missing"), "failed local clone has no result");
+        std::wstring error = L"old";
+        check(nc::gitRemotes(first, &error) == std::vector<std::wstring>{L"origin"} && error.empty(),
+              "clone creates the origin remote");
+        check(nc::gitAddRemote(repo, L"backup", first).ok, "add remote with spaces and metacharacters");
+        check(nc::gitRemotes(repo) == std::vector<std::wstring>{L"backup"}, "list names, not URLs");
+        check(!nc::gitAddRemote(repo, L"--mirror", first).ok &&
+                  !nc::gitSetRemoteUrl(repo, L"backup", L"https://user:secret@example.invalid/repo").ok,
+              "refuse options and embedded credentials before calling Git");
+        check(nc::gitRenameRemote(repo, L"backup", L"mirror").ok &&
+                  nc::gitRemotes(repo) == std::vector<std::wstring>{L"mirror"}, "rename remote");
+        check(nc::gitSetRemoteUrl(repo, L"mirror", parent).ok &&
+                  git({L"config", L"--get", L"remote.mirror.url"}).output.starts_with(narrow(parent)),
+              "set remote URL without contacting it");
+        check(nc::gitRemoveRemote(repo, L"mirror").ok && nc::gitRemotes(repo).empty(), "remove remote");
     }
-    (void)narrow;
+
+    // All worktrees are children of the fresh, private test root.
+    // Git stores read-only loose objects. MinGW's remove_all won't unlink them.
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file() && (GetFileAttributesW(entry.path().c_str()) & FILE_ATTRIBUTE_READONLY))
+            SetFileAttributesW(entry.path().c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
+    std::filesystem::remove_all(root, ec);
+    check(!ec, "clean up temporary repositories");
 
     if (failures == 0) {
         std::printf("all scm tests passed\n");

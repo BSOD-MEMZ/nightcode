@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
 #include <thread>
 
@@ -246,6 +247,129 @@ GitResult gitCommit(const std::wstring &repo, const std::wstring &message,
     if (options.signOff) args.push_back(L"--signoff");
     // Committing runs hooks, which can be slow but should never hang forever.
     return gitRun(repo, args, 120000);
+}
+
+namespace {
+
+// Local validation failures don't have Git stderr. Use the OS's localized reason.
+GitResult localFailure(DWORD code = ERROR_INVALID_PARAMETER) {
+    GitResult result;
+    wchar_t message[512]{};
+    FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                   code, 0, message, static_cast<DWORD>(std::size(message)), nullptr);
+    result.error = message;
+    while (!result.error.empty() && (result.error.back() == L'\r' || result.error.back() == L'\n'))
+        result.error.pop_back();
+    if (result.error.empty()) result.error = std::to_wstring(code);
+    return result;
+}
+
+bool validGitOperand(const std::wstring &value) {
+    return !value.empty() && value.front() != L'-' && value.find_first_of(L"\r\n") == std::wstring::npos &&
+           value.find(L'\0') == std::wstring::npos;
+}
+
+// Do not pass credential-bearing URLs on the command line or persist them in
+// .git/config. SSH usernames (git@host:path and ssh://git@host/path) are fine.
+bool validRemoteSource(const std::wstring &url) {
+    if (!validGitOperand(url) || iswspace(url.front()) || iswspace(url.back())) return false;
+    const size_t scheme = url.find(L"://");
+    if (scheme == std::wstring::npos) return url.find(L"::") == std::wstring::npos;
+    const std::wstring protocol = url.substr(0, scheme);
+    const bool ssh = _wcsicmp(protocol.c_str(), L"ssh") == 0;
+    if (!ssh && _wcsicmp(protocol.c_str(), L"http") && _wcsicmp(protocol.c_str(), L"https") &&
+        _wcsicmp(protocol.c_str(), L"git") && _wcsicmp(protocol.c_str(), L"file")) return false;
+    if (url.find_first_of(L"?#\\") != std::wstring::npos) return false;
+    const size_t host = scheme + 3;
+    const std::wstring authority = url.substr(host, url.find(L'/', host) - host);
+    const size_t at = authority.rfind(L'@');
+    return at == std::wstring::npos || (ssh && authority.substr(0, at).find_first_of(L":@%") == std::wstring::npos);
+}
+
+// git.ts:431-442. A remote-derived name must always remain a single safe
+// component, even for malformed names, UNC paths and encoded separators.
+std::wstring cloneFolderName(std::wstring url) {
+    while (!url.empty() && (url.back() == L'/' || url.back() == L'\\')) url.pop_back();
+    std::wstring name = url.substr(url.find_last_of(L"/\\:") + 1);
+    if (name.ends_with(L".git")) name.resize(name.size() - 4);
+    if (url.find(L"://") != std::wstring::npos) {
+        for (size_t i = 0; (i = name.find(L"%20", i)) != std::wstring::npos; ++i)
+            name.replace(i, 3, L" ");
+    }
+    if (name.empty() || name.back() == L'.' || name.back() == L' ' ||
+        name.find_first_of(L"<>\"|?*") != std::wstring::npos) return L"repository";
+    return name;
+}
+
+} // namespace
+
+GitResult gitClone(const std::wstring &url, const std::wstring &parentFolder,
+                   std::wstring *clonedPath, bool recursive, const std::wstring &ref) {
+    if (clonedPath) clonedPath->clear();
+    if (!validRemoteSource(url) || parentFolder.empty() || (!ref.empty() && !validGitOperand(ref)))
+        return localFailure();
+    std::error_code ec;
+    const auto parent = std::filesystem::absolute(parentFolder, ec);
+    if (ec) return localFailure(ec.value());
+    std::filesystem::create_directories(parent, ec);
+    if (ec) return localFailure(ec.value());
+    const std::wstring name = cloneFolderName(url);
+    for (int i = 0; i < 20; ++i) {
+        const auto path = parent / (i == 0 ? name : name + L"-" + std::to_wstring(i));
+        // Reserve a new directory atomically, so a pre-existing empty folder is
+        // never taken over. Git may leave partial files on failure; don't delete them.
+        if (!CreateDirectoryW(path.c_str(), nullptr)) {
+            const DWORD code = GetLastError();
+            if (code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS) continue;
+            return localFailure(code);
+        }
+        std::vector<std::wstring> args{L"clone", L"--progress"};
+        if (recursive) args.push_back(L"--recursive");
+        if (!ref.empty()) args.insert(args.end(), {L"--branch", ref});
+        args.insert(args.end(), {L"--", url, path.wstring()});
+        GitResult result = gitRun(parent.wstring(), args, 300000);
+        if (result.ok && clonedPath) *clonedPath = path.wstring();
+        if (!result.ok) RemoveDirectoryW(path.c_str()); // empty reservation only
+        return result;
+    }
+    return localFailure(ERROR_ALREADY_EXISTS);
+}
+
+std::vector<std::wstring> gitRemotes(const std::wstring &repo, std::wstring *error) {
+    if (error) error->clear();
+    const GitResult result = gitRun(repo, {L"remote"});
+    if (!result.ok) {
+        if (error) *error = result.error.empty() ? toUtf8Narrow(result.output) : result.error;
+        return {};
+    }
+    std::vector<std::wstring> names;
+    std::istringstream lines(result.output);
+    for (std::string name; std::getline(lines, name);) {
+        if (!name.empty() && name.back() == '\r') name.pop_back();
+        if (!name.empty() && name.find_first_of(" \t") == std::string::npos)
+            names.push_back(toUtf8Narrow(name));
+    }
+    return names;
+}
+
+GitResult gitAddRemote(const std::wstring &repo, const std::wstring &name, const std::wstring &url) {
+    if (!validGitOperand(name) || !validRemoteSource(url)) return localFailure();
+    return gitRun(repo, {L"remote", L"add", L"--", name, url});
+}
+
+GitResult gitSetRemoteUrl(const std::wstring &repo, const std::wstring &name, const std::wstring &url) {
+    if (!validGitOperand(name) || !validRemoteSource(url)) return localFailure();
+    return gitRun(repo, {L"remote", L"set-url", L"--", name, url});
+}
+
+GitResult gitRenameRemote(const std::wstring &repo, const std::wstring &name, const std::wstring &newName) {
+    if (!validGitOperand(name) || !validGitOperand(newName)) return localFailure();
+    return gitRun(repo, {L"remote", L"rename", L"--", name, newName});
+}
+
+GitResult gitRemoveRemote(const std::wstring &repo, const std::wstring &name) {
+    if (!validGitOperand(name)) return localFailure();
+    return gitRun(repo, {L"remote", L"remove", L"--", name});
 }
 
 GitResult gitPush(const std::wstring &repo, bool setUpstream) {
