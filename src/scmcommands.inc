@@ -176,7 +176,8 @@ void createStash(const std::wstring &repo, int command) {
             {{T(Str::GitSaveStash), IDYES, true, false}, {T(Str::GitStashAnyway), IDNO, false, false},
              {T(Str::Cancel), IDCANCEL, false, true}}, IDYES, IDCANCEL);
         if (save == IDCANCEL) return;
-        if (save == IDYES) for (int i : dirty) if (!saveTab(i, false)) return;
+        // A queued format-on-save is not a completed disk write.
+        if (save == IDYES) for (int i : dirty) if (!saveTabNow(i, false)) return;
     }
     const bool staged = command == StashStaged, untracked = command == StashUntracked;
     std::wstring error;
