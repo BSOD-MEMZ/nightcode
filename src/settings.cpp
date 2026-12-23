@@ -329,6 +329,10 @@ EditorSettings Settings::forLanguage(const std::string &vscodeLanguageId) const 
     }
     Json *editorSection = mutableFind(section, "editor");
     if (editorSection) applyEditorSection(*editorSection, &out);
+    if (const Json *files = section.find("files")) {
+        if (const auto *v = files->find("encoding"); v && v->isString()) out.encoding = v->stringValue;
+        out.autoGuessEncoding = boolOr(files->find("autoGuessEncoding"), out.autoGuessEncoding);
+    }
     return out;
 }
 
@@ -617,6 +621,14 @@ std::vector<SettingDescriptor> buildDescriptors() {
     add("workbench.tree.indent", SettingNumber, Str::SettingIndentLabel,
         Str::SettingIndentDescription, kWorkbench, "Appearance");
     // Text Editor / Files (files.* belongs to the Text Editor TOC, not Features)
+    addEnum("files.encoding", Str::SettingEncodingLabel, Str::SettingEncodingDescription, kEditor, "Files",
+            {L"UTF-8", L"UTF-8 with BOM", L"UTF-16 LE", L"UTF-16 BE", L"GBK", L"GB18030", L"Big5",
+             L"Shift-JIS", L"EUC-KR", L"Windows-1252", L"System (ANSI)", L"UTF-32 LE", L"UTF-32 BE",
+             L"UTF-16 LE without BOM", L"UTF-16 BE without BOM", L"UTF-32 LE without BOM", L"UTF-32 BE without BOM"},
+            {"utf8", "utf8bom", "utf16le", "utf16be", "gbk", "gb18030", "cp950", "shiftjis", "euckr",
+             "windows1252", "ansi", "utf32le", "utf32be", "utf16lenobom", "utf16benobom", "utf32lenobom", "utf32benobom"});
+    add("files.autoGuessEncoding", SettingBoolean, Str::SettingGuessEncodingLabel,
+        Str::SettingGuessEncodingDescription, kEditor, "Files");
     addEnum("files.autoSave", Str::SettingAutoSaveLabel, Str::SettingAutoSaveDescription,
             kEditor, "Files",
             {L"off", L"afterDelay", L"onFocusChange", L"onWindowChange"},
@@ -698,6 +710,8 @@ void setAiCompactPolicy(const CompactPolicy &policy) { g_compactPolicy = policy;
 bool settingGet(const Settings &settings, const std::string &key, std::string *value) {
     if (!value) return false;
     const EditorSettings &e = settings.editor;
+    if (key == "files.encoding") { *value = e.encoding; return true; }
+    if (key == "files.autoGuessEncoding") { *value = boolString(e.autoGuessEncoding); return true; }
     if (key == "editor.fontSize") { *value = intString(e.fontSize); return true; }
     if (key == "editor.tabSize") { *value = intString(e.tabSize); return true; }
     if (key == "editor.insertSpaces") { *value = boolString(e.insertSpaces); return true; }
@@ -738,6 +752,8 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
 bool settingSet(Settings *settings, const std::string &key, const std::string &value) {
     if (!settings) return false;
     EditorSettings &e = settings->editor;
+    if (key == "files.encoding" && !value.empty()) { e.encoding = value; return true; }
+    if (key == "files.autoGuessEncoding") return parseBoolValue(value, &e.autoGuessEncoding);
     bool flag = false;
     int number = 0;
     double ratio = 0;

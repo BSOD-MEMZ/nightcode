@@ -96,6 +96,7 @@
 #include "search.hpp"
 #include "searchview.hpp"
 #include "settings.hpp"
+#include "fileencoding.hpp"
 #include "suggestlist.hpp"
 #include "syntax.hpp"
 #include "theme.hpp"
@@ -800,15 +801,6 @@ bool isBinaryExtension(const std::wstring &path) {
     return false;
 }
 
-bool looksBinary(const char *data, size_t length) {
-    const size_t probe = std::min<size_t>(length, 8192);
-    for (size_t i = 0; i < probe; ++i) {
-        const unsigned char byte = static_cast<unsigned char>(data[i]);
-        if (byte == 0) return true;
-    }
-    return false;
-}
-
 int activeEditorMode() {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return EditorText;
     const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
@@ -870,8 +862,11 @@ struct NavLocation;
 void recordNavLocation();
 void updateActiveViewers();
 bool readWholeFile(const std::wstring &path, std::vector<char> *out);
-int detectEncoding(const char *data, size_t length, size_t *header);
-std::string decodeToUtf8(const char *data, size_t length, int encoding);
+using nc::detectEncoding;
+using nc::decodeToUtf8;
+using nc::encodingName;
+using nc::kTextEncodingCount;
+using nc::bomLength;
 extern std::wstring g_fileName;
 extern bool g_showWelcome;
 
@@ -1328,176 +1323,6 @@ std::wstring widen(const std::string &s) {
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
     std::wstring out(static_cast<size_t>(n), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-// ---------------------------------------------------------------- text encoding
-//
-// VS Code's status bar carries an encoding per editor; File > "Reopen with
-// Encoding"/"Save with Encoding" re-interpret the bytes instead of assuming UTF-8.
-// Scintilla always holds UTF-8 internally, so the conversion happens at the file
-// boundary in both directions. The table covers the encodings VS Code exposes for
-// a Windows install: the UTF family, the CJK code pages, Latin-1 and the system
-// ANSI code page.
-struct TextEncodingDef {
-    const wchar_t *name;
-    UINT codePage;  // 0 = the system ANSI code page (GetACP())
-    bool bom;       // write a BOM on save
-    bool utf16;
-    bool bigEndian;
-};
-
-constexpr TextEncodingDef kTextEncodings[] = {
-    {L"UTF-8", CP_UTF8, false, false, false},
-    {L"UTF-8 with BOM", CP_UTF8, true, false, false},
-    {L"UTF-16 LE", 1200, true, true, false},
-    {L"UTF-16 BE", 1201, true, true, true},
-    {L"GBK", 936, false, false, false},
-    {L"GB18030", 54936, false, false, false},
-    {L"Big5", 950, false, false, false},
-    {L"Shift-JIS", 932, false, false, false},
-    {L"EUC-KR", 949, false, false, false},
-    {L"Windows-1252", 1252, false, false, false},
-    {L"System (ANSI)", 0, false, false, false},
-};
-constexpr int kTextEncodingCount = static_cast<int>(std::size(kTextEncodings));
-
-// The table entry that names the given code page, or the "System (ANSI)" index.
-int encodingForCodePage(UINT page) {
-    for (int i = 0; i < kTextEncodingCount; ++i) {
-        if (kTextEncodings[i].codePage == page) return i;
-    }
-    return kTextEncodingCount - 1;
-}
-
-UINT encodingCodePage(int index) {
-    if (index < 0 || index >= kTextEncodingCount) return CP_UTF8;
-    const UINT page = kTextEncodings[index].codePage;
-    return page == 0 ? GetACP() : page;
-}
-
-const wchar_t *encodingName(int index) {
-    if (index < 0 || index >= kTextEncodingCount) return kTextEncodings[0].name;
-    return kTextEncodings[index].name;
-}
-
-// True when the bytes form valid UTF-8. MultiByteToWideChar with
-// MB_ERR_INVALID_CHARS rejects overlong forms and lone surrogates as well.
-bool isValidUtf8(const char *data, size_t length) {
-    if (length == 0) return true;
-    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data,
-                               static_cast<int>(length), nullptr, 0) > 0;
-}
-
-// Picks the encoding a file is opened with: a BOM wins, valid UTF-8 is UTF-8,
-// anything else is the system ANSI code page (what a Windows text editor does).
-// `header` is the number of BOM bytes to skip.
-int detectEncoding(const char *data, size_t length, size_t *header) {
-    *header = 0;
-    if (length >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
-        static_cast<unsigned char>(data[1]) == 0xBB &&
-        static_cast<unsigned char>(data[2]) == 0xBF) {
-        *header = 3;
-        return 1;  // UTF-8 with BOM
-    }
-    if (length >= 2 && static_cast<unsigned char>(data[0]) == 0xFF &&
-        static_cast<unsigned char>(data[1]) == 0xFE) {
-        *header = 2;
-        return 2;  // UTF-16 LE
-    }
-    if (length >= 2 && static_cast<unsigned char>(data[0]) == 0xFE &&
-        static_cast<unsigned char>(data[1]) == 0xFF) {
-        *header = 2;
-        return 3;  // UTF-16 BE
-    }
-    return isValidUtf8(data, length) ? 0 : encodingForCodePage(GetACP());
-}
-
-// Byte length of the BOM a file in `encoding` starts with, when the bytes carry
-// one. Used by "Reopen with Encoding" to strip the BOM the user picked.
-size_t bomLength(int encoding, const char *data, size_t length) {
-    if (encoding == 1 && length >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
-        static_cast<unsigned char>(data[1]) == 0xBB &&
-        static_cast<unsigned char>(data[2]) == 0xBF) {
-        return 3;
-    }
-    if (encoding == 2 && length >= 2 && static_cast<unsigned char>(data[0]) == 0xFF &&
-        static_cast<unsigned char>(data[1]) == 0xFE) {
-        return 2;
-    }
-    if (encoding == 3 && length >= 2 && static_cast<unsigned char>(data[0]) == 0xFE &&
-        static_cast<unsigned char>(data[1]) == 0xFF) {
-        return 2;
-    }
-    return 0;
-}
-
-// Decodes `bytes` to UTF-8 for Scintilla. A UTF-8 file is returned byte-for-byte
-// (the mapped view can be appended directly); other code pages go through UTF-16.
-// MultiByteToWideChar() rejects code pages 1200/1201 (the identity UTF-16
-// "conversion"), so UTF-16 is unpacked by hand here.
-std::string decodeToUtf8(const char *data, size_t length, int encoding) {
-    if (encoding == 0 || encoding == 1) return std::string(data, length);
-    if (encoding == 2 || encoding == 3) {
-        const bool bigEndian = encoding == 3;
-        std::wstring wide;
-        wide.reserve(length / 2);
-        for (size_t i = 0; i + 1 < length; i += 2) {
-            uint16_t unit = static_cast<uint16_t>(
-                static_cast<unsigned char>(data[i]) |
-                (static_cast<uint16_t>(static_cast<unsigned char>(data[i + 1])) << 8));
-            if (bigEndian) unit = static_cast<uint16_t>((unit >> 8) | (unit << 8));
-            wide.push_back(static_cast<wchar_t>(unit));
-        }
-        return narrow(wide);
-    }
-    const UINT page = encodingCodePage(encoding);
-    const DWORD flags = page == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
-    int needed = MultiByteToWideChar(page, flags, data, static_cast<int>(length), nullptr, 0);
-    if (needed <= 0) {
-        needed = MultiByteToWideChar(page, 0, data, static_cast<int>(length), nullptr, 0);
-        if (needed <= 0) return {};
-    }
-    std::wstring wide(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(page, 0, data, static_cast<int>(length), wide.data(), needed);
-    return narrow(wide);
-}
-
-// Encodes Scintilla's UTF-8 buffer for disk. Unrepresentable characters become
-// '?' for the code-page encodings; UTF-8/UTF-16 are lossless.
-std::string encodeFromUtf8(const std::string &utf8, int encoding) {
-    if (encoding == 0) return utf8;
-    if (encoding == 1) return std::string("\xEF\xBB\xBF", 3) + utf8;
-
-    const std::wstring wide = widen(utf8);
-    if (encoding == 2 || encoding == 3) {
-        const bool bigEndian = encoding == 3;
-        std::string out(bigEndian ? "\xFE\xFF" : "\xFF\xFE", 2);
-        out.reserve(out.size() + wide.size() * 2);
-        for (wchar_t ch : wide) {
-            const uint16_t unit = static_cast<uint16_t>(ch);
-            if (bigEndian) {
-                out.push_back(static_cast<char>((unit >> 8) & 0xFF));
-                out.push_back(static_cast<char>(unit & 0xFF));
-            } else {
-                out.push_back(static_cast<char>(unit & 0xFF));
-                out.push_back(static_cast<char>((unit >> 8) & 0xFF));
-            }
-        }
-        return out;
-    }
-
-    std::string out;
-    const UINT page = encodingCodePage(encoding);
-    if (wide.empty()) return out;
-    const int needed =
-        WideCharToMultiByte(page, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0,
-                            nullptr, nullptr);
-    if (needed <= 0) return out;
-    const size_t offset = out.size();
-    out.resize(offset + static_cast<size_t>(needed));
-    WideCharToMultiByte(page, 0, wide.data(), static_cast<int>(wide.size()), out.data() + offset,
-                        needed, nullptr, nullptr);
     return out;
 }
 
@@ -4443,7 +4268,7 @@ void openSearchResultsInEditor();
 void dismissSearchFile(const SearchRow &entry);
 void searchReplaceAll(const SearchRow *only = nullptr, bool confirmedByProbe = false);
 bool diskChangedSince(const Tab &tab);
-bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding);
+bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding, bool interactive = false);
 void buildSearchRows();
 // Defined further down, together with the rest of the find-in-files plumbing.
 void runFindInFilesWith(const std::string &query);
@@ -11161,7 +10986,7 @@ void requestLspCompletion() {
 
 // Applies the TextEdits from clangd in one undo group. Edits are sorted by
 // descending start so every earlier position stays valid while replacing.
-bool saveTabNow(int index, bool saveAs);
+bool saveTabNow(int index, bool saveAs, bool interactive = true);
 void finishDeferredSave() {
     if (g_saveAfterFormat < 0) return;
     const int index = g_saveAfterFormat;
@@ -13502,13 +13327,19 @@ void openFile(const std::wstring &path) {
         openViewerTab(path, EditorImage, preview, targetGroup, previewSlot, focusEditor);
         return;
     }
+    const nc::LanguageId language = nc::languageIdForPath(path);
+    const auto languageSettings = g_settings.forLanguage(nc::language(language).vscodeId);
+    const int preferred = nc::encodingFromSetting(languageSettings.encoding);
     if (size.QuadPart <= 0) {
         CloseHandle(file);
         const wchar_t *base = PathFindFileNameW(path.c_str());
         HWND editor = createTabEditor();
         if (!editor) return;
         const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
-        g_tabs.push_back({editor, path, title, false, targetGroup});
+        g_tabs.push_back({editor, path, title, false, targetGroup, EditorText, language});
+        g_tabs.back().encoding = preferred;
+        setEditorLanguage(editor, language);
+        recordDiskState(g_tabs.back());
         const int newIndex = static_cast<int>(g_tabs.size()) - 1;
         g_activeTab = newIndex;
         g_activeGroup = targetGroup;
@@ -13540,14 +13371,15 @@ void openFile(const std::wstring &path) {
 
     const size_t length = static_cast<size_t>(size.QuadPart);
 
-    // UTF-16 text is full of NUL bytes, so the NUL scan would send it to the hex
-    // viewer. A Unicode BOM makes the file text by definition.
-    const bool unicodeBom =
-        length >= 2 && ((static_cast<unsigned char>(view[0]) == 0xFF &&
-                         static_cast<unsigned char>(view[1]) == 0xFE) ||
-                        (static_cast<unsigned char>(view[0]) == 0xFE &&
-                         static_cast<unsigned char>(view[1]) == 0xFF));
-    if (isBinaryExtension(path) || (!unicodeBom && looksBinary(view, length))) {
+    size_t offset = 0;
+    const int encoding = isBinaryExtension(path) ? -1 :
+        detectEncoding(view, length, &offset, preferred, languageSettings.autoGuessEncoding);
+    std::string decoded;
+    bool valid = encoding >= 0;
+    if (encoding > 1) decoded = decodeToUtf8(view + offset, length - offset, encoding, &valid);
+    // Malformed Unicode or irreversible code-page conversions must never become
+    // an empty editable document that Ctrl+S can write over the original.
+    if (!valid) {
         UnmapViewOfFile(view);
         CloseHandle(mapping);
         CloseHandle(file);
@@ -13555,19 +13387,8 @@ void openFile(const std::wstring &path) {
         return;
     }
 
-    size_t offset = 0;
-    const int encoding = detectEncoding(view, length, &offset);
-
-    // Scintilla is always UTF-8. A UTF-8 file can be appended straight from the
-    // mapped view (no copy); every other encoding is converted once here.
-    std::string decoded;
-    std::string_view payload;
-    if (encoding == 0 || encoding == 1) {
-        payload = std::string_view(view + offset, length - offset);
-    } else {
-        decoded = decodeToUtf8(view + offset, length - offset, encoding);
-        payload = decoded;
-    }
+    const std::string_view payload = encoding <= 1 ? std::string_view(view + offset, length - offset)
+                                                   : std::string_view(decoded);
     const int eol = detectEol(payload.data(), payload.size());
 
     // Above the styling limit the document runs with the null lexer, so the
@@ -13586,15 +13407,12 @@ void openFile(const std::wstring &path) {
 
     const wchar_t *base = PathFindFileNameW(path.c_str());
     const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
-    const nc::LanguageId language = nc::languageIdForPath(path);
     g_tabs.push_back({editor, path, title, false, targetGroup, EditorText, language});
     g_tabs.back().encoding = encoding;
     g_tabs.back().eol = eol;
     // Per-editor indentation, like VS Code's model options: the language's
     // settings first, then content detection when editor.detectIndentation is on.
     {
-        const nc::EditorSettings languageSettings =
-            g_settings.forLanguage(nc::language(language).vscodeId);
         int tabSize = languageSettings.tabSize;
         bool insertSpaces = languageSettings.insertSpaces;
         // Content detection reads the document, which is pointless (and expensive)
@@ -13932,14 +13750,27 @@ void reportSaveFailure(const std::wstring &path, DWORD error) {
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
-bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding) {
+bool writeDocumentFor(HWND editor, const std::wstring &path, int encoding, bool interactive) {
     if (!editor) return false;
     const long long length = SendMessageW(editor, SCI_GETLENGTH, 0, 0);
     std::string text(static_cast<size_t>(length) + 1, '\0');
     SendMessageW(editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
                  reinterpret_cast<LPARAM>(text.data()));
     text.resize(static_cast<size_t>(length));
-    const std::string bytes = encodeFromUtf8(text, encoding);
+    bool lossy = false, valid = false;
+    const std::string bytes = nc::encodeFromUtf8(text, encoding, &lossy, &valid);
+    if (!valid || (lossy && !interactive)) {
+        g_statusMessage = nc::T(lossy ? nc::Str::EncodingLoss : nc::Str::EncodingSaveFailed);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return false;
+    }
+    if (lossy) {
+        const std::wstring detail = path + L" (" + encodingName(encoding) + L")\n" + nc::T(nc::Str::EncodingLossDetail);
+        if (showDialog(nc::T(nc::Str::EncodingLoss), detail, nc::DialogIcon::Warning,
+                       {{nc::T(nc::Str::EncodingSaveAnyway), IDYES, false, false},
+                        {nc::T(nc::Str::Cancel), IDCANCEL, true, true}}, IDCANCEL, IDCANCEL) != IDYES ||
+            !IsWindow(editor) || editorText(editor) != text) return false;
+    }
 
     HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -14071,7 +13902,7 @@ std::wstring documentDialogFilter(bool includeText) {
 
 // Writes without consulting settings; the public saveTab() wraps it with the
 // on-save participants. `deferredFormat` is set when format-on-save already ran.
-bool saveTabNow(int index, bool saveAs) {
+bool saveTabNow(int index, bool saveAs, bool interactive) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return false;
     Tab &tab = g_tabs[static_cast<size_t>(index)];
     // The custom viewers are read-only: their Scintilla document is empty, so a
@@ -14100,10 +13931,9 @@ bool saveTabNow(int index, bool saveAs) {
     }
     // Save participants: trim trailing white space / final newlines per settings.
     runOnSaveEdits(tab.editor);
-    if (!writeDocumentFor(tab.editor, target, tab.encoding)) return false;
-    recordDiskState(tab);
-
+    if (!writeDocumentFor(tab.editor, target, tab.encoding, interactive)) return false;
     tab.path = target;
+    recordDiskState(tab);
     const wchar_t *base = PathFindFileNameW(target.c_str());
     tab.title = base ? base : nc::T(nc::Str::Untitled);
     tab.dirty = false;
@@ -14201,7 +14031,7 @@ void autoSaveTick() {
         if (tab.mode != EditorText || !tab.dirty || tab.path.empty()) continue;
         // Viewers and untitled buffers are skipped: VS Code does not auto-save
         // untitled editors, it asks for a name on the first save.
-        if (!saveTabNow(i, false)) continue;
+        if (!saveTabNow(i, false, false)) continue;
     }
 }
 
@@ -14215,7 +14045,7 @@ void autoSaveOnDeactivate() {
     for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
         const Tab &tab = g_tabs[static_cast<size_t>(i)];
         if (tab.mode != EditorText || !tab.dirty || tab.path.empty()) continue;
-        saveTabNow(i, false);
+        saveTabNow(i, false, false);
     }
 }
 
@@ -14228,11 +14058,15 @@ void reloadTabFromDisk(int index) {
     std::vector<char> bytes;
     if (!readWholeFile(tab.path, &bytes)) return;
     size_t offset = 0;
-    const int encoding = detectEncoding(bytes.data(), bytes.size(), &offset);
-    const std::string utf8 = (encoding == 0 || encoding == 1)
-                                 ? std::string(bytes.data() + offset, bytes.size() - offset)
-                                 : decodeToUtf8(bytes.data() + offset, bytes.size() - offset,
-                                                encoding);
+    const int encoding = detectEncoding(bytes.data(), bytes.size(), &offset, tab.encoding);
+    bool valid = false;
+    const auto utf8 = decodeToUtf8(bytes.empty() ? "" : bytes.data() + offset,
+                                   bytes.size() - offset, encoding, &valid);
+    if (!valid) {
+        g_statusMessage = nc::T(nc::Str::EncodingReadFailed);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
     tab.encoding = encoding;
     tab.eol = detectEol(utf8.data(), utf8.size());
     replaceTabText(tab, utf8, tab.eol);
@@ -14361,7 +14195,14 @@ void reopenWithEncoding(int encoding) {
     }
     const size_t skip = bomLength(encoding, bytes.data(), bytes.size());
     const char *data = bytes.empty() ? "" : bytes.data() + skip;
-    const std::string utf8 = decodeToUtf8(data, bytes.size() - skip, encoding);
+    bool valid = false;
+    const std::string utf8 = decodeToUtf8(data, bytes.size() - skip, encoding, &valid);
+    if (!valid) {
+        g_statusMessage = nc::T(nc::Str::EncodingReadFailed);
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    recordDiskState(tab);
     const int eol = detectEol(utf8.data(), utf8.size());
     replaceTabText(tab, utf8, eol);
     tab.encoding = encoding;
@@ -14383,10 +14224,10 @@ void saveWithEncoding(int encoding) {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
     Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
     if (tab.mode != EditorText) return;
+    const int previous = tab.encoding;
     tab.encoding = encoding;
-    if (!saveTab(g_activeTab, false)) {
-        g_statusMessage = nc::T(nc::Str::EncodingSaveFailed);
-    }
+    // Do not leave a cancelled encoding change queued behind asynchronous formatting.
+    if (!saveTabNow(g_activeTab, false)) tab.encoding = previous;
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -14711,6 +14552,7 @@ void newDocument() {
     tab.dirty = false;
     tab.group = g_activeGroup;
     tab.language = nc::LanguageId::PlainText;  // VS Code's default for untitled buffers
+    tab.encoding = nc::encodingFromSetting(g_settings.forLanguage(nc::language(tab.language).vscodeId).encoding);
     setEditorLanguage(editor, tab.language);
     g_tabs.push_back(tab);
 

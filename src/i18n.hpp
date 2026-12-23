@@ -420,6 +420,8 @@ enum class Str {
     SettingIndentationLabel, SettingIndentationDescription,
     SettingColorThemeLabel, SettingColorThemeDescription,
     SettingIndentLabel, SettingIndentDescription,
+    SettingEncodingLabel, SettingEncodingDescription, SettingGuessEncodingLabel, SettingGuessEncodingDescription,
+    EncodingLoss, EncodingLossDetail, EncodingSaveAnyway, EncodingReadFailed,
     SettingAutoSaveLabel, SettingAutoSaveDescription,
     SettingAutoSaveDelayLabel, SettingAutoSaveDelayDescription,
     // KanadeAI's compaction policy. These are NightCode extension settings, not

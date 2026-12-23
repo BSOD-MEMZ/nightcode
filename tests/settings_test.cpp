@@ -40,8 +40,9 @@ int main() {
     const std::string json = R"({
         // a comment, like VS Code's JSONC
         "editor": { "tabSize": 2, "insertSpaces": false, "folding": false },
-        "files": { "autoSave": "afterDelay", "autoSaveDelay": 250 },
-        "[python]": { "editor.tabSize": 8, "editor.insertFinalNewline": true }
+        "files": { "autoSave": "afterDelay", "autoSaveDelay": 250, "encoding": "gbk" },
+        "[python]": { "editor.tabSize": 8, "editor.insertFinalNewline": true,
+                      "files.encoding": "utf8", "files.autoGuessEncoding": true }
     })";
     {
         HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
@@ -74,6 +75,11 @@ int main() {
     check(reloaded.editor.tabSize == 2, "round trip keeps editor.tabSize");
     check(reloaded.autoSave == nc::AutoSaveMode::AfterDelay, "round trip keeps files.autoSave");
     check(reloaded.forLanguage("python").tabSize == 8, "round trip keeps [python] override");
+    check(defaults.editor.encoding == "utf8" && !defaults.editor.autoGuessEncoding, "encoding defaults");
+    check(reloaded.forLanguage("python").encoding == "utf8" && reloaded.forLanguage("python").autoGuessEncoding,
+          "language-specific encoding and guessing survive save");
+    check(reloaded.forLanguage("cpp").encoding == "gbk" && !reloaded.forLanguage("cpp").autoGuessEncoding,
+          "other languages keep the global encoding");
 
     // Missing file is not an error.
     nc::Settings missing;

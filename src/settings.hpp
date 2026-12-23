@@ -34,6 +34,9 @@ enum class SaveConflictResolution { AskUser, OverwriteFileOnDisk };
 enum class RenderWhitespace { None, Boundary, Selection, Trailing, All };
 
 struct EditorSettings {
+    // files.contribution.ts:190-205: both are language-overridable.
+    std::string encoding = "utf8";
+    bool autoGuessEncoding = false;
     int fontSize = 14;                  // editor.fontSize
     int tabSize = 4;                    // editor.tabSize
     bool insertSpaces = true;           // editor.insertSpaces
