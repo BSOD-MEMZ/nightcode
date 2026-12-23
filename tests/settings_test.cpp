@@ -125,7 +125,7 @@ int main() {
     // of rows used to render but do nothing).
     {
         const char *const removed[] = {
-            "editor.formatOnType", "editor.foldingHighlight", "editor.showFoldingControls",
+            "editor.foldingHighlight", "editor.showFoldingControls",
             "editor.bracketPairColorization", "workbench.list.scrollbarSize",
             "workbench.editor.tabSizing", "files.saveConflictResolution",
         };
@@ -133,6 +133,11 @@ int main() {
             std::string ignored;
             check(!nc::settingGet(defaults, key, &ignored), "dead setting is not exposed");
         }
+        nc::Settings formatting;
+        check(nc::settingSet(&formatting, "editor.formatOnType", "true") && formatting.editor.formatOnType,
+              "input formatting is opt-in");
+        check(nc::settingSet(&formatting, "editor.foldingStrategy", "indentation") && formatting.editor.indentationFolding &&
+              !nc::settingSet(&formatting, "editor.foldingStrategy", "bogus"), "folding strategy is an enum");
         bool allPresent = true;
         for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
             std::string value;

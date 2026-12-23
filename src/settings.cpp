@@ -234,6 +234,8 @@ void applyEditorSection(const Json &section, EditorSettings *out) {
         else { out->renderWhitespace = true; out->renderWhitespaceMode = RenderWhitespace::Selection; }
     }
     out->folding = boolOr(section.find("folding"), out->folding);
+    if (const auto *v = section.find("foldingStrategy"); v && v->isString())
+        out->indentationFolding = v->stringValue == "indentation";
     out->foldingHighlight = boolOr(section.find("foldingHighlight"), out->foldingHighlight);
     if (const Json *g = section.find("guides"); g && g->isObject()) {
         out->guidesIndentation = boolOr(g->find("indentation"), out->guidesIndentation);
@@ -600,6 +602,10 @@ std::vector<SettingDescriptor> buildDescriptors() {
     add("editor.detectIndentation", SettingBoolean, Str::SettingDetectIndentationLabel,
         Str::SettingDetectIndentationDescription, kEditor, "");
     // Text Editor / Formatting
+    add("editor.formatOnType", SettingBoolean, Str::SettingFormatOnTypeLabel,
+        Str::SettingFormatOnTypeDescription, kEditor, "Formatting");
+    addEnum("editor.foldingStrategy", Str::SettingFoldingStrategyLabel, Str::SettingFoldingStrategyDescription,
+            kEditor, "", {L"auto", L"indentation"}, {"auto", "indentation"});
     add("editor.formatOnSave", SettingBoolean, Str::SettingFormatOnSaveLabel,
         Str::SettingFormatOnSaveDescription, kEditor, "Formatting");
     add("editor.trimTrailingWhitespace", SettingBoolean,
@@ -724,6 +730,8 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     if (key == "editor.insertSpaces") { *value = boolString(e.insertSpaces); return true; }
     if (key == "editor.detectIndentation") { *value = boolString(e.detectIndentation); return true; }
     if (key == "editor.formatOnSave") { *value = boolString(e.formatOnSave); return true; }
+    if (key == "editor.formatOnType") { *value = boolString(e.formatOnType); return true; }
+    if (key == "editor.foldingStrategy") { *value = e.indentationFolding ? "indentation" : "auto"; return true; }
     if (key == "editor.trimTrailingWhitespace") {
         *value = boolString(e.trimTrailingWhitespace);
         return true;
@@ -782,6 +790,12 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
     if (key == "editor.detectIndentation") {
         if (!parseBoolValue(value, &flag)) return false;
         e.detectIndentation = flag;
+        return true;
+    }
+    if (key == "editor.formatOnType") return parseBoolValue(value, &e.formatOnType);
+    if (key == "editor.foldingStrategy") {
+        if (value != "auto" && value != "indentation") return false;
+        e.indentationFolding = value == "indentation";
         return true;
     }
     if (key == "editor.formatOnSave") {

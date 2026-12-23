@@ -65,6 +65,7 @@
 #include "settingseditor.hpp"
 #include "ghosttext.hpp"
 #include "lsp.hpp"
+#include "lspmodel.hpp"
 #include "i18n.hpp"
 #include "json.hpp"
 #include "extensions.hpp"
@@ -255,6 +256,7 @@ bool g_editCheck = false;
 // and writes build\pair-check.txt, like --tag-check does for tags.
 bool g_pairCheck = false;
 bool g_lspCheck = false;
+bool g_lspModelCheck = false;
 // --format-check: asks the language server to format the open document through the
 // same requestFormatting/applyFormatting path Shift+Alt+F uses, and writes
 // build\format-check.txt. Formatting had no automated check at all, which is how it
@@ -656,6 +658,8 @@ struct Tab {
     std::wstring diffParent;     // previous commit (timeline) or empty
     bool diffMulti = false;      // commit "Open Changes" (multi-diff page)
     uint64_t lastUsed = ++g_editorUseSerial; // follows the tab through reorder and split moves
+    bool lspModified = false;
+    bool providerFolds = false;
 };
 
 std::vector<Tab> g_tabs;
@@ -2583,11 +2587,14 @@ void setEditorLanguage(HWND editor, nc::LanguageId language) {
 
 void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
     if (!editor) return;
+    const auto options = g_settings.forLanguage(nc::language(language).vscodeId);
+    const int owner = tabIndexForEditor(editor);
+    if (owner >= 0) g_tabs[owner].providerFolds = false;
     // Lexilla fold support is opt-in per lexer through lexer properties; the
     // generic one is "fold". HTML additionally needs "fold.html" (it folds on
     // element structure, not indentation) — the same property names the lexer
     // documents.
-    if (g_settings.editor.folding) {
+    if (options.folding) {
         SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("fold"),
                      reinterpret_cast<LPARAM>("1"));
         if (language == nc::LanguageId::Html) {
@@ -2596,7 +2603,7 @@ void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
         }
         // Contracted fold points hide their lines; the marker list follows.
         SendMessageW(editor, SCI_SETAUTOMATICFOLD,
-                     SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CHANGE, 0);
+                     SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CHANGE | SC_AUTOMATICFOLD_CLICK, 0);
     } else {
         SendMessageW(editor, SCI_SETPROPERTY, reinterpret_cast<WPARAM>("fold"),
                      reinterpret_cast<LPARAM>("0"));
@@ -2608,7 +2615,10 @@ void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
     // folding chevrons there, left of the line numbers.
     SendMessageW(editor, SCI_SETMARGINTYPEN, 2, SC_MARGIN_SYMBOL);
     const int lineHeight = static_cast<int>(SendMessageW(editor, SCI_TEXTHEIGHT, 0, 0));
-    if (!g_settings.editor.folding) {
+    SendMessageW(editor, SCI_SETMARGINMASKN, 2, SC_MASK_FOLDERS);
+    SendMessageW(editor, SCI_SETMARGINSENSITIVEN, 2, options.folding);
+    if (!options.folding) {
+        SendMessageW(editor, SCI_FOLDALL, SC_FOLDACTION_EXPAND, 0);
         SendMessageW(editor, SCI_SETMARGINWIDTHN, 2, 0);
         return;
     }
@@ -10534,6 +10544,8 @@ bool closeTab(int index) {
     const int group = g_tabs[static_cast<size_t>(index)].group;
     const bool closingActive = (index == g_activeTab);
 
+    if (g_tabs[index].mode <= EditorMarkdownEditor && !g_tabs[index].path.empty() && g_lsp.running())
+        g_lsp.didClose(g_tabs[index].path);
     g_tabs.erase(g_tabs.begin() + index);
 
     // Keep both group indices consistent after the erase. Indices above the
@@ -10788,9 +10800,10 @@ void syncLspToActiveTab() {
     if (tab.path.empty()) return;
     const nc::LanguageDef &def = nc::language(tab.language);
     if (!def.lspCommand) return;
-    if (g_lspLanguage == tab.language && g_lsp.running()) return;
     if (ensureLspFor(tab.language) && g_lsp.running()) {
-        g_lsp.didOpen(tab.path, def.vscodeId, documentText());
+        if (g_lsp.documentVersion(tab.path) < 0) g_lsp.didOpen(tab.path, def.vscodeId, documentText());
+        else if (tab.lspModified) g_lsp.didChange(tab.path, documentText());
+        tab.lspModified = false;
     }
 }
 
@@ -10992,8 +11005,11 @@ void applyEnterIndentation(HWND editor, int ch) {
 // Asks the language server for semantic completion at the caret. Results arrive
 // asynchronously through lspPump(), which replaces the word list with the server
 // labels. No-op when no server is running for the active language.
+#include "lspworkbench.inc"
+
 void requestLspCompletion() {
     if (!g_editor || !g_lsp.running() || !g_lspReady) return;
+    syncPendingDocument();
     if (g_filePath.empty()) return;
     if (activeLanguage() != g_lspLanguage) return;
     const Sci_Position position = static_cast<Sci_Position>(
@@ -11108,7 +11124,7 @@ void formatDocument() {
 }
 
 void lspPump() {
-    if (!g_lsp.running()) return;
+    if (!g_lsp.running() || g_dialog.visible()) return;
     nc::LspEvents events = g_lsp.pump();
     if (events.serverReady) {
         g_lspReady = true;
@@ -11137,9 +11153,33 @@ void lspPump() {
         rebuildOutlineRows();
         if (g_paletteMode == PaletteSymbols) buildSymbolPalette();
     }
-    if (events.codeActionsAnswered) {
+    if (events.codeActionsAnswered && activeLspRevision(events.codeActionsPath, events.codeActionsVersion)) {
         g_lspCodeActions = std::move(events.codeActions);
         if (g_paletteMode == PaletteCodeActions) buildCodeActionPalette();
+    }
+    if (events.codeActionResolved) runCodeAction(std::move(*events.codeActionResolved));
+    if (!events.codeActionError.empty() || !events.commandErrors.empty()) {
+        const auto &error = events.codeActionError.empty() ? events.commandErrors.front() : events.codeActionError;
+        g_statusMessage = std::wstring(nc::T(nc::Str::LspActionFailed)) + L": " + widen(error);
+        InvalidateRect(g_main, nullptr, FALSE);
+    }
+    for (const auto &request : events.applyEdits) {
+        const bool applied = applyWorkspaceChanges(request.edits, true);
+        g_lsp.replyApplyEdit(request, applied, applied ? "" : narrow(nc::T(nc::Str::LspEditRejected)));
+    }
+    if (events.onTypeFormattingAnswered && !events.onTypeFormatting.empty() &&
+        activeLspRevision(events.onTypeFormattingPath, events.onTypeFormattingVersion) &&
+        !SendMessageW(g_editor, SCI_GETREADONLY, 0, 0)) {
+        std::vector<nc::ModelChange> edits;
+        if (nc::planModelChanges(documentText(), events.onTypeFormatting, edits)) {
+            applyModelChanges(g_editor, edits);
+            syncPendingDocument();
+        }
+    }
+    if (events.foldingRangesAnswered && activeLspRevision(events.foldingRangesPath, events.foldingRangesVersion)) {
+        auto &tab = g_tabs[g_activeTab];
+        const auto options = g_settings.forLanguage(nc::language(tab.language).vscodeId);
+        if (options.folding && !options.indentationFolding) updateModelFolds(tab, events.foldingRanges, false);
     }
     if (events.hasFormatting) applyFormatting(events);
     if (!events.diagnostics.empty()) applyDiagnostics(events);
@@ -11306,12 +11346,19 @@ void rebuildOutlineRows() {
 }
 
 void outlineRequestSymbols() {
-    if (!g_lspReady || !g_lsp.running() || !g_editor || g_filePath.empty()) return;
-    if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
-        const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
-        if (tab.mode == EditorDiff && tab.diffMulti) return;
+    if (!g_editor || g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[g_activeTab];
+    if (tab.mode > EditorMarkdownEditor || tab.editor != g_editor) return;
+    const auto settings = g_settings.forLanguage(nc::language(tab.language).vscodeId);
+    const bool online = g_lspReady && lspHandlesPath(tab.path);
+    if (online) {
+        syncPendingDocument();
+        g_lsp.requestDocumentSymbols(tab.path);
     }
-    g_lsp.requestDocumentSymbols(g_filePath);
+    if (!settings.folding) return;
+    if (settings.indentationFolding) updateModelFolds(tab, {}, true);
+    else if (online && g_lsp.foldingRangeProvider()) g_lsp.requestFoldingRanges(tab.path);
+    else if (tab.providerFolds) updateModelFolds(tab, {}, false);
 }
 
 void outlineScheduleRefresh() {
@@ -12810,110 +12857,12 @@ void applySymbolNavigation(const nc::LspEvents &events) {
 // earlier positions stay valid. Only the open document is edited in place; other
 // files are rewritten on disk, which is what a cross-file rename needs.
 void applyRenameEdits(const std::vector<nc::LspRenameEdit> &edits) {
-    if (edits.empty()) return;
-    int applied = 0;
-    // Group by path, preserving the document order the server sent.
-    std::vector<std::wstring> order;
-    for (const nc::LspRenameEdit &edit : edits) {
-        if (std::find(order.begin(), order.end(), edit.path) == order.end()) {
-            order.push_back(edit.path);
-        }
-    }
-    for (size_t group = 0; group < order.size(); ++group) {
-        std::vector<const nc::LspRenameEdit *> list;
-        for (const nc::LspRenameEdit &edit : edits) {
-            if (edit.path == order[group]) list.push_back(&edit);
-        }
-        const bool isActive = _wcsicmp(order[group].c_str(), g_filePath.c_str()) == 0;
-        if (isActive && g_editor) {
-            std::sort(list.begin(), list.end(),
-                      [](const nc::LspRenameEdit *a, const nc::LspRenameEdit *b) {
-                          if (a->startLine != b->startLine) return a->startLine > b->startLine;
-                          return a->startChar > b->startChar;
-                      });
-            SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
-            for (const nc::LspRenameEdit *edit : list) {
-                const Sci_Position startLine = static_cast<Sci_Position>(SendMessageW(
-                    g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(edit->startLine), 0));
-                const Sci_Position endLine = static_cast<Sci_Position>(SendMessageW(
-                    g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(edit->endLine), 0));
-                if (startLine < 0 || endLine < 0) continue;
-                const int startByte = nc::LspClient::utf16ToByteOffset(
-                    lineUtf8(edit->startLine), edit->startChar);
-                const int endByte =
-                    nc::LspClient::utf16ToByteOffset(lineUtf8(edit->endLine), edit->endChar);
-                const Sci_Position start = startLine + startByte;
-                const Sci_Position end = std::max<Sci_Position>(start, endLine + endByte);
-                SendMessageW(g_editor, SCI_SETTARGETSTART, static_cast<WPARAM>(start), 0);
-                SendMessageW(g_editor, SCI_SETTARGETEND, static_cast<WPARAM>(end), 0);
-                SendMessageW(g_editor, SCI_REPLACETARGET,
-                             static_cast<WPARAM>(edit->newText.size()),
-                             reinterpret_cast<LPARAM>(edit->newText.c_str()));
-                ++applied;
-            }
-            SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
-            continue;
-        }
-        // A file that is not open: read, patch in reverse order, write back. The
-        // offsets are recomputed from the file's own line list, so this never
-        // depends on the open document's state.
-        HANDLE file = CreateFileW(order[group].c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) continue;
-        LARGE_INTEGER size{};
-        GetFileSizeEx(file, &size);
-        std::string text(static_cast<size_t>(size.QuadPart), '\0');
-        DWORD read = 0;
-        ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr);
-        CloseHandle(file);
-        text.resize(read);
-        if (text.empty()) continue;
-
-        std::vector<size_t> lineOffsets{0};
-        for (size_t i = 0; i < text.size(); ++i) {
-            if (text[i] == '\n') lineOffsets.push_back(i + 1);
-        }
-        std::sort(list.begin(), list.end(),
-                  [](const nc::LspRenameEdit *a, const nc::LspRenameEdit *b) {
-                      if (a->startLine != b->startLine) return a->startLine > b->startLine;
-                      return a->startChar > b->startChar;
-                  });
-        for (const nc::LspRenameEdit *edit : list) {
-            if (edit->startLine < 0 || static_cast<size_t>(edit->startLine) >= lineOffsets.size())
-                continue;
-            if (edit->endLine < 0 || static_cast<size_t>(edit->endLine) >= lineOffsets.size())
-                continue;
-            const std::string startLineText =
-                text.substr(lineOffsets[static_cast<size_t>(edit->startLine)]);
-            const std::string endLineText =
-                text.substr(lineOffsets[static_cast<size_t>(edit->endLine)]);
-            const size_t start = lineOffsets[static_cast<size_t>(edit->startLine)] +
-                                 static_cast<size_t>(nc::LspClient::utf16ToByteOffset(
-                                     startLineText, edit->startChar));
-            size_t end = lineOffsets[static_cast<size_t>(edit->endLine)] +
-                         static_cast<size_t>(nc::LspClient::utf16ToByteOffset(endLineText,
-                                                                             edit->endChar));
-            if (end < start) end = start;
-            if (end > text.size()) end = text.size();
-            if (start > text.size()) continue;
-            text.replace(start, end - start, edit->newText);
-            ++applied;
-        }
-        HANDLE out = CreateFileW(order[group].c_str(), GENERIC_WRITE, 0, nullptr,
-                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (out == INVALID_HANDLE_VALUE) continue;
-        DWORD written = 0;
-        WriteFile(out, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
-        CloseHandle(out);
-    }
-
-    g_statusMessage = nc::T(nc::Str::RenamedSymbol);
-    {
+    if (applyWorkspaceChanges(edits, false)) {
         wchar_t buffer[128]{};
-        swprintf_s(buffer, nc::T(nc::Str::RenamedSymbol), applied);
+        swprintf_s(buffer, nc::T(nc::Str::RenamedSymbol), static_cast<int>(edits.size()));
         g_statusMessage = buffer;
-    }
-    InvalidateRect(g_main, nullptr, TRUE);
+    } else g_statusMessage = nc::T(nc::Str::LspEditRejected);
+    InvalidateRect(g_main, nullptr, FALSE);
 }
 
 // F2: prompts for the new name and asks the server to compute the edits. The
@@ -12954,6 +12903,7 @@ void requestRename() {
     const Sci_Position lineStart = static_cast<Sci_Position>(
         SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
     const std::string lineText = lineUtf8(static_cast<int>(line));
+    syncPendingDocument();
     g_lsp.requestRename(g_filePath, static_cast<int>(line),
                         byteToUtf16(lineText, static_cast<int>(position - lineStart)),
                         narrow(name));
@@ -13504,6 +13454,7 @@ void openFile(const std::wstring &path) {
         ensureLspFor(language);
         if (g_lsp.running()) {
             g_lsp.didOpen(path, languageDef.vscodeId, std::string(payload));
+            g_tabs[newIndex].lspModified = false;
         }
     }
 
@@ -17805,9 +17756,10 @@ void openCodeActions() {
     for (const nc::LspDiagnostic &diagnostic : g_lspDiagnostics) {
         if (diagnostic.line == startLine) g_lineDiagnostics.push_back(diagnostic);
     }
+    syncPendingDocument();
     g_lsp.requestCodeActions(g_filePath, startLine,
-                             static_cast<int>(start - startLinePos), endLine,
-                             static_cast<int>(end - endLinePos), g_lineDiagnostics, "");
+        byteToUtf16(lineUtf8(startLine), static_cast<int>(start - startLinePos)), endLine,
+        byteToUtf16(lineUtf8(endLine), static_cast<int>(end - endLinePos)), g_lineDiagnostics, "");
 }
 
 void openGoToSymbol() {    if (!g_editor || g_filePath.empty()) return;
@@ -18109,19 +18061,7 @@ void executeCommand(int command) {
         // the rest).
         const int index = command - kCodeActionCommandBase;
         if (index >= 0 && index < static_cast<int>(g_lspCodeActions.size())) {
-            const nc::LspCodeAction &action = g_lspCodeActions[static_cast<size_t>(index)];
-            if (action.appliesEdit()) {
-                applyRenameEdits(action.edits);
-                g_statusMessage = widen(action.title);
-                SetFocus(g_editor);
-            } else {
-                // Server-side commands (organize imports through a registered
-                // command, etc.) would need the server's own command handler; this
-                // editor has no client command registry, so say so instead of
-                // pretending the action ran.
-                g_statusMessage = nc::T(nc::Str::ServerCommandUnsupported);
-            }
-            InvalidateRect(g_main, nullptr, TRUE);
+            runCodeAction(g_lspCodeActions[static_cast<size_t>(index)]);
         }
         return;
     }
@@ -19417,6 +19357,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_NOTIFY: {
             NMHDR *nm = reinterpret_cast<NMHDR *>(lParam);
+            if (nm->code == SCN_MODIFIED && (reinterpret_cast<SCNotification *>(nm)->modificationType &
+                    (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) {
+                const int owner = tabIndexForEditor(nm->hwndFrom);
+                if (owner >= 0) g_tabs[owner].lspModified = true;
+            }
             // Bulk edits, Ctrl+Z in the other split and failed background writes
             // must update the owning tab even when that HWND isn't the active one.
             if (nm->hwndFrom != g_editor && (nm->code == SCN_SAVEPOINTLEFT || nm->code == SCN_SAVEPOINTREACHED)) {
@@ -19448,7 +19393,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     // order explicit avoids a second edit inside one notification.
                     applyEnterIndentation(nm->hwndFrom, scn->ch);
                     handleCharAdded(nm->hwndFrom, scn->ch);
-                    if (nm->hwndFrom == g_editor) signatureHelpForChar(scn->ch);
+                    if (nm->hwndFrom == g_editor) {
+                        requestTypedFormatting(scn->ch);
+                        signatureHelpForChar(scn->ch);
+                    }
                 } else if (nm->code == SCN_AUTOCSELECTION) {
                     // Scintilla is about to insert the list label. Snippet,
                     // textEdit, insertText and additionalTextEdits items are done by
@@ -20505,6 +20453,49 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == 8) {
                 KillTimer(hwnd, 8);
                 toggleTerminal();
+            }
+            if (wParam == 60 && g_lspModelCheck) {
+                // tests/lsp_ui_probe.py supplies the disposable source and a local
+                // language server. Exercise real SCN_CHARADDED and command dispatch.
+                static int phase = 0, ticks = 0;
+                static bool folded = false, formatted = false, applied = false, undone = false;
+                ++ticks;
+                const auto text = editorText(g_editor);
+                if (phase == 0 && g_lspReady && text == "a\nsecond\nthird\n") {
+                    SendMessageW(g_editor, SCI_GOTOPOS, 1, 0);
+                    SendMessageW(g_editor, WM_CHAR, ';', 0);
+                    phase = 1;
+                } else if (phase == 1 && text.starts_with("  a;")) {
+                    formatted = true;
+                    outlineRequestSymbols();
+                    phase = 2;
+                } else if (phase == 2 && g_activeTab >= 0 && g_tabs[g_activeTab].providerFolds &&
+                           (SendMessageW(g_editor, SCI_GETFOLDLEVEL, 0, 0) & SC_FOLDLEVELHEADERFLAG)) {
+                    folded = true;
+                    g_lsp.requestCodeActions(g_filePath, 0, 0, 0, 4, {}, "quickfix");
+                    phase = 3;
+                } else if (phase == 3 && !g_lspCodeActions.empty() && g_lspCodeActions[0].title == "Probe Fix") {
+                    executeCommand(kCodeActionCommandBase);
+                    phase = 4;
+                } else if (phase == 4 && text.starts_with("  b;")) {
+                    applied = true;
+                    SendMessageW(g_editor, SCI_UNDO, 0, 0);
+                    undone = editorText(g_editor).starts_with("  a;");
+                    phase = 5;
+                } else if (phase == 5 || ticks >= 100) {
+                    KillTimer(hwnd, 60);
+                    wchar_t path[MAX_PATH]{};
+                    GetModuleFileNameW(nullptr, path, MAX_PATH);
+                    PathRemoveFileSpecW(path);
+                    FILE *out = nullptr;
+                    if (!_wfopen_s(&out, (fs::path(path) / L"lsp-model-check.txt").c_str(), L"w") && out) {
+                        std::fprintf(out, "ready=%d phase=%d formatted=%d folded=%d resolved=%d undo=%d\n",
+                                     g_lspReady, phase, formatted, folded, applied, undone);
+                        std::fclose(out);
+                    }
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
             }
             if (wParam == 9) { lspPump(); }
     if (wParam == 19) { KillTimer(hwnd, 19); showMockGhost(); }
@@ -23296,6 +23287,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_editCheck = true;
                 } else if (arg == L"--pair-check") {
                     g_pairCheck = true;
+                } else if (arg == L"--lsp-model-check") {
+                    g_lspModelCheck = true;
                 } else if (arg == L"--lsp-check") {
                     g_lspCheck = true;
                 } else if (arg == L"--format-check") {
@@ -24531,6 +24524,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_formatCheck) {
         SetTimer(g_main, 46, 1200, nullptr);  // poll readiness, then format
+    }
+    if (g_lspModelCheck) {
+        g_settings.autoSave = nc::AutoSaveMode::Off;
+        SetTimer(g_main, 60, 100, nullptr);
     }
     if (g_lspCheck) {
         SetTimer(g_main, 26, 3000, nullptr);  // poll readiness, then ask for completion

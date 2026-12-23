@@ -51,6 +51,7 @@ struct EditorSettings {
     bool renderWhitespace = false;      // editor.renderWhitespace != "none" (coarse)
     RenderWhitespace renderWhitespaceMode = RenderWhitespace::Selection;
     bool folding = true;                // editor.folding
+    bool indentationFolding = false;    // editor.foldingStrategy: auto | indentation
     bool foldingHighlight = true;       // editor.foldingHighlight
     bool guidesIndentation = true;      // editor.guides.indentation
     bool bracketPairColorization = true;  // editor.bracketPairColorization.enabled
