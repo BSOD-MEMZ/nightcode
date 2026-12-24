@@ -173,6 +173,9 @@ bool g_explorerCheck = false;
 bool g_explorerAutoConfirm = false;
 // --tabs-check: preview replacement, cross-group drag/collapse and reorder.
 bool g_tabsCheck = false;
+// --reveal-check: opens a nested workspace file and verifies the Explorer expanded
+// its folders and selected the row (explorer.autoReveal).
+bool g_revealCheck = false;
 // --signature-check: park the caret after the first '(' and request Signature Help.
 bool g_signatureCheck = false;
 bool g_demoWrap = false;
@@ -606,6 +609,7 @@ void requestRename();
 void requestSymbolNavigation(nc::LspNavigationKind kind);
 void jumpToLocation(const std::wstring &path, int line, int characterUtf16);
 void showEditorContextMenu(POINT screenPoint);
+void explorerRevealActiveFile();
 void jumpToAdjacentProblem(bool forward);
 bool placeCaretOnRepeatedIdentifier();
 bool showHtmlAutocomplete(HWND editor);
@@ -743,6 +747,7 @@ void restoreEditorSession();
 void sessionCheckProbe();
 void explorerCheckProbe();
 void tabsCheckProbe();
+void revealCheckProbe();
 void cycleRecentEditors(bool reverse);
 bool beginMultiDrag(HWND hwnd, Sci_Position pos, bool alt, bool shift);
 void explorerBeginNew(bool folder);
@@ -9980,6 +9985,7 @@ void activateTab(int index) {
 
     updateStatusFromCaret();
     updateTitle();
+    explorerRevealActiveFile();
     SetFocus(g_editor);
     InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -13281,6 +13287,7 @@ void openViewerTab(const std::wstring &path, int mode, bool preview = false, int
     updateActiveViewers();
     layoutChildren();
     updateTitle();
+    explorerRevealActiveFile();
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -13347,6 +13354,7 @@ void openFile(const std::wstring &path) {
         layoutChildren();
         updateMarkdownPreview(true);
         updateTitle();
+        explorerRevealActiveFile();
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
@@ -13476,6 +13484,7 @@ void openFile(const std::wstring &path) {
     layoutChildren();
     updateMarkdownPreview(true);
     updateTitle();
+    explorerRevealActiveFile();
     InvalidateRect(g_main, nullptr, FALSE);
 
     UnmapViewOfFile(view);
@@ -14940,6 +14949,38 @@ void explorerRevealRow(int row) {
     g_listScroll = std::max(0, g_listScroll);
 }
 
+// explorer.autoReveal (default true): the Explorer expands the active file's
+// folders and selects its row whenever the active editor changes, so opening a
+// file through Quick Open or Go to Definition does not leave the tree parked on
+// an unrelated directory.
+bool explorerPathInsideRoot(const std::wstring &path, const std::wstring &root) {
+    if (root.empty() || path.size() <= root.size() + 1) return false;
+    if (_wcsnicmp(path.c_str(), root.c_str(), root.size()) != 0) return false;
+    return path[root.size()] == L'\\' || path[root.size()] == L'/';
+}
+
+void explorerRevealActiveFile() {
+    if (g_rootDir.empty() || g_filePath.empty()) return;
+    if (g_explorerEdit.kind != ExplorerEditNone) return;
+    if (!explorerPathInsideRoot(g_filePath, g_rootDir) &&
+        _wcsicmp(g_filePath.c_str(), g_rootDir.c_str()) != 0) {
+        return;
+    }
+
+    bool expanded = false;
+    std::wstring directory = std::filesystem::path(g_filePath).parent_path().wstring();
+    while (explorerPathInsideRoot(directory, g_rootDir)) {
+        if (g_expanded.insert(directory).second) expanded = true;
+        directory = std::filesystem::path(directory).parent_path().wstring();
+    }
+    if (expanded) rebuildTree();
+
+    const int row = explorerRowForPath(g_filePath);
+    if (row < 0) return;
+    g_selectedTreeRow = row;
+    explorerRevealRow(row);
+}
+
 void explorerEditWindow() {
     if (g_explorerEditHwnd) return;
     g_explorerEditHwnd = CreateWindowExW(
@@ -15594,6 +15635,73 @@ void tabsCheckProbe() {
         std::fprintf(file, "altAdd=%lld altRemove=%lld rect=%lld rows=%lld\n", added, removed,
                      SendMessageW(g_editor, SCI_SELECTIONISRECTANGLE, 0, 0),
                      SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
+        std::fclose(file);
+    }
+    closeAllTabs();
+    std::filesystem::remove_all(root, ec);
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
+void revealCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring buildDir = module;
+    const std::wstring root = buildDir + L"\\reveal-check";
+    const std::wstring src = root + L"\\src";
+    const std::wstring deep = src + L"\\deep";
+    const std::wstring nested = deep + L"\\nested.txt";
+    const std::wstring sibling = root + L"\\sibling.txt";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(deep, ec);
+    for (const std::wstring &path : {nested, sibling}) {
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+            std::fputs("one\ntwo\n", file);
+            std::fclose(file);
+        }
+    }
+
+    g_rootDir = root;
+    g_expanded.clear();
+    g_activityIndex = 0;
+    g_showingResults = false;
+    rebuildTree();
+    openFileWithOptions(nested, false, 0, true);
+    auto selectedPath = [](int row) -> std::wstring {
+        return row >= 0 && row < static_cast<int>(g_treeRows.size())
+                   ? g_treeRows[static_cast<size_t>(row)].path
+                   : std::wstring();
+    };
+    const bool expandedSrc = g_expanded.count(src) != 0;
+    const bool expandedDeep = g_expanded.count(deep) != 0;
+    const bool selectedNested =
+        _wcsicmp(selectedPath(g_selectedTreeRow).c_str(), nested.c_str()) == 0;
+
+    // Collapse the tree, switch to a sibling, then switch back: the active editor
+    // change must expand the path again, not only select an already-visible row.
+    g_expanded.clear();
+    rebuildTree();
+    openFileWithOptions(sibling, false, 0, true);
+    int nestedTab = -1;
+    for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+        if (_wcsicmp(g_tabs[static_cast<size_t>(i)].path.c_str(), nested.c_str()) == 0) {
+            nestedTab = i;
+            break;
+        }
+    }
+    if (nestedTab >= 0) activateTab(nestedTab);
+    const bool reexpanded = g_expanded.count(src) != 0 && g_expanded.count(deep) != 0;
+    const bool reselected =
+        _wcsicmp(selectedPath(g_selectedTreeRow).c_str(), nested.c_str()) == 0;
+
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, (buildDir + L"\\reveal-check.txt").c_str(), L"w") == 0 && file) {
+        std::fprintf(file, "expandedSrc=%d expandedDeep=%d selectedNested=%d reexpanded=%d "
+                           "reselected=%d rows=%zu\n",
+                     expandedSrc ? 1 : 0, expandedDeep ? 1 : 0, selectedNested ? 1 : 0,
+                     reexpanded ? 1 : 0, reselected ? 1 : 0, g_treeRows.size());
         std::fclose(file);
     }
     closeAllTabs();
@@ -20571,6 +20679,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 52);
                 tabsCheckProbe();
             }
+            if (wParam == 61) {
+                KillTimer(hwnd, 61);
+                revealCheckProbe();
+            }
             if (wParam == 53) {
                 KillTimer(hwnd, 53);
                 outlineRequestSymbols();
@@ -23382,6 +23494,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_explorerCheck = true;
                 } else if (arg == L"--tabs-check") {
                     g_tabsCheck = true;
+                } else if (arg == L"--reveal-check") {
+                    g_revealCheck = true;
                 } else if (arg == L"--signature-check") {
                     g_signatureCheck = true;
                 } else if (arg == L"--tab-check") {
@@ -24547,6 +24661,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_tabsCheck) {
         SetTimer(g_main, 52, 1200, nullptr);
+    }
+    if (g_revealCheck) {
+        SetTimer(g_main, 61, 1200, nullptr);
     }
     if (g_signatureCheck) {
         SetTimer(g_main, 54, 1200, nullptr);
