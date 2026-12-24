@@ -1259,6 +1259,18 @@ int g_statusColumn = 1;
 RECT g_statusEncodingRect{};
 RECT g_statusEolRect{};
 RECT g_statusIndentRect{};
+// Problems, Git branch and sync entries, clickable like VS Code's status items.
+RECT g_statusProblemsRect{};
+RECT g_statusBranchRect{};
+RECT g_statusSyncRect{};
+RECT g_statusHoverRect{};
+// Codicons in the status bar are painted after EndDraw (src/icons.cpp is GDI),
+// so the paint pass records their boxes and this list is blitted afterwards.
+struct StatusBarGlyph {
+    RECT box;
+    unsigned codepoint;
+};
+std::vector<StatusBarGlyph> g_statusBarGlyphs;
 // KanadeAI context gauge (right of the language item, DSH's contextOccupancy
 // trigger): the ring/percentage hit box and the chat panel's report of what the
 // live session measured.
@@ -9353,6 +9365,10 @@ void paintStatusBar(const Layout &l) {
     g_statusEncodingRect = RECT{};
     g_statusEolRect = RECT{};
     g_statusIndentRect = RECT{};
+    g_statusProblemsRect = RECT{};
+    g_statusBranchRect = RECT{};
+    g_statusSyncRect = RECT{};
+    g_statusBarGlyphs.clear();
 
     const float height = static_cast<float>(l.statusBar.bottom - l.statusBar.top);
 
@@ -9363,22 +9379,9 @@ void paintStatusBar(const Layout &l) {
     // entries stay visible and clickable. The old code returned here and blanked
     // the whole right group, which is why the encoding click target vanished for
     // four seconds after every save.
-    if (!g_statusMessage.empty()) {
-        if (!g_statusMessageTimerArmed) {
-            g_statusMessageTimerArmed = true;
-            SetTimer(g_main, 32, 4000, nullptr);
-        }
-        drawText(g_statusMessage, g_fmtUi, g_theme.statusBarForeground,
-                 static_cast<float>(l.statusBar.left + S(g_theme.statusBarFirstItemPadding)),
-                 static_cast<float>(l.statusBar.top),
-                 static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.6f, height);
-    } else {
-        std::wstring left = g_fileName;
-        drawText(left, g_fmtUi, g_theme.statusBarForeground,
-                 static_cast<float>(l.statusBar.left + S(g_theme.statusBarFirstItemPadding)),
-                 static_cast<float>(l.statusBar.top),
-                 static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.4f, height);
-    }
+    //
+    // Its layout runs after the right group's width is known so the branch/sync
+    // entries cannot run under the position/indent/encoding/language entries.
 
     // Right group, in VS Code's order: problems, position, indent, encoding, EOL,
     // language. The encoding and EOL entries open their pickers on click.
@@ -9450,26 +9453,127 @@ void paintStatusBar(const Layout &l) {
             : ((g_chatVisible && g_chat.hwnd()) ? g_chat.contextState() : nc::ContextState{});
 
     const float pad = D(S(g_theme.statusBarItemPadding));
+    struct PlacedEntry {
+        float x = 0.0f;
+        float width = 0.0f;
+    };
+    std::vector<PlacedEntry> placed(items.size());
     float x = static_cast<float>(l.statusBar.right) - pad;
     for (int i = static_cast<int>(items.size()) - 1; i >= 0; --i) {
-        const std::wstring &text = items[i].text;
+        const std::wstring &text = items[static_cast<size_t>(i)].text;
         // Measured, not estimated: "Spaces: 4" and "行 1, 列 1" have very
         // different advances and the text is cached after the first frame.
         const float width = measureText(g_fmtUi, text);
         x -= width;
-        if (items[i].kind == 1) {
-            g_statusEncodingRect = RECT{static_cast<LONG>(x - pad), l.statusBar.top,
-                                        static_cast<LONG>(x + width + pad), l.statusBar.bottom};
-        } else if (items[i].kind == 2) {
-            g_statusEolRect = RECT{static_cast<LONG>(x - pad), l.statusBar.top,
-                                   static_cast<LONG>(x + width + pad), l.statusBar.bottom};
-        } else if (items[i].kind == 3) {
-            g_statusIndentRect = RECT{static_cast<LONG>(x - pad), l.statusBar.top,
-                                      static_cast<LONG>(x + width + pad), l.statusBar.bottom};
-        }
-        drawText(text, g_fmtUi, g_theme.statusBarForeground, x,
-                 static_cast<float>(l.statusBar.top), width, height);
+        placed[static_cast<size_t>(i)] = {x, width};
         x -= pad * 2.0f;
+    }
+    const bool showGauge = context.contextWindow > 0 && context.usedTokens > 0;
+    const std::wstring contextLabel = showGauge ? widen(context.gaugeLabel()) : std::wstring();
+    const float contextLabelWidth = measureText(g_fmtUi, contextLabel);
+    const float contextTotalWidth =
+        showGauge ? D(S(14)) + D(S(6)) + contextLabelWidth + pad * 2.0f : 0.0f;
+    const float rightStart = showGauge ? x - contextTotalWidth : x;
+
+    // Left group. It is bounded by the right group's first entry, so a long file
+    // name or status message never paints under the position/encoding entries.
+    const float leftStart =
+        static_cast<float>(l.statusBar.left) + D(S(g_theme.statusBarFirstItemPadding));
+    const float leftLimit = std::max(leftStart, rightStart - pad);
+    float leftCursor = leftStart;
+    if (!g_statusMessage.empty()) {
+        if (!g_statusMessageTimerArmed) {
+            g_statusMessageTimerArmed = true;
+            SetTimer(g_main, 32, 4000, nullptr);
+        }
+        const float maxWidth =
+            std::min(static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.6f,
+                     std::max(0.0f, leftLimit - leftCursor));
+        const std::wstring shown = elideText(g_statusMessage, g_fmtUi, maxWidth);
+        if (!shown.empty()) {
+            const float drawn = measureText(g_fmtUi, shown);
+            drawText(shown, g_fmtUi, g_theme.statusBarForeground, leftCursor,
+                     static_cast<float>(l.statusBar.top), drawn, height);
+            leftCursor += drawn + pad * 2.0f;
+        }
+    } else if (!g_fileName.empty()) {
+        const float maxWidth =
+            std::min(static_cast<float>(l.statusBar.right - l.statusBar.left) * 0.4f,
+                     std::max(0.0f, leftLimit - leftCursor));
+        const std::wstring shown = elideText(g_fileName, g_fmtUi, maxWidth);
+        if (!shown.empty()) {
+            const float drawn = measureText(g_fmtUi, shown);
+            drawText(shown, g_fmtUi, g_theme.statusBarForeground, leftCursor,
+                     static_cast<float>(l.statusBar.top), drawn, height);
+            leftCursor += drawn + pad * 2.0f;
+        }
+    }
+
+    // An icon + label entry (VS Code's `$(codicon) text`). The label string keeps
+    // the leading space of the markup, so the measured width includes the gap.
+    auto addLeftGlyphItem = [&](unsigned codepoint, const std::wstring &label, RECT *hit) {
+        const float iconSize = D(S(g_theme.statusBarIconSize));
+        const float labelWidth = measureText(g_fmtUi, label);
+        const float contentWidth = iconSize + labelWidth;
+        if (leftCursor + contentWidth > leftLimit) return false;
+        const RECT bounds{static_cast<LONG>(leftCursor - pad), l.statusBar.top,
+                          static_cast<LONG>(leftCursor + contentWidth + pad), l.statusBar.bottom};
+        if (hit) *hit = bounds;
+        if (EqualRect(&bounds, &g_statusHoverRect)) {
+            fillRect(bounds, g_theme.statusBarItemHoverBackground);
+        }
+        const float centerY =
+            (static_cast<float>(l.statusBar.top) + static_cast<float>(l.statusBar.bottom)) / 2.0f;
+        const RECT iconBox{static_cast<LONG>(leftCursor),
+                           static_cast<LONG>(centerY - iconSize / 2.0f),
+                           static_cast<LONG>(leftCursor + iconSize),
+                           static_cast<LONG>(centerY + iconSize / 2.0f)};
+        g_statusBarGlyphs.push_back({iconBox, codepoint});
+        if (!label.empty()) {
+            drawText(label, g_fmtUi, g_theme.statusBarForeground, leftCursor + iconSize,
+                     static_cast<float>(l.statusBar.top), labelWidth, height);
+        }
+        leftCursor += contentWidth + pad * 2.0f;
+        return true;
+    };
+
+    // Git status items (git/src/statusbar.ts CheckoutStatusBar / SyncStatusBar):
+    // branch name, then the sync state. They are present whenever the open folder
+    // is a repository with a checked-out branch.
+    if (!g_scmBranch.branch.empty()) {
+        if (addLeftGlyphItem(0xEC6F /* git-branch */, L" " + g_scmBranch.branch,
+                             &g_statusBranchRect)) {
+            if (!g_scmBranch.hasUpstream) {
+                addLeftGlyphItem(0xEAC3 /* cloud-upload */, L"", &g_statusSyncRect);
+            } else {
+                std::wstring label;
+                if (g_scmBranch.ahead > 0 || g_scmBranch.behind > 0) {
+                    label = L" " + std::to_wstring(g_scmBranch.behind) + L"\u2193 " +
+                            std::to_wstring(g_scmBranch.ahead) + L"\u2191";
+                }
+                addLeftGlyphItem(0xEA77 /* sync */, label, &g_statusSyncRect);
+            }
+        }
+    }
+
+    // Right group: stored positions from the measuring pass above.
+    for (size_t i = 0; i < items.size(); ++i) {
+        const PlacedEntry &entry = placed[i];
+        if (items[i].kind == 1) {
+            g_statusEncodingRect = RECT{static_cast<LONG>(entry.x - pad), l.statusBar.top,
+                                        static_cast<LONG>(entry.x + entry.width + pad),
+                                        l.statusBar.bottom};
+        } else if (items[i].kind == 2) {
+            g_statusEolRect = RECT{static_cast<LONG>(entry.x - pad), l.statusBar.top,
+                                   static_cast<LONG>(entry.x + entry.width + pad),
+                                   l.statusBar.bottom};
+        } else if (items[i].kind == 3) {
+            g_statusIndentRect = RECT{static_cast<LONG>(entry.x - pad), l.statusBar.top,
+                                      static_cast<LONG>(entry.x + entry.width + pad),
+                                      l.statusBar.bottom};
+        }
+        drawText(items[i].text, g_fmtUi, g_theme.statusBarForeground, entry.x,
+                 static_cast<float>(l.statusBar.top), entry.width, height);
     }
 
     // The context gauge: hidden until the session reports both usage and a
@@ -9558,6 +9662,21 @@ void paintStatusBar(const Layout &l) {
                  left + ringSize + gap, static_cast<float>(l.statusBar.top), labelWidth, height);
     }
 }
+
+// Status-bar codicons go through the GDI glyph rasteriser (src/icons.cpp), so
+// they are blitted after the Direct2D pass ends, like the minimap.
+void paintStatusBarGlyphs(const Layout &l, HDC dc) {
+    if (!dc || g_statusBarGlyphs.empty()) return;
+    const int saved = SaveDC(dc);
+    IntersectClipRect(dc, l.statusBar.left, l.statusBar.top, l.statusBar.right,
+                      l.statusBar.bottom);
+    for (const StatusBarGlyph &glyph : g_statusBarGlyphs) {
+        nc::drawCodiconGlyph(dc, g_assetDir, glyph.codepoint, g_theme.statusBarIconSize, g_dpi,
+                             g_theme.statusBarForeground, glyph.box);
+    }
+    RestoreDC(dc, saved);
+}
+
 // Subtracts one visible child window from the shell clip. Direct2D's DC target
 // writes through GDI but ignores WS_CLIPCHILDREN, so a shell repaint that covers a
 // child (the sidebar EDITs, the chat/terminal panels, a viewer) erases it until
@@ -9716,6 +9835,7 @@ void paint() {
     // The minimap is GDI (1x2 px character blits), so it is painted after the D2D
     // chrome through the same DC.
     if (editorOnScreen) paintMinimap(layout, dc);
+    paintStatusBarGlyphs(layout, dc);
 
     // The D2D DC target resets the GDI clip, so a shell frame can cover the
     // child overlays that sit over the editor (find widget, command palette).
@@ -12773,6 +12893,7 @@ void openRecentFolder() {
             if (!g_sessionDisabled) nc::rememberRecentFolder(folder);
             g_expanded.clear();
             rebuildTree();
+            scmReload();
             g_showingResults = false;
             g_activityIndex = 0;
             g_showWelcome = false;
@@ -17089,6 +17210,7 @@ void openWorkspaceFolder(const std::wstring &path) {
     if (!g_sessionDisabled) nc::rememberRecentFolder(path);
     g_expanded.clear();
     rebuildTree();
+    scmReload();
     g_showingResults = false;
     g_showWelcome = false;
     if (g_activityIndex == 2) {
@@ -19969,6 +20091,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  narrow(g_scmBranch.branch).c_str(),
                                  g_scmBranch.hasUpstream ? 1 : 0, g_scmBranch.ahead,
                                  g_scmBranch.behind);
+                    // The branch/sync entries in the status bar, painted from the
+                    // same repo state (git/src/statusbar.ts).
+                    std::fprintf(file,
+                                 "status_branch=%s branch_px=%ld sync_px=%ld glyphs=%zu\n",
+                                 narrow(g_scmBranch.branch).c_str(),
+                                 static_cast<long>(g_statusBranchRect.right -
+                                                   g_statusBranchRect.left),
+                                 static_cast<long>(g_statusSyncRect.right - g_statusSyncRect.left),
+                                 g_statusBarGlyphs.size());
                     for (size_t i = 0; i < g_gitGraph.commits().size() && i < 12; ++i) {
                         const nc::GitCommit &commit = g_gitGraph.commits()[i];
                         const nc::GitGraphRow &row = g_gitGraph.rows()[i];
@@ -21072,6 +21203,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverWindowControl = -1;
             g_hoverTitleBarAction = -1;
             g_hoverNavAction = -1;
+            g_statusHoverRect = RECT{};
             if (g_contextCardVisible) {
                 g_contextCardVisible = false;
                 g_hover.hide();
@@ -21213,6 +21345,21 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (commandCenterHover != g_hoverCommandCenter) {
                 g_hoverCommandCenter = commandCenterHover;
                 InvalidateRect(hwnd, &layout.menuBar, FALSE);
+            }
+            RECT statusHover{};
+            if (PtInRect(&layout.statusBar, pt)) {
+                const RECT *items[] = {&g_statusProblemsRect, &g_statusBranchRect,
+                                       &g_statusSyncRect};
+                for (const RECT *item : items) {
+                    if (item->right > item->left && PtInRect(item, pt)) {
+                        statusHover = *item;
+                        break;
+                    }
+                }
+            }
+            if (!EqualRect(&statusHover, &g_statusHoverRect)) {
+                g_statusHoverRect = statusHover;
+                InvalidateRect(hwnd, &layout.statusBar, FALSE);
             }
 
             int tabHover = -1;
@@ -22137,6 +22284,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // showIndentationPicker), so they can be typed into and show the
             // current value pre-selected.
             if (PtInRect(&layout.statusBar, pt)) {
+                // Git status items: branch opens git.checkout's picker, sync runs
+                // git.sync / git.publish like the SCM action button (statusbar.ts).
+                if (g_statusBranchRect.right > g_statusBranchRect.left &&
+                    PtInRect(&g_statusBranchRect, pt)) {
+                    scmShowBranchMenu();
+                    return 0;
+                }
+                if (g_statusSyncRect.right > g_statusSyncRect.left &&
+                    PtInRect(&g_statusSyncRect, pt)) {
+                    if (g_scmBranch.hasUpstream) scmSync();
+                    else scmPublish();
+                    return 0;
+                }
                 if (PtInRect(&g_statusIndentRect, pt)) {
                     showIndentationMenu();
                     return 0;
@@ -23681,6 +23841,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         g_chat.restoreLastSession();
     }
     layoutChildren();
+    // The Git status bar item is visible without opening the SCM view, so the
+    // branch state has to be read at startup rather than on first SCM activation.
+    if (!g_rootDir.empty()) scmReload();
     if (startupEditorMode != EditorText && g_activeTab >= 0) {
         setActiveEditorMode(startupEditorMode);
     }

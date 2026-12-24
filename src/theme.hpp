@@ -502,6 +502,7 @@ struct Theme {
     int breadcrumbsEditorTypePaddingRight = 4;
     int statusBarItemPadding = 5;    // VS Code: .statusbar-item a { padding: 0 5px }
     int statusBarFirstItemPadding = 7;
+    int statusBarIconSize = 14;      // statusbarpart.css:160 span.codicon { font-size: 14px }
     int menuBarItemPadding = 8;      // menubar item horizontal padding
     int scrollbarMinSliderSize = 20; // VS Code: MINIMUM_SLIDER_SIZE
     int scrollbarTrackPadding = 2;   // thumb inset inside the track

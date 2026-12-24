@@ -650,6 +650,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("breadcrumbsEditorTypePaddingRight", &breadcrumbsEditorTypePaddingRight);
     metric("statusBarItemPadding", &statusBarItemPadding);
     metric("statusBarFirstItemPadding", &statusBarFirstItemPadding);
+    metric("statusBarIconSize", &statusBarIconSize);
     metric("menuBarItemPadding", &menuBarItemPadding);
     metric("scrollbarMinSliderSize", &scrollbarMinSliderSize);
     metric("scrollbarTrackPadding", &scrollbarTrackPadding);
