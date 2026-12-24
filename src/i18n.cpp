@@ -2595,6 +2595,14 @@ constexpr Entry kStrings[] = {
     {L"%d mos", L"%d 个月", L"%d 個月", L"%d か月"}, // TimelineMos
     {L"%d yr", L"%d 年", L"%d 年", L"%d 年"}, // TimelineYr
     {L"%d yrs", L"%d 年", L"%d 年", L"%d 年"}, // TimelineYrs
+    {L"Close Saved",
+     L"关闭已保存",
+     L"關閉已儲存項目",
+     L"保存済みを閉じる"}, // CloseSaved
+    {L"Close All",
+     L"全部关闭",
+     L"全部關閉",
+     L"すべて閉じる"}, // CloseAllInGroup
 };
 
 Language g_language = Language::English;

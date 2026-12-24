@@ -743,6 +743,7 @@ void scmApplyThemeToEdit();
 void togglePinActiveTab();
 void closeTabsOtherThan(int keep);
 void closeTabsToTheRight(int from);
+void closeTabsInGroup(int group, bool savedOnly);
 void copyToClipboard(const std::wstring &text);
 std::wstring relativeToRoot(const std::wstring &path);
 bool confirmCloseTab(int index);
@@ -15897,6 +15898,44 @@ void tabsCheckProbe() {
         std::fprintf(file, "altAdd=%lld altRemove=%lld rect=%lld rows=%lld\n", added, removed,
                      SendMessageW(g_editor, SCI_SELECTIONISRECTANGLE, 0, 0),
                      SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
+
+        // Close Saved / Close All from the tab menu: pinned and dirty tabs survive
+        // Close Saved; Close All skips pinned editors (closeEditors excludeSticky).
+        closeAllTabs();
+        auto hasEditor = [](HWND editor) {
+            for (const Tab &tab : g_tabs) {
+                if (tab.editor == editor) return true;
+            }
+            return false;
+        };
+        newDocument();
+        const HWND pinnedEditor = g_editor;
+        togglePinActiveTab();
+        newDocument();
+        const HWND dirtyEditor = g_editor;
+        SendMessageW(dirtyEditor, SCI_APPENDTEXT, 1, reinterpret_cast<LPARAM>("x"));
+        g_tabs[static_cast<size_t>(g_activeTab)].dirty = true;
+        newDocument();
+        const HWND cleanEditor = g_editor;
+        const size_t closeSavedBefore = g_tabs.size();
+        closeTabsInGroup(0, true);
+        const bool closeSavedKeptPinned = hasEditor(pinnedEditor);
+        const bool closeSavedKeptDirty = hasEditor(dirtyEditor);
+        const bool closeSavedClosedClean = !hasEditor(cleanEditor);
+        for (Tab &tab : g_tabs) {
+            if (tab.editor != dirtyEditor) continue;
+            tab.dirty = false;
+            SendMessageW(tab.editor, SCI_SETSAVEPOINT, 0, 0);
+        }
+        closeTabsInGroup(0, false);
+        const bool closeAllKeptPinned = hasEditor(pinnedEditor);
+        const bool closeAllClosedDirty = !hasEditor(dirtyEditor);
+        std::fprintf(file,
+                     "closeSaved tabs=%zu pinned=%d dirty=%d clean=%d closeAll pinned=%d "
+                     "dirtyClosed=%d tabsAfter=%zu\n",
+                     closeSavedBefore, closeSavedKeptPinned ? 1 : 0,
+                     closeSavedKeptDirty ? 1 : 0, closeSavedClosedClean ? 1 : 0,
+                     closeAllKeptPinned ? 1 : 0, closeAllClosedDirty ? 1 : 0, g_tabs.size());
         std::fclose(file);
     }
     closeAllTabs();
@@ -17368,6 +17407,18 @@ void closeTabsToTheRight(int from) {
     if (from < static_cast<int>(g_tabs.size())) activateTab(from);
 }
 
+// Close Saved / Close All in the tab's group. VS Code's closeEditors passes
+// { excludeSticky: true, savedOnly } (editorCommands.ts), so pinned editors stay.
+void closeTabsInGroup(int group, bool savedOnly) {
+    for (int i = static_cast<int>(g_tabs.size()) - 1; i >= 0; --i) {
+        if (i >= static_cast<int>(g_tabs.size())) continue;
+        const Tab &tab = g_tabs[static_cast<size_t>(i)];
+        if (tab.group != group || tab.pinned) continue;
+        if (savedOnly && tab.dirty) continue;
+        if (!closeTab(i)) break;
+    }
+}
+
 void copyToClipboard(const std::wstring &text) {
     if (!OpenClipboard(g_main)) return;
     EmptyClipboard();
@@ -17453,6 +17504,8 @@ void showTabContextMenu(int tabIndex, POINT screen) {
     items.push_back({1, nc::T(nc::Str::Close), L""});
     items.push_back({2, nc::T(nc::Str::CloseOthers), L""});
     items.push_back({3, nc::T(nc::Str::CloseToTheRight), L""});
+    items.push_back({8, nc::T(nc::Str::CloseSaved), L""});
+    items.push_back({9, nc::T(nc::Str::CloseAllInGroup), L""});
     separator();
     items.push_back({4, pinned ? nc::T(nc::Str::UnpinTab) : nc::T(nc::Str::PinTab), L""});
     separator();
@@ -17467,6 +17520,8 @@ void showTabContextMenu(int tabIndex, POINT screen) {
         case 1: closeTab(tabIndex); break;
         case 2: closeTabsOtherThan(tabIndex); break;
         case 3: closeTabsToTheRight(tabIndex); break;
+        case 8: closeTabsInGroup(g_tabs[static_cast<size_t>(tabIndex)].group, true); break;
+        case 9: closeTabsInGroup(g_tabs[static_cast<size_t>(tabIndex)].group, false); break;
         case 4: activateTab(tabIndex); togglePinActiveTab(); break;
         case 5: copyToClipboard(g_tabs[static_cast<size_t>(tabIndex)].path); break;
         case 6: copyToClipboard(relativeToRoot(g_tabs[static_cast<size_t>(tabIndex)].path)); break;

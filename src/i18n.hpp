@@ -688,6 +688,9 @@ enum class Str {
     TimelineMos,
     TimelineYr,
     TimelineYrs,
+    // Editor tab context menu: editor.contribution.ts closeAllSaved / closeAll.
+    CloseSaved,
+    CloseAllInGroup,
     Count
 };
 
