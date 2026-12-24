@@ -429,6 +429,17 @@ void TerminalPanel::show() {
     InvalidateRect(window_, nullptr, TRUE);
 }
 
+void TerminalPanel::showProblems() {
+    if (!window_) return;
+    view_ = View::Problems;
+    visible_ = true;
+    ShowWindow(window_, SW_SHOW);
+    ensureSize();
+    updateFindGeometry();
+    SetFocus(window_);
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
 void TerminalPanel::hide() {
     visible_ = false;
     if (window_) ShowWindow(window_, SW_HIDE);

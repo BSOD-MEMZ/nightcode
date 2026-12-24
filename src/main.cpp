@@ -176,6 +176,9 @@ bool g_tabsCheck = false;
 // --reveal-check: opens a nested workspace file and verifies the Explorer expanded
 // its folders and selected the row (explorer.autoReveal).
 bool g_revealCheck = false;
+// --problems-check: paints the problems status item and toggles the Problems view
+// through a synthetic click on its hit box.
+bool g_problemsCheck = false;
 // --signature-check: park the caret after the first '(' and request Signature Help.
 bool g_signatureCheck = false;
 bool g_demoWrap = false;
@@ -453,6 +456,7 @@ bool g_timelineVisible = true;
 bool g_timelineCollapsed = false;
 int g_diagnosticErrors = 0;
 int g_diagnosticWarnings = 0;
+int g_diagnosticInfos = 0;
 std::vector<nc::TerminalPanel::Problem> g_problems;
 bool g_terminalVisible = false;
 bool g_terminalMaximized = false;
@@ -748,6 +752,7 @@ void sessionCheckProbe();
 void explorerCheckProbe();
 void tabsCheckProbe();
 void revealCheckProbe();
+void problemsCheckProbe();
 void cycleRecentEditors(bool reverse);
 bool beginMultiDrag(HWND hwnd, Sci_Position pos, bool alt, bool shift);
 void explorerBeginNew(bool folder);
@@ -9373,18 +9378,20 @@ void paintStatusBar(const Layout &l) {
     const float height = static_cast<float>(l.statusBar.bottom - l.statusBar.top);
 
     // Left group: the active file, the way VS Code shows the workspace/branch, or
-    // the transient status message. VS Code's status message is a right-aligned
-    // entry with id `status.message` that replaces the *leftmost* item while it is
-    // set (StatusbarService.setEntry), so the encoding, EOL, indent and language
-    // entries stay visible and clickable. The old code returned here and blanked
-    // the whole right group, which is why the encoding click target vanished for
-    // four seconds after every save.
+    // the transient status message; then the problems counts and the Git branch /
+    // sync entries (statusbar.ts, markers.contribution.ts). VS Code's status
+    // message is a right-aligned entry with id `status.message` that replaces the
+    // *leftmost* item while it is set (StatusbarService.setEntry), so the
+    // encoding, EOL, indent and language entries stay visible and clickable. The
+    // old code returned here and blanked the whole right group, which is why the
+    // encoding click target vanished for four seconds after every save.
     //
-    // Its layout runs after the right group's width is known so the branch/sync
-    // entries cannot run under the position/indent/encoding/language entries.
+    // Its layout runs after the right group's width is known so the problems and
+    // branch entries cannot run under the position/indent/encoding/language
+    // entries.
 
-    // Right group, in VS Code's order: problems, position, indent, encoding, EOL,
-    // language. The encoding and EOL entries open their pickers on click.
+    // Right group, in VS Code's order: position, indent, encoding, EOL, language.
+    // The encoding and EOL entries open their pickers on click.
     wchar_t position[96];
     swprintf_s(position, nc::T(nc::Str::LnCol), g_statusLine, g_statusColumn);
 
@@ -9393,12 +9400,6 @@ void paintStatusBar(const Layout &l) {
         int kind = 0;  // 0 generic, 1 encoding, 2 EOL
     };
     std::vector<StatusEntry> items;
-    if (g_diagnosticErrors > 0) {
-        items.push_back({L"\u2716 " + std::to_wstring(g_diagnosticErrors), 0});
-    }
-    if (g_diagnosticWarnings > 0) {
-        items.push_back({L"\u26A0 " + std::to_wstring(g_diagnosticWarnings), 0});
-    }
     items.push_back({position, 0});
     if (activeEditorMode() == EditorHex) {
         wchar_t size[64];
@@ -9536,6 +9537,65 @@ void paintStatusBar(const Layout &l) {
         leftCursor += contentWidth + pad * 2.0f;
         return true;
     };
+
+    // workbench.actions.view.toggleProblems (markers.contribution.ts): the status
+    // entry always shows both counts, with error / warning codicons and VS Code's
+    // packed numbers, and an info count only when there are infos.
+    {
+        auto packCount = [](int count) -> std::wstring {
+            if (count > 9999) return L"10K+";
+            if (count > 999) {
+                const std::wstring digits = std::to_wstring(count);
+                return std::wstring(1, digits[0]) + L"K";
+            }
+            return std::to_wstring(count);
+        };
+        struct MarkerPart {
+            unsigned codepoint;
+            std::wstring label;
+        };
+        std::vector<MarkerPart> parts = {
+            {0xEA87 /* error */, L" " + packCount(g_diagnosticErrors)},
+            {0xEA6C /* warning */, L" " + packCount(g_diagnosticWarnings)},
+        };
+        if (g_diagnosticInfos > 0) {
+            parts.push_back({0xEA74 /* info */, L" " + packCount(g_diagnosticInfos)});
+        }
+        const float iconSize = D(S(g_theme.statusBarIconSize));
+        const float spaceWidth = measureText(g_fmtUi, L" ");
+        float totalWidth = 0.0f;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            totalWidth += iconSize + measureText(g_fmtUi, parts[i].label);
+            if (i + 1 < parts.size()) totalWidth += spaceWidth;
+        }
+        if (leftCursor + totalWidth <= leftLimit) {
+            const RECT bounds{static_cast<LONG>(leftCursor - pad), l.statusBar.top,
+                              static_cast<LONG>(leftCursor + totalWidth + pad),
+                              l.statusBar.bottom};
+            if (EqualRect(&bounds, &g_statusHoverRect)) {
+                fillRect(bounds, g_theme.statusBarItemHoverBackground);
+            }
+            g_statusProblemsRect = bounds;
+            const float centerY =
+                (static_cast<float>(l.statusBar.top) + static_cast<float>(l.statusBar.bottom)) / 2.0f;
+            float markerX = leftCursor;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                const float labelWidth = measureText(g_fmtUi, parts[i].label);
+                g_statusBarGlyphs.push_back(
+                    {RECT{static_cast<LONG>(markerX),
+                          static_cast<LONG>(centerY - iconSize / 2.0f),
+                          static_cast<LONG>(markerX + iconSize),
+                          static_cast<LONG>(centerY + iconSize / 2.0f)},
+                     parts[i].codepoint});
+                drawText(parts[i].label, g_fmtUi, g_theme.statusBarForeground,
+                         markerX + iconSize, static_cast<float>(l.statusBar.top), labelWidth,
+                         height);
+                markerX += iconSize + labelWidth;
+                if (i + 1 < parts.size()) markerX += spaceWidth;
+            }
+            leftCursor += totalWidth + pad * 2.0f;
+        }
+    }
 
     // Git status items (git/src/statusbar.ts CheckoutStatusBar / SyncStatusBar):
     // branch name, then the sync state. They are present whenever the open folder
@@ -10946,6 +11006,7 @@ bool ensureLspFor(nc::LanguageId language) {
     }
     g_diagnosticErrors = 0;
     g_diagnosticWarnings = 0;
+    g_diagnosticInfos = 0;
     g_lspCompletionItems = 0;
     g_lspCodeActions.clear();
     g_lspSymbols.clear();
@@ -11028,6 +11089,7 @@ void applyDiagnostics(const nc::LspEvents &events) {
 
     int errors = 0;
     int warnings = 0;
+    int infos = 0;
     g_problems.clear();
     g_lspDiagnostics.clear();
     for (const auto &entry : events.diagnostics) {
@@ -11036,6 +11098,7 @@ void applyDiagnostics(const nc::LspEvents &events) {
         for (const nc::LspDiagnostic &diagnostic : entry.second) {
             if (diagnostic.severity == 1) ++errors;
             if (diagnostic.severity == 2) ++warnings;
+            if (diagnostic.severity == 3) ++infos;
             nc::TerminalPanel::Problem problem;
             problem.file = entry.first;
             problem.line = diagnostic.line + 1;
@@ -11069,6 +11132,7 @@ void applyDiagnostics(const nc::LspEvents &events) {
     }
     g_diagnosticErrors = errors;
     g_diagnosticWarnings = warnings;
+    g_diagnosticInfos = infos;
     if (g_terminal.hwnd()) {
         g_terminal.setProblemCount(errors, warnings);
         g_terminal.setProblems(g_problems);
@@ -15907,6 +15971,44 @@ void revealCheckProbe() {
     PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+void problemsCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring buildDir = module;
+    g_diagnosticErrors = 2;
+    g_diagnosticWarnings = 1;
+    g_diagnosticInfos = 1;
+    InvalidateRect(g_main, nullptr, TRUE);
+    UpdateWindow(g_main);
+    const RECT box = g_statusProblemsRect;
+    size_t markerGlyphs = 0;
+    for (const StatusBarGlyph &glyph : g_statusBarGlyphs) {
+        const POINT center{(glyph.box.left + glyph.box.right) / 2,
+                           (glyph.box.top + glyph.box.bottom) / 2};
+        if (PtInRect(&box, center)) ++markerGlyphs;
+    }
+    const bool painted = box.right > box.left && box.bottom > box.top;
+    const POINT click{(box.left + box.right) / 2, (box.top + box.bottom) / 2};
+    const LPARAM at = MAKELPARAM(click.x, click.y);
+    SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    const bool opened = g_terminalVisible && g_terminal.hwnd() &&
+                        wcscmp(g_terminal.viewName(), nc::T(nc::Str::Problems)) == 0;
+    SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, at);
+    const bool closed = !g_terminalVisible;
+
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, (buildDir + L"\\problems-check.txt").c_str(), L"w") == 0 && file) {
+        std::fprintf(file, "painted=%d width=%ld glyphs=%zu opened=%d errors=%d warnings=%d "
+                           "infos=%d closed=%d\n",
+                     painted ? 1 : 0, static_cast<long>(box.right - box.left), markerGlyphs,
+                     opened ? 1 : 0, g_diagnosticErrors, g_diagnosticWarnings,
+                     g_diagnosticInfos, closed ? 1 : 0);
+        std::fclose(file);
+    }
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
@@ -17604,33 +17706,37 @@ void toggleMaximizedPanel(bool maximize) {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+bool ensureTerminalPanel() {
+    if (g_terminal.hwnd()) return true;
+    if (!g_terminal.create(g_main)) return false;
+    g_terminal.setTheme(g_theme);
+    g_terminal.setProblemCount(g_diagnosticErrors, g_diagnosticWarnings);
+    // The panel owns its own chrome, so the few actions that belong to the
+    // shell (hide, maximize) travel back through this callback.
+    g_terminal.setActionHandler([](nc::PanelAction action) {
+        switch (action) {
+            case nc::PanelAction::Close:
+                if (g_terminalVisible) toggleTerminal();
+                break;
+            case nc::PanelAction::Maximize: toggleMaximizedPanel(true); break;
+            case nc::PanelAction::Restore: toggleMaximizedPanel(false); break;
+        }
+    });
+    g_terminal.setProblemHandler([](int index) {
+        if (index < 0 || index >= static_cast<int>(g_problems.size())) return;
+        const nc::TerminalPanel::Problem problem = g_problems[static_cast<size_t>(index)];
+        openFile(problem.file);
+        if (g_editor) {
+            SendMessageW(g_editor, SCI_GOTOLINE, static_cast<WPARAM>(problem.line - 1), 0);
+            SetFocus(g_editor);
+        }
+    });
+    g_terminal.setProblems(g_problems);
+    return true;
+}
+
 void toggleTerminal() {
-    if (!g_terminal.hwnd()) {
-        if (!g_terminal.create(g_main)) return;
-        g_terminal.setTheme(g_theme);
-        g_terminal.setProblemCount(g_diagnosticErrors, g_diagnosticWarnings);
-        // The panel owns its own chrome, so the few actions that belong to the
-        // shell (hide, maximize) travel back through this callback.
-        g_terminal.setActionHandler([](nc::PanelAction action) {
-            switch (action) {
-                case nc::PanelAction::Close:
-                    if (g_terminalVisible) toggleTerminal();
-                    break;
-                case nc::PanelAction::Maximize: toggleMaximizedPanel(true); break;
-                case nc::PanelAction::Restore: toggleMaximizedPanel(false); break;
-            }
-        });
-        g_terminal.setProblemHandler([](int index) {
-            if (index < 0 || index >= static_cast<int>(g_problems.size())) return;
-            const nc::TerminalPanel::Problem problem = g_problems[static_cast<size_t>(index)];
-            openFile(problem.file);
-            if (g_editor) {
-                SendMessageW(g_editor, SCI_GOTOLINE, static_cast<WPARAM>(problem.line - 1), 0);
-                SetFocus(g_editor);
-            }
-        });
-        g_terminal.setProblems(g_problems);
-    }
+    if (!ensureTerminalPanel()) return;
     if (g_terminalVisible) {
         g_terminal.hide();
         g_terminalVisible = false;
@@ -17648,6 +17754,26 @@ void toggleTerminal() {
     g_terminal.show();
     SetTimer(g_main, 7, 30, nullptr);  // pump shell output while it is open
     InvalidateRect(g_main, nullptr, TRUE);
+}
+
+// workbench.actions.view.toggleProblems: if Problems is the visible panel view,
+// close the panel; otherwise open the panel on Problems without starting a shell.
+void toggleProblemsView() {
+    if (g_terminalVisible && g_terminal.hwnd() &&
+        wcscmp(g_terminal.viewName(), nc::T(nc::Str::Problems)) == 0) {
+        toggleTerminal();
+        return;
+    }
+    if (!ensureTerminalPanel()) return;
+    if (!g_terminalVisible) {
+        g_terminalVisible = true;
+        layoutChildren();
+        g_terminal.showProblems();
+        SetTimer(g_main, 7, 30, nullptr);
+        InvalidateRect(g_main, nullptr, TRUE);
+    } else {
+        g_terminal.showProblems();
+    }
 }
 
 bool ensurePalette() {
@@ -20908,6 +21034,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 61);
                 revealCheckProbe();
             }
+            if (wParam == 62) {
+                KillTimer(hwnd, 62);
+                problemsCheckProbe();
+            }
             if (wParam == 53) {
                 KillTimer(hwnd, 53);
                 outlineRequestSymbols();
@@ -22284,6 +22414,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // showIndentationPicker), so they can be typed into and show the
             // current value pre-selected.
             if (PtInRect(&layout.statusBar, pt)) {
+                if (g_statusProblemsRect.right > g_statusProblemsRect.left &&
+                    PtInRect(&g_statusProblemsRect, pt)) {
+                    toggleProblemsView();
+                    return 0;
+                }
                 // Git status items: branch opens git.checkout's picker, sync runs
                 // git.sync / git.publish like the SCM action button (statusbar.ts).
                 if (g_statusBranchRect.right > g_statusBranchRect.left &&
@@ -23750,6 +23885,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_tabsCheck = true;
                 } else if (arg == L"--reveal-check") {
                     g_revealCheck = true;
+                } else if (arg == L"--problems-check") {
+                    g_problemsCheck = true;
                 } else if (arg == L"--signature-check") {
                     g_signatureCheck = true;
                 } else if (arg == L"--tab-check") {
@@ -24921,6 +25058,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
     if (g_revealCheck) {
         SetTimer(g_main, 61, 1200, nullptr);
+    }
+    if (g_problemsCheck) {
+        SetTimer(g_main, 62, 1200, nullptr);
     }
     if (g_signatureCheck) {
         SetTimer(g_main, 54, 1200, nullptr);

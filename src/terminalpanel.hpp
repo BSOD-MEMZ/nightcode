@@ -64,6 +64,9 @@ public:
 
     void layout(const RECT &rect);
     void show();
+    // Opens the Problems view without starting a terminal session (the status
+    // bar's Problems item toggles this view).
+    void showProblems();
     void hide();
     void toggle();
     bool visible() const { return visible_; }
