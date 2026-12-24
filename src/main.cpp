@@ -10807,13 +10807,29 @@ void writeUiCheck() {
     fclose(file);
 }
 
-bool closeTab(int index) {
+struct ClosedTab {
+    std::wstring path;
+    int group;
+    Sci_Position anchor, caret;
+};
+std::vector<ClosedTab> g_closedTabs;
+
+bool closeTab(int index, bool remember = true) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return true;
     if (!confirmCloseTab(index)) return false;
 
     HWND editor = g_tabs[static_cast<size_t>(index)].editor;
     const int group = g_tabs[static_cast<size_t>(index)].group;
     const bool closingActive = (index == g_activeTab);
+    const auto &closing = g_tabs[index];
+    if (remember && !closing.path.empty() && closing.mode != EditorDiff && closing.mode != EditorSettings) {
+        std::erase_if(g_closedTabs, [&](const auto &item) {
+            return !_wcsicmp(item.path.c_str(), closing.path.c_str());
+        });
+        g_closedTabs.push_back({closing.path, group, SendMessageW(editor, SCI_GETANCHOR, 0, 0),
+                                SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0)});
+        if (g_closedTabs.size() > 20) g_closedTabs.erase(g_closedTabs.begin());
+    }
 
     if (g_tabs[index].mode <= EditorMarkdownEditor && !g_tabs[index].path.empty() && g_lsp.running())
         g_lsp.didClose(g_tabs[index].path);
@@ -12929,15 +12945,6 @@ void formatSelection() {
     formatDocument();
 }
 
-// Ctrl+K Ctrl+W / Ctrl+Shift+T: close every tab at once, and reopen the one that
-// was closed last. VS Code keeps a stack of closed editors; this keeps the last
-// (path, caret) so the common "I closed it by accident" case works.
-struct ClosedTab {
-    std::wstring path;
-    bool dirty = false;
-};
-std::vector<ClosedTab> g_closedTabs;
-
 void closeAllTabs() {
     while (!g_tabs.empty()) {
         if (!closeTab(static_cast<int>(g_tabs.size()) - 1)) break;
@@ -12945,13 +12952,18 @@ void closeAllTabs() {
 }
 
 void reopenClosedTab() {
-    if (g_closedTabs.empty()) return;
-    const ClosedTab last = g_closedTabs.back();
-    g_closedTabs.pop_back();
-    if (last.path.empty()) {
-        newDocument();
-    } else {
-        openFile(last.path);
+    while (!g_closedTabs.empty()) {
+        const auto last = std::move(g_closedTabs.back());
+        g_closedTabs.pop_back();
+        if (std::any_of(g_tabs.begin(), g_tabs.end(), [&](const Tab &tab) {
+            return tab.mode != EditorDiff && !_wcsicmp(tab.path.c_str(), last.path.c_str());
+        })) continue;
+        openFileWithOptions(last.path, false, g_split ? last.group : 0, true);
+        if (!g_editor || _wcsicmp(g_filePath.c_str(), last.path.c_str())) continue;
+        const auto length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+        SendMessageW(g_editor, SCI_SETSEL, std::min(last.anchor, length), std::min(last.caret, length));
+        SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+        return;
     }
 }
 
@@ -13380,7 +13392,7 @@ void finishOpenedTab(int index, bool preview, int previewSlot, bool focusEditor)
         if (previewSlot >= 0 && previewSlot < static_cast<int>(g_tabs.size()) &&
             previewSlot != current && !g_tabs[static_cast<size_t>(previewSlot)].dirty) {
             const int oldPosition = tabPositionInGroup(previewSlot);
-            if (closeTab(previewSlot)) {
+            if (closeTab(previewSlot, false)) {
                 const int moved = tabIndexForEditor(created);
                 if (moved >= 0) {
                     moveTabTo(moved, group, oldPosition);
@@ -15907,6 +15919,18 @@ void tabsCheckProbe() {
                      SendMessageW(g_editor, SCI_SELECTIONISRECTANGLE, 0, 0),
                      SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
 
+        SendMessageW(g_editor, SCI_SETSEL, 5, 1);
+        closeTab(g_activeTab);
+        executeCommand(CmdReopenClosedTab);
+        std::fprintf(file, "reopened=%d selection=%d\n", pathOf(g_activeTab) == b,
+                     SendMessageW(g_editor, SCI_GETANCHOR, 0, 0) == 5 &&
+                     SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0) == 1);
+        activateTab(0);
+        const HWND right = g_editor;
+        toggleSplit();
+        closeTabsInGroup(0, true);
+        std::fprintf(file, "otherGroupSafe=%d\n", !g_split && g_tabs.size() == 1 && g_editor == right);
+
         // Close Saved / Close All from the tab menu: pinned and dirty tabs survive
         // Close Saved; Close All skips pinned editors (closeEditors excludeSticky).
         closeAllTabs();
@@ -17419,11 +17443,12 @@ void closeTabsToTheRight(int from) {
 // { excludeSticky: true, savedOnly } (editorCommands.ts), so pinned editors stay.
 void closeTabsInGroup(int group, bool savedOnly) {
     for (int i = static_cast<int>(g_tabs.size()) - 1; i >= 0; --i) {
-        if (i >= static_cast<int>(g_tabs.size())) continue;
         const Tab &tab = g_tabs[static_cast<size_t>(i)];
         if (tab.group != group || tab.pinned) continue;
         if (savedOnly && tab.dirty) continue;
-        if (!closeTab(i)) break;
+        // Closing the last left tab renumbers every right-hand tab to group zero.
+        const bool splitBefore = g_split;
+        if (!closeTab(i) || (splitBefore && !g_split)) break;
     }
 }
 
