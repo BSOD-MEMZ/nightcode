@@ -26,6 +26,10 @@ int main() {
     state.version = 1;
     state.splitRatio = 0.375;
     state.activeGroup = 1;
+    state.searchHistory = {L"alpha", L"beta"};
+    state.replaceHistory = {L"gamma"};
+    state.includeHistory = {L"*.cpp"};
+    state.excludeHistory = {L"build/**"};
     state.groups.resize(2);
 
     nc::EditorSessionTab cpp;
@@ -98,6 +102,14 @@ int main() {
           "untitled tab round trips");
     check(parsed.groups[1].tabs[1].content == "hello\r\nworld", "untitled content round trips");
     check(parsed.groups[1].active == 1, "group active index round trips");
+    check(parsed.searchHistory.size() == 2 && parsed.searchHistory[1] == L"beta",
+          "search history round trips");
+    check(parsed.replaceHistory.size() == 1 && parsed.replaceHistory[0] == L"gamma",
+          "replace history round trips");
+    check(parsed.includeHistory.size() == 1 && parsed.includeHistory[0] == L"*.cpp",
+          "include history round trips");
+    check(parsed.excludeHistory.size() == 1 && parsed.excludeHistory[0] == L"build/**",
+          "exclude history round trips");
 
     // Case-only differences address the same workspace session; different
     // directories do not. This mirrors VS Code's per-folder workspace storage.
@@ -116,6 +128,7 @@ int main() {
     check(partial.groups.size() == 1 && partial.groups[0].tabs[0].tabSize == 4 &&
               partial.groups[0].tabs[0].insertSpaces,
           "partial session keeps defaults");
+    check(partial.searchHistory.empty(), "partial session starts with empty history");
     check(!nc::parseEditorSession("not json", partial), "invalid JSON is rejected");
     check(!nc::parseEditorSession("{\"version\":99}", partial),
           "unsupported version is rejected");

@@ -4267,6 +4267,16 @@ bool g_searchUseExcludes = true;      // "Use Exclude Settings and Ignore Files"
 // Typing debounces the search; timer 40 fires when the user pauses.
 bool g_searchDebounceArmed = false;
 
+// Search / replace / include / exclude histories, the same four lists
+// searchHistoryService.ts stores in the workspace (up to 100 entries each,
+// newest last, de-duplicated by moving an existing value to the end).
+constexpr int kSearchHistoryLimit = 100;
+struct SearchInputHistory {
+    std::vector<std::wstring> entries;
+    int index = -1;
+};
+SearchInputHistory g_searchInputHistory[4];
+
 // Every rect the search view draws, so its hit tests cannot drift from its paint.
 // The geometry comes from searchview.css / searchwidget.ts (see Theme tokens),
 // never from a literal in C++.
@@ -4421,10 +4431,61 @@ void paintEditCue(HDC dc, HWND edit) {
     SelectObject(dc, old);
 }
 
+int searchHistorySlotForEdit(HWND edit) {
+    if (edit && edit == g_searchQueryEdit) return 0;
+    if (edit && edit == g_searchReplaceEdit) return 1;
+    if (edit && edit == g_searchIncludeEdit) return 2;
+    if (edit && edit == g_searchExcludeEdit) return 3;
+    return -1;
+}
+
+void searchHistoryAdd(int slot, const std::wstring &text) {
+    if (slot < 0 || slot >= static_cast<int>(std::size(g_searchInputHistory)) || text.empty()) return;
+    std::vector<std::wstring> &entries = g_searchInputHistory[slot].entries;
+    entries.erase(std::remove(entries.begin(), entries.end(), text), entries.end());
+    entries.push_back(text);
+    if (entries.size() > static_cast<size_t>(kSearchHistoryLimit)) {
+        entries.erase(entries.begin(),
+                      entries.begin() + (entries.size() - static_cast<size_t>(kSearchHistoryLimit)));
+    }
+    g_searchInputHistory[slot].index = -1;
+}
+
+void searchHistoryRecall(int slot, int delta) {
+    if (slot < 0 || slot >= static_cast<int>(std::size(g_searchInputHistory))) return;
+    SearchInputHistory &history = g_searchInputHistory[slot];
+    if (history.entries.empty()) return;
+    const HWND edit = slot == 0   ? g_searchQueryEdit
+                      : slot == 1 ? g_searchReplaceEdit
+                      : slot == 2 ? g_searchIncludeEdit
+                                  : g_searchExcludeEdit;
+    if (!edit) return;
+    if (history.index < 0) {
+        if (delta > 0) return;
+        history.index = static_cast<int>(history.entries.size()) - 1;
+    } else {
+        history.index = std::clamp(history.index + delta, -1,
+                                   static_cast<int>(history.entries.size()) - 1);
+    }
+    const std::wstring text =
+        history.index < 0 ? std::wstring() : history.entries[static_cast<size_t>(history.index)];
+    SetWindowTextW(edit, text.c_str());
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+}
+
 LRESULT CALLBACK searchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_KEYDOWN:
+            if ((wParam == VK_UP || wParam == VK_DOWN) &&
+                (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+                (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
+                searchHistoryRecall(searchHistorySlotForEdit(hwnd), wParam == VK_UP ? -1 : 1);
+                return 0;
+            }
             if (wParam == VK_RETURN) {
+                // Enter records the value in the input's history (searchWidget.ts'
+                // onSearchSubmit / patternInputWidget Enter) before running.
+                searchHistoryAdd(searchHistorySlotForEdit(hwnd), searchEditText(hwnd));
                 // Enter searches immediately instead of waiting for the debounce.
                 if (g_searchDebounceArmed) {
                     KillTimer(g_main, 40);
@@ -4598,6 +4659,7 @@ void searchReplaceAll(const SearchRow *only, bool confirmedByProbe) {
     }
     if (g_searchFiles.empty()) return;
     const std::wstring value = searchEditText(g_searchReplaceEdit);
+    searchHistoryAdd(1, value);
     const auto replacement = narrow(value);
     const bool regex = g_searchQuery.useRegex, preserve = g_searchPreserveCase;
     // Freeze exactly the reviewed rows before entering the modal's nested message loop.
@@ -14692,6 +14754,10 @@ nc::EditorSessionState captureEditorSession(bool closing) {
         }
         state.groups.push_back(std::move(saved));
     }
+    state.searchHistory = g_searchInputHistory[0].entries;
+    state.replaceHistory = g_searchInputHistory[1].entries;
+    state.includeHistory = g_searchInputHistory[2].entries;
+    state.excludeHistory = g_searchInputHistory[3].entries;
     return state;
 }
 
@@ -14792,6 +14858,17 @@ bool applyRestoredTabState(const nc::EditorSessionTab &saved, int &outIndex) {
 bool restoreEditorSessionFrom(const std::wstring &path) {
     nc::EditorSessionState state;
     if (!nc::loadEditorSessionFile(path, state)) return false;
+    const std::vector<std::wstring> *history[] = {
+        &state.searchHistory, &state.replaceHistory, &state.includeHistory, &state.excludeHistory};
+    for (size_t slot = 0; slot < std::size(history); ++slot) {
+        std::vector<std::wstring> &entries = g_searchInputHistory[slot].entries;
+        entries = *history[slot];
+        if (entries.size() > static_cast<size_t>(kSearchHistoryLimit)) {
+            entries.erase(entries.begin(),
+                          entries.begin() + (entries.size() - static_cast<size_t>(kSearchHistoryLimit)));
+        }
+        g_searchInputHistory[slot].index = -1;
+    }
     if (state.groups.empty()) return false;
     const int groupCount = std::min<int>(2, static_cast<int>(state.groups.size()));
     std::vector<int> restored[2];
@@ -20337,6 +20414,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     searchReplaceAll(nullptr, true);
                     std::fprintf(file, "after_replace results=%zu status=%s\n",
                                  g_searchResults.size(), narrow(g_statusMessage).c_str());
+
+                    // Search input history: Enter records the value, Up/Down walk it
+                    // (the same keys searchWidget.ts / history.showPrevious use).
+                    SetWindowTextW(g_searchQueryEdit, L"alpha");
+                    SendMessageW(g_searchQueryEdit, WM_KEYDOWN, VK_RETURN, 0);
+                    SetWindowTextW(g_searchQueryEdit, L"omega");
+                    SendMessageW(g_searchQueryEdit, WM_KEYDOWN, VK_RETURN, 0);
+                    SetWindowTextW(g_searchQueryEdit, L"");
+                    SendMessageW(g_searchQueryEdit, WM_KEYDOWN, VK_UP, 0);
+                    const std::wstring historyNewest = searchEditText(g_searchQueryEdit);
+                    SendMessageW(g_searchQueryEdit, WM_KEYDOWN, VK_UP, 0);
+                    const std::wstring historyOlder = searchEditText(g_searchQueryEdit);
+                    SendMessageW(g_searchQueryEdit, WM_KEYDOWN, VK_DOWN, 0);
+                    const std::wstring historyForward = searchEditText(g_searchQueryEdit);
+                    std::fprintf(file, "history newest=%s older=%s forward=%s\n",
+                                 narrow(historyNewest).c_str(), narrow(historyOlder).c_str(),
+                                 narrow(historyForward).c_str());
                     if (dirty && other && clean) {
                         const bool applied = editorText(dirty).ends_with(" OMEGA unsaved") &&
                             SendMessageW(dirty, SCI_GETMODIFY, 0, 0);

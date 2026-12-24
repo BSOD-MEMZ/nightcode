@@ -49,6 +49,12 @@ struct EditorSessionState {
     double splitRatio = 0.5;
     int activeGroup = 0;
     std::vector<EditorSessionGroup> groups;
+    // Search view history (searchHistoryService.ts). VS Code keeps these four
+    // lists in the workspace storage, next to the editor layout restored here.
+    std::vector<std::wstring> searchHistory;
+    std::vector<std::wstring> replaceHistory;
+    std::vector<std::wstring> includeHistory;
+    std::vector<std::wstring> excludeHistory;
 };
 
 // Serialises every field above. Strings are UTF-8 JSON strings; `content` is

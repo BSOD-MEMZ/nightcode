@@ -162,6 +162,22 @@ EditorSessionTab tabFromJson(const Json &object) {
     return tab;
 }
 
+Json stringsToJson(const std::vector<std::wstring> &values) {
+    Json array = Json::makeArray();
+    for (const std::wstring &value : values) array.push(Json::makeString(narrowUtf8(value)));
+    return array;
+}
+
+std::vector<std::wstring> stringsFromJson(const Json &object, const char *key) {
+    std::vector<std::wstring> values;
+    const Json *array = object.find(key);
+    if (!array || !array->isArray()) return values;
+    for (const Json &entry : array->arrayValue) {
+        if (entry.type == Json::Type::String) values.push_back(widenUtf8(entry.stringValue));
+    }
+    return values;
+}
+
 bool readWholeFile(const std::wstring &path, std::string &text, std::string *error) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -237,6 +253,10 @@ std::string serializeEditorSession(const EditorSessionState &state) {
         groups.push(std::move(groupObject));
     }
     root.set("groups", std::move(groups));
+    root.set("searchHistory", stringsToJson(state.searchHistory));
+    root.set("replaceHistory", stringsToJson(state.replaceHistory));
+    root.set("includeHistory", stringsToJson(state.includeHistory));
+    root.set("excludeHistory", stringsToJson(state.excludeHistory));
     return root.dump();
 }
 
@@ -276,6 +296,10 @@ bool parseEditorSession(const std::string &json, EditorSessionState &out, std::s
     if (state.activeGroup >= static_cast<int>(state.groups.size())) {
         state.activeGroup = state.groups.empty() ? 0 : static_cast<int>(state.groups.size()) - 1;
     }
+    state.searchHistory = stringsFromJson(root, "searchHistory");
+    state.replaceHistory = stringsFromJson(root, "replaceHistory");
+    state.includeHistory = stringsFromJson(root, "includeHistory");
+    state.excludeHistory = stringsFromJson(root, "excludeHistory");
     out = std::move(state);
     return true;
 }
