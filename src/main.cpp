@@ -179,6 +179,9 @@ bool g_revealCheck = false;
 // --problems-check: paints the problems status item and toggles the Problems view
 // through a synthetic click on its hit box.
 bool g_problemsCheck = false;
+// --quickopen-check: empty Quick Open lists recent editors (MRU), typing switches
+// to workspace file search, clearing the query switches back.
+bool g_quickOpenCheck = false;
 // --signature-check: park the caret after the first '(' and request Signature Help.
 bool g_signatureCheck = false;
 bool g_demoWrap = false;
@@ -505,6 +508,10 @@ enum PaletteMode {
     PaletteRecentEditors = 7,
 };
 PaletteMode g_paletteMode = PaletteCommands;
+// Quick Open shows the recently-opened editors while its input is empty and
+// switches to workspace file search on the first character.
+bool g_quickOpenRecentOnly = false;
+void buildQuickOpenPalette(bool recentOnly);
 // Command prefix for the "Customize Layout..." quick pick entries.
 constexpr int kLayoutCommandBase = 41000;
 // Command prefix for a generic quick pick (encoding, EOL, indentation, mode).
@@ -754,6 +761,7 @@ void explorerCheckProbe();
 void tabsCheckProbe();
 void revealCheckProbe();
 void problemsCheckProbe();
+void quickOpenCheckProbe();
 void cycleRecentEditors(bool reverse);
 bool beginMultiDrag(HWND hwnd, Sci_Position pos, bool alt, bool shift);
 void explorerBeginNew(bool folder);
@@ -17837,6 +17845,13 @@ bool ensurePalette() {
         if (!g_palette.create(g_main, g_theme)) return false;
         g_palette.setAssetDir(g_assetDir);
         g_palette.setAcceptHandler([](int command) { executeCommand(command); });
+        g_palette.setQueryChangedHandler([](const std::wstring &query) {
+            if (g_paletteMode != PaletteQuickOpen) return;
+            const bool recentOnly = query.empty();
+            if (recentOnly == g_quickOpenRecentOnly) return;
+            g_quickOpenRecentOnly = recentOnly;
+            buildQuickOpenPalette(recentOnly);
+        });
         g_palette.setCloseHandler([] {
             if (g_editor) SetFocus(g_editor);
         });
@@ -18100,24 +18115,47 @@ std::wstring quickOpenLabel(const std::wstring &path) {
     return path;
 }
 
-void buildQuickOpenPalette() {
-    ensureWorkspaceWatch();
-    g_quickOpenPaths = g_workspaceWatch.files();
-    if (!g_watchActive && !g_rootDir.empty()) collectQuickOpenFiles(g_rootDir, 0);
-    // Open files outside the workspace stay reachable (the user opened them
-    // explicitly, and VS Code's quick open also lists them).
-    for (const Tab &tab : g_tabs) {
-        if (tab.path.empty()) continue;
-        if (std::find(g_quickOpenPaths.begin(), g_quickOpenPaths.end(), tab.path) ==
-            g_quickOpenPaths.end()) {
-            g_quickOpenPaths.push_back(tab.path);
+void buildQuickOpenPalette(bool recentOnly) {
+    std::vector<std::wstring> paths;
+    auto addUnique = [&](const std::wstring &path) {
+        if (path.empty()) return;
+        for (const std::wstring &existing : paths) {
+            if (_wcsicmp(existing.c_str(), path.c_str()) == 0) return;
         }
+        paths.push_back(path);
+    };
+    if (recentOnly) {
+        // anythingQuickAccess.ts: an empty query returns editor history only.
+        // Open editors are ordered by activation, then the persisted recent list
+        // supplies editors whose tabs were closed.
+        std::vector<const Tab *> tabs;
+        for (const Tab &tab : g_tabs) {
+            if (!tab.path.empty()) tabs.push_back(&tab);
+        }
+        std::stable_sort(tabs.begin(), tabs.end(),
+                         [](const Tab *a, const Tab *b) { return a->lastUsed > b->lastUsed; });
+        for (const Tab *tab : tabs) addUnique(tab->path);
+        for (const std::wstring &path : nc::loadRecentFiles()) {
+            if (PathFileExistsW(path.c_str()) && !PathIsDirectoryW(path.c_str())) addUnique(path);
+        }
+    } else {
+        ensureWorkspaceWatch();
+        paths = g_workspaceWatch.files();
+        if (!g_watchActive && !g_rootDir.empty()) {
+            g_quickOpenPaths.clear();
+            collectQuickOpenFiles(g_rootDir, 0);
+            paths = std::move(g_quickOpenPaths);
+        }
+        for (const Tab &tab : g_tabs) if (tab.mode != EditorDiff) paths.push_back(tab.path);
+        std::erase(paths, std::wstring{});
+        std::sort(paths.begin(), paths.end(), [](const auto &a, const auto &b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+        paths.erase(std::unique(paths.begin(), paths.end(), [](const auto &a, const auto &b) {
+            return _wcsicmp(a.c_str(), b.c_str()) == 0;
+        }), paths.end());
     }
-    std::sort(g_quickOpenPaths.begin(), g_quickOpenPaths.end(),
-              [](const std::wstring &a, const std::wstring &b) {
-                  return _wcsicmp(quickOpenLabel(a).c_str(),
-                                  quickOpenLabel(b).c_str()) < 0;
-              });
+    g_quickOpenPaths = std::move(paths);
 
     std::vector<nc::PaletteItem> items;
     items.reserve(g_quickOpenPaths.size());
@@ -18161,8 +18199,59 @@ void openQuickOpen() {
     g_paletteMode = PaletteQuickOpen;
     g_palette.setPrefix(L"");
     g_palette.setPlaceholder(nc::T(nc::Str::QuickOpenPlaceholder));
-    buildQuickOpenPalette();
+    g_quickOpenRecentOnly = true;
+    buildQuickOpenPalette(true);
     showPalette();
+}
+
+void quickOpenCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring buildDir = module;
+    const std::wstring root = buildDir + L"\\quickopen-check-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring first = root + L"\\first.txt";
+    const std::wstring last = root + L"\\last.txt";
+    std::error_code ec;
+    if (!CreateDirectoryW(root.c_str(), nullptr)) {
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+        return;
+    }
+    for (const std::wstring &path : {first, last}) {
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+            std::fputs("one\n", file);
+            std::fclose(file);
+        }
+    }
+    g_rootDir = root;
+    g_expanded.clear();
+    rebuildTree();
+    openFile(first);
+    openFile(last);
+    openQuickOpen();
+    std::vector<std::wstring> labels = g_palette.resultLabels();
+    const bool recentOrder = labels.size() >= 2 && labels[0] == L"last.txt" &&
+                             labels[1] == L"first.txt";
+    g_palette.setQuery(L"first");
+    labels = g_palette.resultLabels();
+    const bool typed = labels.size() == 1 && labels[0] == L"first.txt";
+    g_palette.setQuery(L"");
+    labels = g_palette.resultLabels();
+    const bool backToRecent = labels.size() >= 2 && labels[0] == L"last.txt" &&
+                              labels[1] == L"first.txt";
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, (buildDir + L"\\quickopen-check.txt").c_str(), L"w") == 0 && file) {
+        std::fprintf(file, "recentOrder=%d typed=%d backToRecent=%d first=%s second=%s\n",
+                     recentOrder ? 1 : 0, typed ? 1 : 0, backToRecent ? 1 : 0,
+                     labels.size() > 0 ? narrow(labels[0]).c_str() : "",
+                     labels.size() > 1 ? narrow(labels[1]).c_str() : "");
+        std::fclose(file);
+    }
+    g_palette.hide();
+    closeAllTabs();
+    std::filesystem::remove_all(root, ec);
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
 // Ctrl+Shift+O: textDocument/documentSymbol for the active file. The quick input
@@ -22862,7 +22951,7 @@ void pollWorkspaceChanges(bool fallback) {
         InvalidateRect(g_main, nullptr, FALSE);
     }
     if (batch.indexChanged && g_palette.visible() && g_paletteMode == PaletteQuickOpen)
-        buildQuickOpenPalette();
+        buildQuickOpenPalette(g_quickOpenRecentOnly);
     if (fallback || batch.resync || !batch.changes.empty()) checkDiskChanges();
     if (refreshGit || refreshGraph) {
         if (g_activityIndex == 2 && g_sidebarVisible) {
@@ -23940,6 +24029,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_tabsCheck = true;
                 } else if (arg == L"--reveal-check") {
                     g_revealCheck = true;
+                } else if (arg == L"--quickopen-check") {
+                    g_quickOpenCheck = true;
                 } else if (arg == L"--problems-check") {
                     g_problemsCheck = true;
                 } else if (arg == L"--signature-check") {
@@ -25114,6 +25205,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_revealCheck) {
         SetTimer(g_main, 61, 1200, nullptr);
     }
+    if (g_quickOpenCheck) quickOpenCheckProbe();
     if (g_problemsCheck) {
         SetTimer(g_main, 62, 1200, nullptr);
     }

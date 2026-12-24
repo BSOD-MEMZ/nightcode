@@ -123,6 +123,15 @@ void CommandPalette::setItems(std::vector<PaletteItem> items) {
     }
 }
 
+std::vector<std::wstring> CommandPalette::resultLabels() const {
+    std::vector<std::wstring> labels;
+    labels.reserve(model_.results().size());
+    for (const PaletteItem *item : model_.results()) {
+        labels.push_back(item->text.empty() ? std::wstring(T(item->label)) : item->text);
+    }
+    return labels;
+}
+
 void CommandPalette::setInputHandler(std::function<void(std::wstring)> handler) {
     model_.setItems({});
     inputHandler_ = std::move(handler);
@@ -558,8 +567,10 @@ LRESULT CommandPalette::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (inputHandler_) return 0;
                 wchar_t buffer[512]{};
                 const int length = GetWindowTextW(edit_, buffer, static_cast<int>(std::size(buffer)));
-                model_.setQuery(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
-                                           : std::wstring());
+                const std::wstring query(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
+                                                    : std::wstring());
+                model_.setQuery(query);
+                if (queryChangedHandler_) queryChangedHandler_(query);
                 scroll_ = 0;
                 relayout();
                 InvalidateRect(window_, nullptr, FALSE);

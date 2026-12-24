@@ -36,6 +36,13 @@ public:
 
     // Called with the command id when the user accepts an entry.
     void setAcceptHandler(std::function<void(int)> handler);
+    // Called when the typed query changes (Quick Open switches between the
+    // recently-opened list and workspace file results).
+    void setQueryChangedHandler(std::function<void(const std::wstring &)> handler) {
+        queryChangedHandler_ = std::move(handler);
+    }
+    // The currently visible labels, for the state probes (no window pixels).
+    std::vector<std::wstring> resultLabels() const;
     // Called when the palette closes without running a command (Escape/click
     // outside); the shell restores editor focus.
     void setCloseHandler(std::function<void()> handler);
@@ -84,6 +91,7 @@ private:
     PaletteModel model_;
     std::function<void(int)> acceptHandler_;
     std::function<void(std::wstring)> inputHandler_;
+    std::function<void(const std::wstring &)> queryChangedHandler_;
     std::function<void()> closeHandler_;
 
     int dpi_ = 96;
