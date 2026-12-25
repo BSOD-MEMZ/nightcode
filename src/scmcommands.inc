@@ -252,6 +252,8 @@ void pickStash(const std::wstring &repo, int command) {
     showChoiceQuickPick(T(prompt), std::move(rows));
 }
 
+uint64_t blameGen = 0;
+
 void showLineBlame(const std::wstring &repo) {
     if (!g_editor || g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size()))
         return notify(InfobarSeverity::Info, T(Str::GitBlameNoFile));
@@ -259,25 +261,31 @@ void showLineBlame(const std::wstring &repo) {
     if (rel.empty()) return notify(InfobarSeverity::Info, T(Str::GitBlameNoFile));
     const auto pos = static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
     const int line = static_cast<int>(SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(pos), 0)) + 1;
-    std::wstring error;
-    const auto blames = nc::gitBlame(repo, rel, &error);
-    if (!error.empty()) return notify(InfobarSeverity::Error, error);
-    const nc::GitBlame *blame = nc::gitBlameAt(blames, line);
-    if (!blame || blame->uncommitted())
-        return notify(InfobarSeverity::Info, T(Str::GitBlameUncommitted));
-    const std::wstring shortHash = widen(blame->hash.substr(0, 8));
-    std::wstring label = blame->authorName;
-    if (!blame->subject.empty()) {
-        if (!label.empty()) label += L" \u2014 ";
-        label += blame->subject;
-    }
-    const std::wstring fullHash = widen(blame->hash);
-    const std::wstring placeholder = L"Line " + std::to_wstring(line) + L" \u00B7 " + shortHash;
-    std::vector<ChoiceQuickPickRow> rows;
-    rows.push_back({label, "git-commit", [repo, fullHash, shortHash] {
-        openMultiDiffTab(repo, fullHash, shortHash, {});
-    }});
-    showChoiceQuickPick(placeholder, std::move(rows));
+    const uint64_t gen = ++blameGen;
+    std::thread([repo, rel, line, gen] {
+        std::wstring error;
+        auto blames = nc::gitBlame(repo, rel, &error);
+        postToUiThread([repo, line, gen, error = std::move(error), blames = std::move(blames)] {
+            if (gen != blameGen) return;
+            if (!error.empty()) return notify(InfobarSeverity::Error, error);
+            const nc::GitBlame *blame = nc::gitBlameAt(blames, line);
+            if (!blame || blame->uncommitted())
+                return notify(InfobarSeverity::Info, T(Str::GitBlameUncommitted));
+            const std::wstring shortHash = widen(blame->hash.substr(0, 8));
+            std::wstring label = blame->authorName;
+            if (!blame->subject.empty()) {
+                if (!label.empty()) label += L" \u2014 ";
+                label += blame->subject;
+            }
+            const std::wstring fullHash = widen(blame->hash);
+            const std::wstring placeholder = L"Line " + std::to_wstring(line) + L" \u00B7 " + shortHash;
+            std::vector<ChoiceQuickPickRow> rows;
+            rows.push_back({label, "git-commit", [repo, fullHash, shortHash] {
+                openMultiDiffTab(repo, fullHash, shortHash, {});
+            }});
+            showChoiceQuickPick(placeholder, std::move(rows));
+        });
+    }).detach();
 }
 
 void runMergeConflict(int command) {
@@ -346,9 +354,20 @@ void runMergeConflict(int command) {
 void run(int command) {
     if (command >= MergeAcceptCurrent && command <= MergePrevConflict) return runMergeConflict(command);
     if (command == LoadMoreCommits) {
-        if (g_gitGraph.loadMore()) {
-            InvalidateRect(g_main, nullptr, FALSE);
-        }
+        const std::wstring repo = g_gitGraph.repo();
+        if (repo.empty() || !g_gitGraph.hasMore()) return;
+        const int skip = static_cast<int>(g_gitGraph.commits().size());
+        std::thread([repo, skip] {
+            std::wstring error;
+            auto page = nc::gitLog(repo, 300, &error, skip);
+            postToUiThread([repo, error = std::move(error), page = std::move(page)]() mutable {
+                if (!error.empty()) return notify(InfobarSeverity::Error, error);
+                if (g_gitGraph.repo() != repo) return;
+                if (g_gitGraph.appendPage(std::move(page))) {
+                    InvalidateRect(g_main, nullptr, FALSE);
+                }
+            });
+        }).detach();
         return;
     }
     if (command == Clone || command == CloneRecursive) return cloneRepository(command == CloneRecursive);

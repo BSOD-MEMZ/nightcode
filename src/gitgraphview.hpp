@@ -25,6 +25,8 @@ public:
     bool refresh();
     // Fetches the next page of commits and appends them to the graph.
     bool loadMore();
+    // Merges a background-fetched page into the current graph on the UI thread.
+    bool appendPage(std::vector<GitCommit> page);
     bool hasMore() const { return hasMore_; }
 
     const std::wstring &repo() const { return repo_; }

@@ -77,25 +77,18 @@ bool GitGraphView::refresh() {
     return load(repo_, nullptr);
 }
 
-bool GitGraphView::loadMore() {
-    if (repo_.empty() || !hasMore_) return false;
-    std::wstring error;
-    const auto page = gitLog(repo_, kPageSize, &error, static_cast<int>(commits_.size()));
-    if (!error.empty()) {
-        error_ = error;
-        return false;
-    }
+bool GitGraphView::appendPage(std::vector<GitCommit> page) {
     hasMore_ = static_cast<int>(page.size()) >= kPageSize;
     if (page.empty()) return false;
 
     size_t appended = 0;
-    for (const auto &commit : page) {
+    for (auto &commit : page) {
         const bool dup = std::any_of(commits_.begin(), commits_.end(),
                                      [&commit](const GitCommit &existing) {
                                          return existing.hash == commit.hash;
                                      });
         if (!dup) {
-            commits_.push_back(commit);
+            commits_.push_back(std::move(commit));
             ++appended;
         }
     }
@@ -110,6 +103,17 @@ bool GitGraphView::loadMore() {
         }
     }
     return true;
+}
+
+bool GitGraphView::loadMore() {
+    if (repo_.empty() || !hasMore_) return false;
+    std::wstring error;
+    auto page = gitLog(repo_, kPageSize, &error, static_cast<int>(commits_.size()));
+    if (!error.empty()) {
+        error_ = error;
+        return false;
+    }
+    return appendPage(std::move(page));
 }
 
 void GitGraphView::select(int row) {

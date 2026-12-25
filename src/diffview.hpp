@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "diff.hpp"
+#include "languages.hpp"
 #include "theme.hpp"
 
 namespace nc {
@@ -32,6 +33,7 @@ struct DiffFileEntry {
     std::wstring description;
     std::string icon;
     wchar_t status = L'M';
+    bool loaded = true;
     DiffResult diff;
 };
 
@@ -44,6 +46,10 @@ public:
     void setTheme(const Theme &theme);
     void setDpi(int dpi);
     void setCloseHandler(std::function<void()> handler);
+    // Called when the user selects a file entry whose diff has not been loaded yet.
+    void setFileSelectHandler(std::function<void(int)> handler);
+    // Populates a lazily loaded file entry's diff and refreshes the panes if selected.
+    void setFileDiff(int index, DiffResult diff);
 
     // Fills the viewer with one diff. `title` is the file name shown in the header,
     // and `subtitle` the two sides' labels ("HEAD" and "Working Tree", say).
@@ -51,7 +57,7 @@ public:
     // A commit's changes: a 260 px file list on the left and the selected file's
     // diff on the right (multiDiffEditorWithFileListWidget.ts).
     void openFiles(const std::wstring &title, const std::wstring &subtitle,
-                   std::vector<DiffFileEntry> files);
+                   std::vector<DiffFileEntry> files, int selected = 0);
 
     void layout(const RECT &area);
     void show();
@@ -85,10 +91,15 @@ private:
     void fillPane(Pane &pane, bool modified);
     void paintHeader(HDC dc);
     void paintFileList(HDC dc);
+    void paintOverviewRuler(HDC dc);
     void selectFile(int index);
     int fileListWidth() const;
     RECT fileListRect() const;
+    RECT dividerRect() const;
+    RECT overviewRect() const;
+    void scrollToOverviewY(int y);
     void syncScrollFrom(HWND source);
+    void updateLanguageForTitle(const std::wstring &fileName);
     RECT headerRect() const;
     RECT paneRect(int index) const;
 
@@ -110,11 +121,16 @@ private:
     int fileHover_ = -1;
     std::vector<RECT> fileRowRects_;
 
+    LanguageId language_ = LanguageId::PlainText;
     Theme theme_{};
     int dpi_ = 96;
     RECT area_{};
     bool syncing_ = false;
+    bool hoverOverview_ = false;
+    bool draggingOverview_ = false;
+    int dragOverviewOffsetY_ = 0;
     std::function<void()> closeHandler_;
+    std::function<void(int)> fileSelectHandler_;
     bool hoverClose_ = false;
     RECT closeRect_{};
 };

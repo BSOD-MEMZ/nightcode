@@ -30,6 +30,7 @@
 #include <versionhelpers.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -353,7 +355,39 @@ int g_hoverGraphAction = -1;  // 0 = refresh, 1 = go to current
 // of whether it currently belongs to the graph before hiding it.
 constexpr UINT_PTR kGraphHoverTimer = 57;
 bool g_graphHoverVisible = false;
+int g_graphHoverShownRow = -1;
 std::map<std::string, nc::GitCommitStats> g_commitStatsCache;
+std::set<std::string> g_commitStatsInFlight;
+
+// Thread-safe UI callback queue so background git/I/O threads can deliver
+// results back to the main window without touching Win32/UI state off-thread.
+constexpr UINT kAsyncUiCallbackMessage = WM_APP + 55;
+std::mutex g_asyncUiMutex;
+std::deque<std::function<void()>> g_asyncUiQueue;
+std::atomic<bool> g_uiShuttingDown{false};
+uint64_t g_scmReloadGen = 0;
+uint64_t g_timelineGen = 0;
+
+void postToUiThread(std::function<void()> fn) {
+    if (g_uiShuttingDown.load() || !g_main) return;
+    {
+        std::lock_guard<std::mutex> lock(g_asyncUiMutex);
+        g_asyncUiQueue.push_back(std::move(fn));
+    }
+    PostMessageW(g_main, kAsyncUiCallbackMessage, 0, 0);
+}
+
+void drainAsyncUiQueue() {
+    std::deque<std::function<void()>> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_asyncUiMutex);
+        pending.swap(g_asyncUiQueue);
+    }
+    for (auto &fn : pending) {
+        if (g_uiShuttingDown.load()) break;
+        if (fn) fn();
+    }
+}
 bool g_hoverSidebar = false;
 bool g_graphCollapsed = false;
 // One-shot: the next WM_SETFOCUS belongs to a sidebar click and must not be
@@ -612,6 +646,8 @@ void outlineOpenSymbol(int index, bool selectFullRange);
 std::wstring outlineSymbolKey(const nc::LspSymbol &symbol);
 void outlineActiveFileChanged(const std::wstring &path);
 void refreshTimeline();
+void refreshTimelineAsync();
+void scmReloadAsync();
 void syncLspToActiveTab();
 bool requestLspHover();
 bool requestLspHoverAt(long long documentPosition);
@@ -691,6 +727,17 @@ struct Tab {
     std::wstring diffParent;     // previous commit (timeline) or empty
     bool diffMulti = false;      // commit "Open Changes" (multi-diff page)
     std::wstring diffUntracked;  // stash's optional third parent
+    // Cached diff state so switching back to an open diff tab is instantaneous
+    // and multi-file commits only spawn git for files the user actually selects.
+    bool diffLoaded = false;
+    std::wstring diffCachedTitle;
+    std::wstring diffCachedSubtitle;
+    nc::DiffResult diffCachedSingle;
+    std::vector<nc::DiffFileEntry> diffCachedFiles;
+    std::vector<nc::GitCommitFileChange> diffCachedMeta;
+    std::wstring diffCachedParent;
+    size_t diffCachedTracked = 0;
+    int diffCachedSelected = 0;
     uint64_t lastUsed = ++g_editorUseSerial; // follows the tab through reorder and split moves
     bool lspModified = false;
     bool providerFolds = false;
@@ -927,12 +974,6 @@ extern bool g_showWelcome;
 // Reads the file's blob from `rev`; an empty `rev` means the index (`git show :path`).
 bool gitBlobText(const std::wstring &repo, const std::wstring &rev, const std::wstring &path,
                  std::string *out) {
-    if (rev.empty()) {
-        nc::GitResult result = nc::gitRun(repo, {L"show", L":" + path});
-        if (!result.ok) return false;
-        *out = std::move(result.output);
-        return true;
-    }
     return nc::gitShowFile(repo, rev, path, out);
 }
 
@@ -966,96 +1007,339 @@ bool looksBinaryBlob(const std::string &text) {
     return false;
 }
 
-// Rebuilds the diff viewer from the active diff tab. The tab stores where the
-// two sides come from, not the computed diff, so activating another diff tab
-// (or reopening one after a history refresh) shows that tab's real content.
-void showDiffForTab(const Tab &tab) {
-    if (!g_diffViewer.hwnd()) return;
-    if (tab.diffMulti) {
-        const std::wstring commit = tab.diffCommit;
-        nc::GitCommitChanges changes = nc::gitCommitChanges(tab.diffRepo, narrow(commit));
-        const size_t tracked = changes.files.size();
-        if (!tab.diffUntracked.empty()) {
-            const auto extra = nc::gitCommitChanges(tab.diffRepo, narrow(tab.diffUntracked));
-            changes.files.insert(changes.files.end(), extra.files.begin(), extra.files.end());
+uint64_t g_diffLoadGen = 0;
+uint64_t g_diffFileLoadGen = 0;
+
+int findTabByEditor(HWND editor) {
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (g_tabs[i].editor == editor) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+void invalidateWorkingDiffCaches() {
+    for (Tab &tab : g_tabs) {
+        if (tab.mode == EditorDiff && tab.diffCommit.empty() && !tab.diffMulti) {
+            tab.diffLoaded = false;
         }
-        std::vector<nc::DiffFileEntry> entries;
-        const std::wstring parent = widen(changes.parent);
-        for (const nc::GitCommitFileChange &change : changes.files) {
-            const bool untracked = entries.size() >= tracked;
-            std::string original;
-            std::string modified;
-            if (!untracked && !parent.empty()) {
-                const std::wstring leftPath =
-                    change.oldPath.empty() ? change.path : change.oldPath;
-                gitBlobText(tab.diffRepo, parent, leftPath, &original);
-            }
-            if (change.status != L'D') {
-                gitBlobText(tab.diffRepo, untracked ? tab.diffUntracked : commit, change.path, &modified);
-            }
-            if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
-                original.clear();
-                modified.clear();
-            }
-            nc::DiffFileEntry entry;
-            std::wstring name;
-            std::wstring directory;
-            nc::splitScmPath(change.path, &name, &directory);
-            entry.title = name;
-            entry.description = directory;
-            entry.icon = "seti-" + setiDefinitionFor(name);
-            entry.status = change.status;
-            entry.diff = nc::diffLines(original, modified);
-            entries.push_back(std::move(entry));
-        }
-        const std::wstring subtitle =
-            changes.parent.empty()
-                ? shortCommitText(commit)
-                : shortCommitText(widen(changes.parent)) + L" \u2194 " +
-                      shortCommitText(commit);
-        if (entries.empty()) {
-            g_diffViewer.open(tab.title, subtitle, nc::DiffResult{});
-        } else {
-            g_diffViewer.openFiles(tab.title, subtitle, std::move(entries));
-        }
+    }
+}
+
+void loadMultiDiffFileAsync(int fileIndex) {
+    if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    if (tab.mode != EditorDiff || !tab.diffMulti) return;
+    if (fileIndex < 0 || fileIndex >= static_cast<int>(tab.diffCachedFiles.size()) ||
+        fileIndex >= static_cast<int>(tab.diffCachedMeta.size())) {
         return;
     }
-    std::string original;
-    std::string modified;
-    if (!tab.diffCommit.empty()) {
-        if (!tab.diffParent.empty()) {
-            const std::wstring leftPath =
-                tab.diffOldPath.empty() ? tab.diffPath : tab.diffOldPath;
-            gitBlobText(tab.diffRepo, tab.diffParent, leftPath, &original);
+    tab.diffCachedSelected = fileIndex;
+    if (tab.diffCachedFiles[static_cast<size_t>(fileIndex)].loaded) return;
+
+    const HWND tabEditor = tab.editor;
+    const std::wstring repo = tab.diffRepo;
+    const std::wstring parent = tab.diffCachedParent;
+    const std::wstring commit = tab.diffCommit;
+    const std::wstring untrackedRev = tab.diffUntracked;
+    const bool untracked = static_cast<size_t>(fileIndex) >= tab.diffCachedTracked;
+    const nc::GitCommitFileChange change = tab.diffCachedMeta[static_cast<size_t>(fileIndex)];
+    const uint64_t gen = ++g_diffFileLoadGen;
+
+    std::thread([tabEditor, repo, parent, commit, untrackedRev, untracked, change, fileIndex, gen] {
+        std::string original;
+        std::string modified;
+        if (!untracked && !parent.empty()) {
+            const std::wstring leftPath = change.oldPath.empty() ? change.path : change.oldPath;
+            gitBlobText(repo, parent, leftPath, &original);
         }
-        gitBlobText(tab.diffRepo, tab.diffCommit, tab.diffPath, &modified);
+        if (change.status != L'D') {
+            gitBlobText(repo, untracked ? untrackedRev : commit, change.path, &modified);
+        }
         if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
             original.clear();
             modified.clear();
         }
-        const nc::DiffResult diff = nc::diffLines(original, modified);
-        std::wstring subtitle = shortCommitText(tab.diffCommit);
-        if (!tab.diffParent.empty()) {
-            subtitle = shortCommitText(tab.diffParent) + L" \u2194 " + subtitle;
+        nc::DiffResult diff = nc::diffLines(original, modified);
+        postToUiThread([tabEditor, fileIndex, gen, diff = std::move(diff)]() mutable {
+            const int idx = findTabByEditor(tabEditor);
+            if (idx < 0) return;
+            Tab &t = g_tabs[static_cast<size_t>(idx)];
+            if (fileIndex >= static_cast<int>(t.diffCachedFiles.size())) return;
+            t.diffCachedFiles[static_cast<size_t>(fileIndex)].diff = diff;
+            t.diffCachedFiles[static_cast<size_t>(fileIndex)].loaded = true;
+            if (idx == g_activeTab && gen == g_diffFileLoadGen) {
+                g_diffViewer.setFileDiff(fileIndex, std::move(diff));
+            }
+        });
+    }).detach();
+}
+
+// Rebuilds the diff viewer from the active diff tab. Cached tabs restore in
+// 0 ms; uncached interactive loads run off the UI thread, and multi-file
+// commits lazily load only the first file until the user picks another one.
+void showDiffForTab(Tab &tab) {
+    if (!g_diffViewer.hwnd()) return;
+    if (tab.diffLoaded) {
+        if (tab.diffMulti) {
+            if (tab.diffCachedFiles.empty()) {
+                g_diffViewer.open(tab.diffCachedTitle, tab.diffCachedSubtitle, nc::DiffResult{});
+            } else {
+                g_diffViewer.openFiles(tab.diffCachedTitle, tab.diffCachedSubtitle,
+                                       tab.diffCachedFiles, tab.diffCachedSelected);
+            }
+        } else {
+            g_diffViewer.open(tab.diffCachedTitle, tab.diffCachedSubtitle, tab.diffCachedSingle);
         }
-        g_diffViewer.open(PathFindFileNameW(tab.path.c_str()), subtitle, diff);
         return;
     }
-    const std::wstring fullPath = tab.diffRepo + L"\\" + tab.diffPath;
-    if (tab.diffStaged) {
-        gitBlobText(tab.diffRepo, L"HEAD", tab.diffPath, &original);
-        gitBlobText(tab.diffRepo, L"", tab.diffPath, &modified);
-    } else {
-        gitBlobText(tab.diffRepo, L"", tab.diffPath, &original);  // index side
-        modified = readTextFileUtf8(fullPath);
+
+    // Keep probes deterministic when running --scm-check / --timeline-check.
+    if (g_scmCheckFlag || g_timelineCheck) {
+        if (tab.diffMulti) {
+            const std::wstring commit = tab.diffCommit;
+            nc::GitCommitChanges changes = nc::gitCommitChanges(tab.diffRepo, narrow(commit));
+            const size_t tracked = changes.files.size();
+            if (!tab.diffUntracked.empty()) {
+                const auto extra = nc::gitCommitChanges(tab.diffRepo, narrow(tab.diffUntracked));
+                changes.files.insert(changes.files.end(), extra.files.begin(), extra.files.end());
+            }
+            std::vector<nc::DiffFileEntry> entries;
+            const std::wstring parent = widen(changes.parent);
+            for (const nc::GitCommitFileChange &change : changes.files) {
+                const bool untracked = entries.size() >= tracked;
+                std::string original;
+                std::string modified;
+                if (!untracked && !parent.empty()) {
+                    const std::wstring leftPath =
+                        change.oldPath.empty() ? change.path : change.oldPath;
+                    gitBlobText(tab.diffRepo, parent, leftPath, &original);
+                }
+                if (change.status != L'D') {
+                    gitBlobText(tab.diffRepo, untracked ? tab.diffUntracked : commit, change.path,
+                                &modified);
+                }
+                if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
+                    original.clear();
+                    modified.clear();
+                }
+                nc::DiffFileEntry entry;
+                std::wstring name;
+                std::wstring directory;
+                nc::splitScmPath(change.path, &name, &directory);
+                entry.title = name;
+                entry.description = directory;
+                entry.icon = "seti-" + setiDefinitionFor(name);
+                entry.status = change.status;
+                entry.loaded = true;
+                entry.diff = nc::diffLines(original, modified);
+                entries.push_back(std::move(entry));
+            }
+            const std::wstring subtitle =
+                changes.parent.empty()
+                    ? shortCommitText(commit)
+                    : shortCommitText(widen(changes.parent)) + L" \u2194 " +
+                          shortCommitText(commit);
+            tab.diffLoaded = true;
+            tab.diffCachedTitle = tab.title;
+            tab.diffCachedSubtitle = subtitle;
+            tab.diffCachedFiles = entries;
+            tab.diffCachedMeta = std::move(changes.files);
+            tab.diffCachedParent = parent;
+            tab.diffCachedTracked = tracked;
+            tab.diffCachedSelected = 0;
+            if (entries.empty()) {
+                g_diffViewer.open(tab.title, subtitle, nc::DiffResult{});
+            } else {
+                g_diffViewer.openFiles(tab.title, subtitle, std::move(entries));
+            }
+            return;
+        }
+        std::string original;
+        std::string modified;
+        if (!tab.diffCommit.empty()) {
+            if (!tab.diffParent.empty()) {
+                const std::wstring leftPath =
+                    tab.diffOldPath.empty() ? tab.diffPath : tab.diffOldPath;
+                gitBlobText(tab.diffRepo, tab.diffParent, leftPath, &original);
+            }
+            gitBlobText(tab.diffRepo, tab.diffCommit, tab.diffPath, &modified);
+            if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
+                original.clear();
+                modified.clear();
+            }
+            const nc::DiffResult diff = nc::diffLines(original, modified);
+            std::wstring subtitle = shortCommitText(tab.diffCommit);
+            if (!tab.diffParent.empty()) {
+                subtitle = shortCommitText(tab.diffParent) + L" \u2194 " + subtitle;
+            }
+            const std::wstring title = PathFindFileNameW(tab.path.c_str());
+            tab.diffLoaded = true;
+            tab.diffCachedTitle = title;
+            tab.diffCachedSubtitle = subtitle;
+            tab.diffCachedSingle = diff;
+            g_diffViewer.open(title, subtitle, diff);
+            return;
+        }
+        const std::wstring fullPath = tab.diffRepo + L"\\" + tab.diffPath;
+        if (tab.diffStaged) {
+            gitBlobText(tab.diffRepo, L"HEAD", tab.diffPath, &original);
+            gitBlobText(tab.diffRepo, L"", tab.diffPath, &modified);
+        } else {
+            gitBlobText(tab.diffRepo, L"", tab.diffPath, &original);  // index side
+            modified = readTextFileUtf8(fullPath);
+        }
+        const nc::DiffResult diff = nc::diffLines(original, modified);
+        std::wstring subtitle = tab.diffStaged
+                                    ? std::wstring(L"HEAD \u2194 ") + nc::T(nc::Str::Index)
+                                    : std::wstring(nc::T(nc::Str::Index)) + L" \u2194 " +
+                                          nc::T(nc::Str::WorkingTree);
+        if (!tab.diffStaged && original.empty()) subtitle = nc::T(nc::Str::NewFileSubtitle);
+        tab.diffLoaded = true;
+        tab.diffCachedTitle = tab.title;
+        tab.diffCachedSubtitle = subtitle;
+        tab.diffCachedSingle = diff;
+        g_diffViewer.open(tab.title, subtitle, diff);
+        return;
     }
-    const nc::DiffResult diff = nc::diffLines(original, modified);
-    std::wstring subtitle = tab.diffStaged
-                                ? std::wstring(L"HEAD \u2194 ") + nc::T(nc::Str::Index)
-                                : std::wstring(nc::T(nc::Str::Index)) + L" \u2194 " +
-                                      nc::T(nc::Str::WorkingTree);
-    if (!tab.diffStaged && original.empty()) subtitle = nc::T(nc::Str::NewFileSubtitle);
-    g_diffViewer.open(tab.title, subtitle, diff);
+
+    // Interactive path: switch immediately and compute git blobs + diff off-thread.
+    g_diffViewer.open(tab.title, L"Loading...", nc::DiffResult{});
+    const uint64_t gen = ++g_diffLoadGen;
+    const HWND tabEditor = tab.editor;
+    const bool multi = tab.diffMulti;
+    const bool staged = tab.diffStaged;
+    const std::wstring repo = tab.diffRepo;
+    const std::wstring diffPath = tab.diffPath;
+    const std::wstring oldPath = tab.diffOldPath;
+    const std::wstring commit = tab.diffCommit;
+    const std::wstring parentRev = tab.diffParent;
+    const std::wstring untrackedRev = tab.diffUntracked;
+    const std::wstring tabTitle = tab.title;
+    const std::wstring tabPath = tab.path;
+
+    std::thread([tabEditor, gen, multi, staged, repo, diffPath, oldPath, commit, parentRev,
+                 untrackedRev, tabTitle, tabPath] {
+        if (multi) {
+            nc::GitCommitChanges changes = nc::gitCommitChanges(repo, narrow(commit));
+            const size_t tracked = changes.files.size();
+            if (!untrackedRev.empty()) {
+                const auto extra = nc::gitCommitChanges(repo, narrow(untrackedRev));
+                changes.files.insert(changes.files.end(), extra.files.begin(), extra.files.end());
+            }
+            const std::wstring parent = widen(changes.parent);
+            std::vector<nc::DiffFileEntry> entries;
+            entries.reserve(changes.files.size());
+            for (size_t i = 0; i < changes.files.size(); ++i) {
+                const nc::GitCommitFileChange &change = changes.files[i];
+                nc::DiffFileEntry entry;
+                std::wstring name;
+                std::wstring directory;
+                nc::splitScmPath(change.path, &name, &directory);
+                entry.title = name;
+                entry.description = directory;
+                entry.icon = "seti-" + setiDefinitionFor(name);
+                entry.status = change.status;
+                if (i == 0) {
+                    const bool untracked = i >= tracked;
+                    std::string original;
+                    std::string modified;
+                    if (!untracked && !parent.empty()) {
+                        const std::wstring leftPath =
+                            change.oldPath.empty() ? change.path : change.oldPath;
+                        gitBlobText(repo, parent, leftPath, &original);
+                    }
+                    if (change.status != L'D') {
+                        gitBlobText(repo, untracked ? untrackedRev : commit, change.path,
+                                    &modified);
+                    }
+                    if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
+                        original.clear();
+                        modified.clear();
+                    }
+                    entry.diff = nc::diffLines(original, modified);
+                    entry.loaded = true;
+                } else {
+                    entry.loaded = false;
+                }
+                entries.push_back(std::move(entry));
+            }
+            const std::wstring subtitle =
+                changes.parent.empty()
+                    ? shortCommitText(commit)
+                    : shortCommitText(parent) + L" \u2194 " + shortCommitText(commit);
+            postToUiThread([tabEditor, gen, tabTitle, subtitle, parent, tracked,
+                            meta = std::move(changes.files),
+                            entries = std::move(entries)]() mutable {
+                const int idx = findTabByEditor(tabEditor);
+                if (idx < 0) return;
+                Tab &t = g_tabs[static_cast<size_t>(idx)];
+                t.diffLoaded = true;
+                t.diffCachedTitle = tabTitle;
+                t.diffCachedSubtitle = subtitle;
+                t.diffCachedFiles = entries;
+                t.diffCachedMeta = std::move(meta);
+                t.diffCachedParent = parent;
+                t.diffCachedTracked = tracked;
+                t.diffCachedSelected = 0;
+                if (idx == g_activeTab && gen == g_diffLoadGen) {
+                    if (entries.empty()) {
+                        g_diffViewer.open(tabTitle, subtitle, nc::DiffResult{});
+                    } else {
+                        g_diffViewer.openFiles(tabTitle, subtitle, std::move(entries));
+                    }
+                }
+            });
+            return;
+        }
+
+        std::string original;
+        std::string modified;
+        std::wstring title = tabTitle;
+        std::wstring subtitle;
+        if (!commit.empty()) {
+            if (!parentRev.empty()) {
+                const std::wstring leftPath = oldPath.empty() ? diffPath : oldPath;
+                gitBlobText(repo, parentRev, leftPath, &original);
+            }
+            gitBlobText(repo, commit, diffPath, &modified);
+            if (looksBinaryBlob(original) || looksBinaryBlob(modified)) {
+                original.clear();
+                modified.clear();
+            }
+            subtitle = shortCommitText(commit);
+            if (!parentRev.empty()) {
+                subtitle = shortCommitText(parentRev) + L" \u2194 " + subtitle;
+            }
+            title = PathFindFileNameW(tabPath.c_str());
+        } else {
+            const std::wstring fullPath = repo + L"\\" + diffPath;
+            if (staged) {
+                gitBlobText(repo, L"HEAD", diffPath, &original);
+                gitBlobText(repo, L"", diffPath, &modified);
+            } else {
+                gitBlobText(repo, L"", diffPath, &original);
+                modified = readTextFileUtf8(fullPath);
+            }
+            subtitle = staged
+                           ? std::wstring(L"HEAD \u2194 ") + nc::T(nc::Str::Index)
+                           : std::wstring(nc::T(nc::Str::Index)) + L" \u2194 " +
+                                 nc::T(nc::Str::WorkingTree);
+            if (!staged && original.empty()) subtitle = nc::T(nc::Str::NewFileSubtitle);
+        }
+        nc::DiffResult diff = nc::diffLines(original, modified);
+        postToUiThread([tabEditor, gen, title, subtitle, diff = std::move(diff)]() mutable {
+            const int idx = findTabByEditor(tabEditor);
+            if (idx < 0) return;
+            Tab &t = g_tabs[static_cast<size_t>(idx)];
+            t.diffLoaded = true;
+            t.diffCachedTitle = title;
+            t.diffCachedSubtitle = subtitle;
+            t.diffCachedSingle = diff;
+            if (idx == g_activeTab && gen == g_diffLoadGen) {
+                g_diffViewer.open(title, subtitle, std::move(diff));
+            }
+        });
+    }).detach();
 }
 
 // Opens (or re-uses) the diff tab for one changed file. `staged` picks which pair of
@@ -6328,14 +6612,16 @@ std::wstring graphHoverMarkdown(const nc::GitCommit &commit, const nc::GitCommit
 
 void hideGraphHover() {
     if (g_main) KillTimer(g_main, kGraphHoverTimer);
+    g_graphHoverShownRow = -1;
     if (g_graphHoverVisible) {
         g_graphHoverVisible = false;
         g_hover.hide();
     }
 }
 
-// Shows the row's hover immediately. The 500 ms delay lives in the timer that
-// calls this; a probe may call it directly to prove the widget rendered.
+// Shows the row's hover immediately. If stats are not cached yet, displays the
+// hover right away and fetches `--numstat` on a background thread so the UI
+// thread never blocks while moving the pointer over the commit graph.
 bool showGraphHoverForRow(HWND hwnd, int row) {
     if (!hwnd || row < 0 || row >= static_cast<int>(g_gitGraph.commits().size()) ||
         row >= static_cast<int>(g_gitGraph.rows().size())) {
@@ -6350,10 +6636,25 @@ bool showGraphHoverForRow(HWND hwnd, int row) {
     if (screenY + rowHeight <= graphTop || screenY >= l.sidebar.bottom) return false;
 
     const nc::GitCommit &commit = g_gitGraph.commits()[static_cast<size_t>(row)];
+    nc::GitCommitStats stats{};
     auto cached = g_commitStatsCache.find(commit.hash);
-    if (cached == g_commitStatsCache.end()) {
-        const nc::GitCommitStats stats = nc::gitCommitStats(g_gitGraph.repo(), commit.hash);
-        cached = g_commitStatsCache.emplace(commit.hash, stats).first;
+    if (cached != g_commitStatsCache.end()) {
+        stats = cached->second;
+    } else if (g_commitStatsInFlight.insert(commit.hash).second) {
+        const std::wstring repo = g_gitGraph.repo();
+        const std::string hash = commit.hash;
+        std::thread([repo, hash, row] {
+            const nc::GitCommitStats fetched = nc::gitCommitStats(repo, hash);
+            postToUiThread([hash, fetched, row] {
+                g_commitStatsInFlight.erase(hash);
+                g_commitStatsCache[hash] = fetched;
+                if (g_graphHoverVisible && g_graphHoverShownRow == row && g_main &&
+                    row >= 0 && row < static_cast<int>(g_gitGraph.commits().size()) &&
+                    g_gitGraph.commits()[static_cast<size_t>(row)].hash == hash) {
+                    showGraphHoverForRow(g_main, row);
+                }
+            });
+        }).detach();
     }
     POINT topLeft{l.sidebar.left, screenY};
     POINT bottomRight{l.sidebar.right, screenY + rowHeight};
@@ -6361,9 +6662,10 @@ bool showGraphHoverForRow(HWND hwnd, int row) {
     ClientToScreen(hwnd, &bottomRight);
     const RECT rowScreen{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
     const std::wstring markdown = graphHoverMarkdown(
-        commit, cached->second, static_cast<long long>(std::time(nullptr)));
+        commit, stats, static_cast<long long>(std::time(nullptr)));
     g_hover.showHistoryItem(rowScreen, markdown);
     g_graphHoverVisible = g_hover.visible();
+    g_graphHoverShownRow = g_graphHoverVisible ? row : -1;
     return g_graphHoverVisible;
 }
 
@@ -6693,6 +6995,34 @@ void scmReload() {
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
+void scmReloadAsync() {
+    const std::wstring root = scmRepositoryRoot();
+    g_scm.setRepository(root);
+    const uint64_t gen = ++g_scmReloadGen;
+    if (root.empty()) {
+        g_scmBranch = ScmBranchState{};
+        scmSyncMessageEdit();
+        refreshTimelineAsync();
+        InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+    std::thread([root, gen] {
+        std::wstring error;
+        auto changes = nc::scmChanges(root, &error);
+        ScmBranchState branch = readScmBranchState(root);
+        postToUiThread([root, gen, changes = std::move(changes), branch = std::move(branch)]() mutable {
+            if (gen != g_scmReloadGen) return;
+            if (g_scm.repository() != root) return;
+            g_scm.setChanges(std::move(changes));
+            g_scmBranch = std::move(branch);
+            invalidateWorkingDiffCaches();
+            scmSyncMessageEdit();
+            refreshTimelineAsync();
+            InvalidateRect(g_main, nullptr, FALSE);
+        });
+    }).detach();
+}
+
 // Runs a git mutation, then reloads and reports whatever git said on failure.
 void scmRunAndReload(const nc::GitResult &result, const wchar_t *successMessage) {
     if (!result.ok) {
@@ -6712,7 +7042,9 @@ void scmRunAndReload(const nc::GitResult &result, const wchar_t *successMessage)
         g_statusMessage = successMessage;
         g_terminal.appendOutput(L"Git", successMessage);
     }
-    scmReload();
+    invalidateWorkingDiffCaches();
+    if (g_scmCheckFlag) scmReload();
+    else scmReloadAsync();
     updateTitle();
 }
 
@@ -10287,7 +10619,7 @@ void outlineActiveFileChanged(const std::wstring &path) {
         g_lspSymbols.clear();
     }
     outlineScheduleRefresh();
-    refreshTimeline();
+    refreshTimelineAsync();
 }
 
 void activateTab(int index) {
@@ -11886,6 +12218,113 @@ void refreshTimeline() {
         InvalidateRect(g_main, &layout.timelineHeader, FALSE);
         InvalidateRect(g_main, &layout.timelineBody, FALSE);
     }
+}
+
+void refreshTimelineAsync() {
+    const std::wstring previousFile = g_timelineFile;
+    std::wstring file;
+    if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
+        const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+        if ((tab.mode == EditorText || tab.mode == EditorMarkdownPreview ||
+             tab.mode == EditorMarkdownEditor) &&
+            !tab.path.empty()) {
+            file = tab.path;
+        } else if (tab.mode == EditorDiff && !tab.diffMulti && !tab.diffRepo.empty() &&
+                   !tab.diffPath.empty()) {
+            file = tab.diffRepo + L"\\" + tab.diffPath;
+        }
+    }
+    const uint64_t gen = ++g_timelineGen;
+    if (file.empty()) {
+        g_timelineRows.clear();
+        g_timelineMessage = nc::T(nc::Str::TimelineCannotProvide);
+        g_timelineFile.clear();
+        g_timelineRepo.clear();
+        if (g_main) {
+            const Layout layout = computeLayout(g_main);
+            InvalidateRect(g_main, &layout.timelineHeader, FALSE);
+            InvalidateRect(g_main, &layout.timelineBody, FALSE);
+        }
+        return;
+    }
+    std::thread([file, previousFile, gen] {
+        wchar_t directory[MAX_PATH]{};
+        wcscpy_s(directory, file.c_str());
+        PathRemoveFileSpecW(directory);
+        std::wstring repo = nc::gitRepositoryRoot(directory);
+        std::wstring relative;
+        std::vector<nc::GitFileHistoryEntry> history;
+        if (!repo.empty()) {
+            relative = timelineRelativePath(repo, file);
+            if (!relative.empty()) {
+                std::wstring error;
+                history = nc::gitFileHistory(repo, relative, 50, &error);
+            }
+        }
+        postToUiThread([file, previousFile, gen, repo = std::move(repo),
+                        relative = std::move(relative), history = std::move(history)] {
+            if (gen != g_timelineGen) return;
+            g_timelineRows.clear();
+            g_timelineMessage.clear();
+            g_timelineFile = file;
+            g_timelineRepo = repo;
+            if (repo.empty()) {
+                g_timelineMessage = std::wstring(nc::T(nc::Str::TimelineNoInfo)) + L" " +
+                                    nc::T(nc::Str::TimelineNoSourceControl);
+            } else if (relative.empty()) {
+                g_timelineMessage = nc::T(nc::Str::TimelineNoInfo);
+            } else {
+                const size_t count = history.size();
+                g_timelineRows.reserve(count + 1);
+                for (size_t i = 0; i < count; ++i) {
+                    const nc::GitFileHistoryEntry &entry = history[i];
+                    TimelineRow row;
+                    row.kind = TimelineRow::Kind::Commit;
+                    row.hash = entry.commit.hash;
+                    row.parentHash = i + 1 < count ? widen(history[i + 1].commit.hash)
+                                                   : std::wstring();
+                    row.path = entry.path;
+                    row.previousPath = i + 1 < count ? history[i + 1].path : std::wstring();
+                    row.label = widen(entry.commit.subject);
+                    row.description = widen(entry.commit.author);
+                    row.timestamp = entry.commit.committedTimestamp > 0
+                                        ? entry.commit.committedTimestamp
+                                        : entry.commit.timestamp;
+                    g_timelineRows.push_back(std::move(row));
+                }
+                if (!g_scm.repository().empty() &&
+                    _wcsicmp(g_scm.repository().c_str(), g_timelineRepo.c_str()) == 0) {
+                    for (const nc::ScmChange &change : g_scm.changes()) {
+                        if (!change.staged() || _wcsicmp(change.path.c_str(), relative.c_str()) != 0) {
+                            continue;
+                        }
+                        TimelineRow staged;
+                        staged.kind = TimelineRow::Kind::Staged;
+                        staged.label = nc::T(nc::Str::StagedChanges);
+                        staged.path = relative;
+                        staged.timestamp = static_cast<long long>(std::time(nullptr));
+                        g_timelineRows.insert(g_timelineRows.begin(), std::move(staged));
+                        break;
+                    }
+                }
+                if (g_timelineRows.empty()) g_timelineMessage = nc::T(nc::Str::TimelineNoInfo);
+            }
+            if (previousFile != g_timelineFile) {
+                g_timelineScroll = 0;
+                g_timelineSelected = -1;
+                g_timelineHover = -1;
+            }
+            if (g_timelineSelected >= static_cast<int>(g_timelineRows.size())) {
+                g_timelineSelected = g_timelineRows.empty() ? -1 : 0;
+            }
+            clampTimelineScroll();
+            if (g_main) {
+                const Layout layout = computeLayout(g_main);
+                InvalidateRect(g_main, &layout.timelineHeader, FALSE);
+                InvalidateRect(g_main, &layout.timelineBody, FALSE);
+            }
+        });
+    }).detach();
 }
 
 // ---------------------------------------------------------------- signature help
@@ -17510,7 +17949,7 @@ void openWorkspaceFolder(const std::wstring &path) {
     if (!g_sessionDisabled) nc::rememberRecentFolder(path);
     g_expanded.clear();
     rebuildTree();
-    scmReload();
+    scmReloadAsync();
     g_showingResults = false;
     g_showWelcome = false;
     if (g_activityIndex == 2) {
@@ -17751,10 +18190,6 @@ void showSourceControlView(bool reload) {
     reload = reload || g_refreshScmOnShow;
     g_refreshScmOnShow = false;
     const bool repositoryChanged = g_gitGraph.repo() != root;
-    if (reload || repositoryChanged || g_scm.repository() != root || g_scm.rows().empty()) {
-        // Activating the container loads both views: the change list and the graph.
-        scmReload();
-    }
     if (reload || repositoryChanged || g_gitGraph.rows().empty()) {
         std::wstring message;
         g_gitGraph.load(root, &message);
@@ -17764,9 +18199,9 @@ void showSourceControlView(bool reload) {
 
     if (g_gitGraph.rows().empty()) g_gitGraph.select(-1);
     clampGraphScroll();
-    // The SCM view's change list comes from `git status`; reading it here keeps the
-    // two views of the same repository in step.
-    scmReload();
+    // Refresh the SCM change list asynchronously so opening the container never
+    // blocks the UI thread on git status.
+    scmReloadAsync();
     layoutChildren();
     InvalidateRect(g_main, nullptr, TRUE);
 }
@@ -18851,7 +19286,7 @@ void executeCommand(int command) {
         case CmdScmPush: scmPush(); break;
         case CmdScmPull: scmPull(); break;
         case CmdScmBranches: scmShowBranchMenu(); break;
-        case CmdScmRefresh: scmReload(); refreshSourceControlView(); break;
+        case CmdScmRefresh: refreshSourceControlView(); break;
         case CmdQuickFix: openCodeActions(); break;
         case CmdColorTheme: showThemePicker(); break;
         case CmdOpenSettings: openSettingsFile(); break;
@@ -19835,6 +20270,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case nc::kAiAskMessage:
             handleAiAsk(reinterpret_cast<nc::AiAskRequest *>(lParam));
+            return 0;
+        case kAsyncUiCallbackMessage:
+            drainAsyncUiQueue();
             return 0;
         case kTagSyncMessage:
             g_tagSyncPending = false;
@@ -21211,8 +21649,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const double averageMs =
                     static_cast<double>(end.QuadPart - begin.QuadPart) * 1000.0 /
                     static_cast<double>(frequency.QuadPart) / 300.0;
+                wchar_t benchPath[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, benchPath, MAX_PATH);
+                PathRemoveFileSpecW(benchPath);
+                const std::wstring benchFile = std::wstring(benchPath) + L"\\frame-bench.txt";
                 FILE *out = nullptr;
-                fopen_s(&out, "D:\\Dev\\nightcode\\build\\frame-bench.txt", "w");
+                _wfopen_s(&out, benchFile.c_str(), L"w");
                 if (out) {
                     std::fprintf(out, "chrome frame: %.3f ms  (budget at 60 fps: 16.667 ms)\n",
                                  averageMs);
@@ -22934,6 +23376,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            g_uiShuttingDown = true;
+            {
+                std::lock_guard<std::mutex> lock(g_asyncUiMutex);
+                g_asyncUiQueue.clear();
+            }
             PostQuitMessage(0);
             return 0;
     }
@@ -23808,9 +24255,16 @@ double g_processStartToMain = -1.0;
 void startupTrace(const char *what) {
     static const bool enabled = std::getenv("NIGHTCODE_TRACE") != nullptr;
     if (!enabled) return;
+    static std::wstring tracePath;
+    if (tracePath.empty()) {
+        wchar_t exeDir[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exeDir, MAX_PATH);
+        PathRemoveFileSpecW(exeDir);
+        tracePath = std::wstring(exeDir) + L"\\trace.txt";
+    }
     if (g_startupBase == 0.0) g_startupBase = startupMs();
     FILE *file = nullptr;
-    if (fopen_s(&file, "D:\\Dev\\nightcode\\build\\trace.txt", "a") == 0 && file) {
+    if (_wfopen_s(&file, tracePath.c_str(), L"a") == 0 && file) {
         std::fprintf(file, "process=%.1f t=%.1f %s\n", g_processStartToMain,
                      startupMs() - g_startupBase, what);
         std::fclose(file);
@@ -24034,6 +24488,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                 closeTab(g_activeTab);
             }
         });
+        g_diffViewer.setFileSelectHandler([](int index) { loadMultiDiffFileAsync(index); });
     }
     if (g_ghost.create(g_main, g_editor)) g_ghost.setTheme(g_theme);
     if (g_hover.create(g_main)) {
@@ -24281,7 +24736,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     layoutChildren();
     // The Git status bar item is visible without opening the SCM view, so the
     // branch state has to be read at startup rather than on first SCM activation.
-    if (!g_rootDir.empty()) scmReload();
+    if (!g_rootDir.empty()) scmReloadAsync();
     if (startupEditorMode != EditorText && g_activeTab >= 0) {
         setActiveEditorMode(startupEditorMode);
     }
