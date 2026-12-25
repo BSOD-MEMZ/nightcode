@@ -185,7 +185,7 @@ void paint(State &state, HWND hwnd, HDC dc) {
         }
 
         const Rgba fg = selected ? state.theme.menuSelectionForeground
-                                 : Rgba{204, 204, 204, 255};
+                                 : state.theme.foreground;
         SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
 
         RECT label{row.left + S(state, kPadX), top,
@@ -194,7 +194,7 @@ void paint(State &state, HWND hwnd, HDC dc) {
 
         if (item.shortcut && item.shortcut[0]) {
             const Rgba dim = selected ? state.theme.menuSelectionForeground
-                                      : Rgba{156, 156, 156, 255};
+                                      : state.theme.descriptionForeground;
             SetTextColor(dc, RGB(dim.r, dim.g, dim.b));
             RECT shortcut{row.left, top, row.right - S(state, kPadX), top + height};
             DrawTextW(dc, item.shortcut, -1, &shortcut,
@@ -362,7 +362,8 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     }
 
     HDC screen = GetDC(nullptr);
-    const int dpi = GetDeviceCaps(screen, LOGPIXELSY);
+    const int dpi = owner ? static_cast<int>(GetDpiForWindow(owner))
+                          : GetDeviceCaps(screen, LOGPIXELSY);
     State state;
     state.items = items;
     state.count = count;

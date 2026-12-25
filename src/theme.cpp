@@ -47,7 +47,6 @@ const ScopeRule kScopeRules[] = {
     {"entity.name.type", TokenRole::Class},
     {"entity.name.class", TokenRole::Class},
     {"entity.name.tag", TokenRole::Class},
-    {"entity.other.attribute-name", TokenRole::Identifier},
     {"support.function", TokenRole::Function},
     {"support.class", TokenRole::Class},
     {"support.type", TokenRole::KeywordType},
@@ -208,17 +207,54 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "foreground", &foreground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);
         applyColor(*colors, "activityBar.background", &activityBarBackground);
+        const bool activityBarFgSet =
+            applyColor(*colors, "activityBar.foreground", &activityBarForeground);
+        if (!applyColor(*colors, "activityBar.inactiveForeground",
+                        &activityBarInactiveForeground) &&
+            activityBarFgSet) {
+            activityBarInactiveForeground = Rgba{activityBarForeground.r, activityBarForeground.g,
+                                                 activityBarForeground.b, 102};
+        }
+        if (!applyColor(*colors, "activityBar.activeBorder", &activityBarActiveBorder) &&
+            activityBarFgSet) {
+            activityBarActiveBorder = activityBarForeground;
+        }
         applyColor(*colors, "activityBarBadge.background", &activityBarBadgeBackground);
         applyColor(*colors, "activityBarBadge.foreground", &activityBarBadgeForeground);
         applyColor(*colors, "statusBar.background", &statusBarBackground);
         applyColor(*colors, "statusBar.foreground", &statusBarForeground);
+        applyColor(*colors, "statusBarItem.hoverBackground", &statusBarItemHoverBackground);
         applyColor(*colors, "tab.activeBackground", &tabActiveBackground);
         applyColor(*colors, "tab.inactiveBackground", &tabInactiveBackground);
         applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
         applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
         applyColor(*colors, "tab.hoverBackground", &tabHoverBackground);
+        applyColor(*colors, "tab.activeBorderTop", &tabActiveBorderTop);
+        applyColor(*colors, "tab.border", &tabBorder);
+        applyColor(*colors, "tab.dirtyBorderTop", &tabDirtyBorderTop);
         applyColor(*colors, "tab.dragAndDropBorder", &tabDragAndDropBorder);
         applyColor(*colors, "titleBar.activeBackground", &titleBarBackground);
+        applyColor(*colors, "titleBar.activeForeground", &titleBarActiveForeground);
+        applyColor(*colors, "titleBar.inactiveForeground", &titleBarInactiveForeground);
+        applyColor(*colors, "titleBar.border", &titleBarBorder);
+        if (!applyColor(*colors, "breadcrumb.background", &breadcrumbBackground)) {
+            breadcrumbBackground = editorBackground;
+        }
+        if (!applyColor(*colors, "breadcrumb.foreground", &breadcrumbForeground)) {
+            breadcrumbForeground = foreground;
+        }
+        if (!applyColor(*colors, "breadcrumb.focusForeground", &breadcrumbFocusForeground)) {
+            breadcrumbFocusForeground = editorForeground;
+        }
+        applyColor(*colors, "search.resultsInfoForeground", &searchResultsInfoForeground);
+        applyColor(*colors, "gitDecoration.addedResourceForeground", &gitAdded);
+        applyColor(*colors, "gitDecoration.modifiedResourceForeground", &gitModified);
+        applyColor(*colors, "gitDecoration.deletedResourceForeground", &gitDeleted);
+        applyColor(*colors, "gitDecoration.renamedResourceForeground", &gitRenamed);
+        applyColor(*colors, "gitDecoration.untrackedResourceForeground", &gitUntracked);
+        applyColor(*colors, "gitDecoration.ignoredResourceForeground", &gitIgnored);
+        applyColor(*colors, "gitDecoration.conflictingResourceForeground", &gitConflicting);
+        applyColor(*colors, "gitDecoration.submoduleResourceForeground", &gitSubmodule);
         applyColor(*colors, "focusBorder", &focusBorder);
         applyColor(*colors, "panel.border", &border);
         applyColor(*colors, "editorGroup.border", &border);
@@ -355,11 +391,15 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "button.secondaryForeground", &buttonSecondaryForeground);
         applyColor(*colors, "button.secondaryHoverBackground", &buttonSecondaryHoverBackground);
         applyColor(*colors, "widget.shadow", &widgetShadow);
-        applyColor(*colors, "dialog.background", &dialogBackground);
-        applyColor(*colors, "editorWidget.background", &dialogBackground);
-        applyColor(*colors, "dialog.foreground", &dialogForeground);
-        applyColor(*colors, "editorWidget.foreground", &dialogForeground);
-        applyColor(*colors, "dialog.border", &dialogBorder);
+        if (!applyColor(*colors, "dialog.background", &dialogBackground)) {
+            dialogBackground = widgetBackground;
+        }
+        if (!applyColor(*colors, "dialog.foreground", &dialogForeground)) {
+            applyColor(*colors, "editorWidget.foreground", &dialogForeground);
+        }
+        if (!applyColor(*colors, "dialog.border", &dialogBorder)) {
+            dialogBorder = widgetBorder;
+        }
         applyColor(*colors, "notifications.background", &notificationBackground);
         applyColor(*colors, "notifications.foreground", &notificationForeground);
         applyColor(*colors, "notifications.border", &notificationBorder);
@@ -383,6 +423,16 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
 
     if (const Json *tokenColors = root.find("tokenColors");
         tokenColors && tokenColors->isArray()) {
+        // Reset token styles before applying the overlay theme so a prior
+        // theme (e.g. tokens.json Dark+ baseline) cannot leak dark backgrounds
+        // or stale font styles into Light+ / HC themes.
+        for (auto &t : tokens) {
+            t.foreground = editorForeground;
+            t.background = editorBackground;
+            t.italic = false;
+            t.bold = false;
+            t.underline = false;
+        }
         for (const Json &entry : tokenColors->arrayValue) {
             if (!entry.isObject()) continue;
             const Json *settings = entry.find("settings");
@@ -435,7 +485,15 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
                          v.push_back(cur);
                          return v;
                      }()) {
-                    TokenRole role = roleFromScope(part);
+                    std::string trimmed = part;
+                    while (!trimmed.empty() && trimmed.front() == ' ')
+                        trimmed.erase(trimmed.begin());
+                    while (!trimmed.empty() && trimmed.back() == ' ') trimmed.pop_back();
+                    if (trimmed.empty()) continue;
+                    TokenRole role = roleFromScope(trimmed);
+                    // Ignore unmapped scopes (e.g. "invalid") instead of letting
+                    // them overwrite TokenRole::Default with error red.
+                    if (role == TokenRole::Default && !startsWith(trimmed, "source")) continue;
                     TokenStyle &t = tokens[static_cast<size_t>(role)];
                     if (hasFg) t.foreground = fg;
                     if (hasBg) {
@@ -454,6 +512,13 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
     // Comments in VS Code themes often describe a translucent background; keep
     // token backgrounds opaque relative to the editor so Scintilla antialiasing
     // does not produce seams.
+    if (const Json *tokenColors = root.find("tokenColors");
+        tokenColors && tokenColors->isArray()) {
+        // Without the HTML attribute-name mapping, Identifier follows Variable
+        // (matching Dark+ #9CDCFE / Light+ #001080) instead of HTML red #FF0000.
+        tokens[static_cast<size_t>(TokenRole::Identifier)] =
+            tokens[static_cast<size_t>(TokenRole::Variable)];
+    }
     for (auto &t : tokens) {
         if (t.background.a == 0) t.background = editorBackground;
     }
@@ -780,18 +845,41 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "foreground", &foreground);
         applyColor(*colors, "sideBar.background", &sideBarBackground);
         applyColor(*colors, "activityBar.background", &activityBarBackground);
+        applyColor(*colors, "activityBar.foreground", &activityBarForeground);
+        applyColor(*colors, "activityBar.inactiveForeground", &activityBarInactiveForeground);
+        applyColor(*colors, "activityBar.activeBorder", &activityBarActiveBorder);
         applyColor(*colors, "activityBarBadge.background", &activityBarBadgeBackground);
         applyColor(*colors, "activityBarBadge.foreground", &activityBarBadgeForeground);
         applyColor(*colors, "statusBar.background", &statusBarBackground);
         applyColor(*colors, "statusBar.foreground", &statusBarForeground);
+        applyColor(*colors, "statusBarItem.hoverBackground", &statusBarItemHoverBackground);
         applyColor(*colors, "titleBar.activeBackground", &titleBarBackground);
+        applyColor(*colors, "titleBar.activeForeground", &titleBarActiveForeground);
+        applyColor(*colors, "titleBar.inactiveForeground", &titleBarInactiveForeground);
+        applyColor(*colors, "titleBar.border", &titleBarBorder);
         applyColor(*colors, "tab.activeBackground", &tabActiveBackground);
         applyColor(*colors, "tab.inactiveBackground", &tabInactiveBackground);
         applyColor(*colors, "tab.activeForeground", &tabActiveForeground);
         applyColor(*colors, "tab.inactiveForeground", &tabInactiveForeground);
         applyColor(*colors, "tab.hoverBackground", &tabHoverBackground);
+        applyColor(*colors, "tab.activeBorderTop", &tabActiveBorderTop);
+        applyColor(*colors, "tab.dirtyBorderTop", &tabDirtyBorderTop);
         applyColor(*colors, "tab.dragAndDropBorder", &tabDragAndDropBorder);
-        applyColor(*colors, "tab.border", &border);
+        applyColor(*colors, "tab.border", &tabBorder);
+        applyColor(*colors, "editorGroup.border", &border);
+        applyColor(*colors, "panel.border", &border);
+        applyColor(*colors, "breadcrumb.background", &breadcrumbBackground);
+        applyColor(*colors, "breadcrumb.foreground", &breadcrumbForeground);
+        applyColor(*colors, "breadcrumb.focusForeground", &breadcrumbFocusForeground);
+        applyColor(*colors, "search.resultsInfoForeground", &searchResultsInfoForeground);
+        applyColor(*colors, "gitDecoration.addedResourceForeground", &gitAdded);
+        applyColor(*colors, "gitDecoration.modifiedResourceForeground", &gitModified);
+        applyColor(*colors, "gitDecoration.deletedResourceForeground", &gitDeleted);
+        applyColor(*colors, "gitDecoration.renamedResourceForeground", &gitRenamed);
+        applyColor(*colors, "gitDecoration.untrackedResourceForeground", &gitUntracked);
+        applyColor(*colors, "gitDecoration.ignoredResourceForeground", &gitIgnored);
+        applyColor(*colors, "gitDecoration.conflictingResourceForeground", &gitConflicting);
+        applyColor(*colors, "gitDecoration.submoduleResourceForeground", &gitSubmodule);
         applyColor(*colors, "focusBorder", &focusBorder);
         applyColor(*colors, "list.hoverBackground", &listHoverBackground);
         applyColor(*colors, "list.activeSelectionBackground", &listActiveSelectionBackground);
@@ -857,11 +945,15 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "button.secondaryForeground", &buttonSecondaryForeground);
         applyColor(*colors, "button.secondaryHoverBackground", &buttonSecondaryHoverBackground);
         applyColor(*colors, "widget.shadow", &widgetShadow);
-        applyColor(*colors, "dialog.background", &dialogBackground);
-        applyColor(*colors, "editorWidget.background", &dialogBackground);
-        applyColor(*colors, "dialog.foreground", &dialogForeground);
-        applyColor(*colors, "editorWidget.foreground", &dialogForeground);
-        applyColor(*colors, "dialog.border", &dialogBorder);
+        if (!applyColor(*colors, "dialog.background", &dialogBackground)) {
+            dialogBackground = widgetBackground;
+        }
+        if (!applyColor(*colors, "dialog.foreground", &dialogForeground)) {
+            applyColor(*colors, "editorWidget.foreground", &dialogForeground);
+        }
+        if (!applyColor(*colors, "dialog.border", &dialogBorder)) {
+            dialogBorder = widgetBorder;
+        }
         applyColor(*colors, "notifications.background", &notificationBackground);
         applyColor(*colors, "notifications.foreground", &notificationForeground);
         applyColor(*colors, "notifications.border", &notificationBorder);

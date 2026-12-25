@@ -232,6 +232,34 @@ const wchar_t *modeLabel(int mode) {    switch (mode) {
     }
 }
 
+unsigned chatCodicon(const char *name) {
+    if (!name) return 0;
+    struct Entry { const char *name; unsigned codepoint; };
+    static const Entry kEntries[] = {
+        {"plus", 0xEA60u},
+        {"history", 0xEA82u},
+        {"more", 0xEA7Cu},
+        {"chat-sparkle", 0xEC4Fu},
+        {"close", 0xEA76u},
+        {"attach", 0xEC34u},
+        {"chevron-down", 0xEAB4u},
+        {"chevron-right", 0xEAB6u},
+        {"stop-circle", 0xEBA5u},
+        {"arrow-up", 0xEAA1u},
+        {"loading", 0xEABEu},
+        {"check", 0xEAB2u},
+        {"error", 0xEA87u},
+        {"copy", 0xEBCCu},
+        {"thumbsup", 0xEB6Cu},
+        {"thumbsdown", 0xEB6Bu},
+        {"refresh", 0xEB37u},
+    };
+    for (const Entry &entry : kEntries) {
+        if (std::strcmp(entry.name, name) == 0) return entry.codepoint;
+    }
+    return 0;
+}
+
 constexpr int kToolLineGap = 6;
 
 }  // namespace
@@ -387,6 +415,12 @@ void ChatPanel::ensureFonts() {
     titleFont_ = make(theme_.sectionFontSizePx, FW_NORMAL, false, nullptr);
     welcomeTitleFont_ = make(theme_.chatWelcomeTitleSize, FW_SEMIBOLD, false, nullptr);
     welcomeMessageFont_ = make(theme_.chatWelcomeMessageSize, FW_NORMAL, false, nullptr);
+    if (input_) {
+        SendMessageW(input_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        SendMessageW(input_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(6), S(6)));
+        InvalidateRect(input_, nullptr, TRUE);
+    }
 }
 
 ChatFontSet ChatPanel::fonts() const {
@@ -645,8 +679,8 @@ void ChatPanel::layoutComposer() {
                           static_cast<int>(modelLabel_.size()), &modelSize);
     SelectObject(measureDc, measureFont);
     ReleaseDC(window_, measureDc);
-    const int modelWidth =
-        std::min<int>(modelSize.cx + S(24), std::max<int>(S(44), sendRect_.left - modeRect_.right - S(10)));
+    const int modelWidth = std::max(
+        0, std::min<int>(modelSize.cx + S(24), sendRect_.left - modeRect_.right - S(10)));
     modelRect_ = {modeRect_.right + S(4), y, modeRect_.right + S(4) + modelWidth,
                   y + S(theme_.chatActionSize)};
 
@@ -1564,7 +1598,8 @@ void ChatPanel::paint(HDC dc) {
                            list_.right - S(12), list_.bottom - S(7)};
         fillRounded(target, scrollDownRect_,
                     toColor(theme_.buttonSecondaryBackground), S(14));
-        drawAssetIcon(target, assetDir_, "chevron-down", "muted", scrollDownRect_, 16, dpi_);
+        drawCodiconGlyph(target, assetDir_, 0xEAB4u /* chevron-down */, 16, dpi_,
+                         theme_.buttonSecondaryForeground, scrollDownRect_);
     } else {
         scrollDownRect_ = RECT{};
     }
@@ -1595,7 +1630,8 @@ void ChatPanel::paintHeader(HDC dc) {
             fillRounded(dc, rect, blend(theme_.toolbarHoverBackground, theme_.sideBarBackground),
                         S(4));
         }
-        drawAssetIcon(dc, assetDir_, icon, hover_ == id ? "active" : "muted", rect, 16, dpi_);
+        drawCodiconGlyph(dc, assetDir_, chatCodicon(icon), 16, dpi_,
+                         hover_ == id ? theme_.foreground : theme_.iconForeground, rect);
     };
     action(newChatRect_, "plus", kHoverNewChat);
     action(historyRect_, "history", kHoverHistory);
@@ -1638,8 +1674,8 @@ void ChatPanel::paintWelcome(HDC dc, const RECT &area) {
     RECT icon{area.left + (area.right - area.left - iconSize) / 2, top,
               area.left + (area.right - area.left - iconSize) / 2 + iconSize,
               top + iconSize};
-    drawAssetIcon(dc, assetDir_, "chat-sparkle", "normal", icon, theme_.chatWelcomeIconSize,
-                  dpi_);
+    drawCodiconGlyph(dc, assetDir_, 0xEC4Fu /* chat-sparkle */, theme_.chatWelcomeIconSize, dpi_,
+                     theme_.iconForeground, icon);
 
     SetTextColor(dc, toColor(theme_.foreground));
     SelectObject(dc, welcomeTitleFont_);
@@ -1693,7 +1729,8 @@ void ChatPanel::paintComposer(HDC dc) {
             fillRounded(dc, chipClose_, blend(theme_.toolbarHoverBackground, theme_.inputBackground),
                         S(3));
         }
-        drawAssetIcon(dc, assetDir_, "close", "normal", chipClose_, 12, dpi_);
+        drawCodiconGlyph(dc, assetDir_, 0xEA76u /* close */, 12, dpi_,
+                         theme_.iconForeground, chipClose_);
     }
 
     auto buttonHover = [&](const RECT &rect, int id) {
@@ -1704,7 +1741,9 @@ void ChatPanel::paintComposer(HDC dc) {
     };
 
     buttonHover(attachRect_, kHoverAttach);
-    drawAssetIcon(dc, assetDir_, "attach", "muted", attachRect_, 16, dpi_);
+    drawCodiconGlyph(dc, assetDir_, 0xEC34u /* attach */, 16, dpi_,
+                     hover_ == kHoverAttach ? theme_.foreground : theme_.iconForeground,
+                     attachRect_);
 
     buttonHover(modeRect_, kHoverMode);
     HGDIOBJ oldFont = SelectObject(dc, smallFont_);
@@ -1715,7 +1754,8 @@ void ChatPanel::paintComposer(HDC dc) {
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     RECT modeChevron{modeRect_.right - S(14), modeRect_.top, modeRect_.right - S(2),
                      modeRect_.bottom};
-    drawAssetIcon(dc, assetDir_, "chevron-down", "muted", modeChevron, 12, dpi_);
+    drawCodiconGlyph(dc, assetDir_, 0xEAB4u /* chevron-down */, 12, dpi_,
+                     theme_.iconForeground, modeChevron);
 
     buttonHover(modelRect_, kHoverModel);
     SetTextColor(dc, toColor(theme_.inputForeground));
@@ -1725,7 +1765,8 @@ void ChatPanel::paintComposer(HDC dc) {
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     RECT modelChevron{modelRect_.right - S(14), modelRect_.top, modelRect_.right - S(2),
                       modelRect_.bottom};
-    drawAssetIcon(dc, assetDir_, "chevron-down", "muted", modelChevron, 12, dpi_);
+    drawCodiconGlyph(dc, assetDir_, 0xEAB4u /* chevron-down */, 12, dpi_,
+                     theme_.iconForeground, modelChevron);
     SelectObject(dc, oldFont);
 
     const bool enabled = streaming_ || hasInput();
@@ -1733,13 +1774,17 @@ void ChatPanel::paintComposer(HDC dc) {
     if (streaming_) {
         fillRounded(dc, sendRect_, toColor(theme_.buttonBackground),
                     (sendRect_.right - sendRect_.left) / 2);
-        drawAssetIcon(dc, assetDir_, "stop-circle", "active", sendRect_, 14, dpi_);
+        drawCodiconGlyph(dc, assetDir_, 0xEBA5u /* stop-circle */, 14, dpi_,
+                         theme_.buttonForeground, sendRect_);
     } else if (enabled) {
         fillRounded(dc, sendRect_, toColor(theme_.buttonBackground),
                     (sendRect_.right - sendRect_.left) / 2);
-        drawAssetIcon(dc, assetDir_, "arrow-up", "active", sendRect_, 14, dpi_);
+        drawCodiconGlyph(dc, assetDir_, 0xEAA1u /* arrow-up */, 14, dpi_,
+                         theme_.buttonForeground, sendRect_);
     } else {
-        drawAssetIcon(dc, assetDir_, "arrow-up", "normal", sendRect_, 14, dpi_);
+        Rgba dimIcon = theme_.iconForeground;
+        dimIcon.a = 140;
+        drawCodiconGlyph(dc, assetDir_, 0xEAA1u /* arrow-up */, 14, dpi_, dimIcon, sendRect_);
     }
 }
 
@@ -1798,8 +1843,12 @@ void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
                 // done shows the check in #89D185 (the generator's "green"
                 // variant), denied/skipped shows error/circle-slash.
                 const char *stateIcon = tool.running ? "loading" : (tool.ok ? "check" : "error");
-                const char *variant = tool.running ? "muted" : (tool.ok ? "green" : "error");
-                drawAssetIcon(dc, assetDir_, stateIcon, variant, icon, 12, dpi_);
+                const Rgba stateColour = tool.running
+                                             ? theme_.iconForeground
+                                             : (tool.ok ? theme_.chartGreen
+                                                        : theme_.editorErrorForeground);
+                drawCodiconGlyph(dc, assetDir_, chatCodicon(stateIcon), 12, dpi_, stateColour,
+                                 icon);
                 // The label: 12 px at descriptionForeground, 7 px after the icon,
                 // one line like VS Code's `.rendered-markdown.progress-step > p`.
                 std::wstring label = tool.detail.empty() ? tool.name : tool.detail;
@@ -1820,8 +1869,8 @@ void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
         dc, message.text, content.right - content.left, fonts(), markdownStyle(), dpi_, true,
         content.left, content.top, hoverCode);
     if (hoverCode >= 0 && hoverCode < static_cast<int>(result.codeBlocks.size())) {
-        drawAssetIcon(dc, assetDir_, "copy", "muted", result.codeBlocks[hoverCode].copy, 16,
-                      dpi_);
+        drawCodiconGlyph(dc, assetDir_, 0xEBCCu /* copy */, 16, dpi_, theme_.iconForeground,
+                         result.codeBlocks[hoverCode].copy);
     }
 
     const bool last = index == static_cast<int>(messages_.size()) - 1;
@@ -1851,8 +1900,9 @@ void ChatPanel::paintReasoning(HDC dc, int index, const MessageLayout &layout) {
                     S(4));
     }
     RECT chevron{button.left + S(2), button.top, button.left + S(2) + S(12), button.bottom};
-    drawAssetIcon(dc, assetDir_, expanded ? "chevron-down" : "chevron-right", "muted", chevron,
-                  12, dpi_);
+    drawCodiconGlyph(dc, assetDir_,
+                     expanded ? 0xEAB4u /* chevron-down */ : 0xEAB6u /* chevron-right */, 12,
+                     dpi_, theme_.iconForeground, chevron);
     HGDIOBJ old = SelectObject(dc, smallFont_);
     SetTextColor(dc, toColor(hoverReasoning_ == index ? theme_.foreground
                                                      : theme_.descriptionForeground));
@@ -1907,7 +1957,11 @@ void ChatPanel::paintFooter(HDC dc, int index, const MessageLayout &layout) {
             fillRounded(dc, rect, blend(theme_.toolbarHoverBackground, theme_.sideBarBackground),
                         S(4));
         }
-        drawAssetIcon(dc, assetDir_, icons[action], selected ? "active" : "muted", rect, 16, dpi_);
+        const bool hoveredAction = hoverMessage_ == index && hoverFooterAction_ == action;
+        const Rgba actionColour =
+            selected ? theme_.foreground
+                     : (hoveredAction ? theme_.foreground : theme_.iconForeground);
+        drawCodiconGlyph(dc, assetDir_, chatCodicon(icons[action]), 16, dpi_, actionColour, rect);
     }
 }
 
@@ -2433,12 +2487,13 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_MOUSELEAVE: {
             if (hover_ != 0 || hoverMessage_ != -1 || hoverFooterAction_ != -1 ||
-                hoverCodeMessage_ != -1) {
+                hoverCodeMessage_ != -1 || hoverReasoning_ != -1) {
                 hover_ = 0;
                 hoverMessage_ = -1;
                 hoverFooterAction_ = -1;
                 hoverCodeMessage_ = -1;
                 hoverCodeIndex_ = -1;
+                hoverReasoning_ = -1;
                 InvalidateRect(window_, nullptr, FALSE);
             }
             return 0;
@@ -2503,7 +2558,8 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (contentHeight() > list_.bottom - list_.top && hit(scrollTrack())) {
                 const RECT track = scrollTrack();
-                const int thumbHeight = std::max<int>(S(20), thumb.bottom - thumb.top);
+                const int thumbHeight =
+                    std::max<int>(S(theme_.scrollbarMinSliderSize), thumb.bottom - thumb.top);
                 const int span = std::max<int>(1, (track.bottom - track.top) - thumbHeight);
                 scroll_ = (point.y - track.top) * maxScroll() / span;
                 clampScroll();

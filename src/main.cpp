@@ -2329,8 +2329,12 @@ void focusShellForGraph() {
 IDWriteTextFormat *makeFormat(const wchar_t *family, float sizeDip, DWRITE_FONT_WEIGHT weight,
                               DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL) {
     IDWriteTextFormat *fmt = nullptr;
+    // The shell's D2D render target runs at 96 DPI (1 D2D unit = 1 device pixel)
+    // so Layout/RECT/S()/GDI glyphs/Scintilla share one coordinate space. Scale
+    // logical font sizes to device pixels here.
+    const float sizePx = sizeDip * static_cast<float>(g_dpi) / 96.0f;
     if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight, style,
-                                             DWRITE_FONT_STRETCH_NORMAL, sizeDip, L"zh-CN",
+                                             DWRITE_FONT_STRETCH_NORMAL, sizePx, L"zh-CN",
                                              &fmt))) {
         return nullptr;
     }
@@ -2344,12 +2348,15 @@ const wchar_t *family() {
     return g_uiFontFamily.empty() ? L"Segoe UI" : g_uiFontFamily.c_str();
 }
 
+std::map<std::wstring, float> g_textWidthCache;
+
 void rebuildTextFormats() {
     // Resolve the family before creating any format: Chinese UI text must use
     // Microsoft YaHei UI, otherwise DirectWrite falls back to bitmap SimSun.
     if (g_uiFontFamily.empty()) {
         g_uiFontFamily = nc::uiFontFamily();
     }
+    g_textWidthCache.clear();
     if (g_fmtUi) g_fmtUi->Release();
     if (g_fmtUiItalic) g_fmtUiItalic->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
@@ -2557,11 +2564,9 @@ ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &v
                                    int sizeDip) {
     const std::wstring wide = widen(name);
     const std::wstring variantWide = widen(variant);
-    // Every icon is vector now, so rasterise at the exact size it is drawn at.
-    // The old fixed 16/32 PNG picks were why the 20 px welcome rows and 24 px
-    // activity icons were resampled (soft), and why a 24 px icon at 150% was
-    // still only 24 device pixels rather than crisp at its final size.
-    const int rasterSize = std::max(1, sizeDip);
+    // Every icon is vector now, so rasterise at the exact device pixel size it
+    // is drawn at (render target runs at 96 DPI = 1:1 device pixels).
+    const int rasterSize = std::max(1, S(sizeDip));
     const std::wstring key = wide + L"-" + variantWide + L"-" + std::to_wstring(rasterSize);
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
@@ -2581,8 +2586,6 @@ ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &v
                                            rasterSize, &width, &height);
     }
     if (pixels && width > 0 && height > 0) {
-        // 96 DPI bitmap metadata: drawIconVariant's D() scaling then maps the
-        // pixel buffer 1:1 onto the device pixels of the icon box.
         const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
             96.0f);
@@ -2598,19 +2601,54 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
     return loadIconBitmapVariant(name, active ? "active" : "normal", sizeDip);
 }
 
+// Draws a monochrome codicon tinted to `tint` via its alpha channel, keeping
+// icons readable in both dark and light themes without altering Seti glyphs.
+void drawIconTinted(const std::string &name, const RECT &box, nc::Rgba tint, int sizeDip = 16,
+                    float opacity = 1.0f) {
+    ID2D1Bitmap *bitmap = loadIconBitmapVariant(name, "active", sizeDip);
+    if (!bitmap) return;
+    const float cx = static_cast<float>(box.left + box.right) * 0.5f;
+    const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
+    const float w = static_cast<float>(S(sizeDip));
+    const float h = static_cast<float>(S(sizeDip));
+    const D2D1_RECT_F dest = D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f,
+                                         cy + h * 0.5f);
+    const float alpha = std::clamp(static_cast<float>(tint.a) / 255.0f * opacity, 0.0f, 1.0f);
+    g_brush->SetColor(D2D1::ColorF(tint.r / 255.0f, tint.g / 255.0f, tint.b / 255.0f, alpha));
+    const D2D1_ANTIALIAS_MODE prev = g_renderTarget->GetAntialiasMode();
+    g_renderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    g_renderTarget->FillOpacityMask(bitmap, g_brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dest);
+    g_renderTarget->SetAntialiasMode(prev);
+}
+
 // `sizeDip` is the rendered box; VS Code uses 24 px for activity bar actions
 // and 16 px for file icons, both straight from its CSS.
 void drawIconVariant(const std::string &name, const RECT &box, const std::string &variant,
                      int sizeDip = 16, float opacity = 1.0f) {
+    // Recolour neutral monochrome codicons from the active theme so icons stay
+    // legible on Light+ / HC Light surfaces; keep Seti and semantic colour icons
+    // untouched.
+    if (name != "logo" && name.rfind("seti-", 0) != 0) {
+        if (variant == "active") {
+            drawIconTinted(name, box, g_theme.iconForeground, sizeDip, opacity);
+            return;
+        }
+        if (variant == "muted") {
+            drawIconTinted(name, box, g_theme.iconForeground, sizeDip, opacity * 0.8f);
+            return;
+        }
+        if (variant == "normal") {
+            drawIconTinted(name, box, g_theme.descriptionForeground, sizeDip, opacity);
+            return;
+        }
+    }
     ID2D1Bitmap *bitmap =
         loadIconBitmapVariant(name, variant, sizeDip);
     if (!bitmap) return;
-    const D2D1_SIZE_F size = bitmap->GetSize();
     const float cx = static_cast<float>(box.left + box.right) * 0.5f;
     const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
-    const float scale = D(static_cast<float>(sizeDip)) / size.width;
-    const float w = size.width * scale;
-    const float h = size.height * scale;
+    const float w = static_cast<float>(S(sizeDip));
+    const float h = static_cast<float>(S(sizeDip));
     g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f,
                                                    cx + w * 0.5f, cy + h * 0.5f),
                                opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
@@ -2627,10 +2665,12 @@ bool ensureRenderTarget(HWND hwnd) {
     (void)hwnd;
     if (g_renderTarget) return true;
 
+    // 96 DPI makes 1 D2D unit equal 1 device pixel, matching Layout/RECT/S(),
+    // GDI glyphs and Scintilla at every monitor scaling factor.
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        static_cast<float>(g_dpi), static_cast<float>(g_dpi));
+        96.0f, 96.0f);
 
     if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_renderTarget))) return false;
     if (FAILED(g_renderTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White),
@@ -2720,8 +2760,6 @@ void drawText(const std::wstring &text, IDWriteTextFormat *fmt, nc::Rgba color, 
 // Real text measurement, cached per (format, text). The menu bar and status bar
 // used to guess 7 px per character, which is wrong for every non-ASCII label and
 // for anything not in the default font.
-std::map<std::wstring, float> g_textWidthCache;
-
 float measureText(IDWriteTextFormat *fmt, const std::wstring &text) {
     if (!fmt || text.empty()) return 0.0f;
     std::wstring key = std::to_wstring(reinterpret_cast<uintptr_t>(fmt));
@@ -4068,7 +4106,10 @@ void paintActivityBar(const Layout &l) {
                     l.activityBar.top + (k + 1) * iconSize};
         const bool active = (k == 6) ? g_chatVisible : (k == g_activityIndex);
         const bool highlighted = active || k == g_hoverActivity;
-        drawIconBitmap(kIcons[k], box, highlighted, g_theme.activityBarIconSize);
+        drawIconTinted(kIcons[k], box,
+                       highlighted ? g_theme.activityBarForeground
+                                   : g_theme.activityBarInactiveForeground,
+                       g_theme.activityBarIconSize);
         // ProgressLocation.Extensions shows a compact progress badge on the
         // activity-bar icon after 300 ms (progressService.ts:468-491,
         // paneCompositePart.css:238-265). The sidebar's 2 px bar is easy to miss,
@@ -4079,7 +4120,7 @@ void paintActivityBar(const Layout &l) {
             RECT indicator = {l.activityBar.left, box.top + S(g_theme.activityBarIndicatorInset),
                              l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
                               box.bottom - S(g_theme.activityBarIndicatorInset)};
-            fillRect(indicator, nc::Rgba{255, 255, 255, 255});
+            fillRect(indicator, g_theme.activityBarActiveBorder);
         }
     }
 }
@@ -4217,10 +4258,10 @@ void drawNavArrows(const Layout &l) {
                        box.top + (box.bottom - box.top - glyph) / 2,
                        box.left + (box.right - box.left + glyph) / 2,
                        box.top + (box.bottom - box.top + glyph) / 2};
-        // VS Code dims a disabled navigation action to 40 % opacity; the "normal"
-        // asset variant is that dimmed foreground.
-        drawIconVariant(i == 0 ? "arrow-left" : "arrow-right", glyphRect,
-                        enabled ? (hovered ? "active" : "muted") : "normal", 16);
+        // VS Code dims a disabled navigation action to 40 % opacity.
+        drawIconTinted(i == 0 ? "arrow-left" : "arrow-right", glyphRect,
+                       g_theme.titleBarActiveForeground, 16,
+                       enabled ? (hovered ? 1.0f : 0.8f) : 0.4f);
     }
 }
 
@@ -4290,21 +4331,21 @@ void paintMenuBar(const Layout &l) {
     const float itemHeight = static_cast<float>(l.menuBar.bottom - l.menuBar.top);
     const nc::Rgba hover = blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground);
 
-    float x = D(S(g_theme.menuBarPadding));
+    float x = static_cast<float>(S(g_theme.menuBarPadding));
     for (const MenuDef &menu : kMenus) {
         const int index = static_cast<int>(&menu - kMenus);
         const std::wstring label = menuDisplayLabel(index);
-        const float width = D(menuLabelWidth(index));
+        const float width = static_cast<float>(menuLabelWidth(index));
         const bool highlighted = index == g_openMenu || index == g_hoverMenu;
         if (highlighted) {
             RECT box{static_cast<int>(x), static_cast<int>(itemTop),
                      static_cast<int>(x + width), static_cast<int>(itemTop + itemHeight)};
-            fillRound(box, hover, 5.0f);
+            fillRound(box, hover, static_cast<float>(S(5)));
         }
         // Inset the label inside its padded hit box; drawing at the box edge made
         // the hover rectangle look shifted right by one padding step.
-        const float inset = D(S(g_theme.menuBarItemPadding));
-        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x + inset, itemTop,
+        const float inset = static_cast<float>(S(g_theme.menuBarItemPadding));
+        drawText(label, g_fmtUi, g_theme.titleBarActiveForeground, x + inset, itemTop,
                  width - inset * 2, itemHeight);
         x += width;
     }
@@ -4317,15 +4358,16 @@ void paintMenuBar(const Layout &l) {
     // bar). It is a real command palette affordance, not decoration.
     const RECT centre = commandCenterBounds(l);
     if (centre.right > centre.left && centre.bottom > centre.top) {
+        const nc::Rgba titleFg = g_theme.titleBarActiveForeground;
         const nc::Rgba centreBackground = blendColor(
-            nc::Rgba{255, 255, 255,
+            nc::Rgba{titleFg.r, titleFg.g, titleFg.b,
                      static_cast<uint8_t>(g_hoverCommandCenter ? 30 : 13)},
             g_theme.titleBarBackground);
         const nc::Rgba centreBorder = blendColor(
-            nc::Rgba{231, 231, 231,
+            nc::Rgba{titleFg.r, titleFg.g, titleFg.b,
                      static_cast<uint8_t>(g_hoverCommandCenter ? 90 : 51)},
             g_theme.titleBarBackground);
-        fillRound(centre, centreBackground, 6.0f);
+        fillRound(centre, centreBackground, static_cast<float>(S(6)));
         RECT border = centre;
         // 1 px border drawn as four thin rects: D2D has no cheap rounded stroke
         // here and a square border would clash with the radius.
@@ -4340,10 +4382,10 @@ void paintMenuBar(const Layout &l) {
                  centreBorder);
 
         RECT icon{centre.left + S(7), centre.top, centre.left + S(7) + S(16), centre.bottom};
-        drawIconBitmap("search", icon, false, 16);
+        drawIconTinted("search", icon, titleFg, 16, 0.7f);
         std::wstring title = g_fileName.empty() ? std::wstring(nc::T(nc::Str::AppName))
                                                 : g_fileName;
-        drawText(title, g_fmtUi, nc::Rgba{204, 204, 204, 255},
+        drawText(title, g_fmtUi, titleFg,
                  static_cast<float>(centre.left + S(28)), static_cast<float>(centre.top),
                  static_cast<float>(centre.right - centre.left - S(36)),
                  static_cast<float>(centre.bottom - centre.top));
@@ -4369,7 +4411,8 @@ void paintMenuBar(const Layout &l) {
                        box.top + (box.bottom - box.top - glyph) / 2,
                        box.left + (box.right - box.left + glyph) / 2,
                        box.top + (box.bottom - box.top + glyph) / 2};
-        drawIconVariant(icon, glyphRect, active ? "active" : "muted", 16);
+        drawIconTinted(icon, glyphRect, g_theme.titleBarActiveForeground, 16,
+                       active ? 1.0f : 0.8f);
     }
 
     for (int index = 0; index < 3; ++index) {
@@ -4392,7 +4435,10 @@ void paintMenuBar(const Layout &l) {
                             : index == 1
                                 ? (IsZoomed(g_main) ? "caption-restore" : "caption-maximize")
                                 : "caption-close";
-        drawIconBitmap(name, icon, false, 16);
+        drawIconTinted(name, icon,
+                       (hovered && index == 2) ? nc::Rgba{255, 255, 255, 255}
+                                               : g_theme.titleBarActiveForeground,
+                       16);
     }
 }
 
@@ -4470,18 +4516,15 @@ void paintWelcome(const Layout &l) {
     // Header: h1 "NightCode" at 2.7em/35.1 px, weight normal, then the subtitle at
     // 1.4em/18.2 px in descriptionForeground. Both sit at the bottom of the 25% row
     // (`align-self: end`), and the grid starts at the left column of the header area.
-    const int h1Size = static_cast<int>(std::lround(kWelcomeRootFontSize * 2.7f * g_dpi / 96.0f));
-    const int subtitleSize =
-        static_cast<int>(std::lround(kWelcomeRootFontSize * 1.4f * g_dpi / 96.0f));
-    const int h1Line = static_cast<int>(std::lround(kWelcomeRootFontSize * 2.7f * 1.25f *
-                                                    g_dpi / 96.0f));
-    const int subtitleLine = static_cast<int>(std::lround(kWelcomeRootFontSize * 1.4f * 1.4f *
-                                                         g_dpi / 96.0f));
+    const float h1Dip = kWelcomeRootFontSize * 2.7f;
+    const float subtitleDip = kWelcomeRootFontSize * 1.4f;
+    const int h1Line = static_cast<int>(std::lround(h1Dip * 1.25f * g_dpi / 96.0f));
+    const int subtitleLine = static_cast<int>(std::lround(subtitleDip * 1.4f * g_dpi / 96.0f));
     const int blockHeight = h1Line + subtitleLine;
     const int headerBottom = geometry.header.bottom;
     const int headerTop = std::max<int>(geometry.header.top, headerBottom - blockHeight);
 
-    IDWriteTextFormat *h1Format = makeFormat(family(), static_cast<float>(h1Size),
+    IDWriteTextFormat *h1Format = makeFormat(family(), h1Dip,
                                              DWRITE_FONT_WEIGHT_NORMAL);
     if (h1Format) {
         drawText(nc::T(nc::Str::AppName), h1Format, (g_theme.foreground),
@@ -4490,7 +4533,7 @@ void paintWelcome(const Layout &l) {
                  static_cast<float>(h1Line));
         h1Format->Release();
     }
-    IDWriteTextFormat *subtitleFormat = makeFormat(family(), static_cast<float>(subtitleSize),
+    IDWriteTextFormat *subtitleFormat = makeFormat(family(), subtitleDip,
                                                    DWRITE_FONT_WEIGHT_NORMAL);
     if (subtitleFormat) {
         drawText(nc::T(nc::Str::EditingEvolved), subtitleFormat, (g_theme.descriptionForeground),
@@ -4501,10 +4544,10 @@ void paintWelcome(const Layout &l) {
     }
 
     // Section heading: h2 at 1.5em/19.5 px, weight 400, margin-bottom 5 px.
-    const int h2Size = static_cast<int>(std::lround(kWelcomeRootFontSize * 1.5f * g_dpi / 96.0f));
-    IDWriteTextFormat *h2Format = makeFormat(family(), static_cast<float>(h2Size),
+    const float h2Dip = kWelcomeRootFontSize * 1.5f;
+    IDWriteTextFormat *h2Format = makeFormat(family(), h2Dip,
                                              DWRITE_FONT_WEIGHT_NORMAL);
-    const int h2Line = static_cast<int>(std::lround(h2Size * 1.35f));
+    const int h2Line = static_cast<int>(std::lround(h2Dip * 1.35f * g_dpi / 96.0f));
     int leftY = geometry.rowTop;
     if (h2Format) {
         drawText(nc::T(nc::Str::WelcomeStart), h2Format, (g_theme.foreground),
@@ -4526,7 +4569,8 @@ void paintWelcome(const Layout &l) {
         const int iconTop = leftY + (rowHeight - iconSize) / 2 + S(3) - S(3);
         RECT icon{geometry.leftColumn.left, iconTop + S(3) - S(1),
                   geometry.leftColumn.left + iconSize, iconTop + S(3) - S(1) + iconSize};
-        drawIconBitmap(entry.icon ? entry.icon : "file", icon, false, kWelcomeIconSize);
+        drawIconTinted(entry.icon ? entry.icon : "file", icon, g_theme.textLinkForeground,
+                       kWelcomeIconSize);
         RECT row{geometry.leftColumn.left, leftY, geometry.leftColumn.right, leftY + rowHeight};
         if (PtInRect(&row, g_mousePoint)) {
             // button.button-link:hover -> textLink-activeForeground (css:1021).
@@ -4543,7 +4587,7 @@ void paintWelcome(const Layout &l) {
     // ("You have no recent folders," + link + "to start."); the link is painted in
     // textLink.foreground like every other anchor on the page.
     leftY += S(kWelcomeSectionGap);
-    IDWriteTextFormat *recentFormat = makeFormat(family(), static_cast<float>(h2Size),
+    IDWriteTextFormat *recentFormat = makeFormat(family(), h2Dip,
                                                  DWRITE_FONT_WEIGHT_NORMAL);
     if (recentFormat) {
         drawText(nc::T(nc::Str::WelcomeRecent), recentFormat, (g_theme.foreground),
@@ -4576,10 +4620,20 @@ void paintWelcome(const Layout &l) {
                                           footerContentWidth) / 2;
     RECT box{footerX, footerY + (S(24) - checkbox) / 2, footerX + checkbox,
              footerY + (S(24) - checkbox) / 2 + checkbox};
-    fillRound(box, g_theme.inputBackground, 3.0f);
+    fillRound(box, g_theme.inputBackground, static_cast<float>(S(3)));
+    if (g_theme.inputBorder.a > 0) {
+        g_brush->SetColor(toD2D(g_theme.inputBorder));
+        g_renderTarget->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(static_cast<float>(box.left) + 0.5f,
+                                          static_cast<float>(box.top) + 0.5f,
+                                          static_cast<float>(box.right) - 0.5f,
+                                          static_cast<float>(box.bottom) - 0.5f),
+                              static_cast<float>(S(3)), static_cast<float>(S(3))),
+            g_brush, 1.0f);
+    }
     // A tick: VS Code uses the `check` codicon inside the box when checked.
     if (g_welcomeOnStartup) {
-        drawIconBitmap("check", box, false, 16);
+        drawIconTinted("check", box, g_theme.inputForeground, 16);
     }
     drawText(nc::T(nc::Str::ShowWelcomeOnStartup), g_fmtUi, (g_theme.foreground),
              static_cast<float>(box.right + S(9)), static_cast<float>(footerY),
@@ -5238,7 +5292,9 @@ void paintInputOption(const RECT &box, const char *icon, bool on, bool hovered) 
     }
     const int inset = S(g_theme.inputOptionInset) + 1;  // padding + 1 px border
     RECT glyph{box.left + inset, box.top + inset, box.right - inset, box.bottom - inset};
-    drawIconVariant(icon, glyph, on ? "active" : "normal", S(g_theme.inputOptionSize) - inset * 2);
+    drawIconTinted(icon, glyph,
+                   on ? g_theme.inputOptionActiveForeground : g_theme.iconForeground,
+                   std::max(1, g_theme.inputOptionSize - 2 * (g_theme.inputOptionInset + 1)));
 }
 
 // A 22 px icon action: 16 px glyph with 2 px padding, hovered background uses
@@ -5634,9 +5690,10 @@ void paintSearchRows(const Layout &l) {
         if (!g_searchQuery.text.empty()) {
             drawText(nc::T(nc::Str::NoResultsFound), g_fmtUi, g_theme.descriptionForeground,
                      static_cast<float>(l.sidebar.left + S(g_theme.searchMessagePadX)),
-                     static_cast<float>(g_searchFrame.rowsTop), row,
+                     static_cast<float>(g_searchFrame.rowsTop),
                      static_cast<float>(l.sidebar.right - l.sidebar.left -
-                                        S(g_theme.searchMessagePadX) * 2));
+                                        S(g_theme.searchMessagePadX) * 2),
+                     static_cast<float>(row));
         }
         return;
     }
@@ -5657,8 +5714,9 @@ void paintSearchRows(const Layout &l) {
             } else if (hovered) {
                 fillRect(item, g_theme.listHoverBackground);
             }
+            const bool activeSel = selected && focused;
             const nc::Rgba labelColor =
-                selected ? g_theme.listActiveSelectionForeground : g_theme.foreground;
+                activeSel ? g_theme.listActiveSelectionForeground : g_theme.foreground;
 
             if (entry.kind == SearchRow::Kind::Folder) {
                 const int twistieLeft = searchTwistieLeft(l, entry.depth);
@@ -5720,7 +5778,7 @@ void paintSearchRows(const Layout &l) {
                 const int folderLeft = labelLeft + nameWidth + S(g_theme.listDescriptionGap);
                 if (!folder.empty() && folderLeft < textRight) {
                     nc::Rgba folderColor = labelColor;
-                    folderColor.a = selected ? labelColor.a : 179;  // opacity .7 (iconlabel.css:84)
+                    folderColor.a = activeSel ? labelColor.a : 179;  // opacity .7 (iconlabel.css:84)
                     drawText(elideText(folder, g_fmtUiDescription,
                                        static_cast<float>(textRight - folderLeft)),
                              g_fmtUiDescription, folderColor, static_cast<float>(folderLeft),
@@ -6124,8 +6182,9 @@ void paintExplorerTree(const Layout &l, int top) {
             fillRect(item, g_theme.listHoverBackground);
         }
         const TreeItem &node = g_treeRows[k];
-        const nc::Rgba color = selected ? g_theme.listActiveSelectionForeground
-                                        : g_theme.foreground;
+        const bool activeSel = selected && focused;
+        const nc::Rgba color = activeSel ? g_theme.listActiveSelectionForeground
+                                         : g_theme.foreground;
         const int indent = S(g_theme.treeIndent) * (node.depth + 1);
         if (node.isDirectory) {
             RECT chevron{l.sidebar.left + indent + S(g_theme.listTwistyInset), y,
@@ -6156,9 +6215,10 @@ void paintExplorerTree(const Layout &l, int top) {
     if (g_treeRows.empty() && !g_rootDir.empty()) {
         drawText(nc::T(nc::Str::EmptyFolder), g_fmtUi, g_theme.descriptionForeground,
                  static_cast<float>(l.sidebar.left + S(g_theme.searchMessagePadX)),
-                 static_cast<float>(y), static_cast<float>(row),
+                 static_cast<float>(y),
                  static_cast<float>(l.sidebar.right - l.sidebar.left -
-                                    S(g_theme.searchMessagePadX) * 2));
+                                    S(g_theme.searchMessagePadX) * 2),
+                 static_cast<float>(row));
     }
 }
 
@@ -6408,15 +6468,20 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
                                : badgeLeft - S(g_theme.graphBadgeMarginLeft);
     for (size_t b = 0; b < badges.size(); ++b) {
         RECT badge{badgeLeft, badgeTop, badgeLeft + badgeWidths[b], badgeTop + badgeHeight};
-        fillRound(badge, badges[b].background,
+        const nc::Rgba pillBg = badges[b].background;
+        const float lum =
+            (0.299f * pillBg.r + 0.587f * pillBg.g + 0.114f * pillBg.b) / 255.0f;
+        const nc::Rgba pillFg =
+            lum > 0.6f ? nc::Rgba{30, 30, 30, 255} : nc::Rgba{255, 255, 255, 255};
+        fillRound(badge, pillBg,
                   static_cast<float>(S(g_theme.graphBadgeRadius)));
         RECT iconBoxRect{badge.left, badge.top, badge.left + iconSize, badge.bottom};
-        drawIconVariant(badges[b].icon, iconBoxRect, "active", g_theme.graphBadgeIconSize);
+        drawIconTinted(badges[b].icon, iconBoxRect, pillFg, g_theme.graphBadgeIconSize);
         if (badges[b].showName) {
             const std::wstring text = elideText(
                 badges[b].name, g_fmtUiSmall,
                 static_cast<float>(S(g_theme.graphBadgeDescriptionMaxWidth)));
-            drawText(text, g_fmtUiSmall, g_theme.badgeForeground,
+            drawText(text, g_fmtUiSmall, pillFg,
                      static_cast<float>(badge.left + iconSize), static_cast<float>(badge.top),
                      static_cast<float>(badgeWidths[b] - iconSize),
                      static_cast<float>(badgeHeight));
@@ -6425,8 +6490,9 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
     }
 
     if (labelX >= labelRight) return;
+    const bool activeSel = selected && focused;
     const nc::Rgba subjectColor =
-        selected ? g_theme.listActiveSelectionForeground : g_theme.foreground;
+        activeSel ? g_theme.listActiveSelectionForeground : g_theme.foreground;
     const std::wstring subject = widen(commit.subject);
     const float subjectWidth = measureText(g_fmtUi, subject);
     // The checked-out commit's subject is 600 weight (scm.css:261-263).
@@ -6440,7 +6506,7 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
         const float authorX = static_cast<float>(labelX) + subjectWidth + S(6);
         if (authorX < static_cast<float>(labelRight)) {
             nc::Rgba authorColor = subjectColor;
-            authorColor.a = selected ? subjectColor.a : 179;
+            authorColor.a = activeSel ? subjectColor.a : 179;
             drawText(widen(commit.author), g_fmtUiDescription, authorColor, authorX,
                      static_cast<float>(y), static_cast<float>(labelRight) - authorX,
                      static_cast<float>(rowHeight));
@@ -7322,8 +7388,9 @@ void paintOutlinePane(const Layout &l) {
             fillRect(item, focused ? g_theme.listActiveSelectionBackground
                                    : g_theme.listInactiveSelectionBackground);
         }
-        const nc::Rgba foreground = selected ? g_theme.listActiveSelectionForeground
-                                             : g_theme.foreground;
+        const bool activeSel = selected && focused;
+        const nc::Rgba foreground = activeSel ? g_theme.listActiveSelectionForeground
+                                              : g_theme.foreground;
         const int indent = S(g_theme.treeIndent) * (symbol.depth + 1);
         const bool children = outlineHasChildren(symbolIndex);
         const bool collapsed = g_outlineCollapsed.count(outlineSymbolKey(symbol)) != 0;
@@ -7338,8 +7405,13 @@ void paintOutlinePane(const Layout &l) {
         const int iconLeft = l.outlineBody.left + indent + S(g_theme.listTwistySize) +
                              S(g_theme.listTwistyPadRight);
         RECT icon{iconLeft, y, iconLeft + S(g_theme.listIconSize), y + rowHeight};
-        drawIconVariant(outlineIconForKind(symbol.kind), icon,
-                        selected ? "active" : outlineVariantForKind(symbol.kind), 16);
+        if (activeSel) {
+            drawIconTinted(outlineIconForKind(symbol.kind), icon,
+                           g_theme.listActiveSelectionForeground, 16);
+        } else {
+            drawIconVariant(outlineIconForKind(symbol.kind), icon,
+                            outlineVariantForKind(symbol.kind), 16);
+        }
         const int labelLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
         const std::wstring name = widen(symbol.name);
         const float nameWidth = measureText(g_fmtUi, name);
@@ -7446,16 +7518,23 @@ void paintTimelinePane(const Layout &l) {
         RECT item{l.timelineBody.left, y, l.timelineBody.right, y + rowHeight};
         g_timelineRowRects.push_back(item);
         const bool selected = row == g_timelineSelected;
+        const bool timelineFocused = GetFocus() == g_main;
         if (selected) {
-            fillRect(item, g_theme.listActiveSelectionBackground);
+            fillRect(item, timelineFocused ? g_theme.listActiveSelectionBackground
+                                           : g_theme.listInactiveSelectionBackground);
         } else if (row == g_timelineHover) {
             fillRect(item, g_theme.listHoverBackground);
         }
+        const bool activeSel = selected && timelineFocused;
         const int pad = S(g_theme.spacingUnit) * 2;
         const int iconSize = S(g_theme.listIconSize);
         RECT icon{l.timelineBody.left + pad, y + (rowHeight - iconSize) / 2,
                   l.timelineBody.left + pad + iconSize, y + (rowHeight + iconSize) / 2};
-        drawIconVariant("git-commit", icon, selected ? "active" : "normal", 16);
+        if (activeSel) {
+            drawIconTinted("git-commit", icon, g_theme.listActiveSelectionForeground, 16);
+        } else {
+            drawIconVariant("git-commit", icon, "normal", 16);
+        }
         const int labelLeft = icon.right + S(g_theme.listIconGap);
         const int timeRight =
             l.timelineBody.right - S(g_theme.graphContentPaddingRight);
@@ -7478,8 +7557,8 @@ void paintTimelinePane(const Layout &l) {
             y += rowHeight;
             continue;
         }
-        const nc::Rgba labelColor = selected ? g_theme.listActiveSelectionForeground
-                                             : g_theme.foreground;
+        const nc::Rgba labelColor = activeSel ? g_theme.listActiveSelectionForeground
+                                              : g_theme.foreground;
         const float labelWidth = measureText(g_fmtUi, entry.label);
         drawText(elideText(entry.label, g_fmtUi,
                            static_cast<float>(textRight - labelLeft)),
@@ -7487,9 +7566,9 @@ void paintTimelinePane(const Layout &l) {
                  static_cast<float>(textRight - labelLeft), static_cast<float>(rowHeight));
         const int descriptionLeft = labelLeft + static_cast<int>(labelWidth) + S(6);
         if (!entry.description.empty() && descriptionLeft < textRight) {
-            nc::Rgba descriptionColor = selected ? g_theme.listActiveSelectionForeground
-                                                 : g_theme.descriptionForeground;
-            if (!selected) descriptionColor.a = 179;
+            nc::Rgba descriptionColor = activeSel ? g_theme.listActiveSelectionForeground
+                                                  : g_theme.descriptionForeground;
+            if (!activeSel) descriptionColor.a = 179;
             drawText(elideText(entry.description, g_fmtUiDescription,
                                static_cast<float>(textRight - descriptionLeft)),
                      g_fmtUiDescription, descriptionColor, static_cast<float>(descriptionLeft),
@@ -7596,7 +7675,8 @@ int paintScmBody(const Layout &l) {
                                           g_scmCommitButtonRect.left - contentWidth) / 2;
         RECT glyph{centre, buttonTop + (buttonHeight - check) / 2, centre + check,
                    buttonTop + (buttonHeight + check) / 2};
-        drawIconVariant(button.icon, glyph, enabled ? "active" : "normal", 16);
+        drawIconTinted(button.icon, glyph,
+                       enabled ? g_theme.buttonForeground : g_theme.disabledForeground, 16);
         drawText(button.label, g_fmtUiSmall,
                  enabled ? g_theme.buttonForeground : g_theme.disabledForeground,
                  static_cast<float>(centre + check + S(4)), static_cast<float>(buttonTop),
@@ -7607,7 +7687,7 @@ int paintScmBody(const Layout &l) {
                    buttonTop + (buttonHeight - S(16)) / 2,
                    g_scmCommitDropdownRect.left + (dropdown + S(16)) / 2,
                    buttonTop + (buttonHeight + S(16)) / 2};
-        drawIconVariant("chevron-down", glyph, "active", 16);
+        drawIconTinted("chevron-down", glyph, g_theme.buttonForeground, 16);
     }
     y += scmButtonRowHeight();
 
@@ -8131,7 +8211,8 @@ void paintActivityProgressBadge(const RECT &box) {
     RECT badge{box.right - badgeSize, box.top + S(g_theme.activityBarBadgeTop), box.right,
                box.top + S(g_theme.activityBarBadgeTop) + badgeSize};
     fillRound(badge, g_theme.activityBarBadgeBackground, static_cast<float>(badgeSize) * 0.5f);
-    drawIconVariant("loading", badge, "active", S(g_theme.activityBarBadgeIconSize));
+    drawIconTinted("loading", badge, g_theme.activityBarBadgeForeground,
+                   g_theme.activityBarBadgeIconSize);
 }
 
 // Defined below; the click handler above needs both.
@@ -8663,8 +8744,11 @@ void paintExtensionSectionHeader(const RECT &header, const nc::ExtensionRow &row
 void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovered,
                        bool selected, const RECT &action, int actionKind, bool narrow,
                        bool mini) {
+    const bool focused = GetFocus() == g_main;
+    const bool activeSel = selected && focused;
     if (selected) {
-        fillRect(box, g_theme.listActiveSelectionBackground);
+        fillRect(box, focused ? g_theme.listActiveSelectionBackground
+                              : g_theme.listInactiveSelectionBackground);
     } else if (hovered) {
         fillRect(box, g_theme.listHoverBackground);
     }
@@ -8679,8 +8763,15 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
         const int iconTop = narrow ? box.top + S(g_theme.extensionsNarrowIconTop)
                                    : box.top + (rowHeight - iconSize) / 2;
         RECT iconBox{iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize};
-        drawIconVariant("extensions-large", iconBox, selected ? "active" : "muted", iconSize,
-                        disabled ? 0.5f : 1.0f);
+        const int iconSizeDip =
+            narrow ? g_theme.extensionsNarrowIconSize : g_theme.extensionsIconSize;
+        if (activeSel) {
+            drawIconTinted("extensions-large", iconBox, g_theme.listActiveSelectionForeground,
+                           iconSizeDip, disabled ? 0.5f : 1.0f);
+        } else {
+            drawIconVariant("extensions-large", iconBox, "muted", iconSizeDip,
+                            disabled ? 0.5f : 1.0f);
+        }
         textLeft = iconLeft + iconSize + iconGap;
     }
 
@@ -8692,9 +8783,9 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
     const int detailsHeight = headerHeight + descriptionHeight + footerHeight;
     const int detailsTop = box.top + std::max(0, (rowHeight - detailsHeight) / 2);
 
-    const nc::Rgba base = disabled && !selected ? g_theme.disabledForeground
-                                                : (selected ? g_theme.listActiveSelectionForeground
-                                                            : g_theme.foreground);
+    const nc::Rgba base = disabled && !activeSel ? g_theme.disabledForeground
+                                                 : (activeSel ? g_theme.listActiveSelectionForeground
+                                                              : g_theme.foreground);
     drawText(elideText(row.name, g_fmtUiBold, static_cast<float>(textWidth)), g_fmtUiBold, base,
              static_cast<float>(textLeft), static_cast<float>(detailsTop),
              static_cast<float>(textWidth), static_cast<float>(headerHeight));
@@ -8703,8 +8794,8 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
     const nc::Rgba detailColor =
         !row.error.empty()
             ? g_theme.editorErrorForeground
-            : (selected ? g_theme.listActiveSelectionForeground
-                        : (disabled ? g_theme.disabledForeground : g_theme.descriptionForeground));
+            : (activeSel ? g_theme.listActiveSelectionForeground
+                         : (disabled ? g_theme.disabledForeground : g_theme.descriptionForeground));
     drawText(elideText(detail, g_fmtUi, static_cast<float>(textWidth)), g_fmtUi, detailColor,
              static_cast<float>(textLeft), static_cast<float>(detailsTop + headerHeight),
              static_cast<float>(textWidth), static_cast<float>(descriptionHeight));
@@ -8721,7 +8812,7 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
         const nc::Rgba metaColor =
             !row.note.empty()
                 ? g_theme.editorWarningForeground
-                : (selected ? g_theme.listActiveSelectionForeground : g_theme.descriptionForeground);
+                : (activeSel ? g_theme.listActiveSelectionForeground : g_theme.descriptionForeground);
         drawText(elideText(meta, g_fmtUiTinyBold, static_cast<float>(metaWidth)), g_fmtUiTinyBold,
                  metaColor, static_cast<float>(textLeft), static_cast<float>(footerTop),
                  static_cast<float>(metaWidth), static_cast<float>(footerHeight));
@@ -8850,10 +8941,11 @@ void paintExtensionsSidebar(const Layout &l) {
             paintExtensionSectionHeader(box, row);
         } else if (row.kind == nc::ExtensionRow::Kind::Message) {
             // .message-container { padding: 5px 9px 5px 20px; cursor: default }
+            const int msgIcon = S(16);
             const RECT icon{box.left + S(g_theme.graphHeaderTitleInset),
-                            box.top + (box.bottom - box.top - 16) / 2,
-                            box.left + S(g_theme.graphHeaderTitleInset) + 16,
-                            box.top + (box.bottom - box.top + 16) / 2};
+                            box.top + (box.bottom - box.top - msgIcon) / 2,
+                            box.left + S(g_theme.graphHeaderTitleInset) + msgIcon,
+                            box.top + (box.bottom - box.top + msgIcon) / 2};
             const char *iconName = "info";
             const char *variant = "blue";
             switch (row.severity) {
@@ -9183,7 +9275,7 @@ void paintTabStripGroup(const RECT &strip, int group) {
             // Pinned tabs show the pin glyph where unpinned ones show the close
             // button (pinned-dirty when the buffer has unsaved changes), matching
             // VS Code's pinned editor tabs.
-            drawIconBitmap(tab.dirty ? "pinned-dirty" : "pinned", close, active,
+            drawIconTinted(tab.dirty ? "pinned-dirty" : "pinned", close, foreground,
                            g_theme.tabCloseIconSize);
         } else if (tab.dirty && !(hovered && g_hoverTabClose)) {
             // Unsaved tab: a filled dot centred exactly where the close glyph is
@@ -9206,7 +9298,7 @@ void paintTabStripGroup(const RECT &strip, int group) {
                                             : g_theme.tabHoverBackground),
                           3.0f);
             }
-            drawIconBitmap("close", close, active, g_theme.tabCloseIconSize);
+            drawIconTinted("close", close, foreground, g_theme.tabCloseIconSize);
         }
 
         g_tabRects.push_back(box);
@@ -9887,7 +9979,7 @@ void paintStatusBar(const Layout &l) {
             ? g_gaugeOverride
             : ((g_chatVisible && g_chat.hwnd()) ? g_chat.contextState() : nc::ContextState{});
 
-    const float pad = D(S(g_theme.statusBarItemPadding));
+    const float pad = static_cast<float>(S(g_theme.statusBarItemPadding));
     struct PlacedEntry {
         float x = 0.0f;
         float width = 0.0f;
@@ -9907,13 +9999,16 @@ void paintStatusBar(const Layout &l) {
     const std::wstring contextLabel = showGauge ? widen(context.gaugeLabel()) : std::wstring();
     const float contextLabelWidth = measureText(g_fmtUi, contextLabel);
     const float contextTotalWidth =
-        showGauge ? D(S(14)) + D(S(6)) + contextLabelWidth + pad * 2.0f : 0.0f;
+        showGauge ? static_cast<float>(S(14)) + static_cast<float>(S(6)) +
+                        contextLabelWidth + pad * 2.0f
+                  : 0.0f;
     const float rightStart = showGauge ? x - contextTotalWidth : x;
 
     // Left group. It is bounded by the right group's first entry, so a long file
     // name or status message never paints under the position/encoding entries.
     const float leftStart =
-        static_cast<float>(l.statusBar.left) + D(S(g_theme.statusBarFirstItemPadding));
+        static_cast<float>(l.statusBar.left) +
+        static_cast<float>(S(g_theme.statusBarFirstItemPadding));
     const float leftLimit = std::max(leftStart, rightStart - pad);
     float leftCursor = leftStart;
     if (!g_statusMessage.empty()) {
@@ -9947,7 +10042,7 @@ void paintStatusBar(const Layout &l) {
     // An icon + label entry (VS Code's `$(codicon) text`). The label string keeps
     // the leading space of the markup, so the measured width includes the gap.
     auto addLeftGlyphItem = [&](unsigned codepoint, const std::wstring &label, RECT *hit) {
-        const float iconSize = D(S(g_theme.statusBarIconSize));
+        const float iconSize = static_cast<float>(S(g_theme.statusBarIconSize));
         const float labelWidth = measureText(g_fmtUi, label);
         const float contentWidth = iconSize + labelWidth;
         if (leftCursor + contentWidth > leftLimit) return false;
@@ -9995,7 +10090,7 @@ void paintStatusBar(const Layout &l) {
         if (g_diagnosticInfos > 0) {
             parts.push_back({0xEA74 /* info */, L" " + packCount(g_diagnosticInfos)});
         }
-        const float iconSize = D(S(g_theme.statusBarIconSize));
+        const float iconSize = static_cast<float>(S(g_theme.statusBarIconSize));
         const float spaceWidth = measureText(g_fmtUi, L" ");
         float totalWidth = 0.0f;
         for (size_t i = 0; i < parts.size(); ++i) {
@@ -10078,8 +10173,8 @@ void paintStatusBar(const Layout &l) {
     g_statusContextRect = RECT{};
     g_statusContextRingRect = RECT{};
     if (context.contextWindow > 0 && context.usedTokens > 0) {
-        const float ringSize = D(S(14));
-        const float gap = D(S(6));
+        const float ringSize = static_cast<float>(S(14));
+        const float gap = static_cast<float>(S(6));
         // DSH's trigger is the ring plus "{percent}%" (client.js ContextMeter);
         // the token counts live in the tooltip / panel, not in the status bar.
         const std::wstring label = widen(context.gaugeLabel());
@@ -10097,12 +10192,14 @@ void paintStatusBar(const Layout &l) {
                                        static_cast<LONG>(centerY + ringSize / 2)};
 
         // The track ring, then the fill arc from -90 degrees clockwise.
-        const float radius = D(S(5)) + D(S(1)) / 2.0f;  // 5.5 logical px
+        const float radius = 5.5f * static_cast<float>(g_dpi) / 96.0f;
         const D2D1_ELLIPSE circle{
             D2D1_POINT_2F{left + ringSize / 2.0f, centerY}, radius, radius};
-        const float strokeWidth = D(S(2));
+        const float strokeWidth = static_cast<float>(S(2));
+        const nc::Rgba statusFg = g_theme.statusBarForeground;
         const nc::Rgba track =
-            blendColor(nc::Rgba{204, 204, 204, 77}, g_theme.statusBarBackground);
+            blendColor(nc::Rgba{statusFg.r, statusFg.g, statusFg.b, 77},
+                       g_theme.statusBarBackground);
         g_brush->SetColor(toD2D(track));
         g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth);
 
@@ -10129,7 +10226,8 @@ void paintStatusBar(const Layout &l) {
                                      D2D1_SIZE_F{radius, radius},
                                      0.0f,
                                      D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                     D2D1_ARC_SIZE_SMALL};
+                                     fraction > 0.5f ? D2D1_ARC_SIZE_LARGE
+                                                     : D2D1_ARC_SIZE_SMALL};
                 ID2D1Factory *factory = nullptr;
                 g_renderTarget->GetFactory(&factory);
                 if (factory) {
@@ -10137,7 +10235,7 @@ void paintStatusBar(const Layout &l) {
                     if (SUCCEEDED(factory->CreatePathGeometry(&path)) && path) {
                         ID2D1GeometrySink *sink = nullptr;
                         if (SUCCEEDED(path->Open(&sink)) && sink) {
-                            sink->BeginFigure(start, D2D1_FIGURE_BEGIN_FILLED);
+                            sink->BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
                             sink->AddArc(arc);
                             sink->EndFigure(D2D1_FIGURE_END_OPEN);
                             sink->Close();
@@ -10464,6 +10562,10 @@ void layoutChildren() {
         g_diffViewer.layout(activeEditorRect);
         g_diffViewer.show();
         g_diffViewerRect = activeEditorRect;
+        SetWindowPos(g_diffViewer.hwnd(), HWND_TOP, activeEditorRect.left, activeEditorRect.top,
+                     activeEditorRect.right - activeEditorRect.left,
+                     activeEditorRect.bottom - activeEditorRect.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ShowWindow(g_editor, SW_HIDE);
     } else if (editorMode == EditorSettings && g_settingsEditor.hwnd()) {
         // The Settings editor owns the whole editor band, scrollbar strip
@@ -10553,6 +10655,9 @@ void syncEditorVisibility() {
     EnumChildWindows(
         g_main,
         [](HWND child, LPARAM param) -> BOOL {
+            // Only manage direct tab editors; grandchildren (e.g. DiffViewer's
+            // left/right Scintilla panes) belong to their parent panel.
+            if (GetParent(child) != g_main) return TRUE;
             wchar_t name[64]{};
             GetClassNameW(child, name, 64);
             if (wcscmp(name, L"Scintilla") == 0) {
@@ -10954,9 +11059,10 @@ void writeUiCheck() {
         };
         const Probe empty = render(1);        // 0 %: the track only
         const Probe partial = render(24000);  // 12 %: track plus the fill arc
-        const int fillEmpty = countInk(empty, 150, 256);
-        const int fillPartial = countInk(partial, 150, 256);
-        const int trackPartial = countInk(partial, 40, 150);
+        // White-at-30% track over #007ACC has luma ~152; full white fill is ~255.
+        const int fillEmpty = countInk(empty, 200, 256);
+        const int fillPartial = countInk(partial, 200, 256);
+        const int trackPartial = countInk(partial, 40, 200);
         fwprintf(file,
                  L"contextGauge ring=%ld,%ld,%ld,%ld fill0=%d fill12=%d track12=%d ok=%d\n",
                  partial.ring.left, partial.ring.top, partial.ring.right, partial.ring.bottom,
@@ -20370,6 +20476,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_modelDialog.setDpi(g_dpi);
             g_markdownPreview.setDpi(g_dpi);
             g_settingsEditor.setDpi(g_dpi);
+            g_diffViewer.setDpi(g_dpi);
             g_hexViewer.setDpi(g_dpi);
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
@@ -20379,6 +20486,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_dialog.setDpi(g_dpi);
             g_infobar.setDpi(g_dpi);
             g_minimap.setDpi(g_dpi);
+            g_minimap.invalidate();
             if (g_infobar.visible()) g_infobar.reposition();
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -23456,6 +23564,19 @@ void loadTheme() {
         }
     }
     if (candidate.empty()) candidate = g_themesDir + L"\\dark_plus.json";
+
+    // Load geometry + baseline dark color tokens FIRST, then overlay the chosen
+    // VS Code theme so Light+, Dark Modern and High Contrast themes are never
+    // clobbered back to Dark+.
+    const std::wstring tokensPath = g_themesDir + L"\\tokens.json";
+    if (GetFileAttributesW(tokensPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::string tokenError;
+        if (!g_theme.loadTokensFromFile(narrow(tokensPath), &tokenError)) {
+            OutputDebugStringA("[nightcode] tokens: ");
+            OutputDebugStringA(tokenError.c_str());
+            OutputDebugStringA("\n");
+        }
+    }
     std::string error;
     if (!g_theme.loadFromFile(narrow(candidate), &error)) {
         OutputDebugStringA("[nightcode] theme: ");
@@ -23466,22 +23587,6 @@ void loadTheme() {
     OutputDebugStringA(narrow(candidate).c_str());
     OutputDebugStringA("\n");
     g_loadedThemeFile = candidate;
-
-    // The geometry + colour tokens live beside the themes. `Theme` carries the same
-    // numbers as compiled defaults, so a missing or malformed tokens.json is not an
-    // error — but loading it is what makes themes/tokens.json the single source its
-    // documentation claims (AGENTS.md: "Every geometry value comes from
-    // themes/tokens.json"). Verified neutral: every value the file names matches the
-    // compiled default, so --ui-check reports identical geometry with it loaded.
-    const std::wstring tokensPath = g_themesDir + L"\\tokens.json";
-    if (GetFileAttributesW(tokensPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        std::string tokenError;
-        if (!g_theme.loadTokensFromFile(narrow(tokensPath), &tokenError)) {
-            OutputDebugStringA("[nightcode] tokens: ");
-            OutputDebugStringA(tokenError.c_str());
-            OutputDebugStringA("\n");
-        }
-    }
     applySettingsToTheme();
 }
 
@@ -23498,9 +23603,21 @@ void applyThemeEverywhere() {
     g_inlineChat.setTheme(g_theme);
     g_terminal.setTheme(g_theme);
     g_findBar.setTheme(g_theme);
+    g_palette.setTheme(g_theme);
+    g_settingsEditor.setTheme(g_theme);
+    g_diffViewer.setTheme(g_theme);
+    g_hover.setTheme(g_theme);
+    g_suggestDocs.setTheme(g_theme);
+    g_signaturePanel.setTheme(g_theme);
+    g_modelDialog.setTheme(g_theme);
+    g_markdownPreview.setTheme(g_theme);
+    g_hexViewer.setTheme(g_theme);
+    g_imageViewer.setTheme(g_theme);
+    g_ghost.setTheme(g_theme);
     g_dialog.setTheme(g_theme);
     g_infobar.setTheme(g_theme);
     g_minimap.setTheme(g_theme);
+    g_minimap.invalidate();
     nc::refreshSuggestPopup();
     if (g_editor) InvalidateRect(g_editor, nullptr, TRUE);
     InvalidateRect(g_main, nullptr, TRUE);
@@ -24706,7 +24823,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // below. (The picker itself goes through showThemePicker().)
     if (!g_startupTheme.empty()) {
         loadTheme();
-        rebuildTextFormats();
+        applyThemeEverywhere();
     }
     if (!fileToOpen.empty()) {
         for (const auto &pending : filesToOpen) openFile(pending);

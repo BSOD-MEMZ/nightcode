@@ -213,6 +213,36 @@ void fillSolid(HDC dc, const RECT &rect, COLORREF colour) {
     DeleteObject(brush);
 }
 
+unsigned terminalCodicon(const char *name) {
+    if (!name) return 0;
+    struct Entry { const char *name; unsigned codepoint; };
+    static const Entry kEntries[] = {
+        {"plus", 0xEA60u},
+        {"chevron-down", 0xEAB4u},
+        {"trash", 0xEA81u},
+        {"clear-all", 0xEABFu},
+        {"screen-full", 0xEB4Cu},
+        {"screen-normal", 0xEB4Du},
+        {"close", 0xEA76u},
+        {"terminal", 0xEA85u},
+        {"terminal-cmd", 0xEBC4u},
+        {"terminal-powershell", 0xEBC7u},
+        {"terminal-bash", 0xEBCAu},
+        {"error", 0xEA87u},
+        {"warning", 0xEA6Cu},
+        {"info", 0xEA74u},
+        {"case-sensitive", 0xEAB1u},
+        {"whole-word", 0xEB7Eu},
+        {"regex", 0xEB38u},
+        {"arrow-up", 0xEAA1u},
+        {"arrow-down", 0xEA9Au},
+    };
+    for (const Entry &entry : kEntries) {
+        if (std::strcmp(entry.name, name) == 0) return entry.codepoint;
+    }
+    return 0;
+}
+
 }  // namespace
 
 TerminalPanel::TerminalPanel() = default;
@@ -343,19 +373,21 @@ void TerminalPanel::destroyFonts() {
 void TerminalPanel::ensureFonts() {
     destroyFonts();
     const wchar_t *uiFamily = uiFontFamily();
-    auto make = [this](int sizePx, int weight, const wchar_t *family) {
+    auto make = [this](int sizePx, int weight, const wchar_t *family, DWORD pitch) {
         return CreateFontW(-px(sizePx), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH,
-                           family);
+                           OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, pitch, family);
     };
-    headerFont_ = make(theme_.panelTabFontSize, FW_NORMAL, uiFamily);
-    uiFont_ = make(theme_.uiFontSizePx, FW_NORMAL, uiFamily);
-    smallFont_ = make(10, FW_NORMAL, uiFamily);
-    countFont_ = make(12, FW_NORMAL, uiFamily);
-    monoFont_ = make(theme_.editorFontSizePx, FW_NORMAL, L"Consolas");
-    boldMonoFont_ = make(theme_.editorFontSizePx, FW_BOLD, L"Consolas");
+    headerFont_ = make(theme_.panelTabFontSize, FW_NORMAL, uiFamily, DEFAULT_PITCH | FF_DONTCARE);
+    uiFont_ = make(theme_.uiFontSizePx, FW_NORMAL, uiFamily, DEFAULT_PITCH | FF_DONTCARE);
+    smallFont_ = make(10, FW_NORMAL, uiFamily, DEFAULT_PITCH | FF_DONTCARE);
+    countFont_ = make(12, FW_NORMAL, uiFamily, DEFAULT_PITCH | FF_DONTCARE);
+    monoFont_ = make(theme_.editorFontSizePx, FW_NORMAL, L"Consolas", FIXED_PITCH);
+    boldMonoFont_ = make(theme_.editorFontSizePx, FW_BOLD, L"Consolas", FIXED_PITCH);
 
-    if (edit_) SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    if (edit_) {
+        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        InvalidateRect(edit_, nullptr, TRUE);
+    }
 
     // Cell metrics come from the monospace font, not from a guess. The panel is
     // a grid; every drawing coordinate is an integer multiple of these.
@@ -563,7 +595,18 @@ void TerminalPanel::composeBounds(Bounds *b) const {
             SelectObject(dc, previous);
         }
         int tabWidth = size.cx + 2 * padding;
-        if (i == 0 && (errors_ + warnings_) > 0) tabWidth += px(22);
+        if (i == 0 && (errors_ + warnings_) > 0) {
+            wchar_t badgeText[16]{};
+            _snwprintf_s(badgeText, std::size(badgeText), _TRUNCATE, L"%d", errors_ + warnings_);
+            SIZE badgeSize{};
+            if (dc) {
+                HGDIOBJ oldBadge = SelectObject(dc, smallFont_);
+                GetTextExtentPoint32W(dc, badgeText, static_cast<int>(wcslen(badgeText)),
+                                      &badgeSize);
+                SelectObject(dc, oldBadge);
+            }
+            tabWidth += std::max(px(16), static_cast<int>(badgeSize.cx) + px(8)) + px(6);
+        }
         b->viewTab[i] = RECT{x, 0, x + tabWidth, header};
         b->viewTabLabel[i] = RECT{x + padding, 0, x + padding + size.cx, header};
         x += tabWidth;
@@ -634,7 +677,7 @@ void TerminalPanel::composeBounds(Bounds *b) const {
         b->tabList = RECT{};
     }
     const int contentRight = b->hasTabList ? b->tabList.left : width;
-    const int scrollbarWidth = px(14);
+    const int scrollbarWidth = px(theme_.scrollbarWidth);
     b->grid = RECT{px(theme_.terminalLeftPadding), header, contentRight - scrollbarWidth - px(2),
                    height};
     b->scrollbar = RECT{contentRight - scrollbarWidth, header, contentRight, height};
@@ -699,9 +742,9 @@ void TerminalPanel::composeBounds(Bounds *b) const {
         b->findEdit = RECT{b->findBox.left + inner, b->findBox.top + inner,
                            editRight - togglesWidth, b->findBox.bottom - inner};
         int toggle = editRight - px(2);
+        const int toggleTop = b->findBox.top + (boxHeight - button) / 2;
         for (int i = 2; i >= 0; --i) {
-            b->findButton[i] = RECT{toggle - button, b->findBox.top + inner + 1, toggle,
-                                    b->findBox.top + inner + 1 + button};
+            b->findButton[i] = RECT{toggle - button, toggleTop, toggle, toggleTop + button};
             toggle -= button + px(2);
         }
     }
@@ -1107,8 +1150,17 @@ const wchar_t *TerminalPanel::viewName() const {
 
 void TerminalPanel::drawIcon(HDC dc, const char *name, const char *variant, const RECT &box,
                              int sizePx) {
-    // Font glyph, rasterised at the exact pixel size by src/icons.cpp (4x
-    // supersampled). There are no per-variant PNGs any more.
+    if (const unsigned codepoint = terminalCodicon(name)) {
+        Rgba colour = theme_.iconForeground;
+        if (variant) {
+            if (std::strcmp(variant, "red") == 0) colour = theme_.editorErrorForeground;
+            else if (std::strcmp(variant, "yellow") == 0) colour = theme_.editorWarningForeground;
+            else if (std::strcmp(variant, "blue") == 0) colour = theme_.editorInfoForeground;
+            else if (std::strcmp(variant, "active") == 0) colour = theme_.foreground;
+        }
+        nc::drawCodiconGlyph(dc, assetDir_, codepoint, sizePx, dpi_, colour, box);
+        return;
+    }
     nc::drawAssetIcon(dc, assetDir_, name, variant, box, sizePx, dpi_);
 }
 
@@ -1222,13 +1274,15 @@ void TerminalPanel::paintHeader(HDC dc, const Bounds &bounds) {
         if (i == 0 && (errors_ + warnings_) > 0) {
             wchar_t count[16]{};
             _snwprintf_s(count, std::size(count), _TRUNCATE, L"%d", errors_ + warnings_);
+            HGDIOBJ oldFont = SelectObject(dc, smallFont_);
+            SIZE countSize{};
+            GetTextExtentPoint32W(dc, count, static_cast<int>(wcslen(count)), &countSize);
             const int badgeHeight = px(16);
-            const int badgeWidth = std::max(px(16), px(16) + px(2) * 2);
+            const int badgeWidth = std::max(px(16), static_cast<int>(countSize.cx) + px(8));
             RECT badge{bounds.viewTabLabel[i].right + px(4), (headerHeight - badgeHeight) / 2,
                        bounds.viewTabLabel[i].right + px(4) + badgeWidth,
                        (headerHeight + badgeHeight) / 2};
             fillRounded(dc, badge, toColor(theme_.badgeBackground), badgeHeight);
-            HGDIOBJ oldFont = SelectObject(dc, smallFont_);
             SetTextColor(dc, toColor(theme_.badgeForeground));
             RECT textRect = badge;
             DrawTextW(dc, count, -1, &textRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
@@ -1258,6 +1312,13 @@ void TerminalPanel::paintHeader(HDC dc, const Bounds &bounds) {
         }
         drawIcon(dc, maximized_ ? "screen-normal" : "screen-full", "muted", bounds.actionMaximize,
                  theme_.panelActionIconSize);
+        if (hoverTarget_ == static_cast<int>(Target::ActionClose)) {
+            RECT box = bounds.actionClose;
+            InflateRect(&box, -px(1), -px(1));
+            fillRounded(dc, box,
+                        toColor(blendOver(theme_.toolbarHoverBackground, theme_.panelBackground)),
+                        px(5));
+        }
         drawIcon(dc, "close", "muted", bounds.actionClose, theme_.panelActionIconSize);
         return;
     }
@@ -1378,7 +1439,7 @@ void TerminalPanel::paintProblems(HDC dc, const Bounds &bounds) {
                      problem.column);
         const std::wstring shown = name + L"  " + position;
         DrawTextW(dc, shown.c_str(), static_cast<int>(shown.size()), &location,
-                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
     SelectObject(dc, oldFont);
 }
@@ -1518,7 +1579,8 @@ void TerminalPanel::paintTerminal(HDC dc, const Bounds &bounds) {
             --endLine;
             endColumn = columns;
         }
-        const COLORREF selection = toColor(theme_.terminalSelectionBackground);
+        const COLORREF selection =
+            toColor(blendOver(theme_.terminalSelectionBackground, theme_.panelBackground));
         for (int row = 0; row < rows; ++row) {
             const int line = top + row;
             if (line < startLine || line > endLine) continue;
@@ -1537,7 +1599,8 @@ void TerminalPanel::paintTerminal(HDC dc, const Bounds &bounds) {
 
     // 3. Find matches (all in view, current one highlighted differently).
     if (findOpen_ && !matches_.empty()) {
-        const COLORREF current = toColor(theme_.findMatchBackground);
+        const COLORREF current =
+            toColor(blendOver(theme_.findMatchBackground, theme_.panelBackground));
         const COLORREF highlight =
             toColor(blendOver(theme_.findMatchHighlight, theme_.panelBackground));
         for (size_t i = 0; i < matches_.size(); ++i) {
@@ -1665,8 +1728,16 @@ void TerminalPanel::paintSessionList(HDC dc, const Bounds &bounds) {
         }
 
         RECT iconBox{row.left + px(8), row.top, row.left + px(8) + px(16), row.bottom};
-        drawIcon(dc, sessions_[static_cast<size_t>(index)]->icon,
-                 activeRow ? "active" : "muted", iconBox, 16);
+        const unsigned iconCp = terminalCodicon(sessions_[static_cast<size_t>(index)]->icon);
+        if (iconCp) {
+            nc::drawCodiconGlyph(dc, assetDir_, iconCp, 16, dpi_,
+                                 activeRow ? theme_.listActiveSelectionForeground
+                                           : theme_.iconForeground,
+                                 iconBox);
+        } else {
+            drawIcon(dc, sessions_[static_cast<size_t>(index)]->icon,
+                     activeRow ? "active" : "muted", iconBox, 16);
+        }
         RECT text{iconBox.right + px(4), row.top, row.right - px(4), row.bottom};
         HGDIOBJ oldFont = SelectObject(dc, uiFont_);
         SetTextColor(dc, toColor(activeRow ? theme_.listActiveSelectionForeground
@@ -1738,9 +1809,29 @@ void TerminalPanel::paintFind(HDC dc, const Bounds &bounds) {
                     toColor(blendOver(theme_.toolbarHoverBackground, theme_.widgetBackground)),
                     px(5));
     }
-    drawIcon(dc, "case-sensitive", caseSensitive_ ? "active" : "muted", bounds.findButton[0], 16);
-    drawIcon(dc, "whole-word", wholeWord_ ? "active" : "muted", bounds.findButton[1], 16);
-    drawIcon(dc, "regex", regex_ ? "active" : "muted", bounds.findButton[2], 16);
+    const Rgba activeBg = blendOver(theme_.inputOptionActiveBackground, theme_.inputBackground);
+    const int activeLum = (activeBg.r * 299 + activeBg.g * 587 + activeBg.b * 114) / 1000;
+    const Rgba activeFg =
+        activeLum > 140 ? theme_.editorForeground : theme_.inputOptionActiveForeground;
+    auto drawToggle = [&](const RECT &rect, const char *icon, bool active) {
+        if (active) {
+            fillRounded(dc, rect, toColor(activeBg), px(theme_.inputOptionRadius));
+            HPEN pen = CreatePen(PS_SOLID, 1, toColor(theme_.inputOptionActiveBorder));
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom,
+                      px(theme_.inputOptionRadius) * 2, px(theme_.inputOptionRadius) * 2);
+            SelectObject(dc, oldBrush);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+        }
+        const unsigned cp = terminalCodicon(icon);
+        nc::drawCodiconGlyph(dc, assetDir_, cp, 16, dpi_,
+                             active ? activeFg : theme_.iconForeground, rect);
+    };
+    drawToggle(bounds.findButton[0], "case-sensitive", caseSensitive_);
+    drawToggle(bounds.findButton[1], "whole-word", wholeWord_);
+    drawToggle(bounds.findButton[2], "regex", regex_);
     drawIcon(dc, "arrow-up", "muted", bounds.findNav[0], 16);
     drawIcon(dc, "arrow-down", "muted", bounds.findNav[1], 16);
     drawIcon(dc, "close", "muted", bounds.findNav[2], 16);
@@ -2472,12 +2563,22 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(window_, nullptr, FALSE);
                     break;
                 case Target::Scrollbar: {
+                    Bounds bounds{};
+                    composeBounds(&bounds);
+                    const int height =
+                        std::max<int>(1, bounds.scrollbar.bottom - bounds.scrollbar.top);
+                    const double ratio =
+                        std::clamp(static_cast<double>(y - bounds.scrollbar.top) / height, 0.0, 1.0);
+                    if (view_ == View::Output) {
+                        const int maxOffset =
+                            std::max(0, static_cast<int>(outputLines_.size()) - 1);
+                        outputScrollOffset_ =
+                            std::clamp(static_cast<int>((1.0 - ratio) * maxOffset), 0, maxOffset);
+                        InvalidateRect(window_, nullptr, FALSE);
+                        break;
+                    }
                     Session *session = active();
                     if (session && session->terminal) {
-                        Bounds bounds{};
-                        composeBounds(&bounds);
-                        const int height = std::max<int>(1, bounds.scrollbar.bottom - bounds.scrollbar.top);
-                        const double ratio = static_cast<double>(y - bounds.scrollbar.top) / height;
                         const int limit = session->terminal->screen().scrollbackLines();
                         session->viewOffset =
                             std::clamp(static_cast<int>((1.0 - ratio) * limit), 0, limit);

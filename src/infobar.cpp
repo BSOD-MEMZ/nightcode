@@ -99,8 +99,8 @@ void Infobar::reposition() {
     const int margin = MulDiv(theme_.toastMargin, dpi_, 96);
     const int right = client.right - MulDiv(theme_.toastRight, dpi_, 96) - margin;
     const int bottom = client.bottom - MulDiv(theme_.toastBottom, dpi_, 96) - margin;
-    width_ = std::min<int>(MulDiv(theme_.toastMaxWidth, dpi_, 96),
-                           static_cast<int>(client.right) - margin * 2);
+    width_ = std::max(1, std::min<int>(MulDiv(theme_.toastMaxWidth, dpi_, 96),
+                                       static_cast<int>(client.right) - margin * 2));
     height_ = MulDiv(theme_.toastPaddingY * 2 + theme_.toastMessageLineHeight, dpi_, 96);
     SetWindowPos(window_, nullptr, origin.x + right - width_, origin.y + bottom - height_,
                  width_, height_, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -170,9 +170,14 @@ void Infobar::paint(HDC dc) {
                          blend(theme_.notificationForeground, theme_.notificationBackground),
                          closeBox);
     }
-    HBRUSH border = CreateSolidBrush(toColor(theme_.notificationBorder));
-    FrameRect(mem, &client, border);
-    DeleteObject(border);
+    HPEN borderPen = CreatePen(PS_SOLID, 1, toColor(theme_.notificationBorder));
+    HGDIOBJ oldPen = SelectObject(mem, borderPen);
+    HGDIOBJ oldBrush = SelectObject(mem, GetStockObject(NULL_BRUSH));
+    const int radius = MulDiv(theme_.toastRadius, dpi_, 96) * 2;
+    RoundRect(mem, client.left, client.top, client.right, client.bottom, radius, radius);
+    SelectObject(mem, oldBrush);
+    SelectObject(mem, oldPen);
+    DeleteObject(borderPen);
 
     inkPixels_ = 0;
     const uint32_t backgroundPixel = dibPixel(toColor(theme_.notificationBackground));
