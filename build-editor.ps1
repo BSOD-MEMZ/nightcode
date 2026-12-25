@@ -3,17 +3,41 @@
 #
 #   .\build-editor.ps1 [-Force]
 
-param([switch]$Force)
+param(
+    [switch]$Force,
+    [string]$Arch = 'x86-64'
+)
 
 $ErrorActionPreference = 'Stop'
 
-$toolchains = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory |
+$cxx = $null
+$ar = $null
+$toolchains = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -like 'MartinStorsjo.LLVM-MinGW*' }
-if (-not $toolchains) { throw "LLVM-MinGW not found. Run: winget install MartinStorsjo.LLVM-MinGW.UCRT" }
-$bin = Get-ChildItem $toolchains[0].FullName -Directory -Recurse -Depth 2 |
-    Where-Object { $_.Name -eq 'bin' } | Select-Object -First 1
-$cxx = Join-Path $bin.FullName 'x86_64-w64-mingw32-clang++.exe'
-$ar = Join-Path $bin.FullName 'llvm-ar.exe'
+if ($toolchains) {
+    $bin = Get-ChildItem $toolchains[0].FullName -Directory -Recurse -Depth 2 |
+        Where-Object { $_.Name -eq 'bin' } | Select-Object -First 1
+    if ($bin) {
+        $cxx = Join-Path $bin.FullName 'x86_64-w64-mingw32-clang++.exe'
+        $ar = Join-Path $bin.FullName 'llvm-ar.exe'
+    }
+}
+if (-not $cxx -or -not (Test-Path $cxx)) {
+    $cmd = Get-Command 'x86_64-w64-mingw32-clang++.exe' -ErrorAction SilentlyContinue
+    if (-not $cmd) { $cmd = Get-Command 'x86_64-w64-mingw32-clang++' -ErrorAction SilentlyContinue }
+    if ($cmd) {
+        $cxx = $cmd.Source
+        $arCandidate = Join-Path (Split-Path $cxx -Parent) 'llvm-ar.exe'
+        if (Test-Path $arCandidate) {
+            $ar = $arCandidate
+        } else {
+            $arCmd = Get-Command 'llvm-ar.exe' -ErrorAction SilentlyContinue
+            if ($arCmd) { $ar = $arCmd.Source }
+        }
+    }
+}
+if (-not $cxx -or -not (Test-Path $cxx)) { throw "LLVM-MinGW not found. Run: winget install MartinStorsjo.LLVM-MinGW.UCRT" }
+if (-not $ar -or -not (Test-Path $ar)) { throw "llvm-ar not found next to $cxx or on PATH." }
 
 $root = $PSScriptRoot
 $sci = Join-Path $root 'third_party\scintilla'
@@ -38,7 +62,7 @@ $defs = @(
     '-std=c++20', '-O2', '-DNDEBUG',
     '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00',
     '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-DUNICODE', '-D_UNICODE',
-    '-march=x86-64-v3'
+    "-march=$Arch"
 )
 
 $scintillaInc = @("-I$sci\include", "-I$sci\src")
@@ -84,19 +108,49 @@ foreach ($f in Get-ChildItem "$lex\src" -Filter *.cxx) {
 
 Write-Host "Compiling $($jobs.Count) editor sources..."
 
-$results = $jobs | ForEach-Object -Parallel {
-    $cxx = $using:cxx
-    $defs = $using:defs
-    $job = $_
-    if ((Test-Path $job.Obj) -and
-        ((Get-Item $job.Obj).LastWriteTime -ge (Get-Item $job.Src).LastWriteTime)) {
+if ($PSVersionTable.PSVersion.Major -ge 7) {
+    $results = $jobs | ForEach-Object -Parallel {
+        $cxx = $using:cxx
+        $defs = $using:defs
+        $job = $_
+        if ((Test-Path $job.Obj) -and
+            ((Get-Item $job.Obj).LastWriteTime -ge (Get-Item $job.Src).LastWriteTime)) {
+            return $null
+        }
+        $args = @('-c') + $defs + $job.Inc + @($job.Src, '-o', $job.Obj)
+        & $cxx @args 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { return "FAILED: $($job.Src)" }
+        return $null
+    } -ThrottleLimit 12
+} else {
+    $pool = [runspacefactory]::CreateRunspacePool(1, 12)
+    $pool.Open()
+    $worker = {
+        param($cxx, $defs, $job)
+        if ((Test-Path $job.Obj) -and
+            ((Get-Item $job.Obj).LastWriteTime -ge (Get-Item $job.Src).LastWriteTime)) {
+            return $null
+        }
+        $compileArgs = @('-c') + $defs + $job.Inc + @($job.Src, '-o', $job.Obj)
+        & $cxx @compileArgs 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { return "FAILED: $($job.Src)" }
         return $null
     }
-    $args = @('-c') + $defs + $job.Inc + @($job.Src, '-o', $job.Obj)
-    & $cxx @args 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) { return "FAILED: $($job.Src)" }
-    return $null
-} -ThrottleLimit 12
+    $tasks = @()
+    foreach ($job in $jobs) {
+        $ps = [powershell]::Create()
+        $ps.RunspacePool = $pool
+        [void]$ps.AddScript($worker).AddArgument($cxx).AddArgument($defs).AddArgument($job)
+        $tasks += [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+    }
+    $results = @()
+    foreach ($t in $tasks) {
+        $results += $t.PS.EndInvoke($t.Handle)
+        $t.PS.Dispose()
+    }
+    $pool.Close()
+    $pool.Dispose()
+}
 
 $failures = $results | Where-Object { $_ }
 if ($failures) {
