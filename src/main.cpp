@@ -366,6 +366,25 @@ sptr_t g_emptyDocs[2] = {0, 0};
 HWND g_docScratchView = nullptr;
 sptr_t g_docScratchEmpty = 0;
 std::mutex g_recentFileMutex;
+std::mutex g_sessionWriteMutex;
+bool g_sessionDirty = false;
+HWND g_lastGroupViewHwnd[2] = {nullptr, nullptr};
+RECT g_lastGroupViewRect[2] = {{}, {}};
+int g_cachedHalfCharWidth = 0;
+int g_cachedHalfCharDpi = 0;
+uint64_t g_cachedHalfCharThemeRev = 0;
+
+std::vector<int> collectContractedFolds(HWND view) {
+    std::vector<int> folded;
+    if (!view) return folded;
+    for (int line = static_cast<int>(SendMessageW(view, SCI_CONTRACTEDFOLDNEXT, 0, 0));
+         line >= 0;
+         line = static_cast<int>(SendMessageW(view, SCI_CONTRACTEDFOLDNEXT,
+                                              static_cast<WPARAM>(line + 1), 0))) {
+        folded.push_back(line);
+    }
+    return folded;
+}
 bool g_graphHoverVisible = false;
 int g_graphHoverShownRow = -1;
 std::map<std::string, nc::GitCommitStats> g_commitStatsCache;
@@ -2278,19 +2297,26 @@ Layout computeLayout(HWND hwnd) {
     // the view, so a normal file keeps the full height. The minimap takes its
     // width out of the same remaining space, exactly like
     // EditorLayoutInfoComputer.computeMinimapLayout.
+    static const bool kNoMinimap = std::getenv("NIGHTCODE_NO_MINIMAP") != nullptr;
+    static const bool kNoHScroll = std::getenv("NIGHTCODE_NO_HSCROLL") != nullptr;
     int minimapWidth = 0;
-    if (g_editor && !g_showWelcome && !g_split && !std::getenv("NIGHTCODE_NO_MINIMAP")) {
+    if (g_editor && !g_showWelcome && !g_split && !kNoMinimap) {
         const int remaining = (editorContentRight - scrollWidth) - editorLeft;
         // SCI_TEXTWIDTH is the real advance of one glyph in the editor font, which
-        // is VS Code's typicalHalfwidthCharacterWidth.
-        const int halfChar = static_cast<int>(SendMessageW(
-            g_editor, SCI_TEXTWIDTH, 0, reinterpret_cast<LPARAM>("x")));
-        minimapWidth = g_minimap.widthFor(remaining, scrollWidth,
-                                          halfChar > 0 ? halfChar : S(7));
+        // is VS Code's typicalHalfwidthCharacterWidth. Cache per DPI/theme revision.
+        if (g_cachedHalfCharDpi != g_dpi || g_cachedHalfCharThemeRev != g_themeRevision ||
+            g_cachedHalfCharWidth <= 0) {
+            const int measured = static_cast<int>(SendMessageW(
+                g_editor, SCI_TEXTWIDTH, 0, reinterpret_cast<LPARAM>("x")));
+            g_cachedHalfCharWidth = measured > 0 ? measured : S(7);
+            g_cachedHalfCharDpi = g_dpi;
+            g_cachedHalfCharThemeRev = g_themeRevision;
+        }
+        minimapWidth = g_minimap.widthFor(remaining, scrollWidth, g_cachedHalfCharWidth);
         if (minimapWidth > remaining / 3) minimapWidth = 0;  // narrow window: hide it
     }
     bool needsHScroll = false;
-    if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL") &&
+    if (g_editor && !g_showWelcome && !g_wrapLines && !kNoHScroll &&
         editorAreaBottom > l.tabStrip.bottom + S(8)) {
         const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
         const int viewWidth = (editorContentRight - scrollWidth - minimapWidth) - editorLeft;
@@ -10697,22 +10723,27 @@ void layoutChildren() {
     }
 
     // Each group positions its own shared Scintilla view; g_editor is simply the
-    // view belonging to the focused group.
+    // view belonging to the focused group. Skip SetWindowPos/Invalidate when unchanged.
     for (int group = 0; group < 2; ++group) {
         if (!g_split && group == 1) break;
         const int index = g_groupActive[group];
         if (index < 0 || index >= static_cast<int>(g_tabs.size())) {
             if (g_groupViews[group]) ShowWindow(g_groupViews[group], SW_HIDE);
+            g_lastGroupViewHwnd[group] = nullptr;
+            g_lastGroupViewRect[group] = RECT{};
             continue;
         }
         HWND view = g_groupViews[group];
         if (!view) continue;
         const RECT &rect = (group == 0) ? l.editor : l.editor2;
-        SetWindowPos(view, nullptr, rect.left, rect.top, rect.right - rect.left,
-                     rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        // Resizing the Scintilla child does not always repaint its surface;
-        // without this the area comes back black.
-        InvalidateRect(view, nullptr, TRUE);
+        if (g_lastGroupViewHwnd[group] != view ||
+            !EqualRect(&g_lastGroupViewRect[group], &rect)) {
+            SetWindowPos(view, nullptr, rect.left, rect.top, rect.right - rect.left,
+                         rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            g_lastGroupViewHwnd[group] = view;
+            g_lastGroupViewRect[group] = rect;
+            InvalidateRect(view, nullptr, FALSE);
+        }
     }
 
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
@@ -10968,17 +10999,7 @@ void saveTabViewState(Tab &tab, HWND view) {
     tab.savedXOffset = static_cast<int>(SendMessageW(view, SCI_GETXOFFSET, 0, 0));
     tab.savedContractedFolds.clear();
     if (g_settings.editor.folding && tab.mode <= EditorMarkdownEditor) {
-        const long long lines = SendMessageW(view, SCI_GETLINECOUNT, 0, 0);
-        if (lines > 0 && lines <= 50000) {
-            for (long long line = 0; line < lines; ++line) {
-                const long long level =
-                    SendMessageW(view, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
-                if ((level & SC_FOLDLEVELHEADERFLAG) && !(level & SC_FOLDLEVELWHITEFLAG) &&
-                    SendMessageW(view, SCI_GETFOLDEXPANDED, static_cast<WPARAM>(line), 0) == 0) {
-                    tab.savedContractedFolds.push_back(static_cast<int>(line));
-                }
-            }
-        }
+        tab.savedContractedFolds = collectContractedFolds(view);
     }
 }
 
@@ -11059,6 +11080,8 @@ void destroyAllScintillaViews() {
             DestroyWindow(g_groupViews[g]);
             g_groupViews[g] = nullptr;
         }
+        g_lastGroupViewHwnd[g] = nullptr;
+        g_lastGroupViewRect[g] = RECT{};
     }
     if (g_docScratchView) {
         DestroyWindow(g_docScratchView);
@@ -11135,6 +11158,7 @@ void activateTab(int index) {
     updateStatusFromCaret();
     updateTitle();
     SetTimer(g_main, kDeferredRevealTimer, 16, nullptr);
+    g_sessionDirty = true;
     SetFocus(g_editor);
     InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -11802,12 +11826,8 @@ bool closeTab(int index, bool remember = true) {
         g_hover.hide();
         layoutChildren();
         updateTitle();
-        // DestroyWindow leaves the old editor pixels behind: the pending invalid
-        // region was computed while the child still existed (WS_CLIPCHILDREN
-        // excluded it), so a plain InvalidateRect does not repaint that area.
-        RedrawWindow(g_main, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        InvalidateRect(g_main, nullptr, TRUE);
+        InvalidateRect(g_main, nullptr, FALSE);
+        g_sessionDirty = true;
         return true;
     }
 
@@ -14336,6 +14356,7 @@ void toggleSplit() {
 
     layoutChildren();
     if (g_editor) SetFocus(g_editor);
+    g_sessionDirty = true;
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
@@ -14383,6 +14404,7 @@ void moveTabTo(int index, int targetGroup, int targetPosition) {
         return;
     }
     g_tabs[static_cast<size_t>(index)].group = targetGroup;
+    g_sessionDirty = true;
     std::vector<int> order;
     order.reserve(g_tabs.size());
     int seen = 0;
@@ -15502,6 +15524,7 @@ bool saveTabNow(int index, bool saveAs, bool interactive) {
     const wchar_t *base = PathFindFileNameW(target.c_str());
     tab.title = base ? base : nc::T(nc::Str::Untitled);
     tab.dirty = false;
+    g_sessionDirty = true;
 
     // "Save As" is how an untitled buffer becomes a real language: re-attach the
     // lexer when the new name changes the language (foo.txt -> foo.py).
@@ -16148,6 +16171,7 @@ void newDocument() {
     g_fileName = title;
     g_dirty = false;
     g_showWelcome = false;
+    g_sessionDirty = true;
     outlineActiveFileChanged(L"");
 
     layoutChildren();
@@ -16195,40 +16219,38 @@ nc::EditorSessionState captureEditorSession(bool closing) {
             entry.preview = tab.preview;
             entry.dirty = tab.dirty;
             if (tab.docPtr && tab.mode <= EditorMarkdownEditor) {
-                ScopedTabEditor ed(tab);
-                if (ed.view) {
-                    entry.caret =
-                        static_cast<long long>(SendMessageW(ed, SCI_GETCURRENTPOS, 0, 0));
-                    entry.anchor =
-                        static_cast<long long>(SendMessageW(ed, SCI_GETANCHOR, 0, 0));
-                    entry.firstVisibleLine = static_cast<long long>(
-                        SendMessageW(ed, SCI_GETFIRSTVISIBLELINE, 0, 0));
-                    entry.xOffset =
-                        static_cast<int>(SendMessageW(ed, SCI_GETXOFFSET, 0, 0));
-                    const long long lines =
-                        std::max<long long>(1, SendMessageW(ed, SCI_GETLINECOUNT, 0, 0));
-                    if (lines <= 200000) {
-                        for (long long line = 0; line < lines; ++line) {
-                            const long long level = SendMessageW(
-                                ed, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
-                            if ((level & SC_FOLDLEVELHEADERFLAG) &&
-                                SendMessageW(ed, SCI_GETFOLDEXPANDED,
-                                             static_cast<WPARAM>(line), 0) == 0) {
-                                entry.foldedLines.push_back(static_cast<int>(line));
+                HWND activeView = visibleViewForTab(tab);
+                if (!activeView && !tab.dirty && !tab.path.empty()) {
+                    // Clean inactive tab: reuse cached view state in O(1) without attaching scratch view.
+                    entry.caret = static_cast<long long>(tab.savedCaret);
+                    entry.anchor = static_cast<long long>(tab.savedAnchor);
+                    entry.firstVisibleLine = static_cast<long long>(tab.savedFirstVisibleLine);
+                    entry.xOffset = tab.savedXOffset;
+                    entry.foldedLines = tab.savedContractedFolds;
+                } else {
+                    ScopedTabEditor ed(tab);
+                    if (ed.view) {
+                        entry.caret =
+                            static_cast<long long>(SendMessageW(ed, SCI_GETCURRENTPOS, 0, 0));
+                        entry.anchor =
+                            static_cast<long long>(SendMessageW(ed, SCI_GETANCHOR, 0, 0));
+                        entry.firstVisibleLine = static_cast<long long>(
+                            SendMessageW(ed, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                        entry.xOffset =
+                            static_cast<int>(SendMessageW(ed, SCI_GETXOFFSET, 0, 0));
+                        entry.foldedLines = collectContractedFolds(ed);
+                        // Only unsaved/untitled buffers need their bytes: a clean file can
+                        // be reopened from disk. A buffer over 8 MB is not duplicated into
+                        // the session file; the tab reopens from disk without the dirty mark.
+                        if (tab.dirty || tab.path.empty()) {
+                            const size_t length =
+                                static_cast<size_t>(SendMessageW(ed, SCI_GETLENGTH, 0, 0));
+                            if (length <= 8u * 1024u * 1024u) {
+                                entry.content = editorText(ed);
+                            } else {
+                                entry.dirty = false;
+                                if (tab.path.empty()) continue;
                             }
-                        }
-                    }
-                    // Only unsaved/untitled buffers need their bytes: a clean file can
-                    // be reopened from disk. A buffer over 8 MB is not duplicated into
-                    // the session file; the tab reopens from disk without the dirty mark.
-                    if (tab.dirty || tab.path.empty()) {
-                        const size_t length =
-                            static_cast<size_t>(SendMessageW(ed, SCI_GETLENGTH, 0, 0));
-                        if (length <= 8u * 1024u * 1024u) {
-                            entry.content = editorText(ed);
-                        } else {
-                            entry.dirty = false;
-                            if (tab.path.empty()) continue;
                         }
                     }
                 }
@@ -16251,6 +16273,21 @@ bool saveEditorSessionTo(const std::wstring &path, bool closing) {
     static std::wstring lastPath;
     static std::string lastSaved;
     if (!closing && path == lastPath && json == lastSaved) return true;
+    lastPath = path;
+    lastSaved = json;
+    if (!closing && !g_sessionDisabled) {
+        std::thread([path, state] {
+            std::lock_guard<std::mutex> lock(g_sessionWriteMutex);
+            std::string error;
+            if (!nc::saveEditorSessionFile(path, state, &error)) {
+                OutputDebugStringA("[nightcode] editor session: ");
+                OutputDebugStringA(error.c_str());
+                OutputDebugStringA("\n");
+            }
+        }).detach();
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_sessionWriteMutex);
     std::string error;
     if (!nc::saveEditorSessionFile(path, state, &error)) {
         OutputDebugStringA("[nightcode] editor session: ");
@@ -16258,8 +16295,6 @@ bool saveEditorSessionTo(const std::wstring &path, bool closing) {
         OutputDebugStringA("\n");
         return false;
     }
-    lastPath = path;
-    lastSaved = json;
     return true;
 }
 
@@ -21147,6 +21182,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_minimap.setDpi(g_dpi);
             g_minimap.invalidate();
             ++g_themeRevision;
+            g_lastGroupViewHwnd[0] = g_lastGroupViewHwnd[1] = nullptr;
+            g_lastGroupViewRect[0] = g_lastGroupViewRect[1] = RECT{};
             if (g_infobar.visible()) g_infobar.reposition();
             for (int g = 0; g < 2; ++g) {
                 if (!g_groupViews[g]) continue;
@@ -21487,12 +21524,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_tabs[static_cast<size_t>(tabIndex)].preview = false;
                     }
                     if (tabIndex == g_activeTab) g_dirty = true;
+                    g_sessionDirty = true;
                     updateTitle();
                     InvalidateRect(g_main, nullptr, FALSE);
                 } else if (nm->code == SCN_SAVEPOINTREACHED) {
                     const int tabIndex = tabIndexForEditor(nm->hwndFrom);
                     if (tabIndex >= 0) g_tabs[static_cast<size_t>(tabIndex)].dirty = false;
                     if (tabIndex == g_activeTab) g_dirty = false;
+                    g_sessionDirty = true;
                     updateTitle();
                     InvalidateRect(g_main, nullptr, FALSE);
                 }
@@ -22586,9 +22625,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         updateMarkdownPreview(false);
     }
             if (wParam == 49) {
-                // Periodic workspace-state capture (VS Code writes its workspace state
-                // while running, not only on exit). The timer is disabled for probes.
-                saveEditorSession(false);
+                // Periodic workspace-state capture only when something actually changed.
+                if (g_sessionDirty) {
+                    g_sessionDirty = false;
+                    saveEditorSession(false);
+                }
             }
             if (wParam == 50) {
                 // --session-check: one-process save -> close -> restore round trip.
@@ -25580,7 +25621,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // Restore the previous editor session for this folder (or the empty window)
     // unless this is a probe/demo or the command line asked for specific files.
     if (!g_sessionDisabled && filesToOpen.empty()) restoreEditorSession();
-    if (!g_sessionDisabled) SetTimer(g_main, 49, 2000, nullptr);
+    if (!g_sessionDisabled) SetTimer(g_main, 49, 10000, nullptr);
 
     // Single rule, like VS Code: the welcome page owns the editor area until a
     // document is open. Opening a folder alone keeps it visible.
