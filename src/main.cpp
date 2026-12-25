@@ -354,6 +354,9 @@ int g_hoverGraphAction = -1;  // 0 = refresh, 1 = go to current
 // workbench.hover.delay). The tooltip is the shared HoverPanel, so keep track
 // of whether it currently belongs to the graph before hiding it.
 constexpr UINT_PTR kGraphHoverTimer = 57;
+constexpr UINT_PTR kDeferredLspTimer = 59;
+constexpr UINT_PTR kStandbyEditorTimer = 60;
+HWND g_standbyEditor = nullptr;
 bool g_graphHoverVisible = false;
 int g_graphHoverShownRow = -1;
 std::map<std::string, nc::GitCommitStats> g_commitStatsCache;
@@ -3154,6 +3157,11 @@ void configureEditor() {
     // The shell paints a VS Code style scrollbar, so Scintilla's own is hidden.
     SendMessageW(g_editor, SCI_SETVSCROLLBAR, 0, 0);
     SendMessageW(g_editor, SCI_SETHSCROLLBAR, 0, 0);
+    // Keep a page-sized layout cache and finish styling off the visible range
+    // during idle ticks so rapid wheel scrolling and large files stay fluid.
+    SendMessageW(g_editor, SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
+    SendMessageW(g_editor, SCI_SETIDLESTYLING, SC_IDLESTYLING_AFTERVISIBLE, 0);
+    SendMessageW(g_editor, SCI_SETBUFFEREDDRAW, 1, 0);
 
     SendMessageW(g_editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -10378,28 +10386,38 @@ void paint() {
     // whole client also painted over the Scintilla child and every scroll
     // produced a full-window flash. Each chrome region paints itself below.
     Layout l = layout;
-    if (!editorOnScreen) {
+    // Dirty-rect culling: scroll-only invalidations (minimap + scrollbars) skip
+    // repainting the untouched Direct2D chrome panels.
+    RECT dirty = ps.rcPaint;
+    if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) dirty = client;
+    auto needsPaint = [&dirty](const RECT &r) {
+        return r.right > r.left && r.bottom > r.top &&
+               dirty.left < r.right && dirty.right > r.left &&
+               dirty.top < r.bottom && dirty.bottom > r.top;
+    };
+    const bool fullRepaint = (dirty.left <= client.left && dirty.top <= client.top &&
+                              dirty.right >= client.right && dirty.bottom >= client.bottom);
+    if (!editorOnScreen && needsPaint(l.editor)) {
         // No editor window exists yet (welcome page, or a folder open with no
         // file): the region is not clipped out, so it has to be painted here.
         fillRect(l.editor, g_theme.editorBackground);
     }
-    paintMenuBar(l);
-    paintActivityBar(l);
-    paintSidebar(l);
-    // The tab strip paints its own background, so it must run in every state: when
-    // the last tab closes, skipping it leaves the old tab painted there.
-    paintTabStrip(l);
-    paintBreadcrumbs(l);
-    if (g_showWelcome) {
+    if (needsPaint(l.menuBar)) paintMenuBar(l);
+    if (needsPaint(l.activityBar)) paintActivityBar(l);
+    if (needsPaint(l.sidebar)) paintSidebar(l);
+    // The tab strip paints its own background, so it must run whenever its rect is dirty.
+    if (needsPaint(l.tabStrip) || (g_split && needsPaint(l.tabStrip2))) paintTabStrip(l);
+    if (needsPaint(l.breadcrumbs)) paintBreadcrumbs(l);
+    if (g_showWelcome && needsPaint(l.editor)) {
         paintWelcome(l);
-    } else if (g_tabs.empty()) {
+    } else if (g_tabs.empty() && needsPaint(l.editor)) {
         // No tab at all: the empty editor group, not the welcome page.
         paintEmptyEditorGroup(l);
     }
-    paintScrollbar(l);
-    paintHorizontalScrollbar(l);
-    paintSidebarScrollbar(l);
-    if (l.panelSash.bottom > l.panelSash.top) {
+    if (needsPaint(l.scrollbar)) paintScrollbar(l);
+    if (needsPaint(l.hScroll)) paintHorizontalScrollbar(l);
+    if (needsPaint(l.sidebarScroll)) paintSidebarScrollbar(l);
+    if (l.panelSash.bottom > l.panelSash.top && needsPaint(l.panelSash)) {
         fillRect(l.panelSash, g_theme.editorBackground);
         if (g_terminalSashHover || g_terminalSashDrag) {
             const int middle = (l.panelSash.top + l.panelSash.bottom) / 2;
@@ -10408,7 +10426,7 @@ void paint() {
         }
     }
     auto paintSash = [&](const RECT &sash, bool hover) {
-        if (sash.right <= sash.left || sash.bottom <= sash.top) return;
+        if (sash.right <= sash.left || sash.bottom <= sash.top || !needsPaint(sash)) return;
         fillRect(sash, g_theme.editorBackground);
         if (hover) {
             const int middle = (sash.left + sash.right) / 2;
@@ -10419,22 +10437,23 @@ void paint() {
     paintSash(l.sidebarSash, g_sideBarSashHover || g_sashDrag == 1);
     paintSash(l.chatSash, g_chatSashHover || g_sashDrag == 2);
     if (g_split) paintSash(l.splitter, g_splitSashHover || g_sashDrag == 3);
-    paintStatusBar(l);
+    const bool statusDirty = needsPaint(l.statusBar);
+    if (statusDirty) paintStatusBar(l);
 
     HRESULT hr = g_renderTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
 
     // The minimap is GDI (1x2 px character blits), so it is painted after the D2D
     // chrome through the same DC.
-    if (editorOnScreen) paintMinimap(layout, dc);
-    paintStatusBarGlyphs(layout, dc);
+    if (editorOnScreen && needsPaint(l.minimap)) paintMinimap(layout, dc);
+    if (statusDirty) paintStatusBarGlyphs(layout, dc);
 
     // The D2D DC target resets the GDI clip, so a shell frame can cover the
     // child overlays that sit over the editor (find widget, command palette).
-    // Repaint them after every shell frame; they are siblings, so this cannot
-    // recurse back into the shell painter.
-    if (g_findBar.visible()) InvalidateRect(g_findBar.hwnd(), nullptr, FALSE);
-    if (g_palette.visible()) InvalidateRect(g_palette.hwnd(), nullptr, FALSE);
+    if (fullRepaint) {
+        if (g_findBar.visible()) InvalidateRect(g_findBar.hwnd(), nullptr, FALSE);
+        if (g_palette.visible()) InvalidateRect(g_palette.hwnd(), nullptr, FALSE);
+    }
 
     EndPaint(g_main, &ps);
 }
@@ -10661,6 +10680,10 @@ void syncEditorVisibility() {
             wchar_t name[64]{};
             GetClassNameW(child, name, 64);
             if (wcscmp(name, L"Scintilla") == 0) {
+                if (child == g_standbyEditor) {
+                    ShowWindow(child, SW_HIDE);
+                    return TRUE;
+                }
                 auto *context = reinterpret_cast<Context *>(param);
                 const bool visible = (child == context->a) || (child == context->b);
                 ShowWindow(child, visible ? SW_SHOW : SW_HIDE);
@@ -10685,9 +10708,46 @@ void storeActiveTab() {
 // with the null lexer), so the array would hold one repeated value. This is the
 // "large-file memory fix" from aabdfac that the one-window-per-tab rewrite
 // (b7e6d08) dropped on the floor while the docs kept claiming it.
-HWND createTabEditor(bool styleless) {
-    HWND editor = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+void scheduleStandbyEditor() {
+    if (g_standbyEditor || !g_main || g_uiShuttingDown.load()) return;
+    SetTimer(g_main, kStandbyEditorTimer, 200, nullptr);
+}
+
+void destroyStandbyEditor() {
+    if (g_standbyEditor) {
+        DestroyWindow(g_standbyEditor);
+        g_standbyEditor = nullptr;
+    }
+}
+
+void warmStandbyEditor() {
+    if (g_standbyEditor || !g_main || g_uiShuttingDown.load()) return;
+    HWND editor = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_TABSTOP,
                                   0, 0, 100, 100, g_main, nullptr, g_instance, nullptr);
+    if (!editor) return;
+    HWND previous = g_editor;
+    g_editor = editor;
+    configureEditor();
+    g_editor = previous;
+    SetWindowSubclass(editor, editorSubclass, 1, 0);
+    enableTouchInput(editor);
+    DragAcceptFiles(editor, TRUE);
+    g_standbyEditor = editor;
+}
+
+HWND createTabEditor(bool styleless) {
+    HWND editor = nullptr;
+    if (!styleless && g_standbyEditor && IsWindow(g_standbyEditor)) {
+        editor = g_standbyEditor;
+        g_standbyEditor = nullptr;
+        g_editor = editor;
+        SendMessageW(editor, SCI_SETWRAPMODE, g_wrapLines ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+        ShowWindow(editor, SW_SHOW);
+        scheduleStandbyEditor();
+        return editor;
+    }
+    editor = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                             0, 0, 100, 100, g_main, nullptr, g_instance, nullptr);
     if (!editor) return nullptr;
 
     g_editor = editor;
@@ -10711,6 +10771,7 @@ HWND createTabEditor(bool styleless) {
     SetWindowSubclass(editor, editorSubclass, 1, 0);
     enableTouchInput(editor);
     DragAcceptFiles(editor, TRUE);
+    if (!styleless) scheduleStandbyEditor();
     return editor;
 }
 
@@ -14343,13 +14404,14 @@ void openFile(const std::wstring &path) {
     {
         int tabSize = languageSettings.tabSize;
         bool insertSpaces = languageSettings.insertSpaces;
-        // Content detection reads the document, which is pointless (and expensive)
-        // for a file big enough to skip styling.
+        // Content detection only inspects the first 1000 lines, so never copy a
+        // multi-megabyte file into a temporary std::string.
         if (languageSettings.detectIndentation && length <= (20u * 1024u * 1024u)) {
             int guessedSize = tabSize;
             bool guessedSpaces = insertSpaces;
-            if (nc::guessIndentation(std::string(payload), tabSize, insertSpaces, &guessedSize,
-                                     &guessedSpaces)) {
+            const size_t sampleLen = std::min<size_t>(payload.size(), 128u * 1024u);
+            if (nc::guessIndentation(std::string(payload.data(), sampleLen), tabSize,
+                                     insertSpaces, &guessedSize, &guessedSpaces)) {
                 tabSize = guessedSize;
                 insertSpaces = guessedSpaces;
             }
@@ -14394,16 +14456,12 @@ void openFile(const std::wstring &path) {
     g_dirty = false;
     g_showWelcome = false;
 
-    // Hand the file to the language's LSP server (clangd for C/C++, pyright for
-    // Python, ...). Servers are optional: when the executable is missing the tab
-    // keeps word/keyword completion and the status bar says why.
+    // Defer LSP startup/didOpen briefly so the newly opened file paints its
+    // first frame immediately without blocking on language-server discovery.
     const nc::LanguageDef &languageDef = nc::language(language);
     if (languageDef.lspCommand) {
-        ensureLspFor(language);
-        if (g_lsp.running()) {
-            g_lsp.didOpen(path, languageDef.vscodeId, std::string(payload));
-            g_tabs[newIndex].lspModified = false;
-        }
+        g_tabs[newIndex].lspModified = false;
+        SetTimer(g_main, kDeferredLspTimer, 25, nullptr);
     }
 
     finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
@@ -20487,6 +20545,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_infobar.setDpi(g_dpi);
             g_minimap.setDpi(g_dpi);
             g_minimap.invalidate();
+            destroyStandbyEditor();
+            scheduleStandbyEditor();
             if (g_infobar.visible()) g_infobar.reposition();
             if (g_editor) {
                 SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -20673,17 +20733,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (nm->hwndFrom == g_editor) {
                 if (nm->code == SCN_UPDATEUI) {
-                    updateStatusFromCaret();
-                    g_findBar.onEditorUpdate();
+                    const int updated = reinterpret_cast<SCNotification *>(nm)->updated;
+                    const bool contentOrSelection =
+                        updated == 0 || (updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION)) != 0;
+                    // Scrolling only moves the minimap slider and scrollbars; skip
+                    // heavy caret/occurrence/tag scans on pure scroll ticks.
+                    const Layout scrollLayout = computeLayout(g_main);
+                    InvalidateRect(g_main, &scrollLayout.minimap, FALSE);
+                    InvalidateRect(g_main, &scrollLayout.scrollbar, FALSE);
+                    InvalidateRect(g_main, &scrollLayout.hScroll, FALSE);
                     syncPreviewFromEditor();
-                    // Scrolling moves the minimap slider; repaint just that strip.
-                    const Layout minimapLayout = computeLayout(g_main);
-                    InvalidateRect(g_main, &minimapLayout.minimap, FALSE);
-                    // Link underlines cover the visible lines only, so a scroll
-                    // while Ctrl is held has to recompute them.
                     if (ctrlHeld()) updateEditorLinks();
-                    updateOccurrenceHighlight();
-                    updateLinkedTag();
+                    if (contentOrSelection) {
+                        updateStatusFromCaret();
+                        g_findBar.onEditorUpdate();
+                        updateOccurrenceHighlight();
+                        updateLinkedTag();
+                    }
                 } else if (nm->code == SCN_CHARADDED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     // Enter indentation has to run before the HTML helpers: those
@@ -20827,6 +20893,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_sidebarVisible && g_activityIndex == 4) {
                     InvalidateRect(hwnd, &progressLayout.sidebar, FALSE);
                 }
+            }
+            if (wParam == kDeferredLspTimer) {
+                KillTimer(hwnd, kDeferredLspTimer);
+                syncLspToActiveTab();
+            }
+            if (wParam == kStandbyEditorTimer) {
+                KillTimer(hwnd, kStandbyEditorTimer);
+                warmStandbyEditor();
             }
             if (wParam == kGraphHoverTimer) {
                 // The history-row hover delay elapsed: show the details only if
@@ -23485,6 +23559,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_DESTROY:
             g_uiShuttingDown = true;
+            destroyStandbyEditor();
             {
                 std::lock_guard<std::mutex> lock(g_asyncUiMutex);
                 g_asyncUiQueue.clear();
@@ -23618,6 +23693,8 @@ void applyThemeEverywhere() {
     g_infobar.setTheme(g_theme);
     g_minimap.setTheme(g_theme);
     g_minimap.invalidate();
+    destroyStandbyEditor();
+    scheduleStandbyEditor();
     nc::refreshSuggestPopup();
     if (g_editor) InvalidateRect(g_editor, nullptr, TRUE);
     InvalidateRect(g_main, nullptr, TRUE);
@@ -24860,6 +24937,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     startupTrace("show-window");
     ShowWindow(g_main, SW_SHOW);
+    scheduleStandbyEditor();
 
     // Keep the window inside the work area: a prototype should never open
     // partially hidden behind the taskbar.
