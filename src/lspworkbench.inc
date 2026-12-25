@@ -3,16 +3,16 @@
 void syncPendingDocument() {
     if (!g_lspReady || !g_editor || !lspHandlesPath(g_filePath)) return;
     auto *tab = searchEditor(g_filePath);
-    if (!tab || tab->editor != g_editor) return;
+    if (!tab || visibleViewForTab(*tab) != g_editor) return;
     if (g_lsp.documentVersion(tab->path) < 0)
-        g_lsp.didOpen(tab->path, nc::language(tab->language).vscodeId, editorText(tab->editor));
-    else if (tab->lspModified) g_lsp.didChange(tab->path, editorText(tab->editor));
+        g_lsp.didOpen(tab->path, nc::language(tab->language).vscodeId, editorText(g_editor));
+    else if (tab->lspModified) g_lsp.didChange(tab->path, editorText(g_editor));
     tab->lspModified = false;
 }
 
 bool activeLspRevision(const std::wstring &path, int version) {
     const Tab *tab = searchEditor(path);
-    return tab && tab->editor == g_editor && !tab->lspModified && version >= 0 &&
+    return tab && visibleViewForTab(*tab) == g_editor && !tab->lspModified && version >= 0 &&
            g_lsp.documentVersion(path) == version;
 }
 
@@ -32,7 +32,7 @@ bool applyWorkspaceChanges(const std::vector<nc::LspRenameEdit> &edits, bool ser
     if (edits.empty() || !g_lsp.editsCurrent(edits)) return false;
     struct Target {
         std::wstring path;
-        HWND editor = nullptr;
+        uint64_t tabId = 0;
         std::vector<nc::LspTextEdit> edits;
         std::vector<nc::ModelChange> plan;
     };
@@ -83,33 +83,37 @@ bool applyWorkspaceChanges(const std::vector<nc::LspRenameEdit> &edits, bool ser
             bool valid = false;
             const auto text = decodeToUtf8(bytes.empty() ? "" : bytes.data() + skip, bytes.size() - skip, encoding, &valid);
             if (!valid) return false;
-            const HWND active = g_editor;
-            const HWND created = createTabEditor();
-            g_editor = active;
-            if (!created) return false;
-            ShowWindow(created, SW_HIDE);
-            g_tabs.push_back({created, t.path, fs::path(t.path).filename().wstring(), false, g_activeGroup, EditorText, language});
+            const sptr_t docPtr = createTabDocument();
+            if (!docPtr) return false;
+            g_tabs.push_back(makeTab(docPtr, t.path, fs::path(t.path).filename().wstring(), false,
+                                     g_activeGroup, EditorText, language));
             tab = &g_tabs.back();
             tab->encoding = encoding;
             tab->eol = detectEol(text.data(), text.size());
             tab->tabSize = settings.tabSize;
             tab->insertSpaces = settings.insertSpaces;
-            setEditorLanguage(created, language);
-            applyEditorOptions(created, tab->tabSize, tab->insertSpaces);
             replaceTabText(*tab, text, tab->eol);
             recordDiskState(*tab);
             tab->lspModified = false;
         }
-        t.editor = tab->editor;
-        if (tab->lspModified || tab->diskConflict || diskChangedSince(*tab) ||
-            SendMessageW(t.editor, SCI_GETREADONLY, 0, 0) ||
-            !nc::planModelChanges(editorText(t.editor), t.edits, t.plan)) return false;
+        t.tabId = tab->id;
+        {
+            ScopedTabEditor ed(*tab);
+            if (!ed.view || tab->lspModified || tab->diskConflict || diskChangedSince(*tab) ||
+                SendMessageW(ed, SCI_GETREADONLY, 0, 0) ||
+                !nc::planModelChanges(editorText(ed), t.edits, t.plan)) return false;
+        }
     }
     for (const auto &t : targets) {
-        applyModelChanges(t.editor, t.plan);
+        const int idx = tabIndexById(t.tabId);
+        if (idx < 0) continue;
+        Tab &tab = g_tabs[static_cast<size_t>(idx)];
+        ScopedTabEditor ed(tab);
+        if (!ed.view) continue;
+        applyModelChanges(ed, t.plan);
         if (g_lsp.documentVersion(t.path) >= 0) {
-            g_lsp.didChange(t.path, editorText(t.editor));
-            if (auto *tab = searchEditor(t.path)) tab->lspModified = false;
+            g_lsp.didChange(t.path, editorText(ed));
+            tab.lspModified = false;
         }
     }
     layoutChildren();
@@ -149,7 +153,8 @@ void requestTypedFormatting(int ch) {
 }
 
 void updateModelFolds(Tab &tab, const std::vector<nc::LspFoldingRange> &ranges, bool indentation) {
-    HWND editor = tab.editor;
+    HWND editor = visibleViewForTab(tab);
+    if (!editor) return;
     const int lines = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
     if (lines < 1 || (SendMessageW(editor, SCI_GETDOCUMENTOPTIONS, 0, 0) & SC_DOCUMENTOPTION_STYLES_NONE)) return;
     auto levels = nc::modelFolds(lines, ranges);

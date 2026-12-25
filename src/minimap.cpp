@@ -164,6 +164,224 @@ void Minimap::ensureAtlas() {
     DeleteDC(dc);
 }
 
+void Minimap::rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, int height,
+                            int lineCount, HWND editor) {
+    if (rowBegin >= rowEnd || width <= 0 || height <= 0 || startLine < 0) return;
+    rowBegin = std::max(0, rowBegin);
+    rowEnd = std::min(rowEnd, lineCount - startLine);
+    if (rowBegin >= rowEnd) return;
+
+    const Rgba background = opaqueOver(theme_.minimapBackground, theme_.editorBackground);
+    Rgba roleColours[17]{};
+    for (int r = 0; r < 17; ++r) {
+        roleColours[r] = opaqueOver(theme_.token(static_cast<TokenRole>(r)).foreground, background);
+    }
+
+    auto *pixels = content_.data();
+    const int maxColumn = std::min(theme_.minimapMaxColumn,
+                                   std::max(1, width / std::max(1, charWidth_)));
+    const Sci_Position endStyled =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETENDSTYLED, 0, 0));
+
+    auto drawGlyph = [&](int left, int top, int index, const Rgba &colour) {
+        if (left + charWidth_ > width) return;
+        const uint8_t *glyph = atlas_.coverage.data() +
+                               static_cast<size_t>(index) * charWidth_ * charHeight_;
+        for (int y = 0; y < charHeight_; ++y) {
+            const int py = top + y;
+            if (py < 0 || py >= height) continue;
+            for (int x = 0; x < charWidth_; ++x) {
+                const int coverage = glyph[y * charWidth_ + x];
+                if (coverage == 0) continue;
+                const int px = left + x;
+                uint32_t &pixel = pixels[py * width + px];
+                ++inkPixels_;
+                const int pr = static_cast<int>((pixel >> 16) & 0xFF);
+                const int pg = static_cast<int>((pixel >> 8) & 0xFF);
+                const int pb = static_cast<int>(pixel & 0xFF);
+                const int nr = (colour.r * coverage + pr * (255 - coverage)) / 255;
+                const int ng = (colour.g * coverage + pg * (255 - coverage)) / 255;
+                const int nb = (colour.b * coverage + pb * (255 - coverage)) / 255;
+                pixel = (0xFFu << 24) | (static_cast<uint32_t>(nr) << 16) |
+                        (static_cast<uint32_t>(ng) << 8) | static_cast<uint32_t>(nb);
+            }
+        }
+    };
+
+    const Sci_Position blockStart =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_POSITIONFROMLINE,
+                                               static_cast<WPARAM>(startLine + rowBegin), 0));
+    const Sci_Position blockEnd =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETLINEENDPOSITION,
+                                               static_cast<WPARAM>(startLine + rowEnd - 1), 0));
+    const Sci_Position blockLen = blockEnd - blockStart;
+    const Rgba defaultColour = roleColours[static_cast<int>(TokenRole::Default)];
+
+    constexpr Sci_Position kMaxBatchBytes = 512 * 1024;
+    if (blockLen > 0 && blockLen <= kMaxBatchBytes) {
+        const Sci_Position styledSplit = std::clamp(endStyled, blockStart, blockEnd);
+        const Sci_Position styledLen = styledSplit - blockStart;
+        const Sci_Position plainLen = blockEnd - styledSplit;
+
+        std::vector<char> styledBuf;
+        std::vector<char> plainBuf;
+        if (styledLen > 0) {
+            styledBuf.assign(static_cast<size_t>(styledLen) * 2 + 2, 0);
+            Sci_TextRangeFull range{};
+            range.chrg.cpMin = blockStart;
+            range.chrg.cpMax = styledSplit;
+            range.lpstrText = styledBuf.data();
+            SendMessageW(editor, SCI_GETSTYLEDTEXTFULL, 0, reinterpret_cast<LPARAM>(&range));
+        }
+        if (plainLen > 0) {
+            plainBuf.assign(static_cast<size_t>(plainLen) + 1, 0);
+            Sci_TextRangeFull range{};
+            range.chrg.cpMin = styledSplit;
+            range.chrg.cpMax = blockEnd;
+            range.lpstrText = plainBuf.data();
+            SendMessageW(editor, SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range));
+        }
+
+        int row = rowBegin;
+        int column = 0;
+        int top = row * charHeight_;
+        Sci_Position pos = blockStart;
+
+        auto consumeByte = [&](unsigned char ch, int style, bool isStyled, Sci_Position &idx,
+                               Sci_Position limit, auto &&peekByte) {
+            if (ch == '\r') return;
+            if (ch == '\n') {
+                ++row;
+                column = 0;
+                top = row * charHeight_;
+                return;
+            }
+            if (row >= rowEnd || column >= maxColumn) {
+                if (ch >= 0x80) {
+                    while (idx + 1 < limit && (peekByte(idx + 1) & 0xC0) == 0x80) ++idx;
+                }
+                return;
+            }
+            int cells = 1;
+            int index = charIndex(ch);
+            if (ch == '\t') {
+                index = charIndex(' ');
+                cells = 4;
+            } else if (ch >= 0x80) {
+                while (idx + 1 < limit && (peekByte(idx + 1) & 0xC0) == 0x80) ++idx;
+                index = kUnknownIndex;
+            }
+            const Rgba colour = isStyled
+                                    ? roleColours[std::clamp(static_cast<int>(roleForStyle(language_, style)), 0, 16)]
+                                    : defaultColour;
+            for (int cell = 0; cell < cells && column < maxColumn; ++cell, ++column) {
+                drawGlyph(column * charWidth_, top, index, colour);
+            }
+        };
+
+        auto peekStyled = [&](Sci_Position i) -> unsigned char {
+            return static_cast<unsigned char>(styledBuf[static_cast<size_t>(i) * 2]);
+        };
+        for (Sci_Position i = 0; i < styledLen && row < rowEnd; ++i) {
+            const unsigned char ch = peekStyled(i);
+            const int style = static_cast<unsigned char>(styledBuf[static_cast<size_t>(i) * 2 + 1]);
+            consumeByte(ch, style, true, i, styledLen, peekStyled);
+        }
+
+        auto peekPlain = [&](Sci_Position i) -> unsigned char {
+            return static_cast<unsigned char>(plainBuf[static_cast<size_t>(i)]);
+        };
+        for (Sci_Position i = 0; i < plainLen && row < rowEnd; ++i) {
+            const unsigned char ch = peekPlain(i);
+            consumeByte(ch, 0, false, i, plainLen, peekPlain);
+        }
+        (void)pos;
+    } else if (blockLen > 0) {
+        // Fallback for very long lines (e.g. minified bundles): read capped prefixes per line.
+        std::vector<char> buf;
+        for (int row = rowBegin; row < rowEnd; ++row) {
+            const int line = startLine + row;
+            if (line >= lineCount) break;
+            const Sci_Position start =
+                static_cast<Sci_Position>(SendMessageW(editor, SCI_POSITIONFROMLINE,
+                                                       static_cast<WPARAM>(line), 0));
+            const Sci_Position end =
+                static_cast<Sci_Position>(SendMessageW(editor, SCI_GETLINEENDPOSITION,
+                                                       static_cast<WPARAM>(line), 0));
+            const int length = static_cast<int>(std::min<Sci_Position>(end - start, maxColumn * 4));
+            if (length <= 0) continue;
+            const bool isStyled = (start + length <= endStyled);
+            Sci_TextRangeFull range{};
+            range.chrg.cpMin = start;
+            range.chrg.cpMax = start + length;
+            if (isStyled) {
+                buf.assign(static_cast<size_t>(length) * 2 + 2, 0);
+                range.lpstrText = buf.data();
+                SendMessageW(editor, SCI_GETSTYLEDTEXTFULL, 0, reinterpret_cast<LPARAM>(&range));
+            } else {
+                buf.assign(static_cast<size_t>(length) + 1, 0);
+                range.lpstrText = buf.data();
+                SendMessageW(editor, SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range));
+            }
+
+            const int top = row * charHeight_;
+            int column = 0;
+            for (int i = 0; i < length && column < maxColumn; ++i) {
+                const unsigned char ch =
+                    isStyled ? static_cast<unsigned char>(buf[static_cast<size_t>(i) * 2])
+                             : static_cast<unsigned char>(buf[static_cast<size_t>(i)]);
+                const int style =
+                    isStyled ? static_cast<unsigned char>(buf[static_cast<size_t>(i) * 2 + 1]) : 0;
+                if (ch == '\r' || ch == '\n') break;
+                int cells = 1;
+                int index = charIndex(ch);
+                if (ch == '\t') {
+                    index = charIndex(' ');
+                    cells = 4;
+                } else if (ch >= 0x80) {
+                    while (i + 1 < length) {
+                        const unsigned char next =
+                            isStyled
+                                ? static_cast<unsigned char>(buf[static_cast<size_t>(i + 1) * 2])
+                                : static_cast<unsigned char>(buf[static_cast<size_t>(i + 1)]);
+                        if ((next & 0xC0) != 0x80) break;
+                        ++i;
+                    }
+                    index = kUnknownIndex;
+                }
+                const Rgba colour =
+                    isStyled
+                        ? roleColours[std::clamp(static_cast<int>(roleForStyle(language_, style)), 0, 16)]
+                        : defaultColour;
+                for (int cell = 0; cell < cells && column < maxColumn; ++cell, ++column) {
+                    drawGlyph(column * charWidth_, top, index, colour);
+                }
+            }
+        }
+    }
+
+    hasUnstyledRows_ = (blockEnd > endStyled);
+    cachedEndStyled_ = static_cast<long long>(endStyled);
+}
+
+namespace {
+
+int computeStartLine(int height, int charHeight, int firstVisibleLine, int lineCount,
+                     int visibleLines) {
+    const int rows = std::max(1, height / charHeight);
+    const int sliderRows = std::min(rows, std::max(1, visibleLines));
+    const int maxSliderTop =
+        std::max(0, std::min(height - sliderRows * charHeight,
+                             (lineCount - visibleLines) * charHeight));
+    const double ratio =
+        lineCount > visibleLines ? static_cast<double>(maxSliderTop) / (lineCount - visibleLines)
+                                 : 0.0;
+    const int sliderTop = static_cast<int>(firstVisibleLine * ratio);
+    return std::max(0, firstVisibleLine - sliderTop / charHeight);
+}
+
+}  // namespace
+
 void Minimap::rebuild(const RECT &rect, HWND editor, int firstVisibleLine, int visibleLines) {
     ensureAtlas();
     const int width = rect.right - rect.left;
@@ -183,94 +401,15 @@ void Minimap::rebuild(const RECT &rect, HWND editor, int firstVisibleLine, int v
 
     const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
     const int rows = std::max(1, height / charHeight_);
-
-    // MinimapLayout.create (minimap.ts:287-413), expressed in minimap rows.
-    const int sliderRows = std::min(rows, std::max(1, visibleLines));
-    const int maxSliderTop =
-        std::max(0, std::min(height - sliderRows * charHeight_,
-                             (lineCount - visibleLines) * charHeight_));
-    const double ratio =
-        lineCount > visibleLines ? static_cast<double>(maxSliderTop) / (lineCount - visibleLines)
-                                 : 0.0;
-    const int sliderTop = static_cast<int>(firstVisibleLine * ratio);
-    const int startLine = std::max(0, firstVisibleLine - sliderTop / charHeight_);
+    const int startLine = computeStartLine(height, charHeight_, firstVisibleLine, lineCount,
+                                           visibleLines);
 
     cachedStartLine_ = startLine;
     cachedFirstVisible_ = firstVisibleLine;
     cachedLines_ = lineCount;
     inkPixels_ = 0;
 
-    const int maxColumn = std::min(theme_.minimapMaxColumn,
-                                   std::max(1, width / std::max(1, charWidth_)));
-    std::vector<char> styled;
-    for (int row = 0; row < rows; ++row) {
-        const int line = startLine + row;
-        if (line >= lineCount) break;
-        const Sci_Position start =
-            static_cast<Sci_Position>(SendMessageW(editor, SCI_POSITIONFROMLINE,
-                                                   static_cast<WPARAM>(line), 0));
-        const Sci_Position end =
-            static_cast<Sci_Position>(SendMessageW(editor, SCI_GETLINEENDPOSITION,
-                                                   static_cast<WPARAM>(line), 0));
-        const int length = static_cast<int>(std::min<Sci_Position>(end - start, maxColumn * 4));
-        if (length <= 0) continue;
-        styled.assign(static_cast<size_t>(length) * 2 + 2, 0);
-        Sci_TextRangeFull range{};
-        range.chrg.cpMin = static_cast<Sci_PositionCR>(start);
-        range.chrg.cpMax = static_cast<Sci_PositionCR>(start + length);
-        range.lpstrText = styled.data();
-        SendMessageW(editor, SCI_GETSTYLEDTEXTFULL, 0, reinterpret_cast<LPARAM>(&range));
-
-        const int top = row * charHeight_;
-        int column = 0;
-        for (int i = 0; i < length && column < maxColumn; ++i) {
-            const unsigned char ch = static_cast<unsigned char>(styled[static_cast<size_t>(i) * 2]);
-            const int style = static_cast<unsigned char>(styled[static_cast<size_t>(i) * 2 + 1]);
-            if (ch == '\r' || ch == '\n') break;
-            int cells = 1;
-            int index = charIndex(ch);
-            if (ch == '\t') {
-                index = charIndex(' ');
-                cells = 4;
-            } else if (ch >= 0x80) {
-                // Multi-byte UTF-8 becomes the unknown glyph, like VS Code's
-                // UNKNOWN_CODE placeholder; skip the continuation bytes.
-                while (i + 1 < length &&
-                       (static_cast<unsigned char>(styled[static_cast<size_t>(i + 1) * 2]) &
-                        0xC0) == 0x80) {
-                    ++i;
-                }
-                index = kUnknownIndex;
-            }
-            const TokenRole role = roleForStyle(language_, style);
-            const Rgba colour = opaqueOver(theme_.token(role).foreground, background);
-            const uint8_t *glyph = atlas_.coverage.data() +
-                                   static_cast<size_t>(index) * charWidth_ * charHeight_;
-            for (int cell = 0; cell < cells && column < maxColumn; ++cell, ++column) {
-                const int left = column * charWidth_;
-                if (left + charWidth_ > width) break;
-                for (int y = 0; y < charHeight_; ++y) {
-                    const int py = top + y;
-                    if (py < 0 || py >= height) continue;
-                    for (int x = 0; x < charWidth_; ++x) {
-                        const int coverage = glyph[y * charWidth_ + x];
-                        if (coverage == 0) continue;
-                        const int px = left + x;
-                        uint32_t &pixel = pixels[py * width + px];
-                        ++inkPixels_;
-                        const int pr = static_cast<int>((pixel >> 16) & 0xFF);
-                        const int pg = static_cast<int>((pixel >> 8) & 0xFF);
-                        const int pb = static_cast<int>(pixel & 0xFF);
-                        const int nr = (colour.r * coverage + pr * (255 - coverage)) / 255;
-                        const int ng = (colour.g * coverage + pg * (255 - coverage)) / 255;
-                        const int nb = (colour.b * coverage + pb * (255 - coverage)) / 255;
-                        pixel = (0xFFu << 24) | (static_cast<uint32_t>(nr) << 16) |
-                                (static_cast<uint32_t>(ng) << 8) | static_cast<uint32_t>(nb);
-                    }
-                }
-            }
-        }
-    }
+    rasterizeRows(startLine, 0, rows, width, height, lineCount, editor);
     dirty_ = false;
 }
 
@@ -376,8 +515,60 @@ void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
     }
 
     const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
-    if (dirty_ || cachedFirstVisible_ != firstVisibleLine || cachedLines_ != lineCount ||
-        cachedStartLine_ < 0 || contentWidth_ != width || contentHeight_ != height) {
+    const int rows = std::max(1, height / charHeight_);
+    const int startLine =
+        computeStartLine(height, charHeight_, firstVisibleLine, lineCount, visibleLines);
+    const bool cacheValid = !dirty_ && contentWidth_ == width && contentHeight_ == height &&
+                            cachedLines_ == lineCount && cachedStartLine_ >= 0 &&
+                            content_.size() == static_cast<size_t>(width) * static_cast<size_t>(height);
+
+    if (cacheValid && cachedStartLine_ == startLine) {
+        if (hasUnstyledRows_) {
+            const long long endStyled =
+                static_cast<long long>(SendMessageW(editor, SCI_GETENDSTYLED, 0, 0));
+            if (endStyled > cachedEndStyled_) {
+                rebuild(rect, editor, firstVisibleLine, visibleLines);
+            }
+        }
+        cachedFirstVisible_ = firstVisibleLine;
+    } else if (cacheValid && std::abs(startLine - cachedStartLine_) < rows) {
+        const int delta = startLine - cachedStartLine_;
+        const int paintedRowsHeight = rows * charHeight_;
+        const Rgba background = opaqueOver(theme_.minimapBackground, theme_.editorBackground);
+        const uint32_t backgroundPixel = (0xFFu << 24) |
+                                         (static_cast<uint32_t>(background.r) << 16) |
+                                         (static_cast<uint32_t>(background.g) << 8) | background.b;
+        auto *pixels = content_.data();
+        if (delta > 0) {
+            const int shiftPx = delta * charHeight_;
+            const int keepPx = std::max(0, paintedRowsHeight - shiftPx);
+            if (keepPx > 0) {
+                std::memmove(pixels, pixels + static_cast<size_t>(shiftPx) * width,
+                             static_cast<size_t>(keepPx) * width * sizeof(uint32_t));
+            }
+            for (int y = keepPx; y < height; ++y) {
+                uint32_t *rowPtr = pixels + static_cast<size_t>(y) * width;
+                for (int x = 0; x < width; ++x) rowPtr[x] = backgroundPixel;
+            }
+            rasterizeRows(startLine, rows - delta, rows, width, height, lineCount, editor);
+        } else {
+            const int shiftRows = -delta;
+            const int shiftPx = shiftRows * charHeight_;
+            const int keepPx = std::max(0, paintedRowsHeight - shiftPx);
+            if (keepPx > 0) {
+                std::memmove(pixels + static_cast<size_t>(shiftPx) * width, pixels,
+                             static_cast<size_t>(keepPx) * width * sizeof(uint32_t));
+            }
+            const int clearEnd = std::min(height, shiftPx);
+            for (int y = 0; y < clearEnd; ++y) {
+                uint32_t *rowPtr = pixels + static_cast<size_t>(y) * width;
+                for (int x = 0; x < width; ++x) rowPtr[x] = backgroundPixel;
+            }
+            rasterizeRows(startLine, 0, shiftRows, width, height, lineCount, editor);
+        }
+        cachedStartLine_ = startLine;
+        cachedFirstVisible_ = firstVisibleLine;
+    } else {
         rebuild(rect, editor, firstVisibleLine, visibleLines);
     }
     if (contentWidth_ != width || contentHeight_ != height || !memBits_) return;

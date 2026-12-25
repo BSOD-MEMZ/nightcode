@@ -59,6 +59,8 @@ private:
 
     void ensureAtlas();
     void rebuild(const RECT &rect, HWND editor, int firstVisibleLine, int visibleLines);
+    void rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, int height,
+                       int lineCount, HWND editor);
 
     Theme theme_{};
     int dpi_ = 96;
@@ -90,6 +92,8 @@ private:
     int cachedStartLine_ = -1;
     int cachedFirstVisible_ = -1;
     int cachedLines_ = -1;
+    long long cachedEndStyled_ = -1;
+    bool hasUnstyledRows_ = false;
 };
 
 }  // namespace nc
