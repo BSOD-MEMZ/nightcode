@@ -354,8 +354,8 @@ int g_hoverGraphAction = -1;  // 0 = refresh, 1 = go to current
 // workbench.hover.delay). The tooltip is the shared HoverPanel, so keep track
 // of whether it currently belongs to the graph before hiding it.
 constexpr UINT_PTR kGraphHoverTimer = 57;
-constexpr UINT_PTR kDeferredLspTimer = 59;
-constexpr UINT_PTR kStandbyEditorTimer = 60;
+constexpr UINT_PTR kDeferredLspTimer = 71;
+constexpr UINT_PTR kStandbyEditorTimer = 72;
 HWND g_standbyEditor = nullptr;
 bool g_graphHoverVisible = false;
 int g_graphHoverShownRow = -1;
@@ -10369,27 +10369,13 @@ void paint() {
     // added later without anyone remembering to extend this list.
     const Layout layout = computeLayout(g_main);
     const bool editorOnScreen = g_editor != nullptr && !g_showWelcome;
-    HRGN clip = shellClipRegion(g_main, layout, client);
-    SelectClipRgn(dc, clip);
-    DeleteObject(clip);
-
-    if (FAILED(g_renderTarget->BindDC(dc, &client))) {
-        EndPaint(g_main, &ps);
-        return;
-    }
-
-    g_renderTarget->BeginDraw();
-    g_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
-
-    // Deliberately no full-client fill. Direct2D's DC render target does not
-    // honour the WS_CLIPCHILDREN exclusion the way GDI does, so painting the
-    // whole client also painted over the Scintilla child and every scroll
-    // produced a full-window flash. Each chrome region paints itself below.
     Layout l = layout;
-    // Dirty-rect culling: scroll-only invalidations (minimap + scrollbars) skip
-    // repainting the untouched Direct2D chrome panels.
-    RECT dirty = ps.rcPaint;
-    if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) dirty = client;
+
+    // Intersect the paint rect with the client area so Direct2D BindDC only
+    // touches the invalidated sub-rectangle instead of blitting unpainted
+    // pixels across the entire window.
+    RECT dirty{};
+    if (!IntersectRect(&dirty, &ps.rcPaint, &client)) dirty = client;
     auto needsPaint = [&dirty](const RECT &r) {
         return r.right > r.left && r.bottom > r.top &&
                dirty.left < r.right && dirty.right > r.left &&
@@ -10397,56 +10383,114 @@ void paint() {
     };
     const bool fullRepaint = (dirty.left <= client.left && dirty.top <= client.top &&
                               dirty.right >= client.right && dirty.bottom >= client.bottom);
-    if (!editorOnScreen && needsPaint(l.editor)) {
-        // No editor window exists yet (welcome page, or a folder open with no
-        // file): the region is not clipped out, so it has to be painted here.
-        fillRect(l.editor, g_theme.editorBackground);
-    }
-    if (needsPaint(l.menuBar)) paintMenuBar(l);
-    if (needsPaint(l.activityBar)) paintActivityBar(l);
-    if (needsPaint(l.sidebar)) paintSidebar(l);
-    // The tab strip paints its own background, so it must run whenever its rect is dirty.
-    if (needsPaint(l.tabStrip) || (g_split && needsPaint(l.tabStrip2))) paintTabStrip(l);
-    if (needsPaint(l.breadcrumbs)) paintBreadcrumbs(l);
-    if (g_showWelcome && needsPaint(l.editor)) {
-        paintWelcome(l);
-    } else if (g_tabs.empty() && needsPaint(l.editor)) {
-        // No tab at all: the empty editor group, not the welcome page.
-        paintEmptyEditorGroup(l);
-    }
-    if (needsPaint(l.scrollbar)) paintScrollbar(l);
-    if (needsPaint(l.hScroll)) paintHorizontalScrollbar(l);
-    if (needsPaint(l.sidebarScroll)) paintSidebarScrollbar(l);
-    if (l.panelSash.bottom > l.panelSash.top && needsPaint(l.panelSash)) {
-        fillRect(l.panelSash, g_theme.editorBackground);
-        if (g_terminalSashHover || g_terminalSashDrag) {
-            const int middle = (l.panelSash.top + l.panelSash.bottom) / 2;
-            RECT line{l.panelSash.left, middle - S(1), l.panelSash.right, middle + S(1)};
-            fillRect(line, g_theme.focusBorder);
-        }
-    }
-    auto paintSash = [&](const RECT &sash, bool hover) {
-        if (sash.right <= sash.left || sash.bottom <= sash.top || !needsPaint(sash)) return;
-        fillRect(sash, g_theme.editorBackground);
-        if (hover) {
-            const int middle = (sash.left + sash.right) / 2;
-            RECT line{middle - S(1), sash.top, middle + S(1), sash.bottom};
-            fillRect(line, g_theme.focusBorder);
-        }
-    };
-    paintSash(l.sidebarSash, g_sideBarSashHover || g_sashDrag == 1);
-    paintSash(l.chatSash, g_chatSashHover || g_sashDrag == 2);
-    if (g_split) paintSash(l.splitter, g_splitSashHover || g_sashDrag == 3);
     const bool statusDirty = needsPaint(l.statusBar);
-    if (statusDirty) paintStatusBar(l);
+    const bool minimapDirty = editorOnScreen && needsPaint(l.minimap);
+    const bool d2dDirty = (!editorOnScreen && needsPaint(l.editor)) ||
+                          needsPaint(l.menuBar) ||
+                          needsPaint(l.activityBar) ||
+                          needsPaint(l.sidebar) ||
+                          needsPaint(l.tabStrip) ||
+                          (g_split && needsPaint(l.tabStrip2)) ||
+                          needsPaint(l.breadcrumbs) ||
+                          needsPaint(l.scrollbar) ||
+                          needsPaint(l.hScroll) ||
+                          needsPaint(l.sidebarScroll) ||
+                          (l.panelSash.bottom > l.panelSash.top && needsPaint(l.panelSash)) ||
+                          needsPaint(l.sidebarSash) ||
+                          needsPaint(l.chatSash) ||
+                          (g_split && needsPaint(l.splitter)) ||
+                          statusDirty;
 
-    HRESULT hr = g_renderTarget->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
+    if (d2dDirty) {
+        HRGN d2dClip = shellClipRegion(g_main, layout, client);
+        if (d2dClip) {
+            if (HRGN dirtyRgn = CreateRectRgnIndirect(&dirty)) {
+                CombineRgn(d2dClip, d2dClip, dirtyRgn, RGN_AND);
+                DeleteObject(dirtyRgn);
+            }
+            // Exclude the GDI minimap so D2D never overwrites it before paintMinimap runs.
+            if (editorOnScreen && l.minimap.right > l.minimap.left &&
+                l.minimap.bottom > l.minimap.top) {
+                if (HRGN minimapRgn = CreateRectRgnIndirect(&l.minimap)) {
+                    CombineRgn(d2dClip, d2dClip, minimapRgn, RGN_DIFF);
+                    DeleteObject(minimapRgn);
+                }
+            }
+            SelectClipRgn(dc, d2dClip);
+            DeleteObject(d2dClip);
+        }
+
+        if (FAILED(g_renderTarget->BindDC(dc, &dirty))) {
+            EndPaint(g_main, &ps);
+            return;
+        }
+
+        g_renderTarget->BeginDraw();
+        g_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(
+            -static_cast<float>(dirty.left), -static_cast<float>(dirty.top)));
+        g_renderTarget->Clear(toD2D(g_theme.editorBackground));
+
+        if (!editorOnScreen && needsPaint(l.editor)) {
+            // No editor window exists yet (welcome page, or a folder open with no
+            // file): the region is not clipped out, so it has to be painted here.
+            fillRect(l.editor, g_theme.editorBackground);
+        }
+        if (needsPaint(l.menuBar)) paintMenuBar(l);
+        if (needsPaint(l.activityBar)) paintActivityBar(l);
+        if (needsPaint(l.sidebar)) paintSidebar(l);
+        // The tab strip paints its own background, so it must run whenever its rect is dirty.
+        if (needsPaint(l.tabStrip) || (g_split && needsPaint(l.tabStrip2))) paintTabStrip(l);
+        if (needsPaint(l.breadcrumbs)) paintBreadcrumbs(l);
+        if (g_showWelcome && needsPaint(l.editor)) {
+            paintWelcome(l);
+        } else if (g_tabs.empty() && needsPaint(l.editor)) {
+            // No tab at all: the empty editor group, not the welcome page.
+            paintEmptyEditorGroup(l);
+        }
+        if (needsPaint(l.scrollbar)) paintScrollbar(l);
+        if (needsPaint(l.hScroll)) paintHorizontalScrollbar(l);
+        if (needsPaint(l.sidebarScroll)) paintSidebarScrollbar(l);
+        if (l.panelSash.bottom > l.panelSash.top && needsPaint(l.panelSash)) {
+            fillRect(l.panelSash, g_theme.editorBackground);
+            if (g_terminalSashHover || g_terminalSashDrag) {
+                const int middle = (l.panelSash.top + l.panelSash.bottom) / 2;
+                RECT line{l.panelSash.left, middle - S(1), l.panelSash.right, middle + S(1)};
+                fillRect(line, g_theme.focusBorder);
+            }
+        }
+        auto paintSash = [&](const RECT &sash, bool hover) {
+            if (sash.right <= sash.left || sash.bottom <= sash.top || !needsPaint(sash)) return;
+            fillRect(sash, g_theme.editorBackground);
+            if (hover) {
+                const int middle = (sash.left + sash.right) / 2;
+                RECT line{middle - S(1), sash.top, middle + S(1), sash.bottom};
+                fillRect(line, g_theme.focusBorder);
+            }
+        };
+        paintSash(l.sidebarSash, g_sideBarSashHover || g_sashDrag == 1);
+        paintSash(l.chatSash, g_chatSashHover || g_sashDrag == 2);
+        if (g_split) paintSash(l.splitter, g_splitSashHover || g_sashDrag == 3);
+        if (statusDirty) paintStatusBar(l);
+
+        HRESULT hr = g_renderTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
+    }
 
     // The minimap is GDI (1x2 px character blits), so it is painted after the D2D
-    // chrome through the same DC.
-    if (editorOnScreen && needsPaint(l.minimap)) paintMinimap(layout, dc);
-    if (statusDirty) paintStatusBarGlyphs(layout, dc);
+    // chrome through the same DC with the clip region restored (including minimap).
+    if (minimapDirty || statusDirty) {
+        HRGN gdiClip = shellClipRegion(g_main, layout, client);
+        if (gdiClip) {
+            if (HRGN dirtyRgn = CreateRectRgnIndirect(&dirty)) {
+                CombineRgn(gdiClip, gdiClip, dirtyRgn, RGN_AND);
+                DeleteObject(dirtyRgn);
+            }
+            SelectClipRgn(dc, gdiClip);
+            DeleteObject(gdiClip);
+        }
+        if (minimapDirty) paintMinimap(layout, dc);
+        if (statusDirty) paintStatusBarGlyphs(layout, dc);
+    }
 
     // The D2D DC target resets the GDI clip, so a shell frame can cover the
     // child overlays that sit over the editor (find widget, command palette).
@@ -20736,12 +20780,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     const int updated = reinterpret_cast<SCNotification *>(nm)->updated;
                     const bool contentOrSelection =
                         updated == 0 || (updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION)) != 0;
+                    const bool vScrollOrContent =
+                        updated == 0 || (updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_CONTENT)) != 0;
+                    const bool hScrollOrContent =
+                        updated == 0 || (updated & (SC_UPDATE_H_SCROLL | SC_UPDATE_CONTENT)) != 0;
                     // Scrolling only moves the minimap slider and scrollbars; skip
-                    // heavy caret/occurrence/tag scans on pure scroll ticks.
-                    const Layout scrollLayout = computeLayout(g_main);
-                    InvalidateRect(g_main, &scrollLayout.minimap, FALSE);
-                    InvalidateRect(g_main, &scrollLayout.scrollbar, FALSE);
-                    InvalidateRect(g_main, &scrollLayout.hScroll, FALSE);
+                    // heavy caret/occurrence/tag scans on pure scroll ticks and
+                    // keep the invalidation rect tight to the affected strips.
+                    if (vScrollOrContent || hScrollOrContent) {
+                        const Layout scrollLayout = computeLayout(g_main);
+                        if (vScrollOrContent) {
+                            InvalidateRect(g_main, &scrollLayout.minimap, FALSE);
+                            InvalidateRect(g_main, &scrollLayout.scrollbar, FALSE);
+                        }
+                        if (hScrollOrContent) {
+                            InvalidateRect(g_main, &scrollLayout.hScroll, FALSE);
+                        }
+                    }
                     syncPreviewFromEditor();
                     if (ctrlHeld()) updateEditorLinks();
                     if (contentOrSelection) {
