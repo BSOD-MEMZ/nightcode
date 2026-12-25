@@ -8,7 +8,10 @@ using nc::InfobarSeverity;
 enum Command {
     Clone = 3000, CloneRecursive, AddRemote, RemoveRemote, RenameRemote, SetRemoteUrl, FetchAll,
     Stash, StashUntracked, StashStaged, StashView, StashApply, ApplyLatest, StashPop, PopLatest,
-    StashDrop, End
+    StashDrop, ShowLineBlame, LoadMoreCommits,
+    MergeAcceptCurrent, MergeAcceptIncoming, MergeAcceptBoth,
+    MergeAcceptAllCurrent, MergeAcceptAllIncoming, MergeAcceptAllBoth,
+    MergeNextConflict, MergePrevConflict, End
 };
 
 constexpr MenuEntry actions[] = {
@@ -20,7 +23,20 @@ constexpr MenuEntry actions[] = {
     {StashStaged, Str::GitStashStaged, L""}, {StashView, Str::GitStashView, L""},
     {StashApply, Str::GitStashApply, L""}, {ApplyLatest, Str::GitStashApplyLatest, L""},
     {StashPop, Str::GitStashPop, L""}, {PopLatest, Str::GitStashPopLatest, L""},
-    {StashDrop, Str::GitStashDrop, L""}
+    {StashDrop, Str::GitStashDrop, L""},
+    {ShowLineBlame, Str::GitShowLineBlame, L""},
+    {LoadMoreCommits, Str::GitLoadMoreCommits, L""}
+};
+
+constexpr MenuEntry mergeActions[] = {
+    {MergeAcceptCurrent, Str::MergeAcceptCurrent, L""},
+    {MergeAcceptIncoming, Str::MergeAcceptIncoming, L""},
+    {MergeAcceptBoth, Str::MergeAcceptBoth, L""},
+    {MergeAcceptAllCurrent, Str::MergeAcceptAllCurrent, L""},
+    {MergeAcceptAllIncoming, Str::MergeAcceptAllIncoming, L""},
+    {MergeAcceptAllBoth, Str::MergeAcceptAllBoth, L""},
+    {MergeNextConflict, Str::MergeNextConflict, L""},
+    {MergePrevConflict, Str::MergePrevConflict, L""}
 };
 
 void addCommands(std::vector<nc::PaletteItem> &items) {
@@ -31,12 +47,20 @@ void addCommands(std::vector<nc::PaletteItem> &items) {
         item.category = Str::GitCategory;
         items.push_back(std::move(item));
     }
+    for (const auto &action : mergeActions) {
+        nc::PaletteItem item;
+        item.command = action.command;
+        item.label = action.label;
+        item.category = Str::MergeConflictCategory;
+        items.push_back(std::move(item));
+    }
 }
 
 void showMenu(RECT anchor) {
     std::vector<nc::MenuItem> items;
     for (const auto &action : actions) {
-        if (action.command == AddRemote || action.command == Stash) items.push_back({0, L"", L""});
+        if (action.command == AddRemote || action.command == Stash || action.command == ShowLineBlame)
+            items.push_back({0, L"", L""});
         items.push_back({action.command, T(action.label), L""});
     }
     POINT point{anchor.left, anchor.bottom};
@@ -228,10 +252,109 @@ void pickStash(const std::wstring &repo, int command) {
     showChoiceQuickPick(T(prompt), std::move(rows));
 }
 
+void showLineBlame(const std::wstring &repo) {
+    if (!g_editor || g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size()))
+        return notify(InfobarSeverity::Info, T(Str::GitBlameNoFile));
+    const std::wstring rel = timelineRelativePath(repo, g_tabs[static_cast<size_t>(g_activeTab)].path);
+    if (rel.empty()) return notify(InfobarSeverity::Info, T(Str::GitBlameNoFile));
+    const auto pos = static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const int line = static_cast<int>(SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(pos), 0)) + 1;
+    std::wstring error;
+    const auto blames = nc::gitBlame(repo, rel, &error);
+    if (!error.empty()) return notify(InfobarSeverity::Error, error);
+    const nc::GitBlame *blame = nc::gitBlameAt(blames, line);
+    if (!blame || blame->uncommitted())
+        return notify(InfobarSeverity::Info, T(Str::GitBlameUncommitted));
+    const std::wstring shortHash = widen(blame->hash.substr(0, 8));
+    std::wstring label = blame->authorName;
+    if (!blame->subject.empty()) {
+        if (!label.empty()) label += L" \u2014 ";
+        label += blame->subject;
+    }
+    const std::wstring fullHash = widen(blame->hash);
+    const std::wstring placeholder = L"Line " + std::to_wstring(line) + L" \u00B7 " + shortHash;
+    std::vector<ChoiceQuickPickRow> rows;
+    rows.push_back({label, "git-commit", [repo, fullHash, shortHash] {
+        openMultiDiffTab(repo, fullHash, shortHash, {});
+    }});
+    showChoiceQuickPick(placeholder, std::move(rows));
+}
+
+void runMergeConflict(int command) {
+    if (!g_editor) return notify(InfobarSeverity::Info, T(Str::MergeNoConflicts));
+    const auto length = static_cast<size_t>(SendMessageW(g_editor, SCI_GETLENGTH, 0, 0));
+    std::string text(length, '\0');
+    if (length > 0) {
+        SendMessageW(g_editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
+                     reinterpret_cast<LPARAM>(text.data()));
+    }
+    const auto conflicts = nc::parseMergeConflicts(text);
+    if (conflicts.empty()) return notify(InfobarSeverity::Info, T(Str::MergeNoConflicts));
+    const auto pos = static_cast<size_t>(SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    if (command == MergeNextConflict || command == MergePrevConflict) {
+        size_t target = conflicts.front().start;
+        if (command == MergeNextConflict) {
+            bool found = false;
+            for (const auto &c : conflicts) {
+                if (c.start > pos) { target = c.start; found = true; break; }
+            }
+            if (!found) target = conflicts.front().start;
+        } else {
+            bool found = false;
+            for (auto it = conflicts.rbegin(); it != conflicts.rend(); ++it) {
+                if (it->start < pos) { target = it->start; found = true; break; }
+            }
+            if (!found) target = conflicts.back().start;
+        }
+        SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(target), 0);
+        SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+        return;
+    }
+    const auto choice = (command == MergeAcceptCurrent || command == MergeAcceptAllCurrent)
+        ? nc::MergeChoice::Current
+        : (command == MergeAcceptIncoming || command == MergeAcceptAllIncoming)
+            ? nc::MergeChoice::Incoming
+            : nc::MergeChoice::Both;
+    if (command >= MergeAcceptAllCurrent && command <= MergeAcceptAllBoth) {
+        SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+        for (auto it = conflicts.rbegin(); it != conflicts.rend(); ++it) {
+            const std::string rep = nc::mergeReplacement(text, *it, choice);
+            SendMessageW(g_editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(it->start),
+                         static_cast<LPARAM>(it->end));
+            SendMessageW(g_editor, SCI_REPLACETARGET, static_cast<WPARAM>(rep.size()),
+                         reinterpret_cast<LPARAM>(rep.c_str()));
+        }
+        SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+        refreshMergeConflictDecorations(g_editor);
+        return;
+    }
+    const nc::MergeConflict *active = nullptr;
+    for (const auto &c : conflicts) {
+        if (pos >= c.start && pos <= c.end) { active = &c; break; }
+    }
+    if (!active) return notify(InfobarSeverity::Info, T(Str::MergeCursorNotInConflict));
+    const std::string rep = nc::mergeReplacement(text, *active, choice);
+    SendMessageW(g_editor, SCI_BEGINUNDOACTION, 0, 0);
+    SendMessageW(g_editor, SCI_SETTARGETRANGE, static_cast<WPARAM>(active->start),
+                 static_cast<LPARAM>(active->end));
+    SendMessageW(g_editor, SCI_REPLACETARGET, static_cast<WPARAM>(rep.size()),
+                 reinterpret_cast<LPARAM>(rep.c_str()));
+    SendMessageW(g_editor, SCI_ENDUNDOACTION, 0, 0);
+    refreshMergeConflictDecorations(g_editor);
+}
+
 void run(int command) {
+    if (command >= MergeAcceptCurrent && command <= MergePrevConflict) return runMergeConflict(command);
+    if (command == LoadMoreCommits) {
+        if (g_gitGraph.loadMore()) {
+            InvalidateRect(g_main, nullptr, FALSE);
+        }
+        return;
+    }
     if (command == Clone || command == CloneRecursive) return cloneRepository(command == CloneRecursive);
     const auto repo = scmRepositoryRoot();
     if (repo.empty()) return notify(InfobarSeverity::Error, T(Str::GitNoRepo));
+    if (command == ShowLineBlame) return showLineBlame(repo);
     if (command == FetchAll) return startTransfer(repo);
     if (command >= AddRemote && command <= SetRemoteUrl) return editRemote(repo, command);
     if (command >= Stash && command <= StashStaged) return createStash(repo, command);

@@ -206,10 +206,13 @@ std::vector<GitCommit> parseGitLog(const std::string &text) {
     return commits;
 }
 
-std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error) {
+std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error,
+                              int skip) {
     std::vector<GitCommit> commits;
-    std::wstring args = L"log --topo-order -n " + std::to_wstring(count) +
-                        L" --pretty=format:" + kGitLogPrettyFormat;
+    std::wstring args = L"log --topo-order -n " + std::to_wstring(count);
+    if (skip > 0) args += L" --skip=" + std::to_wstring(skip);
+    args += L" --pretty=format:";
+    args += kGitLogPrettyFormat;
     std::string text;
     if (!runGit(repo, args, &text, error)) return commits;
     commits = parseGitLog(text);

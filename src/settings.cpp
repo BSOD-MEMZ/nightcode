@@ -273,6 +273,7 @@ std::string normalizeColorTheme(const std::string &value) {
     if (value == "dark_vs") return "Dark (Visual Studio)";
     if (value == "hc_black") return "Dark High Contrast";
     if (value == "hc_light") return "Light High Contrast";
+    if (value == "light_plus") return "Default Light+";
     return value;
 }
 
@@ -343,6 +344,57 @@ EditorSettings Settings::forLanguage(const std::string &vscodeLanguageId) const 
 
 bool Settings::load(std::string *error) { return loadFrom(settingsPath(), error); }
 
+bool applyParsedSettings(const Json &root, Settings *out, bool preserveRawRoot) {
+    if (preserveRawRoot) out->rawRoot = root.dump();
+    Json editorSection = Json::makeObject();
+    for (const auto &entry : root.objectValue) {
+        if (entry.first == "editor" && entry.second.isObject()) {
+            editorSection = entry.second;
+        }
+    }
+    if (const Json *workbench = root.find("workbench"); workbench && workbench->isObject()) {
+        if (const Json *theme = workbench->find("colorTheme"); theme && theme->isString()) {
+            out->colorTheme = normalizeColorTheme(theme->stringValue);
+        }
+    }
+    const Json *files = root.find("files");
+    if (files && files->isObject()) {
+        if (const Json *v = files->find("autoSave"); v && v->isString()) {
+            out->autoSave = autoSaveFromString(v->stringValue, out->autoSave);
+        }
+        if (const Json *v = files->find("autoSaveDelay"); v && v->type == Json::Type::Number) {
+            out->autoSaveDelay = clampInt(v, out->autoSaveDelay, 0, 100000);
+        }
+        if (const Json *v = files->find("saveConflictResolution"); v && v->isString()) {
+            out->saveConflictResolution = v->stringValue == "overwriteFileOnDisk"
+                                          ? SaveConflictResolution::OverwriteFileOnDisk
+                                          : SaveConflictResolution::AskUser;
+        }
+    }
+    for (const auto &entry : root.objectValue) {
+        if (entry.first.size() > 2 && entry.first.front() == '[' && entry.first.back() == ']' &&
+            entry.second.isObject()) {
+            const std::string languageId = entry.first.substr(1, entry.first.size() - 2);
+            collectRaw("", entry.second, &out->languageRaw[languageId]);
+        }
+    }
+    applyEditorSection(editorSection, &out->editor);
+    // Apply explicit VS Code keys last so stale nested defaults cannot mask them.
+    for (const auto &descriptor : settingDescriptors()) {
+        const Json *value = findDottedKey(root, descriptor.key);
+        if (!value) continue;
+        settingSet(out, descriptor.key, value->isString() ? value->stringValue : value->dump());
+    }
+    if (const auto *v = root.find("files.saveConflictResolution"); v && v->isString())
+        out->saveConflictResolution = v->stringValue == "overwriteFileOnDisk"
+            ? SaveConflictResolution::OverwriteFileOnDisk : SaveConflictResolution::AskUser;
+    out->languageOverrides.clear();
+    for (const auto &entry : out->languageRaw) {
+        out->languageOverrides[entry.first] = out->forLanguage(entry.first);
+    }
+    return true;
+}
+
 bool Settings::loadFrom(const std::wstring &path, std::string *error) {
     std::string text;
     if (!readFileUtf8(path, &text)) {
@@ -359,58 +411,34 @@ bool Settings::loadFrom(const std::wstring &path, std::string *error) {
         if (error) *error = parseError.empty() ? "settings.json is not an object" : parseError;
         return false;
     }
-    // Keep the original object: saveTo() overlays the keys this build owns on top
-    // of it, so settings that belong to VS Code extensions are not deleted when
-    // the Settings editor writes a value.
-    rawRoot = root.dump();
-    Json editorSection = Json::makeObject();
-    for (const auto &entry : root.objectValue) {
-        if (entry.first == "editor" && entry.second.isObject()) {
-            editorSection = entry.second;
-        }
+    return applyParsedSettings(root, this, /*preserveRawRoot=*/true);
+}
+
+bool Settings::applyOverlayFrom(const std::wstring &path, std::string *error) {
+    if (path.empty()) return true;
+    std::string text;
+    if (!readFileUtf8(path, &text)) {
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) return true;
+        if (error) *error = "Could not read workspace settings";
+        return false;
     }
-    if (const Json *workbench = root.find("workbench"); workbench && workbench->isObject()) {
-        if (const Json *theme = workbench->find("colorTheme"); theme && theme->isString()) {
-            colorTheme = normalizeColorTheme(theme->stringValue);
-        }
+    if (text.empty()) return true;
+    std::string parseError;
+    const Json root = Json::parse(text, &parseError);
+    if (!root.isObject()) {
+        if (error) *error = parseError.empty() ? "workspace settings.json is not an object" : parseError;
+        return false;
     }
-    const Json *files = root.find("files");    if (files && files->isObject()) {
-        if (const Json *v = files->find("autoSave"); v && v->isString()) {
-            autoSave = autoSaveFromString(v->stringValue, autoSave);
-        }
-        if (const Json *v = files->find("autoSaveDelay"); v && v->type == Json::Type::Number) {
-            autoSaveDelay = clampInt(v, autoSaveDelay, 0, 100000);
-        }
-        if (const Json *v = files->find("saveConflictResolution"); v && v->isString()) {
-            saveConflictResolution = v->stringValue == "overwriteFileOnDisk"
-                                          ? SaveConflictResolution::OverwriteFileOnDisk
-                                          : SaveConflictResolution::AskUser;
-        }
-    }
-    for (const auto &entry : root.objectValue) {
-        if (entry.first.size() > 2 && entry.first.front() == '[' && entry.first.back() == ']' &&
-            entry.second.isObject()) {
-            const std::string languageId = entry.first.substr(1, entry.first.size() - 2);
-            collectRaw("", entry.second, &languageRaw[languageId]);
-        }
-    }
-    applyEditorSection(editorSection, &editor);
-    // Apply explicit VS Code keys last so stale nested defaults cannot mask them.
-    for (const auto &descriptor : settingDescriptors()) {
-        const Json *value = findDottedKey(root, descriptor.key);
-        if (!value) continue;
-        settingSet(this, descriptor.key, value->isString() ? value->stringValue : value->dump());
-    }
-    if (const auto *v = root.find("files.saveConflictResolution"); v && v->isString())
-        saveConflictResolution = v->stringValue == "overwriteFileOnDisk"
-            ? SaveConflictResolution::OverwriteFileOnDisk : SaveConflictResolution::AskUser;
-    // `languageOverrides` is derived from the raw sections so the same code path
-    // (forLanguage) is used by the loader and by the editor.
-    languageOverrides.clear();
-    for (const auto &entry : languageRaw) {
-        languageOverrides[entry.first] = forLanguage(entry.first);
-    }
-    return true;
+    return applyParsedSettings(root, this, /*preserveRawRoot=*/false);
+}
+
+std::wstring Settings::workspaceSettingsPath(const std::wstring &workspaceDir) {
+    if (workspaceDir.empty()) return {};
+    std::wstring path = workspaceDir;
+    if (path.back() != L'\\' && path.back() != L'/') path.push_back(L'\\');
+    path += L".vscode\\settings.json";
+    return path;
 }
 
 std::wstring Settings::settingsPath() {
@@ -628,9 +656,9 @@ std::vector<SettingDescriptor> buildDescriptors() {
     addEnum("workbench.colorTheme", Str::SettingColorThemeLabel,
             Str::SettingColorThemeDescription, kWorkbench, "Appearance",
             {L"Default Dark+", L"Default Dark Modern", L"Dark (Visual Studio)",
-             L"Dark High Contrast", L"Light High Contrast"},
+             L"Dark High Contrast", L"Light High Contrast", L"Default Light+"},
             {"Default Dark+", "Default Dark Modern", "Dark (Visual Studio)",
-             "Dark High Contrast", "Light High Contrast"});
+             "Dark High Contrast", "Light High Contrast", "Default Light+"});
     add("workbench.tree.indent", SettingNumber, Str::SettingIndentLabel,
         Str::SettingIndentDescription, kWorkbench, "Appearance");
     // Text Editor / Files (files.* belongs to the Text Editor TOC, not Features)

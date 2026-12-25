@@ -139,6 +139,21 @@ int main() {
     check(remoteLanes[0].output[0].color == nc::kLaneColorRemote,
           "swimlanes: a remote ref colours its lane purple");
 
+    // Pagination via skip parameter against the current repository (if it has >= 4 commits).
+    {
+        std::wstring err;
+        const auto allFour = nc::gitLog(L".", 4, &err);
+        if (err.empty() && allFour.size() == 4) {
+            const auto page1 = nc::gitLog(L".", 2, &err, 0);
+            const auto page2 = nc::gitLog(L".", 2, &err, 2);
+            check(page1.size() == 2 && page2.size() == 2,
+                  "pagination: two pages of size 2 returned");
+            check(page1[0].hash == allFour[0].hash && page1[1].hash == allFour[1].hash &&
+                      page2[0].hash == allFour[2].hash && page2[1].hash == allFour[3].hash,
+                  "pagination: skip returns disjoint commits in order");
+        }
+    }
+
     if (failures == 0) {
         std::printf("all git graph tests passed\n");
         return 0;

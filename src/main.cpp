@@ -95,6 +95,7 @@
 #include "diffview.hpp"
 #include "scm.hpp"
 #include "scmview.hpp"
+#include "mergeconflict.hpp"
 #include "search.hpp"
 #include "searchview.hpp"
 #include "settings.hpp"
@@ -546,6 +547,22 @@ std::vector<nc::LspDiagnostic> g_lineDiagnostics;
 // Every diagnostic the server reported for the active file, so the code-action
 // request can hand the caret line's diagnostics back to the server.
 std::vector<nc::LspDiagnostic> g_lspDiagnostics;
+struct CachedFileDiagnostics {
+    std::wstring path;
+    std::vector<nc::LspDiagnostic> items;
+};
+std::map<std::wstring, CachedFileDiagnostics> g_lspDiagnosticsByFile;
+std::wstring lowerPathKey(const std::wstring &path) {
+    std::wstring key = path;
+    for (wchar_t &c : key) {
+        if (c == L'/') c = L'\\';
+        else c = static_cast<wchar_t>(towlower(c));
+    }
+    return key;
+}
+void renderDiagnosticsForActiveEditor();
+void configureMergeConflictMarkers(HWND editor);
+void refreshMergeConflictDecorations(HWND editor);
 void buildCodeActionPalette();
 void openCodeActions();
 void openPalette();
@@ -736,6 +753,7 @@ void showDisplayLanguagePicker();
 void applyDisplayLanguage(nc::Language language);
 void openSettingsFile();
 void openSettingsEditor();
+void applySettingsToTheme();
 void applySettingsToEditors();
 void scmReload();
 void scmCommit();
@@ -2570,6 +2588,8 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     SendMessageW(editor, SCI_CALLTIPSETFORE,
                  static_cast<WPARAM>(g_theme.editorForeground.colorref()), 0);
 
+    configureMergeConflictMarkers(editor);
+
     // Line height: VS Code targets fontSize * GOLDEN_LINE_HEIGHT_RATIO, but
     // SCI_SETEXTRAASCENT/SCI_SETEXTRADESCENT makes Scintilla 5.6.9 with the
     // DirectWrite surface render an empty view here (reproduced with the ratio
@@ -2577,6 +2597,77 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     // tokens.json and left unapplied until the cause is understood.
 
     InvalidateRect(editor, nullptr, TRUE);
+}
+
+constexpr int kMarkerMergeCurrentHeader = 16;
+constexpr int kMarkerMergeCurrentContent = 17;
+constexpr int kMarkerMergeIncomingHeader = 18;
+constexpr int kMarkerMergeIncomingContent = 19;
+
+COLORREF blendTintOver(nc::Rgba bg, int r, int g, int b, int alpha) {
+    const int inv = 255 - alpha;
+    const int outR = (r * alpha + bg.r * inv) / 255;
+    const int outG = (g * alpha + bg.g * inv) / 255;
+    const int outB = (b * alpha + bg.b * inv) / 255;
+    return RGB(outR, outG, outB);
+}
+
+void configureMergeConflictMarkers(HWND editor) {
+    if (!editor) return;
+    const nc::Rgba bg = g_theme.editorBackground;
+    struct Def {
+        int num;
+        int r, g, b, a;
+    };
+    const Def defs[] = {
+        {kMarkerMergeCurrentHeader, 0x40, 0xC8, 0xAE, 0x66},
+        {kMarkerMergeCurrentContent, 0x40, 0xC8, 0xAE, 0x26},
+        {kMarkerMergeIncomingHeader, 0x40, 0xA6, 0xFF, 0x66},
+        {kMarkerMergeIncomingContent, 0x40, 0xA6, 0xFF, 0x26},
+    };
+    for (const auto &d : defs) {
+        SendMessageW(editor, SCI_MARKERDEFINE, d.num, SC_MARK_BACKGROUND);
+        SendMessageW(editor, SCI_MARKERSETBACK, d.num,
+                     static_cast<LPARAM>(blendTintOver(bg, d.r, d.g, d.b, d.a)));
+    }
+}
+
+void refreshMergeConflictDecorations(HWND editor) {
+    if (!editor) return;
+    for (int m : {kMarkerMergeCurrentHeader, kMarkerMergeCurrentContent,
+                  kMarkerMergeIncomingHeader, kMarkerMergeIncomingContent}) {
+        SendMessageW(editor, SCI_MARKERDELETEALL, m, 0);
+    }
+    const auto length = static_cast<size_t>(SendMessageW(editor, SCI_GETLENGTH, 0, 0));
+    if (length == 0 || length > 4u * 1024u * 1024u) return;
+    std::string text(length, '\0');
+    SendMessageW(editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
+                 reinterpret_cast<LPARAM>(text.data()));
+    if (text.find("<<<<<<<") == std::string::npos) return;
+    const auto conflicts = nc::parseMergeConflicts(text);
+    auto lineOf = [editor](size_t pos) {
+        return static_cast<int>(SendMessageW(editor, SCI_LINEFROMPOSITION,
+                                             static_cast<WPARAM>(pos), 0));
+    };
+    for (const auto &c : conflicts) {
+        const int headerLine = lineOf(c.start);
+        SendMessageW(editor, SCI_MARKERADD, headerLine, kMarkerMergeCurrentHeader);
+        const int curStart = lineOf(c.currentStart);
+        const int curEnd = lineOf(c.currentEnd);
+        for (int line = curStart; line < curEnd; ++line) {
+            SendMessageW(editor, SCI_MARKERADD, line, kMarkerMergeCurrentContent);
+        }
+        const int incStart = lineOf(c.incomingStart);
+        const int incEnd = lineOf(c.incomingEnd);
+        for (int line = incStart; line < incEnd; ++line) {
+            SendMessageW(editor, SCI_MARKERADD, line, kMarkerMergeIncomingContent);
+        }
+        const size_t footerPos = c.end > 0 ? c.end - 1 : c.incomingEnd;
+        const int footerLine = lineOf(footerPos);
+        if (footerLine >= incStart) {
+            SendMessageW(editor, SCI_MARKERADD, footerLine, kMarkerMergeIncomingHeader);
+        }
+    }
 }
 
 void applyThemeToEditor() { applyThemeToEditorFor(g_editor, activeLanguage()); }
@@ -6613,11 +6704,13 @@ void scmRunAndReload(const nc::GitResult &result, const wchar_t *successMessage)
         if (newline != std::wstring::npos) first = first.substr(0, newline);
         if (first.empty()) first = nc::T(nc::Str::CommitFailed);
         g_statusMessage = first;
+        g_terminal.appendOutput(L"Git", L"ERROR: " + first);
         // VS Code reports a failed git operation as an error notification, not
         // only in the status bar.
         notify(nc::InfobarSeverity::Error, first);
     } else if (successMessage) {
         g_statusMessage = successMessage;
+        g_terminal.appendOutput(L"Git", successMessage);
     }
     scmReload();
     updateTitle();
@@ -10224,6 +10317,13 @@ void activateTab(int index) {
     g_dirty = target.dirty;
     g_minimap.invalidate();
     syncLspToActiveTab();
+    {
+        const auto it = g_lspDiagnosticsByFile.find(lowerPathKey(g_filePath));
+        g_lspDiagnostics = (it != g_lspDiagnosticsByFile.end()) ? it->second.items
+                                                                : std::vector<nc::LspDiagnostic>{};
+        renderDiagnosticsForActiveEditor();
+    }
+    refreshMergeConflictDecorations(g_editor);
     if (target.mode == EditorDiff && target.diffMulti) {
         outlineActiveFileChanged(L"");
     } else {
@@ -11036,6 +11136,7 @@ bool ensureLspFor(nc::LanguageId language) {
     g_lspCodeActions.clear();
     g_lspSymbols.clear();
     g_lspDiagnostics.clear();
+    g_lspDiagnosticsByFile.clear();
     g_lineDiagnostics.clear();
     g_problems.clear();
     g_lspStarted = false;
@@ -11073,8 +11174,10 @@ bool ensureLspFor(nc::LanguageId language) {
         wchar_t failed[512]{};
         swprintf_s(failed, nc::T(nc::Str::LspStartFailed), def.display);
         g_statusMessage = failed;
+        g_terminal.appendOutput(L"LSP", std::wstring(failed) + L" (" + commandLine + L")");
         return false;
     }
+    g_terminal.appendOutput(L"LSP", L"Started " + std::wstring(def.display) + L": " + commandLine);
     g_lspStarted = true;
     SetTimer(g_main, 9, 40, nullptr);
     return true;
@@ -11105,56 +11208,66 @@ bool lspHandlesPath(const std::wstring &path) {
 
 // Paints clangd's diagnostics as squiggles through a Scintilla indicator, and
 // keeps the status bar counters in sync for the active file.
-void applyDiagnostics(const nc::LspEvents &events) {
-    if (!g_editor || events.diagnostics.empty()) return;
-
+void renderDiagnosticsForActiveEditor() {
+    if (!g_editor) return;
     const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
     SendMessageW(g_editor, SCI_SETINDICATORCURRENT, 8, 0);
     SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+    for (const nc::LspDiagnostic &diagnostic : g_lspDiagnostics) {
+        const Sci_Position lineStart = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE,
+                         static_cast<WPARAM>(diagnostic.line), 0));
+        const Sci_Position lineEnd = static_cast<Sci_Position>(
+            SendMessageW(g_editor, SCI_GETLINEENDPOSITION,
+                         static_cast<WPARAM>(diagnostic.line), 0));
+        if (lineStart < 0 || lineEnd < lineStart) continue;
+
+        const std::string lineText = lineUtf8(diagnostic.line);
+        const int startByte = nc::LspClient::utf16ToByteOffset(lineText, diagnostic.startChar);
+        int endByte = nc::LspClient::utf16ToByteOffset(lineText, diagnostic.endChar);
+        if (endByte <= startByte) endByte = startByte + 1;
+
+        const Sci_Position start = lineStart + startByte;
+        const Sci_Position end = std::min<Sci_Position>(lineStart + endByte, lineEnd);
+        if (end > start) {
+            SendMessageW(g_editor, SCI_INDICATORFILLRANGE,
+                         static_cast<WPARAM>(start),
+                         static_cast<LPARAM>(end - start));
+        }
+    }
+}
+
+void applyDiagnostics(const nc::LspEvents &events) {
+    if (!g_editor || events.diagnostics.empty()) return;
+
+    for (const auto &entry : events.diagnostics) {
+        const std::wstring key = lowerPathKey(entry.first);
+        g_lspDiagnosticsByFile[key] = CachedFileDiagnostics{entry.first, entry.second};
+    }
 
     int errors = 0;
     int warnings = 0;
     int infos = 0;
     g_problems.clear();
-    g_lspDiagnostics.clear();
-    for (const auto &entry : events.diagnostics) {
-        const bool active = _wcsicmp(entry.first.c_str(), g_filePath.c_str()) == 0;
-        if (active) g_lspDiagnostics = entry.second;
-        for (const nc::LspDiagnostic &diagnostic : entry.second) {
+    for (const auto &kv : g_lspDiagnosticsByFile) {
+        for (const nc::LspDiagnostic &diagnostic : kv.second.items) {
             if (diagnostic.severity == 1) ++errors;
             if (diagnostic.severity == 2) ++warnings;
             if (diagnostic.severity == 3) ++infos;
             nc::TerminalPanel::Problem problem;
-            problem.file = entry.first;
+            problem.file = kv.second.path;
             problem.line = diagnostic.line + 1;
             problem.column = diagnostic.startChar + 1;
             problem.severity = diagnostic.severity;
             problem.message = widen(diagnostic.message);
             g_problems.push_back(std::move(problem));
-            if (!active) continue;
-
-            const Sci_Position lineStart = static_cast<Sci_Position>(
-                SendMessageW(g_editor, SCI_POSITIONFROMLINE,
-                             static_cast<WPARAM>(diagnostic.line), 0));
-            const Sci_Position lineEnd = static_cast<Sci_Position>(
-                SendMessageW(g_editor, SCI_GETLINEENDPOSITION,
-                             static_cast<WPARAM>(diagnostic.line), 0));
-            if (lineStart < 0 || lineEnd < lineStart) continue;
-
-            const std::string lineText = lineUtf8(diagnostic.line);
-            const int startByte = nc::LspClient::utf16ToByteOffset(lineText, diagnostic.startChar);
-            int endByte = nc::LspClient::utf16ToByteOffset(lineText, diagnostic.endChar);
-            if (endByte <= startByte) endByte = startByte + 1;
-
-            const Sci_Position start = lineStart + startByte;
-            const Sci_Position end = std::min<Sci_Position>(lineStart + endByte, lineEnd);
-            if (end > start) {
-                SendMessageW(g_editor, SCI_INDICATORFILLRANGE,
-                             static_cast<WPARAM>(start),
-                             static_cast<LPARAM>(end - start));
-            }
         }
     }
+    const auto activeIt = g_lspDiagnosticsByFile.find(lowerPathKey(g_filePath));
+    g_lspDiagnostics = (activeIt != g_lspDiagnosticsByFile.end()) ? activeIt->second.items
+                                                                  : std::vector<nc::LspDiagnostic>{};
+    renderDiagnosticsForActiveEditor();
+
     g_diagnosticErrors = errors;
     g_diagnosticWarnings = warnings;
     g_diagnosticInfos = infos;
@@ -14036,6 +14149,7 @@ void reportSaveFailure(const std::wstring &path, DWORD error) {
     message += L"': ";
     message += reason;
     notify(nc::InfobarSeverity::Error, message);
+    g_terminal.appendOutput(L"Files", message);
     g_statusMessage = message;
     InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -17380,6 +17494,19 @@ void openWorkspaceFolder(const std::wstring &path) {
     if (path.empty()) return;
 
     g_rootDir = path;
+    g_terminal.appendOutput(L"NightCode", L"Opened workspace: " + path);
+    {
+        nc::Settings fresh;
+        std::string err;
+        fresh.load(&err);
+        std::string wsErr;
+        if (!fresh.applyOverlayFrom(nc::Settings::workspaceSettingsPath(path), &wsErr) && !wsErr.empty()) {
+            g_terminal.appendOutput(L"Settings", widen(wsErr));
+        }
+        g_settings = std::move(fresh);
+        applySettingsToTheme();
+        applySettingsToEditors();
+    }
     if (!g_sessionDisabled) nc::rememberRecentFolder(path);
     g_expanded.clear();
     rebuildTree();
@@ -20098,6 +20225,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         // not; drop them and let the next Ctrl/scroll rebuild.
                         clearEditorLinks();
                         updateOccurrenceHighlight();
+                        if (nm->hwndFrom == g_editor) {
+                            refreshMergeConflictDecorations(g_editor);
+                        }
                         // Rename the matching tag after the edit lands; the work is
                         // posted because Scintilla must not be edited re-entrantly
                         // from its own SCN_MODIFIED.

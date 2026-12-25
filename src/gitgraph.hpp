@@ -98,7 +98,8 @@ inline constexpr wchar_t kGitLogPrettyFormat[] =
 // Decodes the output of `git log --pretty=format:<kGitLogPrettyFormat>`.
 std::vector<GitCommit> parseGitLog(const std::string &text);
 
-std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error);
+std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error,
+                              int skip = 0);
 
 // `git show --numstat` for one commit, summed into the file/insertion/deletion
 // counts the history-item hover shows. Reads only numbers, so it is independent

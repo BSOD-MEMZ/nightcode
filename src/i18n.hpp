@@ -65,8 +65,6 @@ enum class Str {
     AskCopilot,
     NewChat,
     SendMessage,
-    ChatMockReply,
-    InlineChatMockReply,
     ChatContext,
     ChatWelcome,
     ChatTitle,
@@ -691,6 +689,21 @@ enum class Str {
     // Editor tab context menu: editor.contribution.ts closeAllSaved / closeAll.
     CloseSaved,
     CloseAllInGroup,
+    MergeConflictCategory,
+    MergeAcceptCurrent,
+    MergeAcceptIncoming,
+    MergeAcceptBoth,
+    MergeAcceptAllCurrent,
+    MergeAcceptAllIncoming,
+    MergeAcceptAllBoth,
+    MergeNextConflict,
+    MergePrevConflict,
+    MergeNoConflicts,
+    MergeCursorNotInConflict,
+    GitShowLineBlame,
+    GitBlameUncommitted,
+    GitBlameNoFile,
+    GitLoadMoreCommits,
     Count
 };
 

@@ -213,6 +213,58 @@ int main() {
         DeleteFileW(mergePath.c_str());
     }
 
+    // Workspace .vscode/settings.json overlay overrides values without mutating rawRoot.
+    {
+        const std::wstring wsPath = nc::Settings::workspaceSettingsPath(L"C:\\repo\\app");
+        check(wsPath == L"C:\\repo\\app\\.vscode\\settings.json", "workspaceSettingsPath appends .vscode/settings.json");
+        const std::wstring wsPathSlash = nc::Settings::workspaceSettingsPath(L"C:\\repo\\app\\");
+        check(wsPathSlash == L"C:\\repo\\app\\.vscode\\settings.json", "workspaceSettingsPath handles trailing slash");
+
+        const std::wstring userPath = std::wstring(directory) + L"nightcode-user-ws-test.json";
+        const std::wstring overlayPath = std::wstring(directory) + L"nightcode-overlay-ws-test.json";
+        {
+            const std::string userJson = R"({"editor.tabSize":4,"ext.userOnly":true})";
+            HANDLE file = CreateFileW(userPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD written = 0;
+            WriteFile(file, userJson.data(), static_cast<DWORD>(userJson.size()), &written, nullptr);
+            CloseHandle(file);
+        }
+        {
+            const std::string overlayJson = R"({
+                "editor.tabSize": 2,
+                "editor.insertSpaces": false,
+                "[python]": { "editor.tabSize": 8 },
+                "ext.workspaceOnly": 123
+            })";
+            HANDLE file = CreateFileW(overlayPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            DWORD written = 0;
+            WriteFile(file, overlayJson.data(), static_cast<DWORD>(overlayJson.size()), &written, nullptr);
+            CloseHandle(file);
+        }
+        nc::Settings ws;
+        std::string wsErr;
+        check(ws.loadFrom(userPath, &wsErr), "user settings load before workspace overlay");
+        const std::string origRaw = ws.rawRoot;
+        check(ws.applyOverlayFrom(overlayPath + L".missing", &wsErr), "missing workspace overlay succeeds");
+        check(ws.applyOverlayFrom(overlayPath, &wsErr), "workspace overlay parses");
+        check(ws.editor.tabSize == 2 && !ws.editor.insertSpaces, "workspace overlay overrides base editor settings");
+        check(ws.forLanguage("python").tabSize == 8, "workspace overlay applies [language] override");
+        check(ws.rawRoot == origRaw, "workspace overlay does not mutate rawRoot");
+
+        // Verify Default Light+ normalization.
+        nc::Settings lightTheme;
+        std::string lightVal;
+        check(nc::settingSet(&lightTheme, "workbench.colorTheme", "light_plus") &&
+                  nc::settingGet(lightTheme, "workbench.colorTheme", &lightVal) &&
+                  lightVal == "Default Light+",
+              "light_plus normalises to Default Light+");
+
+        DeleteFileW(userPath.c_str());
+        DeleteFileW(overlayPath.c_str());
+    }
+
     // Indentation guessing.
     int tabSize = 0;
     bool insertSpaces = false;

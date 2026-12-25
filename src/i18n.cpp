@@ -333,16 +333,6 @@ constexpr Entry kStrings[] = {
      L"发送",
      L"傳送",
      L"送信"}, // SendMessage
-    {L"Mock reply: the chat backend is not connected yet. This bubble proves the frontend shell, not a "
-     L"model answer.",
-     L"模拟回复：聊天后端尚未接入。这条消息只用于验证前端壳子，不是模型回答。",
-     L"模擬回覆：聊天後端尚未連線。此泡泡僅用於驗證前端外殼，不是模型回答。",
-     L"モック返信: チャット バックエンドはまだ接続されていません。このバブルはフロントエンドのシェルを証明するためのもので、モデルの回答ではありません。"}, // ChatMockReply
-    {L"Mock inline reply: the backend is not connected. Wire an OpenAI-compatible endpoint to replace "
-     L"this text.",
-     L"模拟内联回复：后端尚未接入。接入 OpenAI 兼容端点后替换这段文字。",
-     L"模擬內嵌回覆：後端尚未連線。請接入 OpenAI 相容端點以取代此文字。",
-     L"モックのインライン返信: バックエンドは接続されていません。このテキストを置き換えるには OpenAI 互換エンドポイントを接続してください。"}, // InlineChatMockReply
     {L"Current file",
      L"当前文件",
      L"目前檔案",
@@ -2603,6 +2593,66 @@ constexpr Entry kStrings[] = {
      L"全部关闭",
      L"全部關閉",
      L"すべて閉じる"}, // CloseAllInGroup
+    {L"Merge Conflict",
+     L"合并冲突",
+     L"合併衝突",
+     L"マージの競合"}, // MergeConflictCategory
+    {L"Accept Current",
+     L"采用当前更改",
+     L"採用目前變更",
+     L"現在の変更を採用"}, // MergeAcceptCurrent
+    {L"Accept Incoming",
+     L"采用传入更改",
+     L"採用傳入變更",
+     L"入力側の変更を採用"}, // MergeAcceptIncoming
+    {L"Accept Both",
+     L"保留双方更改",
+     L"保留雙方變更",
+     L"両方の変更を採用"}, // MergeAcceptBoth
+    {L"Accept All Current",
+     L"全部采用当前更改",
+     L"全部採用目前變更",
+     L"現在の変更をすべて採用"}, // MergeAcceptAllCurrent
+    {L"Accept All Incoming",
+     L"全部采用传入更改",
+     L"全部採用傳入變更",
+     L"入力側の変更をすべて採用"}, // MergeAcceptAllIncoming
+    {L"Accept All Both",
+     L"全部保留双方更改",
+     L"全部保留雙方變更",
+     L"両方の変更をすべて採用"}, // MergeAcceptAllBoth
+    {L"Next Conflict",
+     L"下一个冲突",
+     L"下一個衝突",
+     L"次の競合"}, // MergeNextConflict
+    {L"Previous Conflict",
+     L"上一个冲突",
+     L"上一個衝突",
+     L"前の競合"}, // MergePrevConflict
+    {L"No merge conflicts found in this file.",
+     L"此文件中未找到合并冲突。",
+     L"此檔案中未找到合併衝突。",
+     L"このファイルにマージの競合は見つかりませんでした。"}, // MergeNoConflicts
+    {L"Cursor is not inside a merge conflict.",
+     L"光标不在合并冲突区域内。",
+     L"游標不在合併衝突區域內。",
+     L"カーソルはマージの競合内にありません。"}, // MergeCursorNotInConflict
+    {L"Show Line Blame",
+     L"显示当前行 Blame",
+     L"顯示目前行 Blame",
+     L"現在行の Blame を表示"}, // GitShowLineBlame
+    {L"Not Committed Yet",
+     L"尚未提交",
+     L"尚未提交",
+     L"未コミット"}, // GitBlameUncommitted
+    {L"Save the file inside a Git repository first.",
+     L"请先在 Git 仓库中保存文件。",
+     L"請先在 Git 儲存庫中儲存檔案。",
+     L"先に Git リポジトリ内にファイルを保存してください。"}, // GitBlameNoFile
+    {L"Load More Commits",
+     L"加载更多提交",
+     L"載入更多提交",
+     L"さらにコミットを読み込む"}, // GitLoadMoreCommits
 };
 
 Language g_language = Language::English;
