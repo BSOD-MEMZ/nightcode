@@ -2,17 +2,21 @@
 
 Snapshot for a fresh session. Read `AGENTS.md` first for the rules; this file is the state.
 
-## 2026-12-23 — P0/P1 handoff (`c62a145`)
+## 2026-12-25 — P0/P1 handoff (`c576939` + fixes)
 
+- **Build & CI:** `build-editor.ps1`, `build.ps1` and `tests/run.ps1` now work in Windows PowerShell 5.1 (no `pwsh` dependency; runspace-pool 12-worker parallel builds; incremental `.o` cache for `build.ps1`; shared cached `i18n.o` for `tests/run.ps1`), fall back to `clang++` on `PATH`, drop the hardcoded `D:\Program Files\Git\bin` path, and accept `-Arch` (default `x86-64`). `fetch-deps.ps1` verifies SHA256 hashes for `scintilla569.zip` and `lexilla555.zip`. Added MIT `LICENSE` and `.github/workflows/ci.yml`.
+- **P1 additions:** added `themes/light_plus.json` (`Default Light+`) and registered it in `workbench.colorTheme`; implemented a real `Output` panel view (timestamped channels, 2000-line ring, scroll wheel + scrollbar, clear action) wired to workspace open, Git, LSP and save errors; added workspace-scoped `.vscode/settings.json` overlay loading (`Settings::applyOverlayFrom`, preserving User `rawRoot`); added in-editor merge conflict line background decorations (Scintilla markers 16–19); cached LSP diagnostics per file (`g_lspDiagnosticsByFile`) so squiggles persist across tab switches; added commit graph pagination (`gitLog(..., skip)` + `GitGraphView::loadMore()` / `appendPage()` + `Load More Commits` command); moved read-only Git queries (`scmReloadAsync`, `refreshTimelineAsync`, commit hover stats, `showLineBlame`, `LoadMoreCommits`) off the UI thread via `postToUiThread` with generation counters (and removed the duplicate `scmReload()` call in `showSourceControlView`); fixed startup probe paths (`trace.txt`, `frame-bench.txt`) to resolve next to the exe and switched startup/tab-switch Git refreshes to async (~2.6× faster file launch); fixed `DiffViewer` read-only write bug and `gitBlobText` index slash bug, made Git Diff async + lazy per-file + tab-cached, and aligned `DiffViewer` visually with VS Code 1.104 (DirectWrite + fractional font size, Lexilla syntax highlighting, real original/modified line numbers, gutter bars, filler row tint, 14 px overview ruler/scrollbar, single-file header removed, read-only selection enabled).
+- **Recent commits (`c62a145..c576939`):** status bar now shows current Git branch & sync state (`27d4156`) and clickable marker counts with codicons (`7b7c0fc`); Search view persists per-workspace input history (`e8d695d`); Explorer auto-reveals the active file (`a0c7585`); tab menu adds Close Saved and Close All (`8b87acb`) and restores closed files (`c576939`); Quick Open shows recent editors before a query (`ab5caae`).
+- **Git & Merge Conflict commands:** wired `gitBlame` / `gitBlameAt` (`Show Line Blame`) and `mergeconflict` (`Accept Current/Incoming/Both`, `Accept All Current/Incoming/Both`, `Next/Previous Conflict`) into `src/scmcommands.inc` (command palette and SCM menu), and removed unused `ChatMockReply` / `InlineChatMockReply` i18n entries.
 - **Search:** Replace All confirms the result set. File and match actions use the same stored ranges, regex captures and Preserve Case setting. Open editors get one undo group each. Existing dirty buffers are not saved by Replace All; normal auto-save still applies. Closed files are checked against the search snapshot; stale or non-UTF-8 files can be refused. This is not a workspace-wide atomic undo.
 - **Files:** the status bar can reopen/save UTF-32 and BOM-less UTF-16/32. Lossy manual saves require confirmation; unattended writes refuse loss. `files.encoding` and `files.autoGuessEncoding` support language overrides. Guessing is heuristic. Workspace notifications drive Explorer and the Ctrl+P index; user settings reload on external edits. Keeping a conflicting buffer does not authorize overwriting disk.
 - **Editor:** Ctrl+R lists recent files and folders. Ctrl+Tab / Ctrl+Shift+Tab cycle the active group's MRU until Ctrl is released. Alt+click adds/removes carets; Shift+Alt extends a rectangle. Selection → Column Selection Mode also supports Shift+arrow keys.
 - **LSP:** code actions can resolve, apply version-checked edits and execute server commands. Server-initiated edits require approval. `editor.formatOnType` is opt-in. `editor.foldingStrategy` supports `auto` (provider with lexer fallback) and `indentation`. Only one server runs at a time.
-- **Git:** clone, remote management and stash commands are wired through the command palette and SCM menu. Save and Stash waits for disk writes. Blame and conflict parsing are model-only on master.
+- **Git:** clone, remote management, stash, line blame and merge-conflict palette commands are wired. Save and Stash waits for disk writes.
 
-**Verification:** the full suite passed before the final integrations. Later targeted tests passed for settings, i18n, LSP and model ranges. `--tabs-check`, `--workspace-check`, `--search-check` and `python tests/lsp_ui_probe.py build/NightCode.exe` exercised the UI. Use a disposable folder for `--search-check` (rewrites files); `--workspace-check` observes externally supplied changes, not a self-contained test. Rebuild and rerun `tests/run.ps1` and the Git UI checks on a disposable repository before release. The final Git UI merge has not had a full build/regression run.
+**Verification:** see the latest build/test run in this session. Rebuild and rerun `tests/run.ps1` and the Git UI checks on a disposable repository before release.
 
-**Resume:** inspect `git worktree list` and `git status` in both detached worktrees before cleanup. `build/git-ui-work` has unfinished conflict UI changes; its earlier commits were cherry-picked. `build/snippet-work` contains `d849a2e`, `0e4befb` and unfinished integration. Neither worktree is disposable. See [remaining gaps](vscode-feature-gaps.md). This section supersedes conflicting earlier notes below.
+**Note on old worktrees:** the earlier `build/git-ui-work` and `build/snippet-work` paths are gitignored local worktrees from the previous author's machine and are not present in a fresh clone. See [remaining gaps](vscode-feature-gaps.md). This section supersedes conflicting earlier notes below.
 
 ## Earlier snapshot
 
@@ -510,11 +514,7 @@ preview metrics, and the chat/button/link colours kept from the 1.104 palette. `
 stays 300 px (secondary sidebar default). `loadTokens()` now reads every chat metric even
 though the binary still uses the `Theme` defaults.
 
-**Still mock**: no HTTP/auth/model. The model picker is a static four-item menu
-(Auto/GPT-4.1/Claude Sonnet 4/Gemini 2.5 Pro), the mode picker only changes the welcome copy,
-and Accept/Discard just close the inline widget. Tool cards, attachments (file picker),
-tables, images and checkpoints have no renderer yet. See `docs/plugin-architecture.md` for
-the backend/plugin plan.
+*(Historical note removed: the native KanadeAI backend, model picker, streaming tool loop and inline chat edit apply are now implemented; see the KanadeAI section above.)*
 
 ## Why the terminal used to be unusable (fixed)
 

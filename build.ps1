@@ -7,24 +7,33 @@
 
 param(
     [switch]$Debug,
-    [switch]$Clean
+    [switch]$Clean,
+    [string]$Arch = 'x86-64'
 )
 
 $ErrorActionPreference = 'Stop'
 
-$toolchains = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory |
+$binDir = $null
+$toolchains = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -like 'MartinStorsjo.LLVM-MinGW*' }
-if (-not $toolchains) {
+if ($toolchains) {
+    $bin = Get-ChildItem $toolchains[0].FullName -Directory -Recurse -Depth 2 |
+        Where-Object { $_.Name -eq 'bin' } |
+        Select-Object -First 1
+    if ($bin) { $binDir = $bin.FullName }
+}
+if (-not $binDir) {
+    $cmd = Get-Command 'x86_64-w64-mingw32-clang++.exe' -ErrorAction SilentlyContinue
+    if (-not $cmd) { $cmd = Get-Command 'x86_64-w64-mingw32-clang++' -ErrorAction SilentlyContinue }
+    if ($cmd) { $binDir = Split-Path $cmd.Source -Parent }
+}
+if (-not $binDir) {
     throw "LLVM-MinGW not found. Run: winget install MartinStorsjo.LLVM-MinGW.UCRT"
 }
-$bin = Get-ChildItem $toolchains[0].FullName -Directory -Recurse -Depth 2 |
-    Where-Object { $_.Name -eq 'bin' } |
-    Select-Object -First 1
-if (-not $bin) { throw "LLVM-MinGW bin directory not found." }
 
-$env:PATH = "$($bin.FullName);D:\Program Files\Git\bin;D:\Program Files\Git\usr\bin;$env:PATH"
-$cxx = Join-Path $bin.FullName 'x86_64-w64-mingw32-clang++.exe'
-$resource = Join-Path $bin.FullName 'x86_64-w64-mingw32-windres.exe'
+$env:PATH = "$binDir;$env:PATH"
+$cxx = Join-Path $binDir 'x86_64-w64-mingw32-clang++.exe'
+$resource = Join-Path $binDir 'x86_64-w64-mingw32-windres.exe'
 
 $root = $PSScriptRoot
 $scintilla = Join-Path $root 'third_party\scintilla'
@@ -36,13 +45,14 @@ $outDir = Join-Path $root 'build'
 # so rebuild it afterwards if it went away.
 if ($Clean) {
     Remove-Item (Join-Path $outDir 'NightCode.exe') -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $outDir 'obj\app') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $outDir 'themes') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $outDir 'prompts') -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if (-not (Test-Path $scintillaLib)) {
     Write-Host "Editor core missing, building it first..."
-    & pwsh -NoProfile -File (Join-Path $root 'build-editor.ps1')
+    & (Join-Path $root 'build-editor.ps1') -Arch $Arch
     if ($LASTEXITCODE -ne 0) { throw "Editor core build failed." }
 }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -52,7 +62,7 @@ $sources = Get-ChildItem (Join-Path $root 'src') -Filter *.cpp | ForEach-Object 
 $common = @(
     '-std=c++20', '-municode', '-mwindows', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN',
     '-DUNICODE', '-D_UNICODE', '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00',
-    '-march=x86-64-v3',
+    "-march=$Arch",
     "-I$lexilla\include", "-I$lexilla\lexlib", "-I$scintilla\include", "-I$($root)\src"
 )
 
@@ -90,13 +100,83 @@ Write-Host "Compiling resources..."
 & $resource -i "$root\NightCode.rc" -o $res -I "$root" -O coff
 if ($LASTEXITCODE -ne 0) { throw "Resource compile failed ($LASTEXITCODE)" }
 
-Write-Host "Compiling $($sources.Count) sources -> $exe"
+Write-Host "Compiling $($sources.Count) sources (parallel incremental) -> $exe"
 
-& $cxx @common @mode $sources $res $scintillaLib `
+$objMode = if ($Debug) { 'debug' } else { 'release' }
+$appObjDir = Join-Path $outDir "obj\app\$objMode"
+New-Item -ItemType Directory -Force -Path $appObjDir | Out-Null
+
+$newestHeader = (Get-ChildItem (Join-Path $root 'src') -File |
+    Where-Object { $_.Extension -in @('.hpp', '.h', '.inc') } |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime
+
+$jobs = @()
+$objects = @()
+foreach ($src in $sources) {
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($src)
+    $obj = Join-Path $appObjDir ($base + '.o')
+    $objects += $obj
+    $srcTime = (Get-Item $src).LastWriteTime
+    $upToDate = (Test-Path $obj) -and
+        ((Get-Item $obj).LastWriteTime -ge $srcTime) -and
+        (-not $newestHeader -or (Get-Item $obj).LastWriteTime -ge $newestHeader)
+    if (-not $upToDate) {
+        $jobs += [pscustomobject]@{ Src = $src; Obj = $obj }
+    }
+}
+
+if ($jobs.Count -gt 0) {
+    Write-Host "  rebuilding $($jobs.Count) changed unit(s) (cached: $($sources.Count - $jobs.Count))..."
+    $compileFlags = @('-c') + $common + $mode
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $results = $jobs | ForEach-Object -Parallel {
+            $cxx = $using:cxx
+            $flags = $using:compileFlags
+            $job = $_
+            $out = & $cxx @flags $job.Src '-o' $job.Obj 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { return "FAILED: $($job.Src)`n$out" }
+            return $null
+        } -ThrottleLimit 12
+    } else {
+        $pool = [runspacefactory]::CreateRunspacePool(1, 12)
+        $pool.Open()
+        $worker = {
+            param($cxx, $flags, $job)
+            $out = & $cxx @flags $job.Src '-o' $job.Obj 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { return "FAILED: $($job.Src)`n$out" }
+            return $null
+        }
+        $tasks = @()
+        foreach ($job in $jobs) {
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($worker).AddArgument($cxx).AddArgument($compileFlags).AddArgument($job)
+            $tasks += [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
+        }
+        $results = @()
+        foreach ($t in $tasks) {
+            $results += $t.PS.EndInvoke($t.Handle)
+            $t.PS.Dispose()
+        }
+        $pool.Close()
+        $pool.Dispose()
+    }
+    $failures = $results | Where-Object { $_ }
+    if ($failures) {
+        $failures | ForEach-Object { Write-Host $_ }
+        throw "Compile failed ($($failures.Count) unit(s))."
+    }
+} else {
+    Write-Host "  all $($sources.Count) objects up to date."
+}
+
+Write-Host "Linking $exe..."
+& $cxx @mode $objects $res $scintillaLib `
+    '-municode' '-mwindows' `
     '-ld2d1' '-ldwrite' '-ldwmapi' '-lcomctl32' '-lgdi32' '-luser32' `
     '-lole32' '-loleaut32' '-luuid' '-lshell32' '-lshlwapi' '-limm32' '-luxtheme' '-lwindowscodecs' '-lmsimg32' '-ladvapi32' '-lwinhttp' `
     '-static' '-o' $exe
-if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
+if ($LASTEXITCODE -ne 0) { throw "Link failed ($LASTEXITCODE)" }
 
 foreach ($folder in @('themes', 'prompts')) {
     $destination = Join-Path $outDir $folder

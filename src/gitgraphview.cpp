@@ -29,6 +29,7 @@ bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
     rows_.clear();
     selected_ = -1;
     currentRow_ = -1;
+    hasMore_ = false;
 
     if (repo.empty()) {
         error_ = T(Str::NoRepository);
@@ -37,7 +38,7 @@ bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
     }
 
     std::wstring error;
-    commits_ = gitLog(repo, 300, &error);
+    commits_ = gitLog(repo, kPageSize, &error);
     if (!error.empty()) {
         error_ = error;
         if (message) *message = error_;
@@ -48,6 +49,7 @@ bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
         if (message) *message = error_;
         return false;
     }
+    hasMore_ = static_cast<int>(commits_.size()) >= kPageSize;
 
     rows_ = buildGraphRows(commits_);
     for (size_t row = 0; row < rows_.size(); ++row) {
@@ -73,6 +75,45 @@ bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
 
 bool GitGraphView::refresh() {
     return load(repo_, nullptr);
+}
+
+bool GitGraphView::appendPage(std::vector<GitCommit> page) {
+    hasMore_ = static_cast<int>(page.size()) >= kPageSize;
+    if (page.empty()) return false;
+
+    size_t appended = 0;
+    for (auto &commit : page) {
+        const bool dup = std::any_of(commits_.begin(), commits_.end(),
+                                     [&commit](const GitCommit &existing) {
+                                         return existing.hash == commit.hash;
+                                     });
+        if (!dup) {
+            commits_.push_back(std::move(commit));
+            ++appended;
+        }
+    }
+    if (appended == 0) return false;
+    assignLanes(commits_);
+    rows_ = buildGraphRows(commits_);
+    currentRow_ = -1;
+    for (size_t row = 0; row < rows_.size(); ++row) {
+        if (rows_[row].current) {
+            currentRow_ = static_cast<int>(row);
+            break;
+        }
+    }
+    return true;
+}
+
+bool GitGraphView::loadMore() {
+    if (repo_.empty() || !hasMore_) return false;
+    std::wstring error;
+    auto page = gitLog(repo_, kPageSize, &error, static_cast<int>(commits_.size()));
+    if (!error.empty()) {
+        error_ = error;
+        return false;
+    }
+    return appendPage(std::move(page));
 }
 
 void GitGraphView::select(int row) {

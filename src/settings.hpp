@@ -84,10 +84,15 @@ struct Settings {
 
     // Path resolution: APPDATA first, then <exe>\settings.json, then cwd.
     static std::wstring settingsPath();
+    // Workspace-scoped settings file: <workspace>\.vscode\settings.json.
+    static std::wstring workspaceSettingsPath(const std::wstring &workspaceDir);
     // Loads from settingsPath(). Missing file is not an error. Returns false and
     // sets `error` only when the file exists and cannot be parsed.
     bool load(std::string *error = nullptr);
     bool loadFrom(const std::wstring &path, std::string *error = nullptr);
+    // Overlays recognized settings from a workspace JSONC file onto `*this`
+    // without touching `rawRoot`, so User saveTo() never leaks workspace overrides.
+    bool applyOverlayFrom(const std::wstring &path, std::string *error = nullptr);
     // Writes the current values as JSONC-free JSON. Returns false on I/O error.
     bool save() const;
     bool saveTo(const std::wstring &path) const;

@@ -440,6 +440,63 @@ void TerminalPanel::showProblems() {
     InvalidateRect(window_, nullptr, TRUE);
 }
 
+void TerminalPanel::appendOutput(const std::wstring &channel, const std::wstring &message) {
+    constexpr size_t kMaxOutputLines = 2000;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t prefix[128]{};
+    _snwprintf_s(prefix, std::size(prefix), _TRUNCATE, L"[%02d:%02d:%02d] [%s] ",
+                 st.wHour, st.wMinute, st.wSecond, channel.c_str());
+
+    size_t added = 0;
+    size_t start = 0;
+    while (start <= message.size()) {
+        size_t end = message.find_first_of(L"\r\n", start);
+        std::wstring part = (end == std::wstring::npos)
+            ? message.substr(start)
+            : message.substr(start, end - start);
+        if (!part.empty() || added == 0) {
+            outputLines_.push_back((added == 0 ? std::wstring(prefix) : std::wstring(L"    ")) + part);
+            ++added;
+        }
+        if (end == std::wstring::npos) break;
+        if (message[end] == L'\r' && end + 1 < message.size() && message[end + 1] == L'\n') {
+            start = end + 2;
+        } else {
+            start = end + 1;
+        }
+    }
+    while (outputLines_.size() > kMaxOutputLines) {
+        outputLines_.pop_front();
+    }
+    if (outputScrollOffset_ > 0) {
+        outputScrollOffset_ = std::min(outputScrollOffset_ + static_cast<int>(added),
+                                       std::max(0, static_cast<int>(outputLines_.size()) - 1));
+    }
+    if (window_ && visible_ && view_ == View::Output) {
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+}
+
+void TerminalPanel::clearOutput() {
+    outputLines_.clear();
+    outputScrollOffset_ = 0;
+    if (window_ && visible_ && view_ == View::Output) {
+        InvalidateRect(window_, nullptr, TRUE);
+    }
+}
+
+void TerminalPanel::showOutput() {
+    if (!window_) return;
+    view_ = View::Output;
+    visible_ = true;
+    ShowWindow(window_, SW_SHOW);
+    ensureSize();
+    updateFindGeometry();
+    SetFocus(window_);
+    InvalidateRect(window_, nullptr, TRUE);
+}
+
 void TerminalPanel::hide() {
     visible_ = false;
     if (window_) ShowWindow(window_, SW_HIDE);
@@ -561,6 +618,10 @@ void TerminalPanel::composeBounds(Bounds *b) const {
     } else {
         place(b->actionClose);
         place(b->actionMaximize);
+        if (view_ == View::Output) {
+            right -= px(12);
+            place(b->actionClear);
+        }
     }
 
     const bool terminalView = (view_ == View::Terminal);
@@ -1109,6 +1170,8 @@ void TerminalPanel::paint(HDC dc) {
         paintFind(target, bounds);
     } else if (view_ == View::Problems) {
         paintProblems(target, bounds);
+    } else if (view_ == View::Output) {
+        paintOutput(target, bounds);
     } else {
         paintEmptyView(target, bounds);
     }
@@ -1175,6 +1238,16 @@ void TerminalPanel::paintHeader(HDC dc, const Bounds &bounds) {
     SelectObject(dc, previous);
 
     if (view_ != View::Terminal) {
+        if (view_ == View::Output && bounds.actionClear.right > bounds.actionClear.left) {
+            if (hoverTarget_ == static_cast<int>(Target::ActionClear)) {
+                RECT box = bounds.actionClear;
+                InflateRect(&box, -px(1), -px(1));
+                fillRounded(dc, box,
+                            toColor(blendOver(theme_.toolbarHoverBackground, theme_.panelBackground)),
+                            px(5));
+            }
+            drawIcon(dc, "clear-all", "muted", bounds.actionClear, theme_.panelActionIconSize);
+        }
         // Only the two global actions exist for the other panel views.
         if (hoverTarget_ == static_cast<int>(Target::ActionMaximize)) {
             RECT box = bounds.actionMaximize;
@@ -1310,9 +1383,61 @@ void TerminalPanel::paintProblems(HDC dc, const Bounds &bounds) {
     SelectObject(dc, oldFont);
 }
 
+void TerminalPanel::paintOutput(HDC dc, const Bounds &bounds) {
+    SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, monoFont_);
+    const int lineHeight = std::max(px(16), cellHeight_);
+    const int padX = px(12);
+    const int padY = px(6);
+    const int areaHeight = std::max(0, static_cast<int>(bounds.body.bottom - bounds.body.top) - padY * 2);
+    const int visibleRows = std::max(1, areaHeight / lineHeight);
+    if (outputLines_.empty()) {
+        SetTextColor(dc, toColor(theme_.descriptionForeground));
+        RECT text{bounds.grid.left + padX, bounds.body.top + padY,
+                  bounds.grid.right - padX, bounds.body.bottom - padY};
+        const wchar_t *emptyHint = L"No output yet.";
+        DrawTextW(dc, emptyHint, -1, &text, DT_SINGLELINE | DT_TOP | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
+        return;
+    }
+
+    const int total = static_cast<int>(outputLines_.size());
+    const int maxOffset = std::max(0, total - visibleRows);
+    outputScrollOffset_ = std::clamp(outputScrollOffset_, 0, maxOffset);
+    const int endIndex = total - outputScrollOffset_;
+    const int startIndex = std::max(0, endIndex - visibleRows);
+
+    SetTextColor(dc, toColor(theme_.terminalForeground));
+    for (int i = startIndex; i < endIndex; ++i) {
+        const int rowIdx = i - startIndex;
+        RECT row{bounds.grid.left + padX, bounds.body.top + padY + rowIdx * lineHeight,
+                 bounds.grid.right - px(4), bounds.body.top + padY + (rowIdx + 1) * lineHeight};
+        const std::wstring &line = outputLines_[static_cast<size_t>(i)];
+        DrawTextW(dc, line.c_str(), static_cast<int>(line.size()), &row,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    SelectObject(dc, oldFont);
+
+    if (total > visibleRows) {
+        const int trackTop = bounds.scrollbar.top + px(2);
+        const int trackHeight = bounds.scrollbar.bottom - px(2) - trackTop;
+        if (trackHeight > 0) {
+            const int thumbHeight =
+                std::max(px(theme_.scrollbarMinSliderSize), trackHeight * visibleRows / total);
+            const int thumbTop = trackTop + (trackHeight - thumbHeight) *
+                                                (maxOffset - outputScrollOffset_) / std::max(1, maxOffset);
+            RECT thumb{bounds.scrollbar.left + px(2), thumbTop, bounds.scrollbar.right - px(2),
+                       thumbTop + thumbHeight};
+            HBRUSH brush = CreateSolidBrush(toColor(
+                blendOver(theme_.scrollbarSlider, theme_.panelBackground)));
+            FillRect(dc, &thumb, brush);
+            DeleteObject(brush);
+        }
+    }
+}
+
 void TerminalPanel::paintEmptyView(HDC dc, const Bounds &bounds) {
-    // Output / Debug Console / Ports have no native content yet. VS Code shows an
-    // empty Output view until a channel is selected, so a blank body is honest.
+    // Debug Console / Ports have no native content yet.
     (void)dc;
     (void)bounds;
 }
@@ -2323,7 +2448,10 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case Target::ActionNew: newSession(); break;
                 case Target::ActionNewDropdown: showNewTerminalMenu(); break;
                 case Target::ActionKill: killActiveSession(); break;
-                case Target::ActionClear: clearActiveSession(); break;
+                case Target::ActionClear:
+                    if (view_ == View::Output) clearOutput();
+                    else clearActiveSession();
+                    break;
                 case Target::ActionMaximize:
                     if (actionHandler_) {
                         actionHandler_(maximized_ ? PanelAction::Restore : PanelAction::Maximize);
@@ -2408,6 +2536,10 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (hit.target == Target::SessionRow) {
                 const int maxOffset = std::max(0, static_cast<int>(sessions_.size()) - 1);
                 tabListOffset_ = std::clamp(tabListOffset_ - step, 0, maxOffset);
+                InvalidateRect(window_, nullptr, FALSE);
+            } else if (view_ == View::Output) {
+                const int maxOffset = std::max(0, static_cast<int>(outputLines_.size()) - 1);
+                outputScrollOffset_ = std::clamp(outputScrollOffset_ + step, 0, maxOffset);
                 InvalidateRect(window_, nullptr, FALSE);
             } else {
                 scrollBy(step);

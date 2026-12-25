@@ -23,6 +23,11 @@ public:
     bool load(const std::wstring &repo, std::wstring *message);
     // Re-reads the same repository, keeping the selected commit when it still exists.
     bool refresh();
+    // Fetches the next page of commits and appends them to the graph.
+    bool loadMore();
+    // Merges a background-fetched page into the current graph on the UI thread.
+    bool appendPage(std::vector<GitCommit> page);
+    bool hasMore() const { return hasMore_; }
 
     const std::wstring &repo() const { return repo_; }
     const std::wstring &error() const { return error_; }
@@ -45,6 +50,8 @@ private:
     std::vector<GitGraphRow> rows_;
     int selected_ = -1;
     int currentRow_ = -1;
+    bool hasMore_ = false;
+    static constexpr int kPageSize = 300;
 };
 
 }  // namespace nc

@@ -13,6 +13,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -67,6 +68,10 @@ public:
     // Opens the Problems view without starting a terminal session (the status
     // bar's Problems item toggles this view).
     void showProblems();
+    // Output panel log channel (NightCode, Git, LSP, Files, Settings, ...).
+    void appendOutput(const std::wstring &channel, const std::wstring &message);
+    void clearOutput();
+    void showOutput();
     void hide();
     void toggle();
     bool visible() const { return visible_; }
@@ -214,6 +219,7 @@ private:
     void paintEmptyView(HDC dc, const Bounds &bounds);
     void paintSessionList(HDC dc, const Bounds &bounds);
     void paintProblems(HDC dc, const Bounds &bounds);
+    void paintOutput(HDC dc, const Bounds &bounds);
     void paintFind(HDC dc, const Bounds &bounds);
     void paintScrollbar(HDC dc, const Bounds &bounds);
     void drawIcon(HDC dc, const char *name, const char *variant, const RECT &box, int size);
@@ -280,6 +286,8 @@ private:
     int warnings_ = 0;
     std::vector<Problem> problems_;
     std::function<void(int)> problemHandler_;
+    std::deque<std::wstring> outputLines_;
+    int outputScrollOffset_ = 0;
     View view_ = View::Terminal;
     int hoverTarget_ = -1;  // Target as int, -1 = nothing
     int hoverIndex_ = -1;
