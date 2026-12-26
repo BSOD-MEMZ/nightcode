@@ -2781,7 +2781,50 @@ bool ensureRenderTarget(HWND hwnd) {
     }
     return true;
 }
+HDC g_paintMemDC = nullptr;
+HBITMAP g_paintMemBmp = nullptr;
+HGDIOBJ g_paintMemOld = nullptr;
+int g_paintMemW = 0;
+int g_paintMemH = 0;
+
+void discardPaintBackbuffer() {
+    if (g_paintMemDC) {
+        if (g_paintMemOld) SelectObject(g_paintMemDC, g_paintMemOld);
+        DeleteDC(g_paintMemDC);
+        g_paintMemDC = nullptr;
+        g_paintMemOld = nullptr;
+    }
+    if (g_paintMemBmp) {
+        DeleteObject(g_paintMemBmp);
+        g_paintMemBmp = nullptr;
+    }
+    g_paintMemW = 0;
+    g_paintMemH = 0;
+}
+
+bool ensurePaintBackbuffer(HDC refDC, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    const bool tooSmall = !g_paintMemDC || !g_paintMemBmp || g_paintMemW < width || g_paintMemH < height;
+    const bool tooLarge = g_paintMemDC && g_paintMemBmp &&
+                          (g_paintMemW > width * 2 + 256 || g_paintMemH > height * 2 + 256);
+    if (!tooSmall && !tooLarge) return true;
+    discardPaintBackbuffer();
+    g_paintMemDC = CreateCompatibleDC(refDC);
+    if (!g_paintMemDC) return false;
+    g_paintMemBmp = CreateCompatibleBitmap(refDC, width, height);
+    if (!g_paintMemBmp) {
+        DeleteDC(g_paintMemDC);
+        g_paintMemDC = nullptr;
+        return false;
+    }
+    g_paintMemOld = SelectObject(g_paintMemDC, g_paintMemBmp);
+    g_paintMemW = width;
+    g_paintMemH = height;
+    return true;
+}
+
 void discardRenderTarget() {
+    discardPaintBackbuffer();
     if (g_brush) {
         g_brush->Release();
         g_brush = nullptr;
@@ -4406,6 +4449,7 @@ bool g_hoverTabClose = false;
 bool g_hoverCommandCenter = false;
 int g_hoverWindowControl = -1;
 bool g_hoverScrollbar = false;
+bool g_hoverSidebarScroll = false;
 // Title bar layout control: -1 = none, otherwise the index into kTitleBarActions.
 int g_hoverTitleBarAction = -1;
 // Navigation arrows: -1 = none, 0 = back, 1 = forward.
@@ -9866,7 +9910,7 @@ void paintSidebarScrollbar(const Layout &l) {
     }
 
     const nc::Rgba colour =
-        g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider;
+        g_hoverSidebarScroll ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider;
     for (const Thumb &thumb : thumbs) {
         int height = static_cast<int>(thumb.viewport * thumb.viewport / thumb.content);
         height = std::max(height, S(g_theme.scrollbarMinSliderSize));
@@ -10574,26 +10618,26 @@ void paint() {
                           (g_split && needsPaint(l.splitter)) ||
                           statusDirty;
 
-    if (d2dDirty) {
-        HRGN d2dClip = shellClipRegion(g_main, layout, client);
-        if (d2dClip) {
-            if (HRGN dirtyRgn = CreateRectRgnIndirect(&dirty)) {
-                CombineRgn(d2dClip, d2dClip, dirtyRgn, RGN_AND);
-                DeleteObject(dirtyRgn);
-            }
-            // Exclude the GDI minimap so D2D never overwrites it before paintMinimap runs.
-            if (editorOnScreen && l.minimap.right > l.minimap.left &&
-                l.minimap.bottom > l.minimap.top) {
-                if (HRGN minimapRgn = CreateRectRgnIndirect(&l.minimap)) {
-                    CombineRgn(d2dClip, d2dClip, minimapRgn, RGN_DIFF);
-                    DeleteObject(minimapRgn);
-                }
-            }
-            SelectClipRgn(dc, d2dClip);
-            DeleteObject(d2dClip);
-        }
+    const int dirtyW = dirty.right - dirty.left;
+    const int dirtyH = dirty.bottom - dirty.top;
+    if (dirtyW <= 0 || dirtyH <= 0) {
+        EndPaint(g_main, &ps);
+        return;
+    }
 
-        if (FAILED(g_renderTarget->BindDC(dc, &dirty))) {
+    if (!ensurePaintBackbuffer(dc, dirtyW, dirtyH)) {
+        EndPaint(g_main, &ps);
+        return;
+    }
+
+    // Compose D2D + GDI into a single offscreen backbuffer so DWM never observes
+    // an intermediate frame (e.g. D2D background before GDI scrollbar/minimap/glyphs).
+    RECT memRect{0, 0, dirtyW, dirtyH};
+    SelectClipRgn(g_paintMemDC, nullptr);
+    SetViewportOrgEx(g_paintMemDC, 0, 0, nullptr);
+
+    if (d2dDirty) {
+        if (FAILED(g_renderTarget->BindDC(g_paintMemDC, &memRect))) {
             EndPaint(g_main, &ps);
             return;
         }
@@ -10645,25 +10689,34 @@ void paint() {
 
         HRESULT hr = g_renderTarget->EndDraw();
         if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
+    } else {
+        HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
+        FillRect(g_paintMemDC, &memRect, bgBrush);
+        DeleteObject(bgBrush);
     }
 
-    // The minimap and editor scrollbars are pure GDI so scroll ticks bypass
-    // Direct2D BindDC/BeginDraw/EndDraw completely.
+    // The minimap, editor scrollbars and status glyphs are pure GDI and draw into
+    // the same offscreen buffer before the single atomic BitBlt to the window DC.
     if (minimapDirty || vScrollDirty || hScrollDirty || statusDirty) {
-        HRGN gdiClip = shellClipRegion(g_main, layout, client);
-        if (gdiClip) {
-            if (HRGN dirtyRgn = CreateRectRgnIndirect(&dirty)) {
-                CombineRgn(gdiClip, gdiClip, dirtyRgn, RGN_AND);
-                DeleteObject(dirtyRgn);
-            }
-            SelectClipRgn(dc, gdiClip);
-            DeleteObject(gdiClip);
-        }
-        if (minimapDirty) paintMinimap(layout, dc);
-        if (vScrollDirty) paintScrollbarGdi(layout, dc);
-        if (hScrollDirty) paintHorizontalScrollbarGdi(layout, dc);
-        if (statusDirty) paintStatusBarGlyphs(layout, dc);
+        SelectClipRgn(g_paintMemDC, nullptr);
+        SetViewportOrgEx(g_paintMemDC, -dirty.left, -dirty.top, nullptr);
+        if (minimapDirty) paintMinimap(layout, g_paintMemDC);
+        if (vScrollDirty) paintScrollbarGdi(layout, g_paintMemDC);
+        if (hScrollDirty) paintHorizontalScrollbarGdi(layout, g_paintMemDC);
+        if (statusDirty) paintStatusBarGlyphs(layout, g_paintMemDC);
+        SetViewportOrgEx(g_paintMemDC, 0, 0, nullptr);
     }
+
+    HRGN screenClip = shellClipRegion(g_main, layout, client);
+    if (screenClip) {
+        if (HRGN dirtyRgn = CreateRectRgnIndirect(&dirty)) {
+            CombineRgn(screenClip, screenClip, dirtyRgn, RGN_AND);
+            DeleteObject(dirtyRgn);
+        }
+        SelectClipRgn(dc, screenClip);
+        DeleteObject(screenClip);
+    }
+    BitBlt(dc, dirty.left, dirty.top, dirtyW, dirtyH, g_paintMemDC, 0, 0, SRCCOPY);
 
     // The D2D DC target resets the GDI clip, so a shell frame can cover the
     // child overlays that sit over the editor (find widget, command palette).
@@ -22980,8 +23033,28 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 runFindInFilesWith("add");
             }
             return 0;
-        case WM_MOUSELEAVE:
+        case WM_MOUSELEAVE: {
             hideGraphHover();
+            const bool menuChanged = g_hoverMenu != -1 || g_hoverCommandCenter ||
+                                     g_hoverWindowControl != -1 || g_hoverTitleBarAction != -1 ||
+                                     g_hoverNavAction != -1;
+            const bool tabChanged = g_hoverTab != -1 || g_hoverTabClose;
+            const bool actChanged = g_hoverActivity != -1;
+            const bool statusChanged = g_statusHoverRect.right > g_statusHoverRect.left;
+            const bool breadChanged = g_hoverEditorType;
+            const bool edScrollChanged = g_hoverScrollbar;
+            const bool sideScrollChanged = g_hoverSidebarScroll;
+            const bool minimapChanged = g_hoverMinimap;
+            const bool sideChanged = g_hoverTreeRow != -1 || g_extensionHoverRow != -1 ||
+                                     g_extensionHoverHeaderButton != -1 || g_hoverGraphRow != -1 ||
+                                     g_hoverGraphAction != -1 || g_hoverSidebar ||
+                                     g_timelineHover != -1 || g_scmHoverRow != -1 ||
+                                     g_hoverTitleAction != -1 || g_hoverSearchRowAction != -1;
+            const bool panelSashChanged = g_terminalSashHover;
+            const bool sideSashChanged = g_sideBarSashHover;
+            const bool chatSashChanged = g_chatSashHover;
+            const bool splitSashChanged = g_splitSashHover;
+
             g_hoverMenu = -1;
             g_hoverTab = -1;
             g_hoverTabClose = false;
@@ -22995,7 +23068,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_contextCardVisible = false;
                 g_hover.hide();
             }
+            g_hoverEditorType = false;
             g_hoverScrollbar = false;
+            g_hoverSidebarScroll = false;
+            g_hoverMinimap = false;
             g_hoverTreeRow = -1;
             g_extensionHoverRow = -1;
             g_extensionHoverHeaderButton = -1;
@@ -23003,9 +23079,42 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverGraphAction = -1;
             g_hoverSidebar = false;
             g_timelineHover = -1;
+            g_scmHoverRow = -1;
+            g_hoverTitleAction = -1;
+            g_hoverSearchRowAction = -1;
+            g_hoverSearchRowActionRow = -1;
+            g_terminalSashHover = false;
+            g_sideBarSashHover = false;
+            g_chatSashHover = false;
+            g_splitSashHover = false;
             g_mousePoint = POINT{-1, -1};
-            InvalidateRect(hwnd, nullptr, FALSE);
+
+            if (menuChanged || tabChanged || actChanged || statusChanged || breadChanged ||
+                edScrollChanged || sideScrollChanged || minimapChanged || sideChanged ||
+                panelSashChanged || sideSashChanged || chatSashChanged || splitSashChanged) {
+                const Layout leaveLayout = computeLayout(hwnd);
+                if (menuChanged) InvalidateRect(hwnd, &leaveLayout.menuBar, FALSE);
+                if (tabChanged) {
+                    InvalidateRect(hwnd, &leaveLayout.tabStrip, FALSE);
+                    if (g_split) InvalidateRect(hwnd, &leaveLayout.tabStrip2, FALSE);
+                }
+                if (actChanged) InvalidateRect(hwnd, &leaveLayout.activityBar, FALSE);
+                if (statusChanged) InvalidateRect(hwnd, &leaveLayout.statusBar, FALSE);
+                if (breadChanged) InvalidateRect(hwnd, &leaveLayout.breadcrumbs, FALSE);
+                if (edScrollChanged) {
+                    InvalidateRect(hwnd, &leaveLayout.scrollbar, FALSE);
+                    InvalidateRect(hwnd, &leaveLayout.hScroll, FALSE);
+                }
+                if (sideScrollChanged) InvalidateRect(hwnd, &leaveLayout.sidebarScroll, FALSE);
+                if (minimapChanged) InvalidateRect(hwnd, &leaveLayout.minimap, FALSE);
+                if (sideChanged) InvalidateRect(hwnd, &leaveLayout.sidebar, FALSE);
+                if (panelSashChanged) InvalidateRect(hwnd, &leaveLayout.panelSash, FALSE);
+                if (sideSashChanged) InvalidateRect(hwnd, &leaveLayout.sidebarSash, FALSE);
+                if (chatSashChanged) InvalidateRect(hwnd, &leaveLayout.chatSash, FALSE);
+                if (splitSashChanged && g_split) InvalidateRect(hwnd, &leaveLayout.splitter, FALSE);
+            }
             return 0;
+        }
         case WM_CTLCOLOREDIT: {
             // Sidebar EDITs paint with input.background / input.foreground
             // (inputColors.ts:20-26); the stock control would paint them white.
@@ -23218,13 +23327,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            const bool scrollbarHover = PtInRect(&layout.scrollbar, pt) ||
-                                        PtInRect(&layout.hScroll, pt) ||
-                                        PtInRect(&layout.sidebarScroll, pt);
-            if (scrollbarHover != g_hoverScrollbar) {
-                g_hoverScrollbar = scrollbarHover;
+            const bool editorScrollHover =
+                PtInRect(&layout.scrollbar, pt) || PtInRect(&layout.hScroll, pt);
+            const bool sideScrollHover = PtInRect(&layout.sidebarScroll, pt) != 0;
+            if (editorScrollHover != g_hoverScrollbar) {
+                g_hoverScrollbar = editorScrollHover;
                 InvalidateRect(hwnd, &layout.scrollbar, FALSE);
                 InvalidateRect(hwnd, &layout.hScroll, FALSE);
+            }
+            if (sideScrollHover != g_hoverSidebarScroll) {
+                g_hoverSidebarScroll = sideScrollHover;
                 InvalidateRect(hwnd, &layout.sidebarScroll, FALSE);
             }
             // minimap.showSlider defaults to 'mouseover': the slider appears while
@@ -24293,6 +24405,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_DESTROY:
             g_uiShuttingDown = true;
+            discardPaintBackbuffer();
             destroyAllScintillaViews();
             {
                 std::lock_guard<std::mutex> lock(g_asyncUiMutex);
