@@ -477,6 +477,8 @@ std::string g_lspCommand;
 // The command that was probed and not found, so the missing-server state is
 // distinguishable from "not probed yet" instead of latching g_lspStarted.
 std::string g_lspMissingCommand;
+std::map<std::string, ULONGLONG> g_lspMissingProbedAt;
+uint64_t g_gitGraphRefreshGen = 0;
 nc::LanguageId g_lspLanguage = nc::LanguageId::PlainText;
 int g_lspCompletionItems = 0;
 // Signature Help state. The selected overload is local (no extra request until
@@ -11854,7 +11856,27 @@ bool closeTab(int index, bool remember = true) {
         activateTab(next);
     } else {
         if (index < g_activeTab) --g_activeTab;
-        InvalidateRect(g_main, nullptr, FALSE);
+        g_sessionDirty = true;
+        if (g_split && g_groupActive[group] < 0) {
+            int replacement = -1;
+            for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+                if (g_tabs[static_cast<size_t>(i)].group == group) {
+                    replacement = i;
+                    if (i >= index) break;
+                }
+            }
+            if (replacement >= 0) {
+                g_groupActive[group] = replacement;
+                ensureGroupView(group);
+                attachTabToGroupView(g_tabs[static_cast<size_t>(replacement)], group);
+            }
+            layoutChildren();
+            InvalidateRect(g_main, nullptr, FALSE);
+        } else {
+            const Layout tabLayout = computeLayout(g_main);
+            InvalidateRect(g_main, &tabLayout.tabStrip, FALSE);
+            if (g_split) InvalidateRect(g_main, &tabLayout.tabStrip2, FALSE);
+        }
     }
     return true;
 }
@@ -11982,6 +12004,13 @@ bool ensureLspFor(nc::LanguageId language) {
     g_lspReady = false;
     g_lspLanguage = language;
 
+    // Avoid re-scanning PATH/AppData on every tab open/switch when the server is
+    // known missing; retry automatically after 60 seconds.
+    if (const auto miss = g_lspMissingProbedAt.find(command);
+        miss != g_lspMissingProbedAt.end() && GetTickCount64() - miss->second < 60000ULL) {
+        return false;
+    }
+
     std::wstring commandLine;
     std::wstring server;
     if (!resolveLspCommand(def.lspCommand, &server, &commandLine)) {
@@ -11994,10 +12023,12 @@ bool ensureLspFor(nc::LanguageId language) {
         swprintf_s(missing, nc::T(nc::Str::LspNotFound), widen(def.lspCommand).c_str());
         g_statusMessage = missing;
         g_lspMissingCommand = command;
+        g_lspMissingProbedAt[command] = GetTickCount64();
         const RECT missingStatus = computeLayout(g_main).statusBar;
         InvalidateRect(g_main, &missingStatus, FALSE);
         return false;
     }
+    g_lspMissingProbedAt.erase(command);
     g_lspMissingCommand.clear();
 
     std::wstring root = g_rootDir;
@@ -14643,6 +14674,7 @@ void openViewerTab(const std::wstring &path, int mode, bool preview = false, int
     g_fileName = title;
     g_dirty = false;
     g_showWelcome = false;
+    g_sessionDirty = true;
     outlineActiveFileChanged(path);
     finishOpenedTab(index, preview, previewSlot, focusEditor);
     updateActiveViewers();
@@ -14719,6 +14751,7 @@ void openFile(const std::wstring &path) {
         g_fileName = title;
         g_dirty = false;
         g_showWelcome = false;
+        g_sessionDirty = true;
         outlineActiveFileChanged(path);
         finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
         layoutChildren();
@@ -14766,6 +14799,7 @@ void openFile(const std::wstring &path) {
         g_fileName = title;
         g_dirty = false;
         g_showWelcome = false;
+        g_sessionDirty = true;
         outlineActiveFileChanged(path);
         finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
         layoutChildren();
@@ -15019,6 +15053,7 @@ void openFile(const std::wstring &path) {
 
     g_dirty = false;
     g_showWelcome = false;
+    g_sessionDirty = true;
 
     // Defer LSP startup/didOpen briefly so the newly opened file paints its
     // first frame immediately without blocking on language-server discovery.
@@ -15977,7 +16012,8 @@ void applyIndentationToActiveTab(int tabSize, bool insertSpaces) {
     tab.tabSize = tabSize;
     tab.insertSpaces = insertSpaces;
     if (HWND view = visibleViewForTab(tab)) applyEditorOptions(view, tabSize, insertSpaces);
-    InvalidateRect(g_main, nullptr, FALSE);
+    const Layout statusLayout = computeLayout(g_main);
+    InvalidateRect(g_main, &statusLayout.statusBar, FALSE);
 }
 
 // Converts every line's leading white space to tabs or spaces. The column width
@@ -18619,7 +18655,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_fileName = active.title;
             g_dirty = active.dirty;
             updateTitle();
-            InvalidateRect(g_main, nullptr, FALSE);
+            const Layout focusLayout = computeLayout(g_main);
+            InvalidateRect(g_main, &focusLayout.tabStrip, FALSE);
+            if (g_split) InvalidateRect(g_main, &focusLayout.tabStrip2, FALSE);
+            InvalidateRect(g_main, &focusLayout.statusBar, FALSE);
         }
     }
     if (msg == WM_CHAR) {
@@ -21526,14 +21565,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (tabIndex == g_activeTab) g_dirty = true;
                     g_sessionDirty = true;
                     updateTitle();
-                    InvalidateRect(g_main, nullptr, FALSE);
+                    const Layout tabLayout = computeLayout(g_main);
+                    InvalidateRect(g_main, &tabLayout.tabStrip, FALSE);
+                    if (g_split) InvalidateRect(g_main, &tabLayout.tabStrip2, FALSE);
                 } else if (nm->code == SCN_SAVEPOINTREACHED) {
                     const int tabIndex = tabIndexForEditor(nm->hwndFrom);
                     if (tabIndex >= 0) g_tabs[static_cast<size_t>(tabIndex)].dirty = false;
                     if (tabIndex == g_activeTab) g_dirty = false;
                     g_sessionDirty = true;
                     updateTitle();
-                    InvalidateRect(g_main, nullptr, FALSE);
+                    const Layout tabLayout = computeLayout(g_main);
+                    InvalidateRect(g_main, &tabLayout.tabStrip, FALSE);
+                    if (g_split) InvalidateRect(g_main, &tabLayout.tabStrip2, FALSE);
                 }
             }
             return 0;
@@ -24456,8 +24499,36 @@ void pollWorkspaceChanges(bool fallback) {
     if (fallback || batch.resync || !batch.changes.empty()) checkDiskChanges();
     if (refreshGit || refreshGraph) {
         if (g_activityIndex == 2 && g_sidebarVisible) {
-            if (refreshGraph) refreshSourceControlView();
-            else scmReload();
+            scmReloadAsync();
+            if (refreshGraph) {
+                const std::wstring repo = g_gitGraph.repo();
+                if (!repo.empty()) {
+                    const uint64_t gen = ++g_gitGraphRefreshGen;
+                    std::thread([repo, gen] {
+                        nc::GitGraphView next;
+                        std::wstring error;
+                        next.load(repo, &error);
+                        postToUiThread([repo, gen, next = std::move(next)]() mutable {
+                            if (gen != g_gitGraphRefreshGen || g_gitGraph.repo() != repo) return;
+                            const std::wstring prevSelected = g_gitGraph.selectedHash();
+                            g_gitGraph = std::move(next);
+                            if (!prevSelected.empty()) {
+                                const auto &commits = g_gitGraph.commits();
+                                for (size_t i = 0; i < commits.size(); ++i) {
+                                    if (widen(commits[i].hash) == prevSelected) {
+                                        g_gitGraph.select(static_cast<int>(i));
+                                        break;
+                                    }
+                                }
+                            }
+                            g_statusMessage = g_gitGraph.error();
+                            clampGraphScroll();
+                            const Layout l = computeLayout(g_main);
+                            InvalidateRect(g_main, &l.sidebar, FALSE);
+                        });
+                    }).detach();
+                }
+            }
         } else g_refreshScmOnShow = true;
     }
     const auto path = nc::Settings::settingsPath();
