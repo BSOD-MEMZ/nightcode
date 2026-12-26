@@ -65,6 +65,17 @@ void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
     DeleteObject(brush);
 }
 
+void frameRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    HPEN pen = CreatePen(PS_SOLID, 1, colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
 int measureHeight(HDC dc, HFONT font, const std::wstring &text, int width) {
     if (text.empty()) return 0;
     HGDIOBJ old = SelectObject(dc, font);
@@ -229,12 +240,16 @@ void VcDialog::layout() {
     natural = std::max(natural, measureWidth(dc, messageFont, message_) + textLeft + pad);
     natural = std::max(natural, measureWidth(dc, detailFont, detail_) + textLeft + pad);
     const int choiceCheck = MulDiv(16, dpi_, 96);
+    const int choiceGap = MulDiv(8, dpi_, 96);
+    const int choiceDescGap = MulDiv(12, dpi_, 96);
     for (const DialogChoice &choice : choices_) {
         const int labelWidth = measureWidth(dc, messageFont, choice.label);
         const int descriptionWidth =
-            choice.description.empty() ? 0 : measureWidth(dc, detailFont, choice.description) + 12;
-        natural = std::max(natural, textLeft + choiceCheck + 8 + labelWidth + descriptionWidth +
-                                     pad);
+            choice.description.empty()
+                ? 0
+                : measureWidth(dc, detailFont, choice.description) + choiceDescGap;
+        natural = std::max(natural, textLeft + choiceCheck + choiceGap + labelWidth +
+                                     descriptionWidth + pad);
     }
     width_ = std::min(maxWidth, natural);
 
@@ -378,7 +393,10 @@ void VcDialog::paint(HDC dc) {
         fillRound(mem, box, toColor(choice.checked ? theme_.buttonBackground
                                                    : theme_.inputBackground),
                   MulDiv(3, dpi_, 96));
-        frameRect(mem, box, toColor(choice.checked ? theme_.buttonBackground : theme_.inputBorder));
+        const Rgba uncheckedBorder =
+            theme_.inputBorder.a > 0 ? theme_.inputBorder : theme_.widgetBorder;
+        frameRound(mem, box, toColor(choice.checked ? theme_.buttonBackground : uncheckedBorder),
+                   MulDiv(3, dpi_, 96));
         if (choice.checked) {
             drawCodiconGlyph(mem, assetDir_, 0xEAB2 /* codicon check */,
                              MulDiv(12, dpi_, 96), dpi_, theme_.buttonForeground, box);
@@ -430,7 +448,7 @@ void VcDialog::paint(HDC dc) {
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SelectObject(mem, oldFont);
-    frameRect(mem, client, toColor(theme_.dialogBorder));
+    frameRound(mem, client, toColor(theme_.dialogBorder), MulDiv(theme_.dialogRadius, dpi_, 96));
 
     // Diagnostics: count pixels that are not the flat dialog background.
     inkPixels_ = 0;
@@ -565,12 +583,9 @@ LRESULT VcDialog::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const int choice = choiceAt(point);
             if (choice >= 0) {
-                // Choices act on release, like the buttons, so a drag off the row
-                // cancels the edit.
                 pressed_ = -1;
                 SetFocus(box_);
                 toggleChoice(choice);
-                SetCapture(box_);
                 return 0;
             }
             pressed_ = buttonAt(point);

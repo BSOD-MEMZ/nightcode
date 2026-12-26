@@ -198,9 +198,14 @@ void FindBar::setEditor(HWND editor) {
 void FindBar::setTheme(const Theme &theme) {
     theme_ = theme;
     ensureFonts();
-    if (queryEdit_) SendMessageW(queryEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
-    if (replaceEdit_)
+    if (queryEdit_) {
+        SendMessageW(queryEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
+        InvalidateRect(queryEdit_, nullptr, TRUE);
+    }
+    if (replaceEdit_) {
         SendMessageW(replaceEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
+        InvalidateRect(replaceEdit_, nullptr, TRUE);
+    }
     if (editBrush_) {
         DeleteObject(editBrush_);
         editBrush_ = nullptr;
@@ -228,38 +233,39 @@ FindBar::Geometry FindBar::geometry() const {
     const int button = S(kButtonDip);
 
     const int top = padding;
+    const int buttonTop = top + (inputHeight - button) / 2;
     int right = client.right - padding;
-    g.close = {right - button, top, right, top + button};
+    g.close = {right - button, buttonTop, right, buttonTop + button};
     right -= button + S(2);
-    g.next = {right - button, top, right, top + button};
+    g.next = {right - button, buttonTop, right, buttonTop + button};
     right -= button + S(2);
-    g.prev = {right - button, top, right, top + button};
+    g.prev = {right - button, buttonTop, right, buttonTop + button};
     right -= button + S(4);
-    g.count = {right - S(kCountWidthDip), top, right, top + button};
+    g.count = {right - S(kCountWidthDip), buttonTop, right, buttonTop + button};
     const int inputRight = g.count.left - S(4);
 
-    // Toggles sit inside the query input's right edge, like VS Code.
+    // Toggles sit inside the query input's right edge, vertically centred.
     int toggle = inputRight - S(2) - button;
-    g.regex = {toggle, top + S(2), toggle + button, top + S(2) + button};
+    g.regex = {toggle, buttonTop, toggle + button, buttonTop + button};
     toggle -= button + S(2);
-    g.word = {toggle, top + S(2), toggle + button, top + S(2) + button};
+    g.word = {toggle, buttonTop, toggle + button, buttonTop + button};
     toggle -= button + S(2);
-    g.caseSensitive = {toggle, top + S(2), toggle + button, top + S(2) + button};
+    g.caseSensitive = {toggle, buttonTop, toggle + button, buttonTop + button};
 
     g.query = {padding, top, inputRight, top + inputHeight};
 
     if (mode_ == Mode::Replace) {
         const int row = top + inputHeight + S(2);
+        const int rowBtnTop = row + (inputHeight - button) / 2;
         right = client.right - padding;
-        g.replaceAll = {right - button, row + S(2), right, row + S(2) + button};
+        g.replaceAll = {right - button, rowBtnTop, right, rowBtnTop + button};
         right -= button + S(2);
-        g.replaceOne = {right - button, row + S(2), right, row + S(2) + button};
-        right -= button + S(2);
-        // VS Code puts the preserve-case toggle inside the replace input's right
-        // edge, just left of the Replace buttons.
-        g.preserveCase = {right - button, row + S(2), right, row + S(2) + button};
+        g.replaceOne = {right - button, rowBtnTop, right, rowBtnTop + button};
         right -= button + S(4);
+        // VS Code puts the preserve-case toggle inside the replace input's right edge.
         g.replace = {padding, row, right, row + inputHeight};
+        g.preserveCase = {g.replace.right - S(2) - button, rowBtnTop,
+                          g.replace.right - S(2), rowBtnTop + button};
     }
     return g;
 }
@@ -270,17 +276,37 @@ void FindBar::applyLayout() {
     const int dpi = dpi_;
     auto S = [dpi](int value) { return MulDiv(value, dpi, 96); };
 
+    int lineH = S(16);
+    if (monoFont_) {
+        HDC dc = GetDC(window_);
+        if (dc) {
+            HGDIOBJ old = SelectObject(dc, monoFont_);
+            TEXTMETRICW tm{};
+            if (GetTextMetricsW(dc, &tm) && tm.tmHeight > 0) lineH = tm.tmHeight;
+            SelectObject(dc, old);
+            ReleaseDC(window_, dc);
+        }
+    }
+
     auto place = [&](HWND edit, const RECT &rect, bool visible) {
         if (!edit) return;
-        SetWindowPos(edit, nullptr, rect.left + 1, rect.top + 1, (rect.right - rect.left) - 2,
-                     (rect.bottom - rect.top) - 2, SWP_NOZORDER | SWP_NOACTIVATE);
+        const int innerH = std::max<int>(1, (rect.bottom - rect.top) - 2);
+        const int editH = std::min(innerH, lineH);
+        const int editTop = rect.top + 1 + (innerH - editH) / 2;
+        SetWindowPos(edit, nullptr, rect.left + 1, editTop,
+                     std::max<int>(1, (rect.right - rect.left) - 2), editH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(6), S(2)));
         ShowWindow(edit, visible ? SW_SHOW : SW_HIDE);
     };
-    // The query EDIT stops before the toggles; they live on the input background.
+    // The query EDIT stops before the toggles; the replace EDIT stops before preserve-case.
     RECT queryEditRect = g.query;
     queryEditRect.right = g.caseSensitive.left - S(2);
     place(queryEdit_, queryEditRect, true);
-    place(replaceEdit_, g.replace, mode_ == Mode::Replace);
+    RECT replaceEditRect = g.replace;
+    if (mode_ == Mode::Replace) replaceEditRect.right = g.preserveCase.left - S(2);
+    place(replaceEdit_, replaceEditRect, mode_ == Mode::Replace);
 
     RECT client{};
     GetClientRect(window_, &client);
@@ -880,30 +906,37 @@ void FindBar::paint(HDC dc) {
         }
     }
 
-    const std::wstring iconsDir = [&] {
+    static const std::wstring iconsDir = [] {
         wchar_t path[MAX_PATH]{};
         GetModuleFileNameW(nullptr, path, MAX_PATH);
         PathRemoveFileSpecW(path);
         return std::wstring(path) + L"\\assets";
     }();
 
-    // Active toggles get the VS Code inputOption background: a translucent blue.
-    auto drawToggle = [&](const RECT &box, const char *name, bool active) {
+    const Rgba iconFg = theme_.iconForeground;
+    const Rgba activeBg = blendOver(theme_.inputOptionActiveBackground, theme_.inputBackground);
+    const int activeLum = (activeBg.r * 299 + activeBg.g * 587 + activeBg.b * 114) / 1000;
+    const Rgba activeFg = activeLum > 140 ? theme_.editorForeground : theme_.inputOptionActiveForeground;
+
+    // Active toggles get the VS Code inputOption background (translucent blue) + border.
+    auto drawToggle = [&](const RECT &box, unsigned codepoint, bool active) {
         if (active) {
-            fillRounded(target, box, toColor(theme_.focusBorder), S(4));
+            fillRounded(target, box, toColor(activeBg), S(theme_.inputOptionRadius));
+            frameRound(target, box, toColor(theme_.inputOptionActiveBorder),
+                       S(theme_.inputOptionRadius));
         }
-        drawAssetIcon(target, iconsDir, name, active ? "active" : "muted", box, 16, dpi_);
+        drawCodiconGlyph(target, iconsDir, codepoint, 16, dpi_, active ? activeFg : iconFg, box);
     };
-    drawToggle(g.caseSensitive, "case-sensitive", caseSensitive_);
-    drawToggle(g.word, "whole-word", wholeWord_);
-    drawToggle(g.regex, "regex", useRegex_);
-    drawAssetIcon(target, iconsDir, "arrow-up", "muted", g.prev, 16, dpi_);
-    drawAssetIcon(target, iconsDir, "arrow-down", "muted", g.next, 16, dpi_);
-    drawAssetIcon(target, iconsDir, "close", "muted", g.close, 16, dpi_);
+    drawToggle(g.caseSensitive, 0xEAB1u /* case-sensitive */, caseSensitive_);
+    drawToggle(g.word, 0xEB7Eu /* whole-word */, wholeWord_);
+    drawToggle(g.regex, 0xEB38u /* regex */, useRegex_);
+    drawCodiconGlyph(target, iconsDir, 0xEAA1u /* arrow-up */, 16, dpi_, iconFg, g.prev);
+    drawCodiconGlyph(target, iconsDir, 0xEA9Au /* arrow-down */, 16, dpi_, iconFg, g.next);
+    drawCodiconGlyph(target, iconsDir, 0xEA76u /* close */, 16, dpi_, iconFg, g.close);
     if (mode_ == Mode::Replace) {
-        drawToggle(g.preserveCase, "preserve-case", preserveCase_);
-        drawAssetIcon(target, iconsDir, "replace", "muted", g.replaceOne, 16, dpi_);
-        drawAssetIcon(target, iconsDir, "replace-all", "muted", g.replaceAll, 16, dpi_);
+        drawToggle(g.preserveCase, 0xEB2Eu /* preserve-case */, preserveCase_);
+        drawCodiconGlyph(target, iconsDir, 0xEB3Du /* replace */, 16, dpi_, iconFg, g.replaceOne);
+        drawCodiconGlyph(target, iconsDir, 0xEB3Cu /* replace-all */, 16, dpi_, iconFg, g.replaceAll);
     }
 
     SetBkMode(target, TRANSPARENT);
@@ -1009,6 +1042,11 @@ LRESULT FindBar::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             const int code = HIWORD(wParam);
             if (id == kIdQuery && code == EN_CHANGE) {
                 SetTimer(window_, kIdDebounce, 60, nullptr);
+                return 0;
+            }
+            if ((id == kIdQuery || id == kIdReplace) &&
+                (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+                InvalidateRect(window_, nullptr, FALSE);
                 return 0;
             }
             return 0;

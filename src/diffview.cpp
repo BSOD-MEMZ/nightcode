@@ -19,7 +19,6 @@
 namespace nc {
 namespace {
 
-constexpr int kHeaderHeight = 35;   // same row as the panel/preview headers (multi-file only)
 constexpr int kPaneGap = 1;         // the divider between the two panes
 constexpr int kMarkerLine = 0;      // Scintilla marker slot for added/removed line background
 constexpr int kMarkerFiller = 1;    // Scintilla marker slot for alignment filler rows
@@ -41,6 +40,10 @@ Rgba blendOver(const Rgba &colour, const Rgba &background) {
 }  // namespace
 
 DiffViewer::~DiffViewer() {
+    if (editBrush_) {
+        DeleteObject(editBrush_);
+        editBrush_ = nullptr;
+    }
     if (window_) DestroyWindow(window_);
 }
 
@@ -108,6 +111,10 @@ void DiffViewer::createPane(Pane &pane) {
 
 void DiffViewer::setTheme(const Theme &theme) {
     theme_ = theme;
+    if (editBrush_) {
+        DeleteObject(editBrush_);
+        editBrush_ = nullptr;
+    }
     if (left_.editor) applyPaneConfig(left_, false);
     if (right_.editor) applyPaneConfig(right_, true);
     if (left_.editor) fillPane(left_, false);
@@ -223,11 +230,12 @@ void DiffViewer::applyPaneConfig(Pane &pane, bool modified) {
     setMarginStyle(kStyleLineNum, theme_.lineNumberForeground.colorref());
 
     // 3 px solid gutter bar on margin 1 (VS Code diffEditor.inserted/removed gutter indicator).
+    const Rgba gutterColour = modified ? theme_.gitAdded : theme_.gitDeleted;
     SendMessageW(pane.editor, SCI_MARKERDEFINE, kMarkerGutterBar, SC_MARK_LEFTRECT);
     SendMessageW(pane.editor, SCI_MARKERSETBACK, kMarkerGutterBar,
-                 static_cast<LPARAM>(modified ? RGB(0x48, 0x7E, 0x02) : RGB(0xF1, 0x4C, 0x4C)));
+                 static_cast<LPARAM>(gutterColour.colorref()));
     SendMessageW(pane.editor, SCI_MARKERSETFORE, kMarkerGutterBar,
-                 static_cast<LPARAM>(modified ? RGB(0x48, 0x7E, 0x02) : RGB(0xF1, 0x4C, 0x4C)));
+                 static_cast<LPARAM>(gutterColour.colorref()));
     SendMessageW(pane.editor, SCI_MARKERSETALPHA, kMarkerGutterBar, 255);
 
     // Align-filler row subtle tint (approximates VS Code diagonalFill).
@@ -478,8 +486,14 @@ void DiffViewer::paintFileList(HDC dc) {
         RECT icon{row.left + pad, row.top + (rowHeight - iconSize) / 2, row.left + pad + iconSize,
                   row.top + (rowHeight + iconSize) / 2};
         const std::string iconName = entry.icon.empty() ? std::string("file") : entry.icon;
-        drawAssetIcon(dc, assetDir_, iconName.c_str(), selected ? "active" : "normal", icon, 16,
-                      dpi_);
+        if (iconName == "file") {
+            drawCodiconGlyph(dc, assetDir_, 0xEA7Bu /* file */, 16, dpi_,
+                             selected ? theme_.listActiveSelectionForeground : theme_.iconForeground,
+                             icon);
+        } else {
+            drawAssetIcon(dc, assetDir_, iconName.c_str(), selected ? "active" : "normal", icon, 16,
+                          dpi_);
+        }
         const int labelLeft = icon.right + gap;
         const Rgba foreground = selected ? theme_.listActiveSelectionForeground
                                          : theme_.editorForeground;
@@ -492,6 +506,7 @@ void DiffViewer::paintFileList(HDC dc) {
             case L'C': statusColour = theme_.gitRenamed; break;
             default: break;
         }
+        if (selected) statusColour = theme_.listActiveSelectionForeground;
         RECT statusRect{row.right - pad - MulDiv(16, dpi_, 96), row.top, row.right - pad,
                         row.bottom};
         SetTextColor(dc, RGB(statusColour.r, statusColour.g, statusColour.b));
@@ -512,8 +527,9 @@ void DiffViewer::paintFileList(HDC dc) {
         DrawTextW(dc, entry.title.c_str(), static_cast<int>(entry.title.size()), &nameRect,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (!entry.description.empty() && nameSize.cx + gap < available) {
-            SetTextColor(dc, RGB(theme_.descriptionForeground.r, theme_.descriptionForeground.g,
-                                 theme_.descriptionForeground.b));
+            const Rgba descriptionColour =
+                selected ? theme_.listActiveSelectionForeground : theme_.descriptionForeground;
+            SetTextColor(dc, RGB(descriptionColour.r, descriptionColour.g, descriptionColour.b));
             RECT descriptionRect{labelLeft + nameSize.cx + gap, row.top, textRight, row.bottom};
             DrawTextW(dc, entry.description.c_str(), static_cast<int>(entry.description.size()),
                       &descriptionRect,
@@ -531,7 +547,8 @@ RECT DiffViewer::headerRect() const {
     const LONG width = area_.right - area_.left;
     if (files_.empty()) return RECT{0, 0, width, 0};
     RECT header{0, 0, width, area_.bottom - area_.top};
-    header.bottom = std::min<LONG>(header.bottom, header.top + MulDiv(kHeaderHeight, dpi_, 96));
+    header.bottom =
+        std::min<LONG>(header.bottom, header.top + MulDiv(theme_.titleBarHeight, dpi_, 96));
     return header;
 }
 
@@ -645,7 +662,8 @@ void DiffViewer::paintOverviewRuler(HDC dc) {
     DeleteObject(bgBrush);
 
     // 1 px subtle left border matching VS Code's diff overview ruler.
-    RECT edge{ruler.left, ruler.top, ruler.left + std::max(1, MulDiv(1, dpi_, 96)), ruler.bottom};
+    const int edgeW = std::max(1, MulDiv(1, dpi_, 96));
+    RECT edge{ruler.left, ruler.top, ruler.left + edgeW, ruler.bottom};
     HBRUSH edgeBrush = CreateSolidBrush(theme_.border.colorref());
     FillRect(dc, &edge, edgeBrush);
     DeleteObject(edgeBrush);
@@ -653,8 +671,8 @@ void DiffViewer::paintOverviewRuler(HDC dc) {
     // Red/green diff ticks proportional to total row count.
     const size_t rows = diff_.rows.size();
     if (rows > 0) {
-        HBRUSH addBrush = CreateSolidBrush(RGB(0x48, 0x7E, 0x02));
-        HBRUSH delBrush = CreateSolidBrush(RGB(0xF1, 0x4C, 0x4C));
+        HBRUSH addBrush = CreateSolidBrush(theme_.gitAdded.colorref());
+        HBRUSH delBrush = CreateSolidBrush(theme_.gitDeleted.colorref());
         const int half = std::max(2, width / 2);
         const int minTick = std::max(2, MulDiv(2, dpi_, 96));
         for (size_t i = 0; i < rows; ++i) {
@@ -663,7 +681,7 @@ void DiffViewer::paintOverviewRuler(HDC dc) {
             const int yTop = ruler.top + static_cast<int>(i * static_cast<size_t>(height) / rows);
             const int yBot = std::min<int>(ruler.bottom, yTop + minTick);
             if (kind == DiffRow::Kind::Removed || kind == DiffRow::Kind::Changed) {
-                RECT tick{ruler.left + 1, yTop, ruler.left + half, yBot};
+                RECT tick{ruler.left + edgeW, yTop, ruler.left + half, yBot};
                 FillRect(dc, &tick, delBrush);
             }
             if (kind == DiffRow::Kind::Added || kind == DiffRow::Kind::Changed) {
@@ -689,7 +707,7 @@ void DiffViewer::paintOverviewRuler(HDC dc) {
                                    : hoverOverview_    ? theme_.scrollbarSliderHover
                                                        : theme_.scrollbarSlider;
             const Rgba blended = blendOver(sliderRgba, theme_.editorBackground);
-            RECT thumb{ruler.left + 1, sliderY, ruler.right, sliderY + sliderH};
+            RECT thumb{ruler.left + edgeW, sliderY, ruler.right, sliderY + sliderH};
             HBRUSH thumbBrush = CreateSolidBrush(blended.colorref());
             FillRect(dc, &thumb, thumbBrush);
             DeleteObject(thumbBrush);
@@ -723,36 +741,46 @@ void DiffViewer::paintHeader(HDC dc) {
     HGDIOBJ previous = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
 
-    int x = header.left + pad;
-    const int baseline = header.top + (header.bottom - header.top - fontHeight) / 2;
-    SetTextColor(dc, RGB(theme_.tabActiveForeground.r, theme_.tabActiveForeground.g,
-                         theme_.tabActiveForeground.b));
-    const std::wstring title = title_.empty() ? std::wstring(L"Diff") : title_;
-    TextOutW(dc, x, baseline, title.c_str(), static_cast<int>(title.size()));
-    SIZE titleSize{};
-    GetTextExtentPoint32W(dc, title.c_str(), static_cast<int>(title.size()), &titleSize);
-    x += titleSize.cx + pad * 2;
-
-    // "+N −M" summary, coloured with the diff line colours' opaque form.
-    wchar_t summary[64]{};
-    swprintf_s(summary, L"+%d  \u2212%d", added_, removed_);
-    SetTextColor(dc, RGB(theme_.descriptionForeground.r, theme_.descriptionForeground.g,
-                         theme_.descriptionForeground.b));
-    TextOutW(dc, x, baseline, summary, static_cast<int>(wcslen(summary)));
-    SIZE summarySize{};
-    GetTextExtentPoint32W(dc, summary, static_cast<int>(wcslen(summary)), &summarySize);
-    x += summarySize.cx + pad * 2;
-    if (!subtitle_.empty()) {
-        TextOutW(dc, x, baseline, subtitle_.c_str(), static_cast<int>(subtitle_.size()));
-    }
-
     // Close button: the same codicon the tab strip uses.
     const int button = MulDiv(22, dpi_, 96);
     closeRect_ = RECT{header.right - pad - button, header.top + (header.bottom - header.top - button) / 2,
                       header.right - pad, header.top + (header.bottom - header.top - button) / 2 + button};
+    const int maxTextRight = std::max<int>(header.left + pad, closeRect_.left - pad);
+
+    int x = header.left + pad;
+    SetTextColor(dc, RGB(theme_.tabActiveForeground.r, theme_.tabActiveForeground.g,
+                         theme_.tabActiveForeground.b));
+    const std::wstring title = title_.empty() ? std::wstring(L"Diff") : title_;
+    SIZE titleSize{};
+    GetTextExtentPoint32W(dc, title.c_str(), static_cast<int>(title.size()), &titleSize);
+    RECT titleRect{x, header.top, maxTextRight, header.bottom};
+    DrawTextW(dc, title.c_str(), static_cast<int>(title.size()), &titleRect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    x += titleSize.cx + pad * 2;
+
+    // "+N −M" summary, clipped so it never paints over the close button.
+    if (x < maxTextRight) {
+        wchar_t summary[64]{};
+        swprintf_s(summary, L"+%d  \u2212%d", added_, removed_);
+        SetTextColor(dc, RGB(theme_.descriptionForeground.r, theme_.descriptionForeground.g,
+                             theme_.descriptionForeground.b));
+        SIZE summarySize{};
+        GetTextExtentPoint32W(dc, summary, static_cast<int>(wcslen(summary)), &summarySize);
+        RECT summaryRect{x, header.top, maxTextRight, header.bottom};
+        DrawTextW(dc, summary, static_cast<int>(wcslen(summary)), &summaryRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        x += summarySize.cx + pad * 2;
+    }
+    if (!subtitle_.empty() && x < maxTextRight) {
+        RECT subRect{x, header.top, maxTextRight, header.bottom};
+        DrawTextW(dc, subtitle_.c_str(), static_cast<int>(subtitle_.size()), &subRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
     SelectObject(dc, previous);
     DeleteObject(font);
-    drawAssetIcon(dc, assetDir_, "close", hoverClose_ ? "active" : "muted", closeRect_, 16, dpi_);
+    drawCodiconGlyph(dc, assetDir_, 0xEA76u /* close */, 16, dpi_,
+                     hoverClose_ ? theme_.foreground : theme_.iconForeground, closeRect_);
 }
 
 LRESULT CALLBACK DiffViewer::windowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -772,6 +800,7 @@ LRESULT CALLBACK DiffViewer::paneProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     switch (msg) {
         case WM_MOUSEWHEEL:
         case WM_VSCROLL:
+        case WM_HSCROLL:
         case WM_KEYDOWN: {
             // Let Scintilla scroll first, then copy the position to the other pane.
             const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -889,17 +918,21 @@ LRESULT DiffViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(window_, &ruler, FALSE);
             }
             return 0;
+        case WM_CAPTURECHANGED:
+            draggingOverview_ = false;
+            return 0;
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetTextColor(dc, RGB(theme_.editorForeground.r, theme_.editorForeground.g,
                                  theme_.editorForeground.b));
             SetBkColor(dc, RGB(theme_.editorBackground.r, theme_.editorBackground.g,
                                theme_.editorBackground.b));
-            static HBRUSH brush = nullptr;
-            if (brush) DeleteObject(brush);
-            brush = CreateSolidBrush(RGB(theme_.editorBackground.r, theme_.editorBackground.g,
-                                         theme_.editorBackground.b));
-            return reinterpret_cast<LRESULT>(brush);
+            if (!editBrush_) {
+                editBrush_ = CreateSolidBrush(RGB(theme_.editorBackground.r,
+                                                  theme_.editorBackground.g,
+                                                  theme_.editorBackground.b));
+            }
+            return reinterpret_cast<LRESULT>(editBrush_);
         }
         case WM_SIZE:
             layout(area_);

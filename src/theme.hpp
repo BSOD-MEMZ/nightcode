@@ -61,6 +61,9 @@ struct Theme {
     Rgba foreground{204, 204, 204, 255};              // workbench `foreground`
     Rgba sideBarBackground{37, 37, 38, 255};
     Rgba activityBarBackground{51, 51, 51, 255};
+    Rgba activityBarForeground{255, 255, 255, 255};         // activityBar.foreground
+    Rgba activityBarInactiveForeground{255, 255, 255, 102}; // activityBar.inactiveForeground
+    Rgba activityBarActiveBorder{255, 255, 255, 255};       // activityBar.activeBorder
     Rgba activityBarBadgeBackground{0, 122, 204, 255};  // activityBarBadge.background #007ACC
     Rgba activityBarBadgeForeground{255, 255, 255, 255}; // activityBarBadge.foreground
     Rgba statusBarBackground{0, 122, 204, 255};

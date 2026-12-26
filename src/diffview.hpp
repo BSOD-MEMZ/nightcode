@@ -133,6 +133,7 @@ private:
     std::function<void(int)> fileSelectHandler_;
     bool hoverClose_ = false;
     RECT closeRect_{};
+    HBRUSH editBrush_ = nullptr;
 };
 
 }  // namespace nc

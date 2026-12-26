@@ -78,12 +78,20 @@ bool HoverPanel::create(HWND owner) {
 void HoverPanel::setTheme(const Theme &theme) {
     theme_ = theme;
     ensureFonts();
+    if (visible_ && window_) {
+        layout();
+        InvalidateRect(window_, nullptr, TRUE);
+    }
 }
 
 void HoverPanel::setDpi(int dpi) {
     if (dpi <= 0) return;
     dpi_ = dpi;
     ensureFonts();
+    if (visible_ && window_) {
+        layout();
+        InvalidateRect(window_, nullptr, TRUE);
+    }
 }
 
 void HoverPanel::destroyFonts() {

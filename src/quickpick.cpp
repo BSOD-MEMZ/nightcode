@@ -106,7 +106,10 @@ bool CommandPalette::create(HWND owner, const Theme &theme) {
 void CommandPalette::setTheme(const Theme &theme) {
     theme_ = theme;
     ensureFonts();
-    if (edit_) SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    if (edit_) {
+        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        InvalidateRect(edit_, nullptr, TRUE);
+    }
     if (editBrush_) {
         DeleteObject(editBrush_);
         editBrush_ = nullptr;
@@ -251,13 +254,15 @@ void CommandPalette::relayout() {
     ensureSelectionVisible();
 
     if (edit_) {
-        // .quick-input-header padding 6px + the input box's own 6 px text padding.
+        // .quick-input-header padding 6px + the input box's own 6 px text padding,
+        // offset by the 1 px widget border.
         const int inputLeft =
-            px(theme_.quickInputPadding) + (prefix_.empty() ? px(6) : px(20));
+            px(1) + px(theme_.quickInputPadding) + (prefix_.empty() ? px(6) : px(20));
         const int inputTop = px(1) + px(theme_.quickInputPadding);
         SetWindowPos(edit_, nullptr, inputLeft, inputTop + px(3),
-                     width - inputLeft - px(theme_.quickInputPadding) - px(4),
-                     px(theme_.quickInputInputHeight) - px(6), SWP_NOZORDER | SWP_NOACTIVATE);
+                     std::max(1, width - inputLeft - px(1) - px(theme_.quickInputPadding) - px(4)),
+                     std::max(1, px(theme_.quickInputInputHeight) - px(6)),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
     // .quick-input-widget border-radius: 6px.
@@ -272,7 +277,7 @@ void CommandPalette::ensureSelectionVisible() {
         scroll_ = 0;
         return;
     }
-    const int rows = theme_.quickInputMaxVisibleRows;
+    const int rows = std::max(1, visibleRows());
     if (model_.selection() < scroll_) scroll_ = model_.selection();
     if (model_.selection() >= scroll_ + rows) scroll_ = model_.selection() - rows + 1;
     scroll_ = std::max(0, std::min(scroll_, std::max(0, count - 1)));
@@ -350,6 +355,11 @@ void CommandPalette::paint(HDC dc) {
     HBRUSH inputBrush = CreateSolidBrush(toColor(theme_.inputBackground));
     FillRect(target, &input, inputBrush);
     DeleteObject(inputBrush);
+    if (theme_.inputBorder.a > 0) {
+        HBRUSH inputBorderBrush = CreateSolidBrush(toColor(theme_.inputBorder));
+        FrameRect(target, &input, inputBorderBrush);
+        DeleteObject(inputBorderBrush);
+    }
 
     HPEN borderPen = CreatePen(PS_SOLID, 1, toColor(theme_.widgetBorder));
     HGDIOBJ oldPen = SelectObject(target, borderPen);
@@ -416,8 +426,17 @@ void CommandPalette::paint(HDC dc) {
             const COLORREF foreground =
                 toColor(selected ? theme_.listActiveSelectionForeground : theme_.editorForeground);
             SetTextColor(target, foreground);
+            const bool hasShortcut = item.shortcut && item.shortcut[0];
+            int shortcutReserve = 0;
+            if (hasShortcut) {
+                SIZE shortcutSize{};
+                GetTextExtentPoint32W(target, item.shortcut, static_cast<int>(wcslen(item.shortcut)),
+                                      &shortcutSize);
+                shortcutReserve = shortcutSize.cx + px(16);
+            }
             // .quick-input-list .quick-input-list-entry { padding: 0 6px }
-            RECT label{row.left + px(kInputListPadDip), row.top, row.right - px(110), row.bottom};
+            RECT label{row.left + px(kInputListPadDip), row.top,
+                       row.right - px(kInputListPadDip) - shortcutReserve, row.bottom};
             if (!item.icon.empty()) {
                 // Asset icon (e.g. VS Code's eye / check buttons on a quick pick
                 // entry), then the label starts after it.
@@ -429,13 +448,14 @@ void CommandPalette::paint(HDC dc) {
                 label.left += px(16) + px(6);
             }
             DrawTextW(target, item.text.empty() ? T(item.label) : item.text.c_str(), -1, &label,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-            if (item.shortcut && item.shortcut[0]) {
-                SetTextColor(target, toColor(theme_.descriptionForeground));
+            if (hasShortcut) {
+                SetTextColor(target, toColor(selected ? theme_.listActiveSelectionForeground
+                                                      : theme_.descriptionForeground));
                 RECT shortcut{row.left, row.top, row.right - px(kInputListPadDip), row.bottom};
                 DrawTextW(target, item.shortcut, -1, &shortcut,
-                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
     }
@@ -580,7 +600,7 @@ LRESULT CommandPalette::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CTLCOLOREDIT:
             if (reinterpret_cast<HWND>(lParam) == edit_) {
                 HDC dc = reinterpret_cast<HDC>(wParam);
-                SetTextColor(dc, toColor(theme_.editorForeground));
+                SetTextColor(dc, toColor(theme_.inputForeground));
                 SetBkColor(dc, toColor(theme_.inputBackground));
                 if (!editBrush_) {
                     editBrush_ = CreateSolidBrush(toColor(theme_.inputBackground));

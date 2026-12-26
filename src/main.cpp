@@ -354,6 +354,37 @@ int g_hoverGraphAction = -1;  // 0 = refresh, 1 = go to current
 // workbench.hover.delay). The tooltip is the shared HoverPanel, so keep track
 // of whether it currently belongs to the graph before hiding it.
 constexpr UINT_PTR kGraphHoverTimer = 57;
+constexpr UINT_PTR kDeferredLspTimer = 71;
+constexpr UINT_PTR kDeferredRevealTimer = 72;
+constexpr UINT_PTR kDeferredPostSwitchTimer = 73;
+uint64_t g_nextTabId = 0;
+HWND g_groupViews[2] = {nullptr, nullptr};
+nc::LanguageId g_groupViewLang[2] = {nc::LanguageId::PlainText, nc::LanguageId::PlainText};
+uint64_t g_groupViewThemeRev[2] = {0, 0};
+uint64_t g_themeRevision = 1;
+sptr_t g_emptyDocs[2] = {0, 0};
+HWND g_docScratchView = nullptr;
+sptr_t g_docScratchEmpty = 0;
+std::mutex g_recentFileMutex;
+std::mutex g_sessionWriteMutex;
+bool g_sessionDirty = false;
+HWND g_lastGroupViewHwnd[2] = {nullptr, nullptr};
+RECT g_lastGroupViewRect[2] = {{}, {}};
+int g_cachedHalfCharWidth = 0;
+int g_cachedHalfCharDpi = 0;
+uint64_t g_cachedHalfCharThemeRev = 0;
+
+std::vector<int> collectContractedFolds(HWND view) {
+    std::vector<int> folded;
+    if (!view) return folded;
+    for (int line = static_cast<int>(SendMessageW(view, SCI_CONTRACTEDFOLDNEXT, 0, 0));
+         line >= 0;
+         line = static_cast<int>(SendMessageW(view, SCI_CONTRACTEDFOLDNEXT,
+                                              static_cast<WPARAM>(line + 1), 0))) {
+        folded.push_back(line);
+    }
+    return folded;
+}
 bool g_graphHoverVisible = false;
 int g_graphHoverShownRow = -1;
 std::map<std::string, nc::GitCommitStats> g_commitStatsCache;
@@ -446,6 +477,8 @@ std::string g_lspCommand;
 // The command that was probed and not found, so the missing-server state is
 // distinguishable from "not probed yet" instead of latching g_lspStarted.
 std::string g_lspMissingCommand;
+std::map<std::string, ULONGLONG> g_lspMissingProbedAt;
+uint64_t g_gitGraphRefreshGen = 0;
 nc::LanguageId g_lspLanguage = nc::LanguageId::PlainText;
 int g_lspCompletionItems = 0;
 // Signature Help state. The selected overload is local (no extra request until
@@ -685,7 +718,8 @@ void showMockGhost();
 
 uint64_t g_editorUseSerial = 0;
 struct Tab {
-    HWND editor = nullptr;
+    uint64_t id = ++g_nextTabId;
+    sptr_t docPtr = 0;
     std::wstring path;
     std::wstring title;
     bool dirty = false;
@@ -741,7 +775,27 @@ struct Tab {
     uint64_t lastUsed = ++g_editorUseSerial; // follows the tab through reorder and split moves
     bool lspModified = false;
     bool providerFolds = false;
+    bool largeFile = false;
+    bool asyncLoading = false;
+    Sci_Position savedAnchor = 0;
+    Sci_Position savedCaret = 0;
+    int savedFirstVisibleLine = 0;
+    int savedXOffset = 0;
+    std::vector<int> savedContractedFolds;
 };
+
+Tab makeTab(sptr_t docPtr, std::wstring path, std::wstring title, bool dirty, int group,
+            int mode, nc::LanguageId language) {
+    Tab tab;
+    tab.docPtr = docPtr;
+    tab.path = std::move(path);
+    tab.title = std::move(title);
+    tab.dirty = dirty;
+    tab.group = group;
+    tab.mode = mode;
+    tab.language = language;
+    return tab;
+}
 
 std::vector<Tab> g_tabs;
 int g_activeTab = -1;
@@ -955,9 +1009,26 @@ void scheduleMarkdownPreview() {
 
 // Defined further down; declared here because the diff tab is opened from the
 // Source Control view, which is wired up before the tab helpers.
-HWND createTabEditor(bool styleless = false);
+HWND ensureGroupView(int group);
+HWND ensureScratchView();
+sptr_t createTabDocument(bool styleless = false);
+int tabIndexById(uint64_t id);
+HWND visibleViewForTab(const Tab &tab);
+void saveTabViewState(Tab &tab, HWND view);
+void attachTabToGroupView(Tab &tab, int group);
 void setEditorLanguage(HWND editor, nc::LanguageId language);
 void activateTab(int index);
+void rememberRecentFileAsync(const std::wstring &path);
+
+struct ScopedTabEditor {
+    HWND view = nullptr;
+    bool attachedScratch = false;
+    explicit ScopedTabEditor(const Tab &tab);
+    ~ScopedTabEditor();
+    ScopedTabEditor(const ScopedTabEditor &) = delete;
+    ScopedTabEditor &operator=(const ScopedTabEditor &) = delete;
+    operator HWND() const { return view; }
+};
 // Navigation history (defined with the tab model further down).
 struct NavLocation;
 void recordNavLocation();
@@ -1010,9 +1081,9 @@ bool looksBinaryBlob(const std::string &text) {
 uint64_t g_diffLoadGen = 0;
 uint64_t g_diffFileLoadGen = 0;
 
-int findTabByEditor(HWND editor) {
+int findTabById(uint64_t id) {
     for (size_t i = 0; i < g_tabs.size(); ++i) {
-        if (g_tabs[i].editor == editor) return static_cast<int>(i);
+        if (g_tabs[i].id == id) return static_cast<int>(i);
     }
     return -1;
 }
@@ -1036,7 +1107,7 @@ void loadMultiDiffFileAsync(int fileIndex) {
     tab.diffCachedSelected = fileIndex;
     if (tab.diffCachedFiles[static_cast<size_t>(fileIndex)].loaded) return;
 
-    const HWND tabEditor = tab.editor;
+    const uint64_t tabId = tab.id;
     const std::wstring repo = tab.diffRepo;
     const std::wstring parent = tab.diffCachedParent;
     const std::wstring commit = tab.diffCommit;
@@ -1045,7 +1116,7 @@ void loadMultiDiffFileAsync(int fileIndex) {
     const nc::GitCommitFileChange change = tab.diffCachedMeta[static_cast<size_t>(fileIndex)];
     const uint64_t gen = ++g_diffFileLoadGen;
 
-    std::thread([tabEditor, repo, parent, commit, untrackedRev, untracked, change, fileIndex, gen] {
+    std::thread([tabId, repo, parent, commit, untrackedRev, untracked, change, fileIndex, gen] {
         std::string original;
         std::string modified;
         if (!untracked && !parent.empty()) {
@@ -1060,8 +1131,8 @@ void loadMultiDiffFileAsync(int fileIndex) {
             modified.clear();
         }
         nc::DiffResult diff = nc::diffLines(original, modified);
-        postToUiThread([tabEditor, fileIndex, gen, diff = std::move(diff)]() mutable {
-            const int idx = findTabByEditor(tabEditor);
+        postToUiThread([tabId, fileIndex, gen, diff = std::move(diff)]() mutable {
+            const int idx = findTabById(tabId);
             if (idx < 0) return;
             Tab &t = g_tabs[static_cast<size_t>(idx)];
             if (fileIndex >= static_cast<int>(t.diffCachedFiles.size())) return;
@@ -1205,7 +1276,7 @@ void showDiffForTab(Tab &tab) {
     // Interactive path: switch immediately and compute git blobs + diff off-thread.
     g_diffViewer.open(tab.title, L"Loading...", nc::DiffResult{});
     const uint64_t gen = ++g_diffLoadGen;
-    const HWND tabEditor = tab.editor;
+    const uint64_t tabId = tab.id;
     const bool multi = tab.diffMulti;
     const bool staged = tab.diffStaged;
     const std::wstring repo = tab.diffRepo;
@@ -1217,7 +1288,7 @@ void showDiffForTab(Tab &tab) {
     const std::wstring tabTitle = tab.title;
     const std::wstring tabPath = tab.path;
 
-    std::thread([tabEditor, gen, multi, staged, repo, diffPath, oldPath, commit, parentRev,
+    std::thread([tabId, gen, multi, staged, repo, diffPath, oldPath, commit, parentRev,
                  untrackedRev, tabTitle, tabPath] {
         if (multi) {
             nc::GitCommitChanges changes = nc::gitCommitChanges(repo, narrow(commit));
@@ -1267,10 +1338,10 @@ void showDiffForTab(Tab &tab) {
                 changes.parent.empty()
                     ? shortCommitText(commit)
                     : shortCommitText(parent) + L" \u2194 " + shortCommitText(commit);
-            postToUiThread([tabEditor, gen, tabTitle, subtitle, parent, tracked,
+            postToUiThread([tabId, gen, tabTitle, subtitle, parent, tracked,
                             meta = std::move(changes.files),
                             entries = std::move(entries)]() mutable {
-                const int idx = findTabByEditor(tabEditor);
+                const int idx = findTabById(tabId);
                 if (idx < 0) return;
                 Tab &t = g_tabs[static_cast<size_t>(idx)];
                 t.diffLoaded = true;
@@ -1327,8 +1398,8 @@ void showDiffForTab(Tab &tab) {
             if (!staged && original.empty()) subtitle = nc::T(nc::Str::NewFileSubtitle);
         }
         nc::DiffResult diff = nc::diffLines(original, modified);
-        postToUiThread([tabEditor, gen, title, subtitle, diff = std::move(diff)]() mutable {
-            const int idx = findTabByEditor(tabEditor);
+        postToUiThread([tabId, gen, title, subtitle, diff = std::move(diff)]() mutable {
+            const int idx = findTabById(tabId);
             if (idx < 0) return;
             Tab &t = g_tabs[static_cast<size_t>(idx)];
             t.diffLoaded = true;
@@ -1357,19 +1428,25 @@ void openDiffTab(const std::wstring &repo, const std::wstring &path, bool staged
     // A diff tab is an editor switch too, so it belongs in the navigation history.
     recordNavLocation();
 
-    HWND editor = createTabEditor();
-    if (!editor) return;
-    g_tabs.push_back({editor, fullPath, PathFindFileNameW(fullPath.c_str()), false,
-                      g_activeGroup, EditorDiff, nc::LanguageId::PlainText});
+    const int group = g_activeGroup;
+    if (g_groupActive[group] >= 0 && g_groupActive[group] < static_cast<int>(g_tabs.size()) &&
+        g_groupViews[group]) {
+        saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[group])], g_groupViews[group]);
+    }
+    const sptr_t docPtr = createTabDocument();
+    if (!docPtr) return;
+    g_tabs.push_back(makeTab(docPtr, fullPath, PathFindFileNameW(fullPath.c_str()), false,
+                             group, EditorDiff, nc::LanguageId::PlainText));
     Tab &tab = g_tabs.back();
     tab.diffStaged = staged;
     tab.diffRepo = repo;
     tab.diffPath = path;
-    // A diff tab has no document of its own; its Scintilla window stays empty, which
+    // A diff tab has no document of its own; its document stays empty, which
     // is also why saveTab() refuses it.
-    setEditorLanguage(editor, nc::LanguageId::PlainText);
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-    g_groupActive[g_activeGroup] = g_activeTab;
+    g_groupActive[group] = g_activeTab;
+    g_editor = ensureGroupView(group);
+    attachTabToGroupView(tab, group);
     g_filePath = fullPath;
     g_fileName = tab.title;
     g_dirty = false;
@@ -1392,19 +1469,25 @@ void openMultiDiffTab(const std::wstring &repo, const std::wstring &hash,
         }
     }
     recordNavLocation();
-    HWND editor = createTabEditor();
-    if (!editor) return;
+    const int group = g_activeGroup;
+    if (g_groupActive[group] >= 0 && g_groupActive[group] < static_cast<int>(g_tabs.size()) &&
+        g_groupViews[group]) {
+        saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[group])], g_groupViews[group]);
+    }
+    const sptr_t docPtr = createTabDocument();
+    if (!docPtr) return;
     const std::wstring tabPath = repo + L"\\commit-" + hash;
-    g_tabs.push_back({editor, tabPath, title, false, g_activeGroup, EditorDiff,
-                      nc::LanguageId::PlainText});
+    g_tabs.push_back(makeTab(docPtr, tabPath, title, false, group, EditorDiff,
+                             nc::LanguageId::PlainText));
     Tab &tab = g_tabs.back();
     tab.diffRepo = repo;
     tab.diffCommit = hash;
     tab.diffUntracked = untracked;
     tab.diffMulti = true;
-    setEditorLanguage(editor, nc::LanguageId::PlainText);
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-    g_groupActive[g_activeGroup] = g_activeTab;
+    g_groupActive[group] = g_activeTab;
+    g_editor = ensureGroupView(group);
+    attachTabToGroupView(tab, group);
     g_filePath = tabPath;
     g_fileName = title;
     g_dirty = false;
@@ -1437,25 +1520,31 @@ void openCommitFileDiffTab(const std::wstring &repo, const std::wstring &commit,
         }
     }
     recordNavLocation();
-    HWND editor = createTabEditor();
-    if (!editor) return;
+    const int group = g_activeGroup;
+    if (g_groupActive[group] >= 0 && g_groupActive[group] < static_cast<int>(g_tabs.size()) &&
+        g_groupViews[group]) {
+        saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[group])], g_groupViews[group]);
+    }
+    const sptr_t docPtr = createTabDocument();
+    if (!docPtr) return;
     const std::wstring name = PathFindFileNameW(fullPath.c_str());
     const std::wstring shortParent =
         parent.empty() ? std::wstring(L"4b825dc") : shortTimelineRef(parent);
     // commands.ts resolveTimelineOpenDiffCommand: "{0} ({1}) ↔ {0} ({2})".
     const std::wstring title = name + L" (" + shortParent + L") \u2194 " + name + L" (" +
                                shortTimelineRef(commit) + L")";
-    g_tabs.push_back({editor, fullPath, title, false, g_activeGroup, EditorDiff,
-                      nc::LanguageId::PlainText});
+    g_tabs.push_back(makeTab(docPtr, fullPath, title, false, group, EditorDiff,
+                             nc::LanguageId::PlainText));
     Tab &tab = g_tabs.back();
     tab.diffRepo = repo;
     tab.diffCommit = commit;
     tab.diffParent = parent;
     tab.diffPath = path;
     tab.diffOldPath = previousPath;
-    setEditorLanguage(editor, nc::LanguageId::PlainText);
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-    g_groupActive[g_activeGroup] = g_activeTab;
+    g_groupActive[group] = g_activeTab;
+    g_editor = ensureGroupView(group);
+    attachTabToGroupView(tab, group);
     g_filePath = fullPath;
     g_fileName = title;
     g_dirty = false;
@@ -2210,19 +2299,26 @@ Layout computeLayout(HWND hwnd) {
     // the view, so a normal file keeps the full height. The minimap takes its
     // width out of the same remaining space, exactly like
     // EditorLayoutInfoComputer.computeMinimapLayout.
+    static const bool kNoMinimap = std::getenv("NIGHTCODE_NO_MINIMAP") != nullptr;
+    static const bool kNoHScroll = std::getenv("NIGHTCODE_NO_HSCROLL") != nullptr;
     int minimapWidth = 0;
-    if (g_editor && !g_showWelcome && !g_split && !std::getenv("NIGHTCODE_NO_MINIMAP")) {
+    if (g_editor && !g_showWelcome && !g_split && !kNoMinimap) {
         const int remaining = (editorContentRight - scrollWidth) - editorLeft;
         // SCI_TEXTWIDTH is the real advance of one glyph in the editor font, which
-        // is VS Code's typicalHalfwidthCharacterWidth.
-        const int halfChar = static_cast<int>(SendMessageW(
-            g_editor, SCI_TEXTWIDTH, 0, reinterpret_cast<LPARAM>("x")));
-        minimapWidth = g_minimap.widthFor(remaining, scrollWidth,
-                                          halfChar > 0 ? halfChar : S(7));
+        // is VS Code's typicalHalfwidthCharacterWidth. Cache per DPI/theme revision.
+        if (g_cachedHalfCharDpi != g_dpi || g_cachedHalfCharThemeRev != g_themeRevision ||
+            g_cachedHalfCharWidth <= 0) {
+            const int measured = static_cast<int>(SendMessageW(
+                g_editor, SCI_TEXTWIDTH, 0, reinterpret_cast<LPARAM>("x")));
+            g_cachedHalfCharWidth = measured > 0 ? measured : S(7);
+            g_cachedHalfCharDpi = g_dpi;
+            g_cachedHalfCharThemeRev = g_themeRevision;
+        }
+        minimapWidth = g_minimap.widthFor(remaining, scrollWidth, g_cachedHalfCharWidth);
         if (minimapWidth > remaining / 3) minimapWidth = 0;  // narrow window: hide it
     }
     bool needsHScroll = false;
-    if (g_editor && !g_showWelcome && !g_wrapLines && !std::getenv("NIGHTCODE_NO_HSCROLL") &&
+    if (g_editor && !g_showWelcome && !g_wrapLines && !kNoHScroll &&
         editorAreaBottom > l.tabStrip.bottom + S(8)) {
         const long long contentWidth = SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0);
         const int viewWidth = (editorContentRight - scrollWidth - minimapWidth) - editorLeft;
@@ -2329,8 +2425,12 @@ void focusShellForGraph() {
 IDWriteTextFormat *makeFormat(const wchar_t *family, float sizeDip, DWRITE_FONT_WEIGHT weight,
                               DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL) {
     IDWriteTextFormat *fmt = nullptr;
+    // The shell's D2D render target runs at 96 DPI (1 D2D unit = 1 device pixel)
+    // so Layout/RECT/S()/GDI glyphs/Scintilla share one coordinate space. Scale
+    // logical font sizes to device pixels here.
+    const float sizePx = sizeDip * static_cast<float>(g_dpi) / 96.0f;
     if (FAILED(g_dwFactory->CreateTextFormat(family, nullptr, weight, style,
-                                             DWRITE_FONT_STRETCH_NORMAL, sizeDip, L"zh-CN",
+                                             DWRITE_FONT_STRETCH_NORMAL, sizePx, L"zh-CN",
                                              &fmt))) {
         return nullptr;
     }
@@ -2344,12 +2444,15 @@ const wchar_t *family() {
     return g_uiFontFamily.empty() ? L"Segoe UI" : g_uiFontFamily.c_str();
 }
 
+std::map<std::wstring, float> g_textWidthCache;
+
 void rebuildTextFormats() {
     // Resolve the family before creating any format: Chinese UI text must use
     // Microsoft YaHei UI, otherwise DirectWrite falls back to bitmap SimSun.
     if (g_uiFontFamily.empty()) {
         g_uiFontFamily = nc::uiFontFamily();
     }
+    g_textWidthCache.clear();
     if (g_fmtUi) g_fmtUi->Release();
     if (g_fmtUiItalic) g_fmtUiItalic->Release();
     if (g_fmtUiBold) g_fmtUiBold->Release();
@@ -2557,11 +2660,9 @@ ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &v
                                    int sizeDip) {
     const std::wstring wide = widen(name);
     const std::wstring variantWide = widen(variant);
-    // Every icon is vector now, so rasterise at the exact size it is drawn at.
-    // The old fixed 16/32 PNG picks were why the 20 px welcome rows and 24 px
-    // activity icons were resampled (soft), and why a 24 px icon at 150% was
-    // still only 24 device pixels rather than crisp at its final size.
-    const int rasterSize = std::max(1, sizeDip);
+    // Every icon is vector now, so rasterise at the exact device pixel size it
+    // is drawn at (render target runs at 96 DPI = 1:1 device pixels).
+    const int rasterSize = std::max(1, S(sizeDip));
     const std::wstring key = wide + L"-" + variantWide + L"-" + std::to_wstring(rasterSize);
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end()) return it->second;
@@ -2581,8 +2682,6 @@ ID2D1Bitmap *loadIconBitmapVariant(const std::string &name, const std::string &v
                                            rasterSize, &width, &height);
     }
     if (pixels && width > 0 && height > 0) {
-        // 96 DPI bitmap metadata: drawIconVariant's D() scaling then maps the
-        // pixel buffer 1:1 onto the device pixels of the icon box.
         const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
             96.0f);
@@ -2598,19 +2697,54 @@ ID2D1Bitmap *loadIconBitmap(const std::string &name, bool active, int sizeDip) {
     return loadIconBitmapVariant(name, active ? "active" : "normal", sizeDip);
 }
 
+// Draws a monochrome codicon tinted to `tint` via its alpha channel, keeping
+// icons readable in both dark and light themes without altering Seti glyphs.
+void drawIconTinted(const std::string &name, const RECT &box, nc::Rgba tint, int sizeDip = 16,
+                    float opacity = 1.0f) {
+    ID2D1Bitmap *bitmap = loadIconBitmapVariant(name, "active", sizeDip);
+    if (!bitmap) return;
+    const float cx = static_cast<float>(box.left + box.right) * 0.5f;
+    const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
+    const float w = static_cast<float>(S(sizeDip));
+    const float h = static_cast<float>(S(sizeDip));
+    const D2D1_RECT_F dest = D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f,
+                                         cy + h * 0.5f);
+    const float alpha = std::clamp(static_cast<float>(tint.a) / 255.0f * opacity, 0.0f, 1.0f);
+    g_brush->SetColor(D2D1::ColorF(tint.r / 255.0f, tint.g / 255.0f, tint.b / 255.0f, alpha));
+    const D2D1_ANTIALIAS_MODE prev = g_renderTarget->GetAntialiasMode();
+    g_renderTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+    g_renderTarget->FillOpacityMask(bitmap, g_brush, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dest);
+    g_renderTarget->SetAntialiasMode(prev);
+}
+
 // `sizeDip` is the rendered box; VS Code uses 24 px for activity bar actions
 // and 16 px for file icons, both straight from its CSS.
 void drawIconVariant(const std::string &name, const RECT &box, const std::string &variant,
                      int sizeDip = 16, float opacity = 1.0f) {
+    // Recolour neutral monochrome codicons from the active theme so icons stay
+    // legible on Light+ / HC Light surfaces; keep Seti and semantic colour icons
+    // untouched.
+    if (name != "logo" && name.rfind("seti-", 0) != 0) {
+        if (variant == "active") {
+            drawIconTinted(name, box, g_theme.iconForeground, sizeDip, opacity);
+            return;
+        }
+        if (variant == "muted") {
+            drawIconTinted(name, box, g_theme.iconForeground, sizeDip, opacity * 0.8f);
+            return;
+        }
+        if (variant == "normal") {
+            drawIconTinted(name, box, g_theme.descriptionForeground, sizeDip, opacity);
+            return;
+        }
+    }
     ID2D1Bitmap *bitmap =
         loadIconBitmapVariant(name, variant, sizeDip);
     if (!bitmap) return;
-    const D2D1_SIZE_F size = bitmap->GetSize();
     const float cx = static_cast<float>(box.left + box.right) * 0.5f;
     const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
-    const float scale = D(static_cast<float>(sizeDip)) / size.width;
-    const float w = size.width * scale;
-    const float h = size.height * scale;
+    const float w = static_cast<float>(S(sizeDip));
+    const float h = static_cast<float>(S(sizeDip));
     g_renderTarget->DrawBitmap(bitmap, D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f,
                                                    cx + w * 0.5f, cy + h * 0.5f),
                                opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
@@ -2627,10 +2761,12 @@ bool ensureRenderTarget(HWND hwnd) {
     (void)hwnd;
     if (g_renderTarget) return true;
 
+    // 96 DPI makes 1 D2D unit equal 1 device pixel, matching Layout/RECT/S(),
+    // GDI glyphs and Scintilla at every monitor scaling factor.
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        static_cast<float>(g_dpi), static_cast<float>(g_dpi));
+        96.0f, 96.0f);
 
     if (FAILED(g_d2dFactory->CreateDCRenderTarget(&props, &g_renderTarget))) return false;
     if (FAILED(g_renderTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White),
@@ -2645,7 +2781,50 @@ bool ensureRenderTarget(HWND hwnd) {
     }
     return true;
 }
+HDC g_paintMemDC = nullptr;
+HBITMAP g_paintMemBmp = nullptr;
+HGDIOBJ g_paintMemOld = nullptr;
+int g_paintMemW = 0;
+int g_paintMemH = 0;
+
+void discardPaintBackbuffer() {
+    if (g_paintMemDC) {
+        if (g_paintMemOld) SelectObject(g_paintMemDC, g_paintMemOld);
+        DeleteDC(g_paintMemDC);
+        g_paintMemDC = nullptr;
+        g_paintMemOld = nullptr;
+    }
+    if (g_paintMemBmp) {
+        DeleteObject(g_paintMemBmp);
+        g_paintMemBmp = nullptr;
+    }
+    g_paintMemW = 0;
+    g_paintMemH = 0;
+}
+
+bool ensurePaintBackbuffer(HDC refDC, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    const bool tooSmall = !g_paintMemDC || !g_paintMemBmp || g_paintMemW < width || g_paintMemH < height;
+    const bool tooLarge = g_paintMemDC && g_paintMemBmp &&
+                          (g_paintMemW > width * 2 + 256 || g_paintMemH > height * 2 + 256);
+    if (!tooSmall && !tooLarge) return true;
+    discardPaintBackbuffer();
+    g_paintMemDC = CreateCompatibleDC(refDC);
+    if (!g_paintMemDC) return false;
+    g_paintMemBmp = CreateCompatibleBitmap(refDC, width, height);
+    if (!g_paintMemBmp) {
+        DeleteDC(g_paintMemDC);
+        g_paintMemDC = nullptr;
+        return false;
+    }
+    g_paintMemOld = SelectObject(g_paintMemDC, g_paintMemBmp);
+    g_paintMemW = width;
+    g_paintMemH = height;
+    return true;
+}
+
 void discardRenderTarget() {
+    discardPaintBackbuffer();
     if (g_brush) {
         g_brush->Release();
         g_brush = nullptr;
@@ -2720,8 +2899,6 @@ void drawText(const std::wstring &text, IDWriteTextFormat *fmt, nc::Rgba color, 
 // Real text measurement, cached per (format, text). The menu bar and status bar
 // used to guess 7 px per character, which is wrong for every non-ASCII label and
 // for anything not in the default font.
-std::map<std::wstring, float> g_textWidthCache;
-
 float measureText(IDWriteTextFormat *fmt, const std::wstring &text) {
     if (!fmt || text.empty()) return 0.0f;
     std::wstring key = std::to_wstring(reinterpret_cast<uintptr_t>(fmt));
@@ -2924,10 +3101,15 @@ void refreshMergeConflictDecorations(HWND editor) {
     }
     const auto length = static_cast<size_t>(SendMessageW(editor, SCI_GETLENGTH, 0, 0));
     if (length == 0 || length > 4u * 1024u * 1024u) return;
+    // Fast zero-copy check inside Scintilla: 99.9% of files have no conflict marker.
+    SendMessageW(editor, SCI_SETTARGETRANGE, 0, static_cast<LPARAM>(length));
+    SendMessageW(editor, SCI_SETSEARCHFLAGS, 0, 0);
+    const Sci_Position found = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_SEARCHINTARGET, 7, reinterpret_cast<LPARAM>("<<<<<<<")));
+    if (found < 0) return;
     std::string text(length, '\0');
     SendMessageW(editor, SCI_GETTEXT, static_cast<WPARAM>(length + 1),
                  reinterpret_cast<LPARAM>(text.data()));
-    if (text.find("<<<<<<<") == std::string::npos) return;
     const auto conflicts = nc::parseMergeConflicts(text);
     auto lineOf = [editor](size_t pos) {
         return static_cast<int>(SendMessageW(editor, SCI_LINEFROMPOSITION,
@@ -3116,6 +3298,11 @@ void configureEditor() {
     // The shell paints a VS Code style scrollbar, so Scintilla's own is hidden.
     SendMessageW(g_editor, SCI_SETVSCROLLBAR, 0, 0);
     SendMessageW(g_editor, SCI_SETHSCROLLBAR, 0, 0);
+    // Keep a page-sized layout cache and finish styling off the visible range
+    // during idle ticks so rapid wheel scrolling and large files stay fluid.
+    SendMessageW(g_editor, SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
+    SendMessageW(g_editor, SCI_SETIDLESTYLING, SC_IDLESTYLING_AFTERVISIBLE, 0);
+    SendMessageW(g_editor, SCI_SETBUFFEREDDRAW, 1, 0);
 
     SendMessageW(g_editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -4068,7 +4255,10 @@ void paintActivityBar(const Layout &l) {
                     l.activityBar.top + (k + 1) * iconSize};
         const bool active = (k == 6) ? g_chatVisible : (k == g_activityIndex);
         const bool highlighted = active || k == g_hoverActivity;
-        drawIconBitmap(kIcons[k], box, highlighted, g_theme.activityBarIconSize);
+        drawIconTinted(kIcons[k], box,
+                       highlighted ? g_theme.activityBarForeground
+                                   : g_theme.activityBarInactiveForeground,
+                       g_theme.activityBarIconSize);
         // ProgressLocation.Extensions shows a compact progress badge on the
         // activity-bar icon after 300 ms (progressService.ts:468-491,
         // paneCompositePart.css:238-265). The sidebar's 2 px bar is easy to miss,
@@ -4079,7 +4269,7 @@ void paintActivityBar(const Layout &l) {
             RECT indicator = {l.activityBar.left, box.top + S(g_theme.activityBarIndicatorInset),
                              l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
                               box.bottom - S(g_theme.activityBarIndicatorInset)};
-            fillRect(indicator, nc::Rgba{255, 255, 255, 255});
+            fillRect(indicator, g_theme.activityBarActiveBorder);
         }
     }
 }
@@ -4217,10 +4407,10 @@ void drawNavArrows(const Layout &l) {
                        box.top + (box.bottom - box.top - glyph) / 2,
                        box.left + (box.right - box.left + glyph) / 2,
                        box.top + (box.bottom - box.top + glyph) / 2};
-        // VS Code dims a disabled navigation action to 40 % opacity; the "normal"
-        // asset variant is that dimmed foreground.
-        drawIconVariant(i == 0 ? "arrow-left" : "arrow-right", glyphRect,
-                        enabled ? (hovered ? "active" : "muted") : "normal", 16);
+        // VS Code dims a disabled navigation action to 40 % opacity.
+        drawIconTinted(i == 0 ? "arrow-left" : "arrow-right", glyphRect,
+                       g_theme.titleBarActiveForeground, 16,
+                       enabled ? (hovered ? 1.0f : 0.8f) : 0.4f);
     }
 }
 
@@ -4259,6 +4449,7 @@ bool g_hoverTabClose = false;
 bool g_hoverCommandCenter = false;
 int g_hoverWindowControl = -1;
 bool g_hoverScrollbar = false;
+bool g_hoverSidebarScroll = false;
 // Title bar layout control: -1 = none, otherwise the index into kTitleBarActions.
 int g_hoverTitleBarAction = -1;
 // Navigation arrows: -1 = none, 0 = back, 1 = forward.
@@ -4290,21 +4481,21 @@ void paintMenuBar(const Layout &l) {
     const float itemHeight = static_cast<float>(l.menuBar.bottom - l.menuBar.top);
     const nc::Rgba hover = blendColor(g_theme.toolbarHoverBackground, g_theme.titleBarBackground);
 
-    float x = D(S(g_theme.menuBarPadding));
+    float x = static_cast<float>(S(g_theme.menuBarPadding));
     for (const MenuDef &menu : kMenus) {
         const int index = static_cast<int>(&menu - kMenus);
         const std::wstring label = menuDisplayLabel(index);
-        const float width = D(menuLabelWidth(index));
+        const float width = static_cast<float>(menuLabelWidth(index));
         const bool highlighted = index == g_openMenu || index == g_hoverMenu;
         if (highlighted) {
             RECT box{static_cast<int>(x), static_cast<int>(itemTop),
                      static_cast<int>(x + width), static_cast<int>(itemTop + itemHeight)};
-            fillRound(box, hover, 5.0f);
+            fillRound(box, hover, static_cast<float>(S(5)));
         }
         // Inset the label inside its padded hit box; drawing at the box edge made
         // the hover rectangle look shifted right by one padding step.
-        const float inset = D(S(g_theme.menuBarItemPadding));
-        drawText(label, g_fmtUi, nc::Rgba{204, 204, 204, 255}, x + inset, itemTop,
+        const float inset = static_cast<float>(S(g_theme.menuBarItemPadding));
+        drawText(label, g_fmtUi, g_theme.titleBarActiveForeground, x + inset, itemTop,
                  width - inset * 2, itemHeight);
         x += width;
     }
@@ -4317,15 +4508,16 @@ void paintMenuBar(const Layout &l) {
     // bar). It is a real command palette affordance, not decoration.
     const RECT centre = commandCenterBounds(l);
     if (centre.right > centre.left && centre.bottom > centre.top) {
+        const nc::Rgba titleFg = g_theme.titleBarActiveForeground;
         const nc::Rgba centreBackground = blendColor(
-            nc::Rgba{255, 255, 255,
+            nc::Rgba{titleFg.r, titleFg.g, titleFg.b,
                      static_cast<uint8_t>(g_hoverCommandCenter ? 30 : 13)},
             g_theme.titleBarBackground);
         const nc::Rgba centreBorder = blendColor(
-            nc::Rgba{231, 231, 231,
+            nc::Rgba{titleFg.r, titleFg.g, titleFg.b,
                      static_cast<uint8_t>(g_hoverCommandCenter ? 90 : 51)},
             g_theme.titleBarBackground);
-        fillRound(centre, centreBackground, 6.0f);
+        fillRound(centre, centreBackground, static_cast<float>(S(6)));
         RECT border = centre;
         // 1 px border drawn as four thin rects: D2D has no cheap rounded stroke
         // here and a square border would clash with the radius.
@@ -4340,10 +4532,10 @@ void paintMenuBar(const Layout &l) {
                  centreBorder);
 
         RECT icon{centre.left + S(7), centre.top, centre.left + S(7) + S(16), centre.bottom};
-        drawIconBitmap("search", icon, false, 16);
+        drawIconTinted("search", icon, titleFg, 16, 0.7f);
         std::wstring title = g_fileName.empty() ? std::wstring(nc::T(nc::Str::AppName))
                                                 : g_fileName;
-        drawText(title, g_fmtUi, nc::Rgba{204, 204, 204, 255},
+        drawText(title, g_fmtUi, titleFg,
                  static_cast<float>(centre.left + S(28)), static_cast<float>(centre.top),
                  static_cast<float>(centre.right - centre.left - S(36)),
                  static_cast<float>(centre.bottom - centre.top));
@@ -4369,7 +4561,8 @@ void paintMenuBar(const Layout &l) {
                        box.top + (box.bottom - box.top - glyph) / 2,
                        box.left + (box.right - box.left + glyph) / 2,
                        box.top + (box.bottom - box.top + glyph) / 2};
-        drawIconVariant(icon, glyphRect, active ? "active" : "muted", 16);
+        drawIconTinted(icon, glyphRect, g_theme.titleBarActiveForeground, 16,
+                       active ? 1.0f : 0.8f);
     }
 
     for (int index = 0; index < 3; ++index) {
@@ -4392,7 +4585,10 @@ void paintMenuBar(const Layout &l) {
                             : index == 1
                                 ? (IsZoomed(g_main) ? "caption-restore" : "caption-maximize")
                                 : "caption-close";
-        drawIconBitmap(name, icon, false, 16);
+        drawIconTinted(name, icon,
+                       (hovered && index == 2) ? nc::Rgba{255, 255, 255, 255}
+                                               : g_theme.titleBarActiveForeground,
+                       16);
     }
 }
 
@@ -4470,18 +4666,15 @@ void paintWelcome(const Layout &l) {
     // Header: h1 "NightCode" at 2.7em/35.1 px, weight normal, then the subtitle at
     // 1.4em/18.2 px in descriptionForeground. Both sit at the bottom of the 25% row
     // (`align-self: end`), and the grid starts at the left column of the header area.
-    const int h1Size = static_cast<int>(std::lround(kWelcomeRootFontSize * 2.7f * g_dpi / 96.0f));
-    const int subtitleSize =
-        static_cast<int>(std::lround(kWelcomeRootFontSize * 1.4f * g_dpi / 96.0f));
-    const int h1Line = static_cast<int>(std::lround(kWelcomeRootFontSize * 2.7f * 1.25f *
-                                                    g_dpi / 96.0f));
-    const int subtitleLine = static_cast<int>(std::lround(kWelcomeRootFontSize * 1.4f * 1.4f *
-                                                         g_dpi / 96.0f));
+    const float h1Dip = kWelcomeRootFontSize * 2.7f;
+    const float subtitleDip = kWelcomeRootFontSize * 1.4f;
+    const int h1Line = static_cast<int>(std::lround(h1Dip * 1.25f * g_dpi / 96.0f));
+    const int subtitleLine = static_cast<int>(std::lround(subtitleDip * 1.4f * g_dpi / 96.0f));
     const int blockHeight = h1Line + subtitleLine;
     const int headerBottom = geometry.header.bottom;
     const int headerTop = std::max<int>(geometry.header.top, headerBottom - blockHeight);
 
-    IDWriteTextFormat *h1Format = makeFormat(family(), static_cast<float>(h1Size),
+    IDWriteTextFormat *h1Format = makeFormat(family(), h1Dip,
                                              DWRITE_FONT_WEIGHT_NORMAL);
     if (h1Format) {
         drawText(nc::T(nc::Str::AppName), h1Format, (g_theme.foreground),
@@ -4490,7 +4683,7 @@ void paintWelcome(const Layout &l) {
                  static_cast<float>(h1Line));
         h1Format->Release();
     }
-    IDWriteTextFormat *subtitleFormat = makeFormat(family(), static_cast<float>(subtitleSize),
+    IDWriteTextFormat *subtitleFormat = makeFormat(family(), subtitleDip,
                                                    DWRITE_FONT_WEIGHT_NORMAL);
     if (subtitleFormat) {
         drawText(nc::T(nc::Str::EditingEvolved), subtitleFormat, (g_theme.descriptionForeground),
@@ -4501,10 +4694,10 @@ void paintWelcome(const Layout &l) {
     }
 
     // Section heading: h2 at 1.5em/19.5 px, weight 400, margin-bottom 5 px.
-    const int h2Size = static_cast<int>(std::lround(kWelcomeRootFontSize * 1.5f * g_dpi / 96.0f));
-    IDWriteTextFormat *h2Format = makeFormat(family(), static_cast<float>(h2Size),
+    const float h2Dip = kWelcomeRootFontSize * 1.5f;
+    IDWriteTextFormat *h2Format = makeFormat(family(), h2Dip,
                                              DWRITE_FONT_WEIGHT_NORMAL);
-    const int h2Line = static_cast<int>(std::lround(h2Size * 1.35f));
+    const int h2Line = static_cast<int>(std::lround(h2Dip * 1.35f * g_dpi / 96.0f));
     int leftY = geometry.rowTop;
     if (h2Format) {
         drawText(nc::T(nc::Str::WelcomeStart), h2Format, (g_theme.foreground),
@@ -4526,7 +4719,8 @@ void paintWelcome(const Layout &l) {
         const int iconTop = leftY + (rowHeight - iconSize) / 2 + S(3) - S(3);
         RECT icon{geometry.leftColumn.left, iconTop + S(3) - S(1),
                   geometry.leftColumn.left + iconSize, iconTop + S(3) - S(1) + iconSize};
-        drawIconBitmap(entry.icon ? entry.icon : "file", icon, false, kWelcomeIconSize);
+        drawIconTinted(entry.icon ? entry.icon : "file", icon, g_theme.textLinkForeground,
+                       kWelcomeIconSize);
         RECT row{geometry.leftColumn.left, leftY, geometry.leftColumn.right, leftY + rowHeight};
         if (PtInRect(&row, g_mousePoint)) {
             // button.button-link:hover -> textLink-activeForeground (css:1021).
@@ -4543,7 +4737,7 @@ void paintWelcome(const Layout &l) {
     // ("You have no recent folders," + link + "to start."); the link is painted in
     // textLink.foreground like every other anchor on the page.
     leftY += S(kWelcomeSectionGap);
-    IDWriteTextFormat *recentFormat = makeFormat(family(), static_cast<float>(h2Size),
+    IDWriteTextFormat *recentFormat = makeFormat(family(), h2Dip,
                                                  DWRITE_FONT_WEIGHT_NORMAL);
     if (recentFormat) {
         drawText(nc::T(nc::Str::WelcomeRecent), recentFormat, (g_theme.foreground),
@@ -4576,10 +4770,20 @@ void paintWelcome(const Layout &l) {
                                           footerContentWidth) / 2;
     RECT box{footerX, footerY + (S(24) - checkbox) / 2, footerX + checkbox,
              footerY + (S(24) - checkbox) / 2 + checkbox};
-    fillRound(box, g_theme.inputBackground, 3.0f);
+    fillRound(box, g_theme.inputBackground, static_cast<float>(S(3)));
+    if (g_theme.inputBorder.a > 0) {
+        g_brush->SetColor(toD2D(g_theme.inputBorder));
+        g_renderTarget->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(static_cast<float>(box.left) + 0.5f,
+                                          static_cast<float>(box.top) + 0.5f,
+                                          static_cast<float>(box.right) - 0.5f,
+                                          static_cast<float>(box.bottom) - 0.5f),
+                              static_cast<float>(S(3)), static_cast<float>(S(3))),
+            g_brush, 1.0f);
+    }
     // A tick: VS Code uses the `check` codicon inside the box when checked.
     if (g_welcomeOnStartup) {
-        drawIconBitmap("check", box, false, 16);
+        drawIconTinted("check", box, g_theme.inputForeground, 16);
     }
     drawText(nc::T(nc::Str::ShowWelcomeOnStartup), g_fmtUi, (g_theme.foreground),
              static_cast<float>(box.right + S(9)), static_cast<float>(footerY),
@@ -5020,7 +5224,7 @@ void searchToggleFilterRows() {
 
 Tab *searchEditor(const std::wstring &path) {
     for (Tab &tab : g_tabs) {
-        if (tab.mode <= EditorMarkdownEditor && tab.editor && !tab.path.empty() &&
+        if (tab.mode <= EditorMarkdownEditor && tab.docPtr && !tab.path.empty() &&
             _wcsicmp(tab.path.c_str(), path.c_str()) == 0) return &tab;
     }
     return nullptr;
@@ -5030,7 +5234,8 @@ Tab *searchEditor(const std::wstring &path) {
 // Unlike saving every model, a dirty buffer keeps its unsaved changes private.
 bool replaceEditorRows(Tab &tab, const std::vector<nc::SearchMatch> &rows,
                        const std::string &replacement, bool regex, bool preserve, int *count) {
-    const HWND editor = tab.editor;
+    ScopedTabEditor editor(tab);
+    if (!editor.view) return false;
     const bool dirty = tab.dirty || SendMessageW(editor, SCI_GETMODIFY, 0, 0);
     if (SendMessageW(editor, SCI_GETREADONLY, 0, 0) ||
         (!dirty && (tab.diskConflict || diskChangedSince(tab)))) return false;
@@ -5238,7 +5443,9 @@ void paintInputOption(const RECT &box, const char *icon, bool on, bool hovered) 
     }
     const int inset = S(g_theme.inputOptionInset) + 1;  // padding + 1 px border
     RECT glyph{box.left + inset, box.top + inset, box.right - inset, box.bottom - inset};
-    drawIconVariant(icon, glyph, on ? "active" : "normal", S(g_theme.inputOptionSize) - inset * 2);
+    drawIconTinted(icon, glyph,
+                   on ? g_theme.inputOptionActiveForeground : g_theme.iconForeground,
+                   std::max(1, g_theme.inputOptionSize - 2 * (g_theme.inputOptionInset + 1)));
 }
 
 // A 22 px icon action: 16 px glyph with 2 px padding, hovered background uses
@@ -5634,9 +5841,10 @@ void paintSearchRows(const Layout &l) {
         if (!g_searchQuery.text.empty()) {
             drawText(nc::T(nc::Str::NoResultsFound), g_fmtUi, g_theme.descriptionForeground,
                      static_cast<float>(l.sidebar.left + S(g_theme.searchMessagePadX)),
-                     static_cast<float>(g_searchFrame.rowsTop), row,
+                     static_cast<float>(g_searchFrame.rowsTop),
                      static_cast<float>(l.sidebar.right - l.sidebar.left -
-                                        S(g_theme.searchMessagePadX) * 2));
+                                        S(g_theme.searchMessagePadX) * 2),
+                     static_cast<float>(row));
         }
         return;
     }
@@ -5657,8 +5865,9 @@ void paintSearchRows(const Layout &l) {
             } else if (hovered) {
                 fillRect(item, g_theme.listHoverBackground);
             }
+            const bool activeSel = selected && focused;
             const nc::Rgba labelColor =
-                selected ? g_theme.listActiveSelectionForeground : g_theme.foreground;
+                activeSel ? g_theme.listActiveSelectionForeground : g_theme.foreground;
 
             if (entry.kind == SearchRow::Kind::Folder) {
                 const int twistieLeft = searchTwistieLeft(l, entry.depth);
@@ -5720,7 +5929,7 @@ void paintSearchRows(const Layout &l) {
                 const int folderLeft = labelLeft + nameWidth + S(g_theme.listDescriptionGap);
                 if (!folder.empty() && folderLeft < textRight) {
                     nc::Rgba folderColor = labelColor;
-                    folderColor.a = selected ? labelColor.a : 179;  // opacity .7 (iconlabel.css:84)
+                    folderColor.a = activeSel ? labelColor.a : 179;  // opacity .7 (iconlabel.css:84)
                     drawText(elideText(folder, g_fmtUiDescription,
                                        static_cast<float>(textRight - folderLeft)),
                              g_fmtUiDescription, folderColor, static_cast<float>(folderLeft),
@@ -6124,8 +6333,9 @@ void paintExplorerTree(const Layout &l, int top) {
             fillRect(item, g_theme.listHoverBackground);
         }
         const TreeItem &node = g_treeRows[k];
-        const nc::Rgba color = selected ? g_theme.listActiveSelectionForeground
-                                        : g_theme.foreground;
+        const bool activeSel = selected && focused;
+        const nc::Rgba color = activeSel ? g_theme.listActiveSelectionForeground
+                                         : g_theme.foreground;
         const int indent = S(g_theme.treeIndent) * (node.depth + 1);
         if (node.isDirectory) {
             RECT chevron{l.sidebar.left + indent + S(g_theme.listTwistyInset), y,
@@ -6156,9 +6366,10 @@ void paintExplorerTree(const Layout &l, int top) {
     if (g_treeRows.empty() && !g_rootDir.empty()) {
         drawText(nc::T(nc::Str::EmptyFolder), g_fmtUi, g_theme.descriptionForeground,
                  static_cast<float>(l.sidebar.left + S(g_theme.searchMessagePadX)),
-                 static_cast<float>(y), static_cast<float>(row),
+                 static_cast<float>(y),
                  static_cast<float>(l.sidebar.right - l.sidebar.left -
-                                    S(g_theme.searchMessagePadX) * 2));
+                                    S(g_theme.searchMessagePadX) * 2),
+                 static_cast<float>(row));
     }
 }
 
@@ -6408,15 +6619,20 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
                                : badgeLeft - S(g_theme.graphBadgeMarginLeft);
     for (size_t b = 0; b < badges.size(); ++b) {
         RECT badge{badgeLeft, badgeTop, badgeLeft + badgeWidths[b], badgeTop + badgeHeight};
-        fillRound(badge, badges[b].background,
+        const nc::Rgba pillBg = badges[b].background;
+        const float lum =
+            (0.299f * pillBg.r + 0.587f * pillBg.g + 0.114f * pillBg.b) / 255.0f;
+        const nc::Rgba pillFg =
+            lum > 0.6f ? nc::Rgba{30, 30, 30, 255} : nc::Rgba{255, 255, 255, 255};
+        fillRound(badge, pillBg,
                   static_cast<float>(S(g_theme.graphBadgeRadius)));
         RECT iconBoxRect{badge.left, badge.top, badge.left + iconSize, badge.bottom};
-        drawIconVariant(badges[b].icon, iconBoxRect, "active", g_theme.graphBadgeIconSize);
+        drawIconTinted(badges[b].icon, iconBoxRect, pillFg, g_theme.graphBadgeIconSize);
         if (badges[b].showName) {
             const std::wstring text = elideText(
                 badges[b].name, g_fmtUiSmall,
                 static_cast<float>(S(g_theme.graphBadgeDescriptionMaxWidth)));
-            drawText(text, g_fmtUiSmall, g_theme.badgeForeground,
+            drawText(text, g_fmtUiSmall, pillFg,
                      static_cast<float>(badge.left + iconSize), static_cast<float>(badge.top),
                      static_cast<float>(badgeWidths[b] - iconSize),
                      static_cast<float>(badgeHeight));
@@ -6425,8 +6641,9 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
     }
 
     if (labelX >= labelRight) return;
+    const bool activeSel = selected && focused;
     const nc::Rgba subjectColor =
-        selected ? g_theme.listActiveSelectionForeground : g_theme.foreground;
+        activeSel ? g_theme.listActiveSelectionForeground : g_theme.foreground;
     const std::wstring subject = widen(commit.subject);
     const float subjectWidth = measureText(g_fmtUi, subject);
     // The checked-out commit's subject is 600 weight (scm.css:261-263).
@@ -6440,7 +6657,7 @@ void paintGraphRow(const Layout &l, int index, int y, int rowHeight, int rowRigh
         const float authorX = static_cast<float>(labelX) + subjectWidth + S(6);
         if (authorX < static_cast<float>(labelRight)) {
             nc::Rgba authorColor = subjectColor;
-            authorColor.a = selected ? subjectColor.a : 179;
+            authorColor.a = activeSel ? subjectColor.a : 179;
             drawText(widen(commit.author), g_fmtUiDescription, authorColor, authorX,
                      static_cast<float>(y), static_cast<float>(labelRight) - authorX,
                      static_cast<float>(rowHeight));
@@ -7322,8 +7539,9 @@ void paintOutlinePane(const Layout &l) {
             fillRect(item, focused ? g_theme.listActiveSelectionBackground
                                    : g_theme.listInactiveSelectionBackground);
         }
-        const nc::Rgba foreground = selected ? g_theme.listActiveSelectionForeground
-                                             : g_theme.foreground;
+        const bool activeSel = selected && focused;
+        const nc::Rgba foreground = activeSel ? g_theme.listActiveSelectionForeground
+                                              : g_theme.foreground;
         const int indent = S(g_theme.treeIndent) * (symbol.depth + 1);
         const bool children = outlineHasChildren(symbolIndex);
         const bool collapsed = g_outlineCollapsed.count(outlineSymbolKey(symbol)) != 0;
@@ -7338,8 +7556,13 @@ void paintOutlinePane(const Layout &l) {
         const int iconLeft = l.outlineBody.left + indent + S(g_theme.listTwistySize) +
                              S(g_theme.listTwistyPadRight);
         RECT icon{iconLeft, y, iconLeft + S(g_theme.listIconSize), y + rowHeight};
-        drawIconVariant(outlineIconForKind(symbol.kind), icon,
-                        selected ? "active" : outlineVariantForKind(symbol.kind), 16);
+        if (activeSel) {
+            drawIconTinted(outlineIconForKind(symbol.kind), icon,
+                           g_theme.listActiveSelectionForeground, 16);
+        } else {
+            drawIconVariant(outlineIconForKind(symbol.kind), icon,
+                            outlineVariantForKind(symbol.kind), 16);
+        }
         const int labelLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
         const std::wstring name = widen(symbol.name);
         const float nameWidth = measureText(g_fmtUi, name);
@@ -7446,16 +7669,23 @@ void paintTimelinePane(const Layout &l) {
         RECT item{l.timelineBody.left, y, l.timelineBody.right, y + rowHeight};
         g_timelineRowRects.push_back(item);
         const bool selected = row == g_timelineSelected;
+        const bool timelineFocused = GetFocus() == g_main;
         if (selected) {
-            fillRect(item, g_theme.listActiveSelectionBackground);
+            fillRect(item, timelineFocused ? g_theme.listActiveSelectionBackground
+                                           : g_theme.listInactiveSelectionBackground);
         } else if (row == g_timelineHover) {
             fillRect(item, g_theme.listHoverBackground);
         }
+        const bool activeSel = selected && timelineFocused;
         const int pad = S(g_theme.spacingUnit) * 2;
         const int iconSize = S(g_theme.listIconSize);
         RECT icon{l.timelineBody.left + pad, y + (rowHeight - iconSize) / 2,
                   l.timelineBody.left + pad + iconSize, y + (rowHeight + iconSize) / 2};
-        drawIconVariant("git-commit", icon, selected ? "active" : "normal", 16);
+        if (activeSel) {
+            drawIconTinted("git-commit", icon, g_theme.listActiveSelectionForeground, 16);
+        } else {
+            drawIconVariant("git-commit", icon, "normal", 16);
+        }
         const int labelLeft = icon.right + S(g_theme.listIconGap);
         const int timeRight =
             l.timelineBody.right - S(g_theme.graphContentPaddingRight);
@@ -7478,8 +7708,8 @@ void paintTimelinePane(const Layout &l) {
             y += rowHeight;
             continue;
         }
-        const nc::Rgba labelColor = selected ? g_theme.listActiveSelectionForeground
-                                             : g_theme.foreground;
+        const nc::Rgba labelColor = activeSel ? g_theme.listActiveSelectionForeground
+                                              : g_theme.foreground;
         const float labelWidth = measureText(g_fmtUi, entry.label);
         drawText(elideText(entry.label, g_fmtUi,
                            static_cast<float>(textRight - labelLeft)),
@@ -7487,9 +7717,9 @@ void paintTimelinePane(const Layout &l) {
                  static_cast<float>(textRight - labelLeft), static_cast<float>(rowHeight));
         const int descriptionLeft = labelLeft + static_cast<int>(labelWidth) + S(6);
         if (!entry.description.empty() && descriptionLeft < textRight) {
-            nc::Rgba descriptionColor = selected ? g_theme.listActiveSelectionForeground
-                                                 : g_theme.descriptionForeground;
-            if (!selected) descriptionColor.a = 179;
+            nc::Rgba descriptionColor = activeSel ? g_theme.listActiveSelectionForeground
+                                                  : g_theme.descriptionForeground;
+            if (!activeSel) descriptionColor.a = 179;
             drawText(elideText(entry.description, g_fmtUiDescription,
                                static_cast<float>(textRight - descriptionLeft)),
                      g_fmtUiDescription, descriptionColor, static_cast<float>(descriptionLeft),
@@ -7596,7 +7826,8 @@ int paintScmBody(const Layout &l) {
                                           g_scmCommitButtonRect.left - contentWidth) / 2;
         RECT glyph{centre, buttonTop + (buttonHeight - check) / 2, centre + check,
                    buttonTop + (buttonHeight + check) / 2};
-        drawIconVariant(button.icon, glyph, enabled ? "active" : "normal", 16);
+        drawIconTinted(button.icon, glyph,
+                       enabled ? g_theme.buttonForeground : g_theme.disabledForeground, 16);
         drawText(button.label, g_fmtUiSmall,
                  enabled ? g_theme.buttonForeground : g_theme.disabledForeground,
                  static_cast<float>(centre + check + S(4)), static_cast<float>(buttonTop),
@@ -7607,7 +7838,7 @@ int paintScmBody(const Layout &l) {
                    buttonTop + (buttonHeight - S(16)) / 2,
                    g_scmCommitDropdownRect.left + (dropdown + S(16)) / 2,
                    buttonTop + (buttonHeight + S(16)) / 2};
-        drawIconVariant("chevron-down", glyph, "active", 16);
+        drawIconTinted("chevron-down", glyph, g_theme.buttonForeground, 16);
     }
     y += scmButtonRowHeight();
 
@@ -8131,7 +8362,8 @@ void paintActivityProgressBadge(const RECT &box) {
     RECT badge{box.right - badgeSize, box.top + S(g_theme.activityBarBadgeTop), box.right,
                box.top + S(g_theme.activityBarBadgeTop) + badgeSize};
     fillRound(badge, g_theme.activityBarBadgeBackground, static_cast<float>(badgeSize) * 0.5f);
-    drawIconVariant("loading", badge, "active", S(g_theme.activityBarBadgeIconSize));
+    drawIconTinted("loading", badge, g_theme.activityBarBadgeForeground,
+                   g_theme.activityBarBadgeIconSize);
 }
 
 // Defined below; the click handler above needs both.
@@ -8663,8 +8895,11 @@ void paintExtensionSectionHeader(const RECT &header, const nc::ExtensionRow &row
 void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovered,
                        bool selected, const RECT &action, int actionKind, bool narrow,
                        bool mini) {
+    const bool focused = GetFocus() == g_main;
+    const bool activeSel = selected && focused;
     if (selected) {
-        fillRect(box, g_theme.listActiveSelectionBackground);
+        fillRect(box, focused ? g_theme.listActiveSelectionBackground
+                              : g_theme.listInactiveSelectionBackground);
     } else if (hovered) {
         fillRect(box, g_theme.listHoverBackground);
     }
@@ -8679,8 +8914,15 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
         const int iconTop = narrow ? box.top + S(g_theme.extensionsNarrowIconTop)
                                    : box.top + (rowHeight - iconSize) / 2;
         RECT iconBox{iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize};
-        drawIconVariant("extensions-large", iconBox, selected ? "active" : "muted", iconSize,
-                        disabled ? 0.5f : 1.0f);
+        const int iconSizeDip =
+            narrow ? g_theme.extensionsNarrowIconSize : g_theme.extensionsIconSize;
+        if (activeSel) {
+            drawIconTinted("extensions-large", iconBox, g_theme.listActiveSelectionForeground,
+                           iconSizeDip, disabled ? 0.5f : 1.0f);
+        } else {
+            drawIconVariant("extensions-large", iconBox, "muted", iconSizeDip,
+                            disabled ? 0.5f : 1.0f);
+        }
         textLeft = iconLeft + iconSize + iconGap;
     }
 
@@ -8692,9 +8934,9 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
     const int detailsHeight = headerHeight + descriptionHeight + footerHeight;
     const int detailsTop = box.top + std::max(0, (rowHeight - detailsHeight) / 2);
 
-    const nc::Rgba base = disabled && !selected ? g_theme.disabledForeground
-                                                : (selected ? g_theme.listActiveSelectionForeground
-                                                            : g_theme.foreground);
+    const nc::Rgba base = disabled && !activeSel ? g_theme.disabledForeground
+                                                 : (activeSel ? g_theme.listActiveSelectionForeground
+                                                              : g_theme.foreground);
     drawText(elideText(row.name, g_fmtUiBold, static_cast<float>(textWidth)), g_fmtUiBold, base,
              static_cast<float>(textLeft), static_cast<float>(detailsTop),
              static_cast<float>(textWidth), static_cast<float>(headerHeight));
@@ -8703,8 +8945,8 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
     const nc::Rgba detailColor =
         !row.error.empty()
             ? g_theme.editorErrorForeground
-            : (selected ? g_theme.listActiveSelectionForeground
-                        : (disabled ? g_theme.disabledForeground : g_theme.descriptionForeground));
+            : (activeSel ? g_theme.listActiveSelectionForeground
+                         : (disabled ? g_theme.disabledForeground : g_theme.descriptionForeground));
     drawText(elideText(detail, g_fmtUi, static_cast<float>(textWidth)), g_fmtUi, detailColor,
              static_cast<float>(textLeft), static_cast<float>(detailsTop + headerHeight),
              static_cast<float>(textWidth), static_cast<float>(descriptionHeight));
@@ -8721,7 +8963,7 @@ void paintExtensionRow(const RECT &box, const nc::ExtensionRow &row, bool hovere
         const nc::Rgba metaColor =
             !row.note.empty()
                 ? g_theme.editorWarningForeground
-                : (selected ? g_theme.listActiveSelectionForeground : g_theme.descriptionForeground);
+                : (activeSel ? g_theme.listActiveSelectionForeground : g_theme.descriptionForeground);
         drawText(elideText(meta, g_fmtUiTinyBold, static_cast<float>(metaWidth)), g_fmtUiTinyBold,
                  metaColor, static_cast<float>(textLeft), static_cast<float>(footerTop),
                  static_cast<float>(metaWidth), static_cast<float>(footerHeight));
@@ -8850,10 +9092,11 @@ void paintExtensionsSidebar(const Layout &l) {
             paintExtensionSectionHeader(box, row);
         } else if (row.kind == nc::ExtensionRow::Kind::Message) {
             // .message-container { padding: 5px 9px 5px 20px; cursor: default }
+            const int msgIcon = S(16);
             const RECT icon{box.left + S(g_theme.graphHeaderTitleInset),
-                            box.top + (box.bottom - box.top - 16) / 2,
-                            box.left + S(g_theme.graphHeaderTitleInset) + 16,
-                            box.top + (box.bottom - box.top + 16) / 2};
+                            box.top + (box.bottom - box.top - msgIcon) / 2,
+                            box.left + S(g_theme.graphHeaderTitleInset) + msgIcon,
+                            box.top + (box.bottom - box.top + msgIcon) / 2};
             const char *iconName = "info";
             const char *variant = "blue";
             switch (row.severity) {
@@ -9183,7 +9426,7 @@ void paintTabStripGroup(const RECT &strip, int group) {
             // Pinned tabs show the pin glyph where unpinned ones show the close
             // button (pinned-dirty when the buffer has unsaved changes), matching
             // VS Code's pinned editor tabs.
-            drawIconBitmap(tab.dirty ? "pinned-dirty" : "pinned", close, active,
+            drawIconTinted(tab.dirty ? "pinned-dirty" : "pinned", close, foreground,
                            g_theme.tabCloseIconSize);
         } else if (tab.dirty && !(hovered && g_hoverTabClose)) {
             // Unsaved tab: a filled dot centred exactly where the close glyph is
@@ -9206,7 +9449,7 @@ void paintTabStripGroup(const RECT &strip, int group) {
                                             : g_theme.tabHoverBackground),
                           3.0f);
             }
-            drawIconBitmap("close", close, active, g_theme.tabCloseIconSize);
+            drawIconTinted("close", close, foreground, g_theme.tabCloseIconSize);
         }
 
         g_tabRects.push_back(box);
@@ -9342,11 +9585,13 @@ std::vector<BreadcrumbItem> breadcrumbItems() {
         start = slash + 1;
     }
     // Symbols at the caret (only for text editors with a language server).
-    if (tab.mode == EditorText && tab.editor && !g_lspSymbols.empty()) {
-        const int caretLine = static_cast<int>(SendMessageW(
-            tab.editor, SCI_LINEFROMPOSITION,
-            static_cast<WPARAM>(SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0)), 0));
-        breadcrumbSymbolTrail(caretLine, &items);
+    if (tab.mode == EditorText && !g_lspSymbols.empty()) {
+        if (HWND view = visibleViewForTab(tab)) {
+            const int caretLine = static_cast<int>(SendMessageW(
+                view, SCI_LINEFROMPOSITION,
+                static_cast<WPARAM>(SendMessageW(view, SCI_GETCURRENTPOS, 0, 0)), 0));
+            breadcrumbSymbolTrail(caretLine, &items);
+        }
     }
     return items;
 }
@@ -9665,7 +9910,7 @@ void paintSidebarScrollbar(const Layout &l) {
     }
 
     const nc::Rgba colour =
-        g_hoverScrollbar ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider;
+        g_hoverSidebarScroll ? g_theme.scrollbarSliderHover : g_theme.scrollbarSlider;
     for (const Thumb &thumb : thumbs) {
         int height = static_cast<int>(thumb.viewport * thumb.viewport / thumb.content);
         height = std::max(height, S(g_theme.scrollbarMinSliderSize));
@@ -9721,6 +9966,78 @@ long long minimapLineForSliderTop(const Layout &l, int sliderTop) {
     if (ratio <= 0.0) return 0;
     const long long target = static_cast<long long>(sliderTop / ratio + 0.5);
     return std::clamp<long long>(target, 0, lineCount - visible);
+}
+
+COLORREF blendOpaqueColorref(nc::Rgba fg, nc::Rgba bg) {
+    const int a = fg.a;
+    if (a >= 255) return RGB(fg.r, fg.g, fg.b);
+    if (a <= 0) return RGB(bg.r, bg.g, bg.b);
+    auto mix = [a](uint8_t top, uint8_t bottom) -> BYTE {
+        return static_cast<BYTE>((top * a + bottom * (255 - a) + 127) / 255);
+    };
+    return RGB(mix(fg.r, bg.r), mix(fg.g, bg.g), mix(fg.b, bg.b));
+}
+
+void paintScrollbarGdi(const Layout &l, HDC dc) {
+    if (l.scrollbar.right <= l.scrollbar.left || l.scrollbar.bottom <= l.scrollbar.top) return;
+    HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
+    FillRect(dc, &l.scrollbar, bgBrush);
+    DeleteObject(bgBrush);
+    const ScrollThumb t = verticalScrollThumb(l);
+    if (!t.valid) return;
+    const int trackPad = S(g_theme.scrollbarTrackPadding);
+    RECT thumb{l.scrollbar.left + trackPad, t.thumbStart, l.scrollbar.right - trackPad,
+               t.thumbStart + t.thumbLength};
+    const nc::Rgba slider =
+        g_scrollDrag == 1 ? g_theme.scrollbarSliderActive
+                          : (g_hoverScrollbar ? g_theme.scrollbarSliderHover
+                                              : g_theme.scrollbarSlider);
+    const COLORREF thumbCol = blendOpaqueColorref(slider, g_theme.editorBackground);
+    HBRUSH thumbBrush = CreateSolidBrush(thumbCol);
+    const int radius = S(g_theme.scrollbarSliderRadius);
+    if (radius > 0) {
+        HPEN pen = CreatePen(PS_SOLID, 1, thumbCol);
+        HGDIOBJ oldBrush = SelectObject(dc, thumbBrush);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, radius * 2, radius * 2);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(pen);
+    } else {
+        FillRect(dc, &thumb, thumbBrush);
+    }
+    DeleteObject(thumbBrush);
+}
+
+void paintHorizontalScrollbarGdi(const Layout &l, HDC dc) {
+    if (l.hScroll.right <= l.hScroll.left || l.hScroll.bottom <= l.hScroll.top) return;
+    HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
+    FillRect(dc, &l.hScroll, bgBrush);
+    DeleteObject(bgBrush);
+    const ScrollThumb t = horizontalScrollThumb(l);
+    if (!t.valid) return;
+    const int trackPad = S(g_theme.scrollbarTrackPadding);
+    RECT thumb{t.thumbStart, l.hScroll.top + trackPad, t.thumbStart + t.thumbLength,
+               l.hScroll.bottom - trackPad};
+    const nc::Rgba slider =
+        g_scrollDrag == 2 ? g_theme.scrollbarSliderActive
+                          : (g_hoverScrollbar ? g_theme.scrollbarSliderHover
+                                              : g_theme.scrollbarSlider);
+    const COLORREF thumbCol = blendOpaqueColorref(slider, g_theme.editorBackground);
+    HBRUSH thumbBrush = CreateSolidBrush(thumbCol);
+    const int radius = S(g_theme.scrollbarSliderRadius);
+    if (radius > 0) {
+        HPEN pen = CreatePen(PS_SOLID, 1, thumbCol);
+        HGDIOBJ oldBrush = SelectObject(dc, thumbBrush);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        RoundRect(dc, thumb.left, thumb.top, thumb.right, thumb.bottom, radius * 2, radius * 2);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(pen);
+    } else {
+        FillRect(dc, &thumb, thumbBrush);
+    }
+    DeleteObject(thumbBrush);
 }
 
 void paintScrollbar(const Layout &l) {
@@ -9887,7 +10204,7 @@ void paintStatusBar(const Layout &l) {
             ? g_gaugeOverride
             : ((g_chatVisible && g_chat.hwnd()) ? g_chat.contextState() : nc::ContextState{});
 
-    const float pad = D(S(g_theme.statusBarItemPadding));
+    const float pad = static_cast<float>(S(g_theme.statusBarItemPadding));
     struct PlacedEntry {
         float x = 0.0f;
         float width = 0.0f;
@@ -9907,13 +10224,16 @@ void paintStatusBar(const Layout &l) {
     const std::wstring contextLabel = showGauge ? widen(context.gaugeLabel()) : std::wstring();
     const float contextLabelWidth = measureText(g_fmtUi, contextLabel);
     const float contextTotalWidth =
-        showGauge ? D(S(14)) + D(S(6)) + contextLabelWidth + pad * 2.0f : 0.0f;
+        showGauge ? static_cast<float>(S(14)) + static_cast<float>(S(6)) +
+                        contextLabelWidth + pad * 2.0f
+                  : 0.0f;
     const float rightStart = showGauge ? x - contextTotalWidth : x;
 
     // Left group. It is bounded by the right group's first entry, so a long file
     // name or status message never paints under the position/encoding entries.
     const float leftStart =
-        static_cast<float>(l.statusBar.left) + D(S(g_theme.statusBarFirstItemPadding));
+        static_cast<float>(l.statusBar.left) +
+        static_cast<float>(S(g_theme.statusBarFirstItemPadding));
     const float leftLimit = std::max(leftStart, rightStart - pad);
     float leftCursor = leftStart;
     if (!g_statusMessage.empty()) {
@@ -9947,7 +10267,7 @@ void paintStatusBar(const Layout &l) {
     // An icon + label entry (VS Code's `$(codicon) text`). The label string keeps
     // the leading space of the markup, so the measured width includes the gap.
     auto addLeftGlyphItem = [&](unsigned codepoint, const std::wstring &label, RECT *hit) {
-        const float iconSize = D(S(g_theme.statusBarIconSize));
+        const float iconSize = static_cast<float>(S(g_theme.statusBarIconSize));
         const float labelWidth = measureText(g_fmtUi, label);
         const float contentWidth = iconSize + labelWidth;
         if (leftCursor + contentWidth > leftLimit) return false;
@@ -9995,7 +10315,7 @@ void paintStatusBar(const Layout &l) {
         if (g_diagnosticInfos > 0) {
             parts.push_back({0xEA74 /* info */, L" " + packCount(g_diagnosticInfos)});
         }
-        const float iconSize = D(S(g_theme.statusBarIconSize));
+        const float iconSize = static_cast<float>(S(g_theme.statusBarIconSize));
         const float spaceWidth = measureText(g_fmtUi, L" ");
         float totalWidth = 0.0f;
         for (size_t i = 0; i < parts.size(); ++i) {
@@ -10078,8 +10398,8 @@ void paintStatusBar(const Layout &l) {
     g_statusContextRect = RECT{};
     g_statusContextRingRect = RECT{};
     if (context.contextWindow > 0 && context.usedTokens > 0) {
-        const float ringSize = D(S(14));
-        const float gap = D(S(6));
+        const float ringSize = static_cast<float>(S(14));
+        const float gap = static_cast<float>(S(6));
         // DSH's trigger is the ring plus "{percent}%" (client.js ContextMeter);
         // the token counts live in the tooltip / panel, not in the status bar.
         const std::wstring label = widen(context.gaugeLabel());
@@ -10097,12 +10417,14 @@ void paintStatusBar(const Layout &l) {
                                        static_cast<LONG>(centerY + ringSize / 2)};
 
         // The track ring, then the fill arc from -90 degrees clockwise.
-        const float radius = D(S(5)) + D(S(1)) / 2.0f;  // 5.5 logical px
+        const float radius = 5.5f * static_cast<float>(g_dpi) / 96.0f;
         const D2D1_ELLIPSE circle{
             D2D1_POINT_2F{left + ringSize / 2.0f, centerY}, radius, radius};
-        const float strokeWidth = D(S(2));
+        const float strokeWidth = static_cast<float>(S(2));
+        const nc::Rgba statusFg = g_theme.statusBarForeground;
         const nc::Rgba track =
-            blendColor(nc::Rgba{204, 204, 204, 77}, g_theme.statusBarBackground);
+            blendColor(nc::Rgba{statusFg.r, statusFg.g, statusFg.b, 77},
+                       g_theme.statusBarBackground);
         g_brush->SetColor(toD2D(track));
         g_renderTarget->DrawEllipse(circle, g_brush, strokeWidth);
 
@@ -10129,7 +10451,8 @@ void paintStatusBar(const Layout &l) {
                                      D2D1_SIZE_F{radius, radius},
                                      0.0f,
                                      D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                     D2D1_ARC_SIZE_SMALL};
+                                     fraction > 0.5f ? D2D1_ARC_SIZE_LARGE
+                                                     : D2D1_ARC_SIZE_SMALL};
                 ID2D1Factory *factory = nullptr;
                 g_renderTarget->GetFactory(&factory);
                 if (factory) {
@@ -10137,7 +10460,7 @@ void paintStatusBar(const Layout &l) {
                     if (SUCCEEDED(factory->CreatePathGeometry(&path)) && path) {
                         ID2D1GeometrySink *sink = nullptr;
                         if (SUCCEEDED(path->Open(&sink)) && sink) {
-                            sink->BeginFigure(start, D2D1_FIGURE_BEGIN_FILLED);
+                            sink->BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
                             sink->AddArc(arc);
                             sink->EndFigure(D2D1_FIGURE_END_OPEN);
                             sink->Close();
@@ -10263,80 +10586,144 @@ void paint() {
     // added later without anyone remembering to extend this list.
     const Layout layout = computeLayout(g_main);
     const bool editorOnScreen = g_editor != nullptr && !g_showWelcome;
-    HRGN clip = shellClipRegion(g_main, layout, client);
-    SelectClipRgn(dc, clip);
-    DeleteObject(clip);
+    Layout l = layout;
 
-    if (FAILED(g_renderTarget->BindDC(dc, &client))) {
+    // Intersect the paint rect with the client area so Direct2D BindDC only
+    // touches the invalidated sub-rectangle instead of blitting unpainted
+    // pixels across the entire window.
+    RECT dirty{};
+    if (!IntersectRect(&dirty, &ps.rcPaint, &client)) dirty = client;
+    auto needsPaint = [&dirty](const RECT &r) {
+        return r.right > r.left && r.bottom > r.top &&
+               dirty.left < r.right && dirty.right > r.left &&
+               dirty.top < r.bottom && dirty.bottom > r.top;
+    };
+    const bool fullRepaint = (dirty.left <= client.left && dirty.top <= client.top &&
+                              dirty.right >= client.right && dirty.bottom >= client.bottom);
+    const bool statusDirty = needsPaint(l.statusBar);
+    const bool minimapDirty = editorOnScreen && needsPaint(l.minimap);
+    const bool vScrollDirty = needsPaint(l.scrollbar);
+    const bool hScrollDirty = needsPaint(l.hScroll);
+    const bool d2dDirty = (!editorOnScreen && needsPaint(l.editor)) ||
+                          needsPaint(l.menuBar) ||
+                          needsPaint(l.activityBar) ||
+                          needsPaint(l.sidebar) ||
+                          needsPaint(l.tabStrip) ||
+                          (g_split && needsPaint(l.tabStrip2)) ||
+                          needsPaint(l.breadcrumbs) ||
+                          needsPaint(l.sidebarScroll) ||
+                          (l.panelSash.bottom > l.panelSash.top && needsPaint(l.panelSash)) ||
+                          needsPaint(l.sidebarSash) ||
+                          needsPaint(l.chatSash) ||
+                          (g_split && needsPaint(l.splitter)) ||
+                          statusDirty;
+
+    const int dirtyW = dirty.right - dirty.left;
+    const int dirtyH = dirty.bottom - dirty.top;
+    if (dirtyW <= 0 || dirtyH <= 0) {
         EndPaint(g_main, &ps);
         return;
     }
 
-    g_renderTarget->BeginDraw();
-    g_renderTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (!ensurePaintBackbuffer(dc, dirtyW, dirtyH)) {
+        EndPaint(g_main, &ps);
+        return;
+    }
 
-    // Deliberately no full-client fill. Direct2D's DC render target does not
-    // honour the WS_CLIPCHILDREN exclusion the way GDI does, so painting the
-    // whole client also painted over the Scintilla child and every scroll
-    // produced a full-window flash. Each chrome region paints itself below.
-    Layout l = layout;
-    if (!editorOnScreen) {
-        // No editor window exists yet (welcome page, or a folder open with no
-        // file): the region is not clipped out, so it has to be painted here.
-        fillRect(l.editor, g_theme.editorBackground);
-    }
-    paintMenuBar(l);
-    paintActivityBar(l);
-    paintSidebar(l);
-    // The tab strip paints its own background, so it must run in every state: when
-    // the last tab closes, skipping it leaves the old tab painted there.
-    paintTabStrip(l);
-    paintBreadcrumbs(l);
-    if (g_showWelcome) {
-        paintWelcome(l);
-    } else if (g_tabs.empty()) {
-        // No tab at all: the empty editor group, not the welcome page.
-        paintEmptyEditorGroup(l);
-    }
-    paintScrollbar(l);
-    paintHorizontalScrollbar(l);
-    paintSidebarScrollbar(l);
-    if (l.panelSash.bottom > l.panelSash.top) {
-        fillRect(l.panelSash, g_theme.editorBackground);
-        if (g_terminalSashHover || g_terminalSashDrag) {
-            const int middle = (l.panelSash.top + l.panelSash.bottom) / 2;
-            RECT line{l.panelSash.left, middle - S(1), l.panelSash.right, middle + S(1)};
-            fillRect(line, g_theme.focusBorder);
+    // Compose D2D + GDI into a single offscreen backbuffer so DWM never observes
+    // an intermediate frame (e.g. D2D background before GDI scrollbar/minimap/glyphs).
+    RECT memRect{0, 0, dirtyW, dirtyH};
+    SelectClipRgn(g_paintMemDC, nullptr);
+    SetViewportOrgEx(g_paintMemDC, 0, 0, nullptr);
+
+    if (d2dDirty) {
+        if (FAILED(g_renderTarget->BindDC(g_paintMemDC, &memRect))) {
+            EndPaint(g_main, &ps);
+            return;
         }
-    }
-    auto paintSash = [&](const RECT &sash, bool hover) {
-        if (sash.right <= sash.left || sash.bottom <= sash.top) return;
-        fillRect(sash, g_theme.editorBackground);
-        if (hover) {
-            const int middle = (sash.left + sash.right) / 2;
-            RECT line{middle - S(1), sash.top, middle + S(1), sash.bottom};
-            fillRect(line, g_theme.focusBorder);
+
+        g_renderTarget->BeginDraw();
+        g_renderTarget->SetTransform(D2D1::Matrix3x2F::Translation(
+            -static_cast<float>(dirty.left), -static_cast<float>(dirty.top)));
+        g_renderTarget->Clear(toD2D(g_theme.editorBackground));
+
+        if (!editorOnScreen && needsPaint(l.editor)) {
+            // No editor window exists yet (welcome page, or a folder open with no
+            // file): the region is not clipped out, so it has to be painted here.
+            fillRect(l.editor, g_theme.editorBackground);
         }
-    };
-    paintSash(l.sidebarSash, g_sideBarSashHover || g_sashDrag == 1);
-    paintSash(l.chatSash, g_chatSashHover || g_sashDrag == 2);
-    if (g_split) paintSash(l.splitter, g_splitSashHover || g_sashDrag == 3);
-    paintStatusBar(l);
+        if (needsPaint(l.menuBar)) paintMenuBar(l);
+        if (needsPaint(l.activityBar)) paintActivityBar(l);
+        if (needsPaint(l.sidebar)) paintSidebar(l);
+        // The tab strip paints its own background, so it must run whenever its rect is dirty.
+        if (needsPaint(l.tabStrip) || (g_split && needsPaint(l.tabStrip2))) paintTabStrip(l);
+        if (needsPaint(l.breadcrumbs)) paintBreadcrumbs(l);
+        if (g_showWelcome && needsPaint(l.editor)) {
+            paintWelcome(l);
+        } else if (g_tabs.empty() && needsPaint(l.editor)) {
+            // No tab at all: the empty editor group, not the welcome page.
+            paintEmptyEditorGroup(l);
+        }
+        if (needsPaint(l.sidebarScroll)) paintSidebarScrollbar(l);
+        if (l.panelSash.bottom > l.panelSash.top && needsPaint(l.panelSash)) {
+            fillRect(l.panelSash, g_theme.editorBackground);
+            if (g_terminalSashHover || g_terminalSashDrag) {
+                const int middle = (l.panelSash.top + l.panelSash.bottom) / 2;
+                RECT line{l.panelSash.left, middle - S(1), l.panelSash.right, middle + S(1)};
+                fillRect(line, g_theme.focusBorder);
+            }
+        }
+        auto paintSash = [&](const RECT &sash, bool hover) {
+            if (sash.right <= sash.left || sash.bottom <= sash.top || !needsPaint(sash)) return;
+            fillRect(sash, g_theme.editorBackground);
+            if (hover) {
+                const int middle = (sash.left + sash.right) / 2;
+                RECT line{middle - S(1), sash.top, middle + S(1), sash.bottom};
+                fillRect(line, g_theme.focusBorder);
+            }
+        };
+        paintSash(l.sidebarSash, g_sideBarSashHover || g_sashDrag == 1);
+        paintSash(l.chatSash, g_chatSashHover || g_sashDrag == 2);
+        if (g_split) paintSash(l.splitter, g_splitSashHover || g_sashDrag == 3);
+        if (statusDirty) paintStatusBar(l);
 
-    HRESULT hr = g_renderTarget->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
+        HRESULT hr = g_renderTarget->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) discardRenderTarget();
+    } else {
+        HBRUSH bgBrush = CreateSolidBrush(g_theme.editorBackground.colorref() & 0x00FFFFFF);
+        FillRect(g_paintMemDC, &memRect, bgBrush);
+        DeleteObject(bgBrush);
+    }
 
-    // The minimap is GDI (1x2 px character blits), so it is painted after the D2D
-    // chrome through the same DC.
-    if (editorOnScreen) paintMinimap(layout, dc);
-    paintStatusBarGlyphs(layout, dc);
+    // The minimap, editor scrollbars and status glyphs are pure GDI and draw into
+    // the same offscreen buffer before the single atomic BitBlt to the window DC.
+    if (minimapDirty || vScrollDirty || hScrollDirty || statusDirty) {
+        SelectClipRgn(g_paintMemDC, nullptr);
+        SetViewportOrgEx(g_paintMemDC, -dirty.left, -dirty.top, nullptr);
+        if (minimapDirty) paintMinimap(layout, g_paintMemDC);
+        if (vScrollDirty) paintScrollbarGdi(layout, g_paintMemDC);
+        if (hScrollDirty) paintHorizontalScrollbarGdi(layout, g_paintMemDC);
+        if (statusDirty) paintStatusBarGlyphs(layout, g_paintMemDC);
+        SetViewportOrgEx(g_paintMemDC, 0, 0, nullptr);
+    }
+
+    HRGN screenClip = shellClipRegion(g_main, layout, client);
+    if (screenClip) {
+        if (HRGN dirtyRgn = CreateRectRgnIndirect(&dirty)) {
+            CombineRgn(screenClip, screenClip, dirtyRgn, RGN_AND);
+            DeleteObject(dirtyRgn);
+        }
+        SelectClipRgn(dc, screenClip);
+        DeleteObject(screenClip);
+    }
+    BitBlt(dc, dirty.left, dirty.top, dirtyW, dirtyH, g_paintMemDC, 0, 0, SRCCOPY);
 
     // The D2D DC target resets the GDI clip, so a shell frame can cover the
     // child overlays that sit over the editor (find widget, command palette).
-    // Repaint them after every shell frame; they are siblings, so this cannot
-    // recurse back into the shell painter.
-    if (g_findBar.visible()) InvalidateRect(g_findBar.hwnd(), nullptr, FALSE);
-    if (g_palette.visible()) InvalidateRect(g_palette.hwnd(), nullptr, FALSE);
+    if (fullRepaint) {
+        if (g_findBar.visible()) InvalidateRect(g_findBar.hwnd(), nullptr, FALSE);
+        if (g_palette.visible()) InvalidateRect(g_palette.hwnd(), nullptr, FALSE);
+    }
 
     EndPaint(g_main, &ps);
 }
@@ -10390,20 +10777,28 @@ void layoutChildren() {
         return;
     }
 
-    // Each group positions its own active editor; g_editor is simply the one in
-    // the focused group.
+    // Each group positions its own shared Scintilla view; g_editor is simply the
+    // view belonging to the focused group. Skip SetWindowPos/Invalidate when unchanged.
     for (int group = 0; group < 2; ++group) {
         if (!g_split && group == 1) break;
         const int index = g_groupActive[group];
-        if (index < 0 || index >= static_cast<int>(g_tabs.size())) continue;
-        HWND editor = g_tabs[static_cast<size_t>(index)].editor;
-        if (!editor) continue;
+        if (index < 0 || index >= static_cast<int>(g_tabs.size())) {
+            if (g_groupViews[group]) ShowWindow(g_groupViews[group], SW_HIDE);
+            g_lastGroupViewHwnd[group] = nullptr;
+            g_lastGroupViewRect[group] = RECT{};
+            continue;
+        }
+        HWND view = g_groupViews[group];
+        if (!view) continue;
         const RECT &rect = (group == 0) ? l.editor : l.editor2;
-        SetWindowPos(editor, nullptr, rect.left, rect.top, rect.right - rect.left,
-                     rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        // Resizing the Scintilla child does not always repaint its surface;
-        // without this the area comes back black.
-        InvalidateRect(editor, nullptr, TRUE);
+        if (g_lastGroupViewHwnd[group] != view ||
+            !EqualRect(&g_lastGroupViewRect[group], &rect)) {
+            SetWindowPos(view, nullptr, rect.left, rect.top, rect.right - rect.left,
+                         rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            g_lastGroupViewHwnd[group] = view;
+            g_lastGroupViewRect[group] = rect;
+            InvalidateRect(view, nullptr, FALSE);
+        }
     }
 
     ShowWindow(g_editor, g_showWelcome ? SW_HIDE : SW_SHOW);
@@ -10464,6 +10859,10 @@ void layoutChildren() {
         g_diffViewer.layout(activeEditorRect);
         g_diffViewer.show();
         g_diffViewerRect = activeEditorRect;
+        SetWindowPos(g_diffViewer.hwnd(), HWND_TOP, activeEditorRect.left, activeEditorRect.top,
+                     activeEditorRect.right - activeEditorRect.left,
+                     activeEditorRect.bottom - activeEditorRect.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ShowWindow(g_editor, SW_HIDE);
     } else if (editorMode == EditorSettings && g_settingsEditor.hwnd()) {
         // The Settings editor owns the whole editor band, scrollbar strip
@@ -10528,85 +10927,222 @@ void updateStatusFromCaret() {
 // active tab ends here, so a missed ShowWindow / SW_HIDE cannot leave two
 // documents stacked on top of each other.
 void syncEditorVisibility() {
-    // Enumerates the real child windows rather than a bookkeeping list: an
-    // orphaned editor would otherwise stay on top of the active document, which
-    // looks exactly like "the tab switched but the text did not".
-    // With a split there are two editors on screen at once: one per group. The
-    // group's active index is the source of truth, not g_editor (both groups can
-    // hold the same document).
-    HWND keepA = g_editor;
-    HWND keepB = nullptr;
-    auto editorOf = [](int index) -> HWND {
-        if (index < 0 || index >= static_cast<int>(g_tabs.size())) return nullptr;
-        return g_tabs[static_cast<size_t>(index)].editor;
-    };
-    if (g_split) {
-        keepA = editorOf(g_groupActive[0]);
-        keepB = editorOf(g_groupActive[1]);
-    }
-
-    struct Context {
-        HWND a;
-        HWND b;
-    } context{keepA, keepB};
-
-    EnumChildWindows(
-        g_main,
-        [](HWND child, LPARAM param) -> BOOL {
-            wchar_t name[64]{};
-            GetClassNameW(child, name, 64);
-            if (wcscmp(name, L"Scintilla") == 0) {
-                auto *context = reinterpret_cast<Context *>(param);
-                const bool visible = (child == context->a) || (child == context->b);
-                ShowWindow(child, visible ? SW_SHOW : SW_HIDE);
-            }
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&context));
+    const bool hideAll = g_showWelcome || g_tabs.empty();
+    const bool showGroup0 = !hideAll && g_groupViews[0] && g_groupActive[0] >= 0;
+    const bool showGroup1 = !hideAll && g_split && g_groupViews[1] && g_groupActive[1] >= 0;
+    if (g_groupViews[0]) ShowWindow(g_groupViews[0], showGroup0 ? SW_SHOW : SW_HIDE);
+    if (g_groupViews[1]) ShowWindow(g_groupViews[1], showGroup1 ? SW_SHOW : SW_HIDE);
+    if (g_docScratchView) ShowWindow(g_docScratchView, SW_HIDE);
 }
 
 void storeActiveTab() {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
-    g_tabs[static_cast<size_t>(g_activeTab)].dirty = g_dirty;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    tab.dirty = g_dirty;
+    if (g_editor && tab.mode <= EditorMarkdownEditor) {
+        saveTabViewState(tab, g_editor);
+    }
 }
 
-// Creates a Scintilla child, configures it exactly like the first one and
-// leaves g_editor pointing at it.
-//
-// `styleless` installs a document created with SC_DOCUMENTOPTION_STYLES_NONE,
-// so no style array is allocated at all. Scintilla keeps one style byte per
-// character, so a 50 MB document otherwise costs its text *twice*: 50 MB of
-// text plus 50 MB of styles. Large files are not tokenised anyway (they run
-// with the null lexer), so the array would hold one repeated value. This is the
-// "large-file memory fix" from aabdfac that the one-window-per-tab rewrite
-// (b7e6d08) dropped on the floor while the docs kept claiming it.
-HWND createTabEditor(bool styleless) {
-    HWND editor = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                  0, 0, 100, 100, g_main, nullptr, g_instance, nullptr);
-    if (!editor) return nullptr;
+void rememberRecentFileAsync(const std::wstring &path) {
+    if (g_sessionDisabled || path.empty()) return;
+    std::thread([path] {
+        std::lock_guard<std::mutex> lock(g_recentFileMutex);
+        nc::rememberRecentFile(path);
+    }).detach();
+}
 
-    g_editor = editor;
+int tabIndexById(uint64_t id) {
+    if (id == 0) return -1;
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        if (g_tabs[i].id == id) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+HWND visibleViewForTab(const Tab &tab) {
+    if (g_groupViews[0] && g_groupActive[0] >= 0 &&
+        g_groupActive[0] < static_cast<int>(g_tabs.size()) &&
+        g_tabs[static_cast<size_t>(g_groupActive[0])].id == tab.id) {
+        return g_groupViews[0];
+    }
+    if (g_split && g_groupViews[1] && g_groupActive[1] >= 0 &&
+        g_groupActive[1] < static_cast<int>(g_tabs.size()) &&
+        g_tabs[static_cast<size_t>(g_groupActive[1])].id == tab.id) {
+        return g_groupViews[1];
+    }
+    return nullptr;
+}
+
+HWND ensureGroupView(int group) {
+    group = std::clamp(group, 0, 1);
+    if (g_groupViews[group] && IsWindow(g_groupViews[group])) return g_groupViews[group];
+    HWND view = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_TABSTOP,
+                                0, 0, 100, 100, g_main, nullptr, g_instance, nullptr);
+    if (!view) return nullptr;
+    HWND previous = g_editor;
+    g_editor = view;
     configureEditor();
-    if (styleless) {
-        // Swap in a fresh, styleless document before any text is loaded. The
-        // editor drops its reference to the old document inside SetDocPointer,
-        // so only our creation reference is released here; releasing the
-        // previous pointer as well would be a double free.
-        const LRESULT fresh = SendMessageW(
-            editor, SCI_CREATEDOCUMENT, 0,
-            SC_DOCUMENTOPTION_STYLES_NONE | SC_DOCUMENTOPTION_TEXT_LARGE);
-        if (fresh) {
-            SendMessageW(editor, SCI_SETDOCPOINTER, 0, static_cast<LPARAM>(fresh));
-            SendMessageW(editor, SCI_RELEASEDOCUMENT, 0, static_cast<LPARAM>(fresh));
+    g_editor = previous;
+    SetWindowSubclass(view, editorSubclass, 1, 0);
+    enableTouchInput(view);
+    DragAcceptFiles(view, TRUE);
+    g_emptyDocs[group] = static_cast<sptr_t>(SendMessageW(view, SCI_GETDOCPOINTER, 0, 0));
+    if (g_emptyDocs[group]) {
+        SendMessageW(view, SCI_ADDREFDOCUMENT, 0, static_cast<LPARAM>(g_emptyDocs[group]));
+    }
+    g_groupViews[group] = view;
+    g_groupViewLang[group] = nc::LanguageId::PlainText;
+    g_groupViewThemeRev[group] = 0;
+    return view;
+}
+
+HWND ensureScratchView() {
+    if (g_docScratchView && IsWindow(g_docScratchView)) return g_docScratchView;
+    HWND view = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD,
+                                0, 0, 0, 0, g_main, nullptr, g_instance, nullptr);
+    if (!view) return nullptr;
+    // Hidden 0x0 GDI view for off-screen document access (save, search, session, LSP).
+    SendMessageW(view, SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DEFAULT, 0);
+    SendMessageW(view, SCI_SETVSCROLLBAR, 0, 0);
+    SendMessageW(view, SCI_SETHSCROLLBAR, 0, 0);
+    SendMessageW(view, SCI_SETMODEVENTMASK, 0, 0);
+    g_docScratchEmpty = static_cast<sptr_t>(SendMessageW(view, SCI_GETDOCPOINTER, 0, 0));
+    if (g_docScratchEmpty) {
+        SendMessageW(view, SCI_ADDREFDOCUMENT, 0, static_cast<LPARAM>(g_docScratchEmpty));
+    }
+    g_docScratchView = view;
+    return view;
+}
+
+sptr_t createTabDocument(bool styleless) {
+    HWND view = ensureGroupView(0);
+    if (!view) return 0;
+    const LPARAM options = styleless
+                               ? (SC_DOCUMENTOPTION_STYLES_NONE | SC_DOCUMENTOPTION_TEXT_LARGE)
+                               : SC_DOCUMENTOPTION_DEFAULT;
+    return static_cast<sptr_t>(SendMessageW(view, SCI_CREATEDOCUMENT, 0, options));
+}
+
+ScopedTabEditor::ScopedTabEditor(const Tab &tab) {
+    if (HWND visible = visibleViewForTab(tab)) {
+        view = visible;
+        attachedScratch = false;
+        return;
+    }
+    if (!tab.docPtr) return;
+    HWND scratch = ensureScratchView();
+    if (!scratch) return;
+    SendMessageW(scratch, SCI_SETDOCPOINTER, 0, static_cast<LPARAM>(tab.docPtr));
+    view = scratch;
+    attachedScratch = true;
+}
+
+ScopedTabEditor::~ScopedTabEditor() {
+    if (attachedScratch && g_docScratchView && IsWindow(g_docScratchView)) {
+        SendMessageW(g_docScratchView, SCI_SETDOCPOINTER, 0,
+                     static_cast<LPARAM>(g_docScratchEmpty));
+    }
+}
+
+void saveTabViewState(Tab &tab, HWND view) {
+    if (!view || !tab.docPtr) return;
+    tab.savedAnchor = static_cast<Sci_Position>(SendMessageW(view, SCI_GETANCHOR, 0, 0));
+    tab.savedCaret = static_cast<Sci_Position>(SendMessageW(view, SCI_GETCURRENTPOS, 0, 0));
+    tab.savedFirstVisibleLine =
+        static_cast<int>(SendMessageW(view, SCI_GETFIRSTVISIBLELINE, 0, 0));
+    tab.savedXOffset = static_cast<int>(SendMessageW(view, SCI_GETXOFFSET, 0, 0));
+    tab.savedContractedFolds.clear();
+    if (g_settings.editor.folding && tab.mode <= EditorMarkdownEditor) {
+        tab.savedContractedFolds = collectContractedFolds(view);
+    }
+}
+
+void attachTabToGroupView(Tab &tab, int group) {
+    group = std::clamp(group, 0, 1);
+    HWND view = ensureGroupView(group);
+    if (!view || !tab.docPtr) return;
+    SendMessageW(view, SCI_SETDOCPOINTER, 0, static_cast<LPARAM>(tab.docPtr));
+    const nc::LanguageId effectiveLang = tab.largeFile ? nc::LanguageId::PlainText : tab.language;
+    if (g_groupViewLang[group] != effectiveLang || g_groupViewThemeRev[group] != g_themeRevision) {
+        setEditorLanguage(view, effectiveLang);
+        g_groupViewLang[group] = effectiveLang;
+        g_groupViewThemeRev[group] = g_themeRevision;
+    }
+    applyEditorOptions(view, tab.tabSize, tab.insertSpaces);
+    SendMessageW(view, SCI_SETWRAPMODE,
+                 tab.largeFile ? SC_WRAP_NONE : (g_wrapLines ? SC_WRAP_WORD : SC_WRAP_NONE), 0);
+    const Sci_Position length = static_cast<Sci_Position>(SendMessageW(view, SCI_GETLENGTH, 0, 0));
+    const Sci_Position anchor = std::clamp<Sci_Position>(tab.savedAnchor, 0, length);
+    const Sci_Position caret = std::clamp<Sci_Position>(tab.savedCaret, 0, length);
+    SendMessageW(view, SCI_SETSEL, static_cast<WPARAM>(anchor), static_cast<LPARAM>(caret));
+    if (!tab.savedContractedFolds.empty() && g_settings.editor.folding &&
+        tab.mode <= EditorMarkdownEditor) {
+        const long long lines = SendMessageW(view, SCI_GETLINECOUNT, 0, 0);
+        for (int line : tab.savedContractedFolds) {
+            if (line < 0 || line >= lines) continue;
+            const long long level =
+                SendMessageW(view, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+            if (level & SC_FOLDLEVELHEADERFLAG) {
+                SendMessageW(view, SCI_SETFOLDEXPANDED, static_cast<WPARAM>(line), 0);
+            }
         }
     }
-    if (g_wrapLines) {
-        SendMessageW(g_editor, SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
+    SendMessageW(view, SCI_SETFIRSTVISIBLELINE,
+                 static_cast<WPARAM>(std::max(0, tab.savedFirstVisibleLine)), 0);
+    SendMessageW(view, SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, tab.savedXOffset)), 0);
+    InvalidateRect(view, nullptr, FALSE);
+}
+
+void destroyAllScintillaViews() {
+    for (int g = 0; g < 2; ++g) {
+        if (g_groupViews[g] && IsWindow(g_groupViews[g]) && g_emptyDocs[g]) {
+            SendMessageW(g_groupViews[g], SCI_SETDOCPOINTER, 0,
+                         static_cast<LPARAM>(g_emptyDocs[g]));
+        }
     }
-    SetWindowSubclass(editor, editorSubclass, 1, 0);
-    enableTouchInput(editor);
-    DragAcceptFiles(editor, TRUE);
-    return editor;
+    if (g_docScratchView && IsWindow(g_docScratchView) && g_docScratchEmpty) {
+        SendMessageW(g_docScratchView, SCI_SETDOCPOINTER, 0,
+                     static_cast<LPARAM>(g_docScratchEmpty));
+    }
+    HWND releaser = g_groupViews[0] && IsWindow(g_groupViews[0])
+                        ? g_groupViews[0]
+                        : (g_groupViews[1] && IsWindow(g_groupViews[1]) ? g_groupViews[1]
+                                                                        : g_docScratchView);
+    if (releaser && IsWindow(releaser)) {
+        for (Tab &tab : g_tabs) {
+            if (tab.docPtr) {
+                SendMessageW(releaser, SCI_RELEASEDOCUMENT, 0, static_cast<LPARAM>(tab.docPtr));
+                tab.docPtr = 0;
+            }
+        }
+        for (int g = 0; g < 2; ++g) {
+            if (g_emptyDocs[g]) {
+                SendMessageW(releaser, SCI_RELEASEDOCUMENT, 0, static_cast<LPARAM>(g_emptyDocs[g]));
+                g_emptyDocs[g] = 0;
+            }
+        }
+        if (g_docScratchEmpty) {
+            SendMessageW(releaser, SCI_RELEASEDOCUMENT, 0,
+                         static_cast<LPARAM>(g_docScratchEmpty));
+            g_docScratchEmpty = 0;
+        }
+    }
+    for (int g = 0; g < 2; ++g) {
+        if (g_groupViews[g]) {
+            forgetTouchTarget(g_groupViews[g]);
+            RemoveWindowSubclass(g_groupViews[g], editorSubclass, 1);
+            DestroyWindow(g_groupViews[g]);
+            g_groupViews[g] = nullptr;
+        }
+        g_lastGroupViewHwnd[g] = nullptr;
+        g_lastGroupViewRect[g] = RECT{};
+    }
+    if (g_docScratchView) {
+        DestroyWindow(g_docScratchView);
+        g_docScratchView = nullptr;
+    }
+    g_editor = nullptr;
 }
 
 void outlineActiveFileChanged(const std::wstring &path) {
@@ -10637,25 +11173,33 @@ void activateTab(int index) {
 
     storeActiveTab();
 
+    const int outgoingInGroup = g_groupActive[target.group];
+    if (outgoingInGroup >= 0 && outgoingInGroup < static_cast<int>(g_tabs.size()) &&
+        outgoingInGroup != index && g_groupViews[target.group]) {
+        saveTabViewState(g_tabs[static_cast<size_t>(outgoingInGroup)],
+                         g_groupViews[target.group]);
+    }
+
     // Switching to a tab in the other group also moves the focus there.
     g_activeGroup = target.group;
     g_groupActive[target.group] = index;
     g_activeTab = index;
     g_tabs[index].lastUsed = ++g_editorUseSerial;
-    g_editor = target.editor;
+    g_editor = ensureGroupView(target.group);
+    attachTabToGroupView(g_tabs[static_cast<size_t>(index)], target.group);
 
     g_filePath = target.path;
     g_fileName = target.title;
     g_dirty = target.dirty;
     g_minimap.invalidate();
-    syncLspToActiveTab();
+    SetTimer(g_main, kDeferredLspTimer, 25, nullptr);
     {
         const auto it = g_lspDiagnosticsByFile.find(lowerPathKey(g_filePath));
         g_lspDiagnostics = (it != g_lspDiagnosticsByFile.end()) ? it->second.items
                                                                 : std::vector<nc::LspDiagnostic>{};
         renderDiagnosticsForActiveEditor();
     }
-    refreshMergeConflictDecorations(g_editor);
+    SetTimer(g_main, kDeferredPostSwitchTimer, 30, nullptr);
     if (target.mode == EditorDiff && target.diffMulti) {
         outlineActiveFileChanged(L"");
     } else {
@@ -10668,7 +11212,8 @@ void activateTab(int index) {
 
     updateStatusFromCaret();
     updateTitle();
-    explorerRevealActiveFile();
+    SetTimer(g_main, kDeferredRevealTimer, 16, nullptr);
+    g_sessionDirty = true;
     SetFocus(g_editor);
     InvalidateRect(g_main, nullptr, FALSE);
 }
@@ -10687,8 +11232,10 @@ NavLocation currentNavLocation() {
     const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
     location.path = tab.path;
     location.title = tab.title;
-    if (tab.editor) {
-        location.caret = static_cast<long long>(SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0));
+    if (HWND view = visibleViewForTab(tab)) {
+        location.caret = static_cast<long long>(SendMessageW(view, SCI_GETCURRENTPOS, 0, 0));
+    } else {
+        location.caret = static_cast<long long>(tab.savedCaret);
     }
     return location;
 }
@@ -10954,9 +11501,10 @@ void writeUiCheck() {
         };
         const Probe empty = render(1);        // 0 %: the track only
         const Probe partial = render(24000);  // 12 %: track plus the fill arc
-        const int fillEmpty = countInk(empty, 150, 256);
-        const int fillPartial = countInk(partial, 150, 256);
-        const int trackPartial = countInk(partial, 40, 150);
+        // White-at-30% track over #007ACC has luma ~152; full white fill is ~255.
+        const int fillEmpty = countInk(empty, 200, 256);
+        const int fillPartial = countInk(partial, 200, 256);
+        const int trackPartial = countInk(partial, 40, 200);
         fwprintf(file,
                  L"contextGauge ring=%ld,%ld,%ld,%ld fill0=%d fill12=%d track12=%d ok=%d\n",
                  partial.ring.left, partial.ring.top, partial.ring.right, partial.ring.bottom,
@@ -11250,7 +11798,7 @@ bool closeTab(int index, bool remember = true) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return true;
     if (!confirmCloseTab(index)) return false;
 
-    HWND editor = g_tabs[static_cast<size_t>(index)].editor;
+    const sptr_t docPtr = g_tabs[static_cast<size_t>(index)].docPtr;
     const int group = g_tabs[static_cast<size_t>(index)].group;
     const bool closingActive = (index == g_activeTab);
     const auto &closing = g_tabs[index];
@@ -11258,8 +11806,13 @@ bool closeTab(int index, bool remember = true) {
         std::erase_if(g_closedTabs, [&](const auto &item) {
             return !_wcsicmp(item.path.c_str(), closing.path.c_str());
         });
-        g_closedTabs.push_back({closing.path, group, SendMessageW(editor, SCI_GETANCHOR, 0, 0),
-                                SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0)});
+        Sci_Position anchor = closing.savedAnchor;
+        Sci_Position caret = closing.savedCaret;
+        if (HWND view = visibleViewForTab(closing)) {
+            anchor = static_cast<Sci_Position>(SendMessageW(view, SCI_GETANCHOR, 0, 0));
+            caret = static_cast<Sci_Position>(SendMessageW(view, SCI_GETCURRENTPOS, 0, 0));
+        }
+        g_closedTabs.push_back({closing.path, group, anchor, caret});
         if (g_closedTabs.size() > 20) g_closedTabs.erase(g_closedTabs.begin());
     }
 
@@ -11292,10 +11845,23 @@ bool closeTab(int index, bool remember = true) {
         }
     }
 
-    if (editor) {
-        forgetTouchTarget(editor);
-        RemoveWindowSubclass(editor, editorSubclass, 1);
-        DestroyWindow(editor);
+    if (docPtr) {
+        for (int g = 0; g < 2; ++g) {
+            if (g_groupViews[g] &&
+                static_cast<sptr_t>(SendMessageW(g_groupViews[g], SCI_GETDOCPOINTER, 0, 0)) == docPtr) {
+                SendMessageW(g_groupViews[g], SCI_SETDOCPOINTER, 0,
+                             static_cast<LPARAM>(g_emptyDocs[g]));
+            }
+        }
+        if (g_docScratchView &&
+            static_cast<sptr_t>(SendMessageW(g_docScratchView, SCI_GETDOCPOINTER, 0, 0)) == docPtr) {
+            SendMessageW(g_docScratchView, SCI_SETDOCPOINTER, 0,
+                         static_cast<LPARAM>(g_docScratchEmpty));
+        }
+        HWND releaser = g_groupViews[0] ? g_groupViews[0] : g_groupViews[1];
+        if (releaser) {
+            SendMessageW(releaser, SCI_RELEASEDOCUMENT, 0, static_cast<LPARAM>(docPtr));
+        }
     }
 
     if (g_tabs.empty()) {
@@ -11315,12 +11881,8 @@ bool closeTab(int index, bool remember = true) {
         g_hover.hide();
         layoutChildren();
         updateTitle();
-        // DestroyWindow leaves the old editor pixels behind: the pending invalid
-        // region was computed while the child still existed (WS_CLIPCHILDREN
-        // excluded it), so a plain InvalidateRect does not repaint that area.
-        RedrawWindow(g_main, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        InvalidateRect(g_main, nullptr, TRUE);
+        InvalidateRect(g_main, nullptr, FALSE);
+        g_sessionDirty = true;
         return true;
     }
 
@@ -11347,7 +11909,27 @@ bool closeTab(int index, bool remember = true) {
         activateTab(next);
     } else {
         if (index < g_activeTab) --g_activeTab;
-        InvalidateRect(g_main, nullptr, FALSE);
+        g_sessionDirty = true;
+        if (g_split && g_groupActive[group] < 0) {
+            int replacement = -1;
+            for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
+                if (g_tabs[static_cast<size_t>(i)].group == group) {
+                    replacement = i;
+                    if (i >= index) break;
+                }
+            }
+            if (replacement >= 0) {
+                g_groupActive[group] = replacement;
+                ensureGroupView(group);
+                attachTabToGroupView(g_tabs[static_cast<size_t>(replacement)], group);
+            }
+            layoutChildren();
+            InvalidateRect(g_main, nullptr, FALSE);
+        } else {
+            const Layout tabLayout = computeLayout(g_main);
+            InvalidateRect(g_main, &tabLayout.tabStrip, FALSE);
+            if (g_split) InvalidateRect(g_main, &tabLayout.tabStrip2, FALSE);
+        }
     }
     return true;
 }
@@ -11475,6 +12057,13 @@ bool ensureLspFor(nc::LanguageId language) {
     g_lspReady = false;
     g_lspLanguage = language;
 
+    // Avoid re-scanning PATH/AppData on every tab open/switch when the server is
+    // known missing; retry automatically after 60 seconds.
+    if (const auto miss = g_lspMissingProbedAt.find(command);
+        miss != g_lspMissingProbedAt.end() && GetTickCount64() - miss->second < 60000ULL) {
+        return false;
+    }
+
     std::wstring commandLine;
     std::wstring server;
     if (!resolveLspCommand(def.lspCommand, &server, &commandLine)) {
@@ -11487,10 +12076,12 @@ bool ensureLspFor(nc::LanguageId language) {
         swprintf_s(missing, nc::T(nc::Str::LspNotFound), widen(def.lspCommand).c_str());
         g_statusMessage = missing;
         g_lspMissingCommand = command;
+        g_lspMissingProbedAt[command] = GetTickCount64();
         const RECT missingStatus = computeLayout(g_main).statusBar;
         InvalidateRect(g_main, &missingStatus, FALSE);
         return false;
     }
+    g_lspMissingProbedAt.erase(command);
     g_lspMissingCommand.clear();
 
     std::wstring root = g_rootDir;
@@ -12084,7 +12675,7 @@ void rebuildOutlineRows() {
 void outlineRequestSymbols() {
     if (!g_editor || g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
     Tab &tab = g_tabs[g_activeTab];
-    if (tab.mode > EditorMarkdownEditor || tab.editor != g_editor) return;
+    if (tab.mode > EditorMarkdownEditor || visibleViewForTab(tab) != g_editor) return;
     const auto settings = g_settings.forLanguage(nc::language(tab.language).vscodeId);
     const bool online = g_lspReady && lspHandlesPath(tab.path);
     if (online) {
@@ -13798,6 +14389,12 @@ bool requestLspHover() {
 // group keeps whatever tab was next to it.
 void toggleSplit() {
     if (g_split) {
+        for (int g = 0; g < 2; ++g) {
+            if (g_groupActive[g] >= 0 && g_groupActive[g] < static_cast<int>(g_tabs.size()) &&
+                g_groupViews[g]) {
+                saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[g])], g_groupViews[g]);
+            }
+        }
         const int keep = g_groupActive[1] >= 0 ? g_groupActive[1] : g_activeTab;
         for (Tab &tab : g_tabs) tab.group = 0;
         g_split = false;
@@ -13806,10 +14403,15 @@ void toggleSplit() {
         if (keep >= 0 && keep < static_cast<int>(g_tabs.size())) {
             g_activeTab = keep;
             g_groupActive[0] = keep;
-            g_editor = g_tabs[static_cast<size_t>(keep)].editor;
+            g_editor = ensureGroupView(0);
+            attachTabToGroupView(g_tabs[static_cast<size_t>(keep)], 0);
         }
     } else {
         if (g_tabs.empty()) return;
+        if (g_groupActive[0] >= 0 && g_groupActive[0] < static_cast<int>(g_tabs.size()) &&
+            g_groupViews[0]) {
+            saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[0])], g_groupViews[0]);
+        }
         g_split = true;
 
         int left = -1;
@@ -13823,47 +14425,49 @@ void toggleSplit() {
             g_tabs[static_cast<size_t>(g_activeTab)].group = 1;
             g_groupActive[1] = g_activeTab;
             g_activeGroup = 1;  // Split Editor focuses the new group.
+            g_editor = ensureGroupView(1);
+            attachTabToGroupView(g_tabs[static_cast<size_t>(g_activeTab)], 1);
         }
         // With a single tab the left group stays empty; opening a file while it
         // has focus puts the new document there.
         g_groupActive[0] = left;
-        if (left >= 0) g_tabs[static_cast<size_t>(left)].group = 0;
+        if (left >= 0) {
+            g_tabs[static_cast<size_t>(left)].group = 0;
+            ensureGroupView(0);
+            attachTabToGroupView(g_tabs[static_cast<size_t>(left)], 0);
+        }
     }
 
     layoutChildren();
     if (g_editor) SetFocus(g_editor);
+    g_sessionDirty = true;
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
 // Tab-order helpers shared by preview replacement and drag/drop. The vector is
-// reordered by a permutation while every active editor is tracked by its HWND,
+// reordered by a permutation while every active tab is tracked by its id,
 // so g_activeTab / g_groupActive cannot point at the wrong tab after a move.
 void applyTabOrder(const std::vector<int> &order) {
     if (order.size() != g_tabs.size()) return;
-    HWND activeEditor = (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size()))
-                            ? g_tabs[static_cast<size_t>(g_activeTab)].editor
-                            : nullptr;
-    HWND groupEditor[2] = {nullptr, nullptr};
+    const uint64_t activeId = (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size()))
+                                  ? g_tabs[static_cast<size_t>(g_activeTab)].id
+                                  : 0;
+    uint64_t groupIds[2] = {0, 0};
     for (int group = 0; group < 2; ++group) {
         const int index = g_groupActive[group];
         if (index >= 0 && index < static_cast<int>(g_tabs.size())) {
-            groupEditor[group] = g_tabs[static_cast<size_t>(index)].editor;
+            groupIds[group] = g_tabs[static_cast<size_t>(index)].id;
         }
     }
     std::vector<Tab> reordered;
     reordered.reserve(g_tabs.size());
     for (int oldIndex : order) reordered.push_back(std::move(g_tabs[static_cast<size_t>(oldIndex)]));
     g_tabs = std::move(reordered);
-    auto indexOfEditor = [&](HWND editor) {
-        if (!editor) return -1;
-        for (size_t i = 0; i < g_tabs.size(); ++i) {
-            if (g_tabs[i].editor == editor) return static_cast<int>(i);
-        }
-        return -1;
-    };
-    g_activeTab = indexOfEditor(activeEditor);
-    g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
-    for (int group = 0; group < 2; ++group) g_groupActive[group] = indexOfEditor(groupEditor[group]);
+    g_activeTab = tabIndexById(activeId);
+    g_editor = g_activeTab >= 0
+                   ? g_groupViews[g_tabs[static_cast<size_t>(g_activeTab)].group]
+                   : nullptr;
+    for (int group = 0; group < 2; ++group) g_groupActive[group] = tabIndexById(groupIds[group]);
 }
 
 int tabPositionInGroup(int index) {
@@ -13884,6 +14488,7 @@ void moveTabTo(int index, int targetGroup, int targetPosition) {
         return;
     }
     g_tabs[static_cast<size_t>(index)].group = targetGroup;
+    g_sessionDirty = true;
     std::vector<int> order;
     order.reserve(g_tabs.size());
     int seen = 0;
@@ -13935,8 +14540,8 @@ int previewTabInGroup(int group) {
 // position. Non-preview opens leave the order alone.
 void finishOpenedTab(int index, bool preview, int previewSlot, bool focusEditor) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
-    if (!g_sessionDisabled) nc::rememberRecentFile(g_tabs[index].path);
-    const HWND created = g_tabs[static_cast<size_t>(index)].editor;
+    rememberRecentFileAsync(g_tabs[index].path);
+    const uint64_t createdId = g_tabs[static_cast<size_t>(index)].id;
     const int group = g_tabs[static_cast<size_t>(index)].group;
     int current = index;
     if (preview) {
@@ -13945,10 +14550,10 @@ void finishOpenedTab(int index, bool preview, int previewSlot, bool focusEditor)
             previewSlot != current && !g_tabs[static_cast<size_t>(previewSlot)].dirty) {
             const int oldPosition = tabPositionInGroup(previewSlot);
             if (closeTab(previewSlot, false)) {
-                const int moved = tabIndexForEditor(created);
+                const int moved = tabIndexById(createdId);
                 if (moved >= 0) {
                     moveTabTo(moved, group, oldPosition);
-                    current = tabIndexForEditor(created);
+                    current = tabIndexById(createdId);
                 }
             }
         }
@@ -13980,30 +14585,37 @@ void collapseEmptyGroup(int group) {
         if (g_activeGroup == 1) {
             g_activeGroup = 0;
             g_activeTab = g_groupActive[0];
-            g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
+            if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
+                g_editor = ensureGroupView(0);
+                attachTabToGroupView(g_tabs[static_cast<size_t>(g_activeTab)], 0);
+            } else {
+                g_editor = nullptr;
+            }
         }
     } else {
         // Group 0 emptied: move everything from the right group into the left.
-        HWND oldActive = (g_groupActive[1] >= 0 &&
-                          g_groupActive[1] < static_cast<int>(g_tabs.size()))
-                             ? g_tabs[static_cast<size_t>(g_groupActive[1])].editor
-                             : nullptr;
+        const uint64_t oldActiveId = (g_groupActive[1] >= 0 &&
+                                      g_groupActive[1] < static_cast<int>(g_tabs.size()))
+                                         ? g_tabs[static_cast<size_t>(g_groupActive[1])].id
+                                         : 0;
         for (Tab &tab : g_tabs) tab.group = 0;
         g_split = false;
         g_groupActive[1] = -1;
-        g_groupActive[0] = -1;
-        for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
-            if (g_tabs[static_cast<size_t>(i)].editor == oldActive) g_groupActive[0] = i;
-        }
+        g_groupActive[0] = tabIndexById(oldActiveId);
         if (g_groupActive[0] < 0 && !g_tabs.empty()) g_groupActive[0] = 0;
         g_activeGroup = 0;
         g_activeTab = g_groupActive[0];
-        g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
+        if (g_activeTab >= 0 && g_activeTab < static_cast<int>(g_tabs.size())) {
+            g_editor = ensureGroupView(0);
+            attachTabToGroupView(g_tabs[static_cast<size_t>(g_activeTab)], 0);
+        } else {
+            g_editor = nullptr;
+        }
     }
     if (g_activeTab < 0) {
         g_activeGroup = 0;
         g_activeTab = g_groupActive[0];
-        g_editor = g_activeTab >= 0 ? g_tabs[static_cast<size_t>(g_activeTab)].editor : nullptr;
+        g_editor = (g_activeTab >= 0 && g_groupViews[0]) ? g_groupViews[0] : nullptr;
     }
 }
 
@@ -14063,13 +14675,19 @@ void finishTabDrag(bool commit) {
         targetGroup >= 0 && targetPosition >= 0) {
         const int sourceGroup = g_tabs[static_cast<size_t>(index)].group;
         const int sourcePosition = tabPositionInGroup(index);
-        const HWND movedEditor = g_tabs[static_cast<size_t>(index)].editor;
+        const uint64_t movedId = g_tabs[static_cast<size_t>(index)].id;
         if (sourceGroup == targetGroup && sourcePosition < targetPosition) --targetPosition;
         if (!(sourceGroup == targetGroup && sourcePosition == targetPosition)) {
             moveTabTo(index, targetGroup, targetPosition);
             if (sourceGroup != targetGroup) {
-                const int moved = tabIndexForEditor(movedEditor);
-                if (moved >= 0) g_tabs[static_cast<size_t>(moved)].preview = false;
+                const int moved = tabIndexById(movedId);
+                if (moved >= 0) {
+                    g_tabs[static_cast<size_t>(moved)].preview = false;
+                    if (g_split && targetGroup == 1) {
+                        ensureGroupView(1);
+                        attachTabToGroupView(g_tabs[static_cast<size_t>(moved)], 1);
+                    }
+                }
                 collapseEmptyGroup(sourceGroup);
             }
             g_showWelcome = false;
@@ -14085,29 +14703,37 @@ void finishTabDrag(bool commit) {
 // document is empty and the child is hidden by layoutChildren().
 void openViewerTab(const std::wstring &path, int mode, bool preview = false, int targetGroup = -1,
                    int previewSlot = -1, bool focusEditor = true) {
-    HWND editor = createTabEditor();
-    if (!editor) return;
+    const sptr_t docPtr = createTabDocument();
+    if (!docPtr) return;
     if (targetGroup < 0) targetGroup = g_activeGroup;
     targetGroup = std::clamp(targetGroup, 0, 1);
+    if (g_groupActive[targetGroup] >= 0 &&
+        g_groupActive[targetGroup] < static_cast<int>(g_tabs.size()) &&
+        g_groupViews[targetGroup]) {
+        saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[targetGroup])],
+                         g_groupViews[targetGroup]);
+    }
     const wchar_t *base = PathFindFileNameW(path.c_str());
     const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
-    g_tabs.push_back({editor, path, title, false, targetGroup, mode,
-                      nc::languageIdForPath(path)});
+    g_tabs.push_back(makeTab(docPtr, path, title, false, targetGroup, mode,
+                             nc::languageIdForPath(path)));
     const int index = static_cast<int>(g_tabs.size()) - 1;
     g_activeTab = index;
     g_activeGroup = targetGroup;
     g_groupActive[targetGroup] = index;
+    g_editor = ensureGroupView(targetGroup);
+    attachTabToGroupView(g_tabs[static_cast<size_t>(index)], targetGroup);
     g_filePath = path;
     g_fileName = title;
     g_dirty = false;
     g_showWelcome = false;
+    g_sessionDirty = true;
     outlineActiveFileChanged(path);
-    setEditorLanguage(editor, nc::LanguageId::PlainText);
     finishOpenedTab(index, preview, previewSlot, focusEditor);
     updateActiveViewers();
     layoutChildren();
     updateTitle();
-    explorerRevealActiveFile();
+    SetTimer(g_main, kDeferredRevealTimer, 16, nullptr);
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -14153,29 +14779,223 @@ void openFile(const std::wstring &path) {
     const int preferred = nc::encodingFromSetting(languageSettings.encoding);
     if (size.QuadPart <= 0) {
         CloseHandle(file);
+        if (g_groupActive[targetGroup] >= 0 &&
+            g_groupActive[targetGroup] < static_cast<int>(g_tabs.size()) &&
+            g_groupViews[targetGroup]) {
+            saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[targetGroup])],
+                             g_groupViews[targetGroup]);
+        }
+        const sptr_t docPtr = createTabDocument();
+        if (!docPtr) return;
         const wchar_t *base = PathFindFileNameW(path.c_str());
-        HWND editor = createTabEditor();
-        if (!editor) return;
         const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
-        g_tabs.push_back({editor, path, title, false, targetGroup, EditorText, language});
+        g_tabs.push_back(makeTab(docPtr, path, title, false, targetGroup, EditorText, language));
         g_tabs.back().encoding = preferred;
-        setEditorLanguage(editor, language);
+        g_tabs.back().tabSize = languageSettings.tabSize;
+        g_tabs.back().insertSpaces = languageSettings.insertSpaces;
         recordDiskState(g_tabs.back());
         const int newIndex = static_cast<int>(g_tabs.size()) - 1;
         g_activeTab = newIndex;
         g_activeGroup = targetGroup;
         g_groupActive[targetGroup] = newIndex;
+        g_editor = ensureGroupView(targetGroup);
+        attachTabToGroupView(g_tabs[static_cast<size_t>(newIndex)], targetGroup);
         g_filePath = path;
         g_fileName = title;
         g_dirty = false;
         g_showWelcome = false;
+        g_sessionDirty = true;
         outlineActiveFileChanged(path);
         finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
         layoutChildren();
         updateMarkdownPreview(true);
         updateTitle();
-        explorerRevealActiveFile();
+        SetTimer(g_main, kDeferredRevealTimer, 16, nullptr);
         InvalidateRect(g_main, nullptr, FALSE);
+        return;
+    }
+
+    constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
+    constexpr LONGLONG kAsyncLoadThreshold = 256ll * 1024ll;
+    const size_t initialLength = static_cast<size_t>(size.QuadPart);
+    const bool largeFile = initialLength > kStylingLimit;
+
+    // Async background loading for large interactive opens: show the tab bar,
+    // title and empty view immediately, then decode off the UI thread.
+    if (!g_sessionDisabled && size.QuadPart > kAsyncLoadThreshold) {
+        CloseHandle(file);
+        if (g_groupActive[targetGroup] >= 0 &&
+            g_groupActive[targetGroup] < static_cast<int>(g_tabs.size()) &&
+            g_groupViews[targetGroup]) {
+            saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[targetGroup])],
+                             g_groupViews[targetGroup]);
+        }
+        const sptr_t docPtr = createTabDocument(largeFile);
+        if (!docPtr) return;
+        const wchar_t *base = PathFindFileNameW(path.c_str());
+        const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
+        Tab tab = makeTab(docPtr, path, title, false, targetGroup, EditorText, language);
+        tab.encoding = preferred;
+        tab.tabSize = languageSettings.tabSize;
+        tab.insertSpaces = languageSettings.insertSpaces;
+        tab.largeFile = largeFile;
+        tab.asyncLoading = true;
+        const uint64_t tabId = tab.id;
+        g_tabs.push_back(std::move(tab));
+        const int newIndex = static_cast<int>(g_tabs.size()) - 1;
+        g_activeTab = newIndex;
+        g_activeGroup = targetGroup;
+        g_groupActive[targetGroup] = newIndex;
+        g_editor = ensureGroupView(targetGroup);
+        attachTabToGroupView(g_tabs[static_cast<size_t>(newIndex)], targetGroup);
+        g_filePath = path;
+        g_fileName = title;
+        g_dirty = false;
+        g_showWelcome = false;
+        g_sessionDirty = true;
+        outlineActiveFileChanged(path);
+        finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
+        layoutChildren();
+        updateTitle();
+        SetTimer(g_main, kDeferredRevealTimer, 16, nullptr);
+        InvalidateRect(g_main, nullptr, FALSE);
+
+        std::thread([tabId, path, language, languageSettings, preferred, largeFile] {
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f == INVALID_HANDLE_VALUE) return;
+            LARGE_INTEGER sz{};
+            GetFileSizeEx(f, &sz);
+            FILETIME wt{};
+            GetFileTime(f, nullptr, nullptr, &wt);
+            const unsigned long long diskWriteTime =
+                (static_cast<unsigned long long>(wt.dwHighDateTime) << 32) | wt.dwLowDateTime;
+            const unsigned long long diskSize =
+                sz.QuadPart > 0 ? static_cast<unsigned long long>(sz.QuadPart) : 0;
+            if (sz.QuadPart <= 0) {
+                CloseHandle(f);
+                postToUiThread([tabId, diskWriteTime, diskSize] {
+                    const int idx = tabIndexById(tabId);
+                    if (idx < 0) return;
+                    Tab &t = g_tabs[static_cast<size_t>(idx)];
+                    t.asyncLoading = false;
+                    t.diskWriteTime = diskWriteTime;
+                    t.diskSize = diskSize;
+                });
+                return;
+            }
+            HANDLE map = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+            const char *v =
+                map ? static_cast<const char *>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0))
+                    : nullptr;
+            if (!v) {
+                if (map) CloseHandle(map);
+                CloseHandle(f);
+                return;
+            }
+            const size_t len = static_cast<size_t>(sz.QuadPart);
+            size_t off = 0;
+            const int enc = isBinaryExtension(path)
+                                ? -1
+                                : detectEncoding(v, len, &off, preferred,
+                                                 languageSettings.autoGuessEncoding);
+            bool valid = enc >= 0;
+            std::string utf8;
+            if (valid) {
+                if (enc > 1) {
+                    utf8 = decodeToUtf8(v + off, len - off, enc, &valid);
+                } else {
+                    utf8.assign(v + off, len - off);
+                }
+            }
+            UnmapViewOfFile(v);
+            CloseHandle(map);
+            CloseHandle(f);
+
+            int eol = 0;
+            int tabSize = languageSettings.tabSize;
+            bool insertSpaces = languageSettings.insertSpaces;
+            if (valid) {
+                eol = detectEol(utf8.data(), utf8.size());
+                if (languageSettings.detectIndentation && len <= kStylingLimit) {
+                    int guessedSize = tabSize;
+                    bool guessedSpaces = insertSpaces;
+                    const size_t sampleLen = std::min<size_t>(utf8.size(), 128u * 1024u);
+                    if (nc::guessIndentation(std::string(utf8.data(), sampleLen), tabSize,
+                                             insertSpaces, &guessedSize, &guessedSpaces)) {
+                        tabSize = guessedSize;
+                        insertSpaces = guessedSpaces;
+                    }
+                }
+            }
+            postToUiThread([tabId, path, language, enc, valid, eol, tabSize, insertSpaces,
+                            diskWriteTime, diskSize, largeFile,
+                            utf8 = std::move(utf8)]() mutable {
+                if (g_uiShuttingDown.load()) return;
+                const int idx = tabIndexById(tabId);
+                if (idx < 0) return;
+                Tab &t = g_tabs[static_cast<size_t>(idx)];
+                t.asyncLoading = false;
+                t.diskWriteTime = diskWriteTime;
+                t.diskSize = diskSize;
+                t.diskConflict = false;
+                t.diskMissing = false;
+                if (!valid) {
+                    t.mode = EditorHex;
+                    if (idx == g_activeTab) {
+                        updateActiveViewers();
+                        layoutChildren();
+                        updateTitle();
+                        InvalidateRect(g_main, nullptr, FALSE);
+                    }
+                    return;
+                }
+                t.encoding = enc;
+                t.eol = eol;
+                t.tabSize = tabSize;
+                t.insertSpaces = insertSpaces;
+                t.largeFile = largeFile;
+                {
+                    ScopedTabEditor ed(t);
+                    if (ed.view) {
+                        SendMessageW(ed, WM_SETREDRAW, FALSE, 0);
+                        SendMessageW(ed, SCI_SETUNDOCOLLECTION, 0, 0);
+                        SendMessageW(ed, SCI_CLEARALL, 0, 0);
+                        if (!utf8.empty()) {
+                            SendMessageW(ed, SCI_APPENDTEXT, static_cast<WPARAM>(utf8.size()),
+                                         reinterpret_cast<LPARAM>(utf8.data()));
+                        }
+                        SendMessageW(ed, SCI_SETEOLMODE, static_cast<WPARAM>(eolScintillaMode(eol)),
+                                     0);
+                        SendMessageW(ed, SCI_SETUNDOCOLLECTION, 1, 0);
+                        SendMessageW(ed, SCI_SETEMPTYSELECTION, 0, 0);
+                        SendMessageW(ed, SCI_GOTOPOS, 0, 0);
+                        SendMessageW(ed, SCI_SETSAVEPOINT, 0, 0);
+                        applyEditorOptions(ed, tabSize, insertSpaces);
+                        if (largeFile) {
+                            SendMessageW(ed, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
+                        }
+                        SendMessageW(ed, WM_SETREDRAW, TRUE, 0);
+                        InvalidateRect(ed, nullptr, TRUE);
+                    }
+                }
+                t.dirty = false;
+                if (idx == g_activeTab) {
+                    g_dirty = false;
+                    g_minimap.invalidate();
+                    const nc::LanguageDef &def = nc::language(language);
+                    if (def.lspCommand) {
+                        t.lspModified = false;
+                        SetTimer(g_main, kDeferredLspTimer, 25, nullptr);
+                    }
+                    SetTimer(g_main, kDeferredPostSwitchTimer, 30, nullptr);
+                    updateMarkdownPreview(true);
+                    updateStatusFromCaret();
+                    updateTitle();
+                    InvalidateRect(g_main, nullptr, FALSE);
+                }
+            });
+        }).detach();
         return;
     }
 
@@ -14191,7 +15011,7 @@ void openFile(const std::wstring &path) {
         return;
     }
 
-    const size_t length = static_cast<size_t>(size.QuadPart);
+    const size_t length = initialLength;
 
     size_t offset = 0;
     const int encoding = isBinaryExtension(path) ? -1 :
@@ -14213,14 +15033,14 @@ void openFile(const std::wstring &path) {
                                                    : std::string_view(decoded);
     const int eol = detectEol(payload.data(), payload.size());
 
-    // Above the styling limit the document runs with the null lexer, so the
-    // per-character style array is dead weight: install a styleless document so
-    // the text is not stored twice.
-    constexpr size_t kStylingLimit = 20u * 1024u * 1024u;
-    const bool largeFile = length > kStylingLimit;
-
-    HWND editor = createTabEditor(largeFile);
-    if (!editor) {
+    if (g_groupActive[targetGroup] >= 0 &&
+        g_groupActive[targetGroup] < static_cast<int>(g_tabs.size()) &&
+        g_groupViews[targetGroup]) {
+        saveTabViewState(g_tabs[static_cast<size_t>(g_groupActive[targetGroup])],
+                         g_groupViews[targetGroup]);
+    }
+    const sptr_t docPtr = createTabDocument(largeFile);
+    if (!docPtr) {
         UnmapViewOfFile(view);
         CloseHandle(mapping);
         CloseHandle(file);
@@ -14229,45 +15049,44 @@ void openFile(const std::wstring &path) {
 
     const wchar_t *base = PathFindFileNameW(path.c_str());
     const std::wstring title = base ? base : nc::T(nc::Str::Untitled);
-    g_tabs.push_back({editor, path, title, false, targetGroup, EditorText, language});
-    g_tabs.back().encoding = encoding;
-    g_tabs.back().eol = eol;
+    Tab newTab = makeTab(docPtr, path, title, false, targetGroup, EditorText, language);
+    newTab.encoding = encoding;
+    newTab.eol = eol;
+    newTab.largeFile = largeFile;
     // Per-editor indentation, like VS Code's model options: the language's
     // settings first, then content detection when editor.detectIndentation is on.
     {
         int tabSize = languageSettings.tabSize;
         bool insertSpaces = languageSettings.insertSpaces;
-        // Content detection reads the document, which is pointless (and expensive)
-        // for a file big enough to skip styling.
-        if (languageSettings.detectIndentation && length <= (20u * 1024u * 1024u)) {
+        // Content detection only inspects the first 1000 lines, so never copy a
+        // multi-megabyte file into a temporary std::string.
+        if (languageSettings.detectIndentation && length <= kStylingLimit) {
             int guessedSize = tabSize;
             bool guessedSpaces = insertSpaces;
-            if (nc::guessIndentation(std::string(payload), tabSize, insertSpaces, &guessedSize,
-                                     &guessedSpaces)) {
+            const size_t sampleLen = std::min<size_t>(payload.size(), 128u * 1024u);
+            if (nc::guessIndentation(std::string(payload.data(), sampleLen), tabSize,
+                                     insertSpaces, &guessedSize, &guessedSpaces)) {
                 tabSize = guessedSize;
                 insertSpaces = guessedSpaces;
             }
         }
-        g_tabs.back().tabSize = tabSize;
-        g_tabs.back().insertSpaces = insertSpaces;
-        applyEditorOptions(editor, tabSize, insertSpaces);
+        newTab.tabSize = tabSize;
+        newTab.insertSpaces = insertSpaces;
     }
-    recordDiskState(g_tabs.back());
+    recordDiskState(newTab);
+    g_tabs.push_back(std::move(newTab));
     const int newIndex = static_cast<int>(g_tabs.size()) - 1;
     g_activeTab = newIndex;
     g_activeGroup = targetGroup;
     g_groupActive[targetGroup] = newIndex;
+    g_editor = ensureGroupView(targetGroup);
 
     g_filePath = path;
     g_fileName = title;
     outlineActiveFileChanged(path);
 
-    // Below the threshold the doc is tokenised; above it the tab runs without a
-    // lexer and with a styleless document (see createTabEditor). Unknown
-    // extensions resolve to PlainText, never to the lexer of whichever file
-    // happened to be open before.
-    setEditorLanguage(editor, largeFile ? nc::LanguageId::PlainText : language);
-    if (largeFile) SendMessageW(editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
+    // Attach document to the shared group view (O(1), zero HWND creation).
+    attachTabToGroupView(g_tabs[static_cast<size_t>(newIndex)], targetGroup);
 
     // Batch the load: no redraw, no undo, one append with an explicit length
     // (a mapped view is not NUL terminated, so SCI_SETTEXT is unsafe here).
@@ -14287,24 +15106,22 @@ void openFile(const std::wstring &path) {
 
     g_dirty = false;
     g_showWelcome = false;
+    g_sessionDirty = true;
 
-    // Hand the file to the language's LSP server (clangd for C/C++, pyright for
-    // Python, ...). Servers are optional: when the executable is missing the tab
-    // keeps word/keyword completion and the status bar says why.
+    // Defer LSP startup/didOpen briefly so the newly opened file paints its
+    // first frame immediately without blocking on language-server discovery.
     const nc::LanguageDef &languageDef = nc::language(language);
     if (languageDef.lspCommand) {
-        ensureLspFor(language);
-        if (g_lsp.running()) {
-            g_lsp.didOpen(path, languageDef.vscodeId, std::string(payload));
-            g_tabs[newIndex].lspModified = false;
-        }
+        g_tabs[newIndex].lspModified = false;
+        SetTimer(g_main, kDeferredLspTimer, 25, nullptr);
     }
+    SetTimer(g_main, kDeferredPostSwitchTimer, 30, nullptr);
 
     finishOpenedTab(newIndex, preview, previewSlot, focusEditor);
     layoutChildren();
     updateMarkdownPreview(true);
     updateTitle();
-    explorerRevealActiveFile();
+    SetTimer(g_main, kDeferredRevealTimer, 16, nullptr);
     InvalidateRect(g_main, nullptr, FALSE);
 
     UnmapViewOfFile(view);
@@ -14397,7 +15214,9 @@ void runFindInFilesWith(const std::string &query) {
     if (valid) {
         for (const auto &tab : g_tabs) {
             if (tab.path.empty() || searchEditor(tab.path) != &tab || !included(tab.path)) continue;
-            if (!nc::searchBuffer(request, tab.path, editorText(tab.editor), &result.matches,
+            ScopedTabEditor ed(tab);
+            if (!ed.view) continue;
+            if (!nc::searchBuffer(request, tab.path, editorText(ed), &result.matches,
                                   result.matches.size() + request.maxResults)) { valid = false; break; }
         }
     }
@@ -14782,13 +15601,18 @@ bool saveTabNow(int index, bool saveAs, bool interactive) {
                         {nc::T(nc::Str::Cancel), IDCANCEL, true, true}}, IDCANCEL, IDCANCEL) != IDYES) return false;
     }
     // Save participants: trim trailing white space / final newlines per settings.
-    runOnSaveEdits(tab.editor);
-    if (!writeDocumentFor(tab.editor, target, tab.encoding, interactive)) return false;
+    {
+        ScopedTabEditor ed(tab);
+        if (!ed.view) return false;
+        runOnSaveEdits(ed);
+        if (!writeDocumentFor(ed, target, tab.encoding, interactive)) return false;
+    }
     tab.path = target;
     recordDiskState(tab);
     const wchar_t *base = PathFindFileNameW(target.c_str());
     tab.title = base ? base : nc::T(nc::Str::Untitled);
     tab.dirty = false;
+    g_sessionDirty = true;
 
     // "Save As" is how an untitled buffer becomes a real language: re-attach the
     // lexer when the new name changes the language (foo.txt -> foo.py).
@@ -14798,7 +15622,12 @@ bool saveTabNow(int index, bool saveAs, bool interactive) {
         tab.languagePinned ? tab.language : nc::languageIdForPath(target);
     if (!tab.languagePinned && language != tab.language) {
         tab.language = language;
-        setEditorLanguage(tab.editor, language);
+        if (HWND view = visibleViewForTab(tab)) {
+            setEditorLanguage(view, language);
+            const int g = (view == g_groupViews[1]) ? 1 : 0;
+            g_groupViewLang[g] = language;
+            g_groupViewThemeRev[g] = g_themeRevision;
+        }
     }
     if (index == g_activeTab) {
         g_filePath = target;
@@ -14828,7 +15657,7 @@ bool saveTab(int index, bool saveAs) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return false;
     Tab &tab = g_tabs[static_cast<size_t>(index)];
     if (!saveAs && g_settings.editor.formatOnSave && tab.mode == EditorText &&
-        !tab.path.empty() && g_editor == tab.editor) {
+        !tab.path.empty() && index == g_activeTab && g_editor) {
         const nc::LanguageDef &def = nc::language(tab.language);
         if (def.lspCommand) {
             ensureLspFor(tab.language);
@@ -14909,7 +15738,7 @@ void autoSaveOnDeactivate() {
 void reloadTabFromDisk(int index) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
     Tab &tab = g_tabs[static_cast<size_t>(index)];
-    if (tab.path.empty() || !tab.editor) return;
+    if (tab.path.empty() || !tab.docPtr) return;
     std::vector<char> bytes;
     if (!readWholeFile(tab.path, &bytes)) return;
     size_t offset = 0;
@@ -14939,7 +15768,7 @@ void reloadTabFromDisk(int index) {
 void checkDiskChanges() {
     for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
         Tab &tab = g_tabs[static_cast<size_t>(i)];
-        if (tab.mode > EditorMarkdownEditor || tab.path.empty() || !tab.editor) continue;
+        if (tab.mode > EditorMarkdownEditor || tab.path.empty() || !tab.docPtr) continue;
         if (!diskChangedSince(tab)) continue;
         if (GetFileAttributesW(tab.path.c_str()) == INVALID_FILE_ATTRIBUTES) {
             // Keep the editor, even if a file was temporarily removed during a checkout.
@@ -15014,8 +15843,9 @@ bool readWholeFile(const std::wstring &path, std::vector<char> *out) {
 // Makes `utf8` the whole document of `tab`, replacing undo history the way a
 // reopen does. The caller owns the encoding/EOL bookkeeping.
 void replaceTabText(Tab &tab, const std::string &utf8, int eol) {
-    HWND editor = tab.editor;
-    if (!editor) return;
+    ScopedTabEditor ed(tab);
+    if (!ed.view) return;
+    HWND editor = ed.view;
     SendMessageW(editor, WM_SETREDRAW, FALSE, 0);
     SendMessageW(editor, SCI_SETUNDOCOLLECTION, 0, 0);
     SendMessageW(editor, SCI_CLEARALL, 0, 0);
@@ -15029,7 +15859,7 @@ void replaceTabText(Tab &tab, const std::string &utf8, int eol) {
     SendMessageW(editor, SCI_GOTOPOS, 0, 0);
     SendMessageW(editor, SCI_SETSAVEPOINT, 0, 0);
     SendMessageW(editor, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(editor, nullptr, TRUE);
+    if (!ed.attachedScratch) InvalidateRect(editor, nullptr, TRUE);
     g_minimap.invalidate();
 }
 
@@ -15071,7 +15901,7 @@ void reopenWithEncoding(int encoding) {
     tab.encoding = encoding;
     tab.eol = eol;
     tab.dirty = false;
-    if (g_activeTab >= 0 && g_tabs[static_cast<size_t>(g_activeTab)].editor == tab.editor) {
+    if (g_activeTab >= 0 && g_tabs[static_cast<size_t>(g_activeTab)].id == tab.id) {
         g_dirty = false;
         updateStatusFromCaret();
         updateTitle();
@@ -15119,9 +15949,11 @@ void revertActiveFile() {
 void changeLineEnding(int eol) {
     if (g_activeTab < 0 || g_activeTab >= static_cast<int>(g_tabs.size())) return;
     Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
-    if (tab.mode != EditorText || !tab.editor) return;
-    SendMessageW(tab.editor, SCI_CONVERTEOLS, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
-    SendMessageW(tab.editor, SCI_SETEOLMODE, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
+    if (tab.mode != EditorText || !tab.docPtr) return;
+    ScopedTabEditor ed(tab);
+    if (!ed.view) return;
+    SendMessageW(ed, SCI_CONVERTEOLS, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
+    SendMessageW(ed, SCI_SETEOLMODE, static_cast<WPARAM>(eolScintillaMode(eol)), 0);
     tab.eol = eol;
     const Layout statusLayout = computeLayout(g_main);
     InvalidateRect(g_main, &statusLayout.statusBar, FALSE);
@@ -15232,8 +16064,9 @@ void applyIndentationToActiveTab(int tabSize, bool insertSpaces) {
     Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
     tab.tabSize = tabSize;
     tab.insertSpaces = insertSpaces;
-    applyEditorOptions(tab.editor, tabSize, insertSpaces);
-    InvalidateRect(g_main, nullptr, FALSE);
+    if (HWND view = visibleViewForTab(tab)) applyEditorOptions(view, tabSize, insertSpaces);
+    const Layout statusLayout = computeLayout(g_main);
+    InvalidateRect(g_main, &statusLayout.statusBar, FALSE);
 }
 
 // Converts every line's leading white space to tabs or spaces. The column width
@@ -15398,8 +16231,8 @@ void openDocumentDialog() {
 void newDocument() {
     storeActiveTab();
 
-    HWND editor = createTabEditor();
-    if (!editor) return;
+    const sptr_t docPtr = createTabDocument();
+    if (!docPtr) return;
 
     // Untitled documents get a number so several can coexist, like VS Code.
     int untitled = 0;
@@ -15410,28 +16243,30 @@ void newDocument() {
     if (untitled > 0) title += L"-" + std::to_wstring(untitled + 1);
 
     Tab tab;
-    tab.editor = editor;
+    tab.docPtr = docPtr;
     tab.title = title;
     tab.dirty = false;
     tab.group = g_activeGroup;
     tab.language = nc::LanguageId::PlainText;  // VS Code's default for untitled buffers
     tab.encoding = nc::encodingFromSetting(g_settings.forLanguage(nc::language(tab.language).vscodeId).encoding);
-    setEditorLanguage(editor, tab.language);
-    g_tabs.push_back(tab);
+    const int group = g_activeGroup;
+    g_tabs.push_back(std::move(tab));
 
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-    g_groupActive[g_activeGroup] = g_activeTab;
-    g_editor = editor;
+    g_groupActive[group] = g_activeTab;
+    g_editor = ensureGroupView(group);
+    attachTabToGroupView(g_tabs[static_cast<size_t>(g_activeTab)], group);
     g_filePath.clear();
     g_fileName = title;
     g_dirty = false;
     g_showWelcome = false;
+    g_sessionDirty = true;
     outlineActiveFileChanged(L"");
 
     layoutChildren();
     updateTitle();
     updateStatusFromCaret();
-    SetFocus(editor);
+    SetFocus(g_editor);
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
@@ -15472,39 +16307,40 @@ nc::EditorSessionState captureEditorSession(bool closing) {
             entry.pinned = tab.pinned;
             entry.preview = tab.preview;
             entry.dirty = tab.dirty;
-            if (tab.editor && tab.mode <= EditorMarkdownEditor) {
-                entry.caret =
-                    static_cast<long long>(SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0));
-                entry.anchor =
-                    static_cast<long long>(SendMessageW(tab.editor, SCI_GETANCHOR, 0, 0));
-                entry.firstVisibleLine = static_cast<long long>(
-                    SendMessageW(tab.editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
-                entry.xOffset =
-                    static_cast<int>(SendMessageW(tab.editor, SCI_GETXOFFSET, 0, 0));
-                const long long lines =
-                    std::max<long long>(1, SendMessageW(tab.editor, SCI_GETLINECOUNT, 0, 0));
-                if (lines <= 200000) {
-                    for (long long line = 0; line < lines; ++line) {
-                        const long long level = SendMessageW(
-                            tab.editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
-                        if ((level & SC_FOLDLEVELHEADERFLAG) &&
-                            SendMessageW(tab.editor, SCI_GETFOLDEXPANDED,
-                                         static_cast<WPARAM>(line), 0) == 0) {
-                            entry.foldedLines.push_back(static_cast<int>(line));
+            if (tab.docPtr && tab.mode <= EditorMarkdownEditor) {
+                HWND activeView = visibleViewForTab(tab);
+                if (!activeView && !tab.dirty && !tab.path.empty()) {
+                    // Clean inactive tab: reuse cached view state in O(1) without attaching scratch view.
+                    entry.caret = static_cast<long long>(tab.savedCaret);
+                    entry.anchor = static_cast<long long>(tab.savedAnchor);
+                    entry.firstVisibleLine = static_cast<long long>(tab.savedFirstVisibleLine);
+                    entry.xOffset = tab.savedXOffset;
+                    entry.foldedLines = tab.savedContractedFolds;
+                } else {
+                    ScopedTabEditor ed(tab);
+                    if (ed.view) {
+                        entry.caret =
+                            static_cast<long long>(SendMessageW(ed, SCI_GETCURRENTPOS, 0, 0));
+                        entry.anchor =
+                            static_cast<long long>(SendMessageW(ed, SCI_GETANCHOR, 0, 0));
+                        entry.firstVisibleLine = static_cast<long long>(
+                            SendMessageW(ed, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                        entry.xOffset =
+                            static_cast<int>(SendMessageW(ed, SCI_GETXOFFSET, 0, 0));
+                        entry.foldedLines = collectContractedFolds(ed);
+                        // Only unsaved/untitled buffers need their bytes: a clean file can
+                        // be reopened from disk. A buffer over 8 MB is not duplicated into
+                        // the session file; the tab reopens from disk without the dirty mark.
+                        if (tab.dirty || tab.path.empty()) {
+                            const size_t length =
+                                static_cast<size_t>(SendMessageW(ed, SCI_GETLENGTH, 0, 0));
+                            if (length <= 8u * 1024u * 1024u) {
+                                entry.content = editorText(ed);
+                            } else {
+                                entry.dirty = false;
+                                if (tab.path.empty()) continue;
+                            }
                         }
-                    }
-                }
-                // Only unsaved/untitled buffers need their bytes: a clean file can
-                // be reopened from disk. A buffer over 8 MB is not duplicated into
-                // the session file; the tab reopens from disk without the dirty mark.
-                if (tab.dirty || tab.path.empty()) {
-                    const size_t length =
-                        static_cast<size_t>(SendMessageW(tab.editor, SCI_GETLENGTH, 0, 0));
-                    if (length <= 8u * 1024u * 1024u) {
-                        entry.content = editorText(tab.editor);
-                    } else {
-                        entry.dirty = false;
-                        if (tab.path.empty()) continue;
                     }
                 }
             }
@@ -15526,6 +16362,21 @@ bool saveEditorSessionTo(const std::wstring &path, bool closing) {
     static std::wstring lastPath;
     static std::string lastSaved;
     if (!closing && path == lastPath && json == lastSaved) return true;
+    lastPath = path;
+    lastSaved = json;
+    if (!closing && !g_sessionDisabled) {
+        std::thread([path, state] {
+            std::lock_guard<std::mutex> lock(g_sessionWriteMutex);
+            std::string error;
+            if (!nc::saveEditorSessionFile(path, state, &error)) {
+                OutputDebugStringA("[nightcode] editor session: ");
+                OutputDebugStringA(error.c_str());
+                OutputDebugStringA("\n");
+            }
+        }).detach();
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_sessionWriteMutex);
     std::string error;
     if (!nc::saveEditorSessionFile(path, state, &error)) {
         OutputDebugStringA("[nightcode] editor session: ");
@@ -15533,8 +16384,6 @@ bool saveEditorSessionTo(const std::wstring &path, bool closing) {
         OutputDebugStringA("\n");
         return false;
     }
-    lastPath = path;
-    lastSaved = json;
     return true;
 }
 
@@ -15562,23 +16411,33 @@ bool applyRestoredTabState(const nc::EditorSessionTab &saved, int &outIndex) {
     tab.insertSpaces = saved.insertSpaces;
     tab.encoding = saved.encoding;
     tab.eol = saved.eol;
-    applyEditorOptions(tab.editor, saved.tabSize, saved.insertSpaces);
+    {
+        ScopedTabEditor ed(tab);
+        if (ed.view) {
+            applyEditorOptions(ed, saved.tabSize, saved.insertSpaces);
+        }
+    }
     if (saved.languagePinned && saved.language >= 0 &&
         saved.language < static_cast<int>(nc::LanguageId::Count)) {
         applyLanguageToActiveTab(static_cast<nc::LanguageId>(saved.language));
     }
     const bool textMode = tab.mode <= EditorMarkdownEditor;
-    if (textMode && (saved.dirty || tab.path.empty())) {
-        const std::string text = saved.content;
-        SendMessageW(tab.editor, SCI_SETTEXT, 0,
-                     reinterpret_cast<LPARAM>(text.empty() ? "" : text.c_str()));
-        // SCI_SETTEXT marks the buffer modified; when the saved tab was clean (an
-        // untouched untitled document) put the save point back.
-        if (!saved.dirty) SendMessageW(tab.editor, SCI_SETSAVEPOINT, 0, 0);
-        SendMessageW(tab.editor, SCI_SETEOLMODE, static_cast<WPARAM>(saved.eol), 0);
-        tab.dirty = saved.dirty;
-    } else {
-        SendMessageW(tab.editor, SCI_SETEOLMODE, static_cast<WPARAM>(saved.eol), 0);
+    if (textMode) {
+        ScopedTabEditor ed(tab);
+        if (ed.view) {
+            if (saved.dirty || tab.path.empty()) {
+                const std::string text = saved.content;
+                SendMessageW(ed, SCI_SETTEXT, 0,
+                             reinterpret_cast<LPARAM>(text.empty() ? "" : text.c_str()));
+                // SCI_SETTEXT marks the buffer modified; when the saved tab was clean (an
+                // untouched untitled document) put the save point back.
+                if (!saved.dirty) SendMessageW(ed, SCI_SETSAVEPOINT, 0, 0);
+                SendMessageW(ed, SCI_SETEOLMODE, static_cast<WPARAM>(saved.eol), 0);
+                tab.dirty = saved.dirty;
+            } else {
+                SendMessageW(ed, SCI_SETEOLMODE, static_cast<WPARAM>(saved.eol), 0);
+            }
+        }
     }
     if (saved.mode == EditorMarkdownPreview || saved.mode == EditorMarkdownEditor) {
         setActiveEditorMode(saved.mode);
@@ -15587,27 +16446,37 @@ bool applyRestoredTabState(const nc::EditorSessionTab &saved, int &outIndex) {
         g_settings.editor.folding) {
         // Fold levels are produced by the lexer lazily; force the colour pass before
         // asking which lines are headers.
-        SendMessageW(tab.editor, SCI_COLOURISE, 0, -1);
-        const long long lines =
-            SendMessageW(tab.editor, SCI_GETLINECOUNT, 0, 0);
-        for (int line : saved.foldedLines) {
-            if (line < 0 || line >= lines) continue;
-            const long long level =
-                SendMessageW(tab.editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
-            if (level & SC_FOLDLEVELHEADERFLAG) {
-                SendMessageW(tab.editor, SCI_SETFOLDEXPANDED, static_cast<WPARAM>(line), 0);
+        HWND view = visibleViewForTab(tab);
+        if (view) {
+            SendMessageW(view, SCI_COLOURISE, 0, -1);
+            const long long lines = SendMessageW(view, SCI_GETLINECOUNT, 0, 0);
+            for (int line : saved.foldedLines) {
+                if (line < 0 || line >= lines) continue;
+                const long long level =
+                    SendMessageW(view, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+                if (level & SC_FOLDLEVELHEADERFLAG) {
+                    SendMessageW(view, SCI_SETFOLDEXPANDED, static_cast<WPARAM>(line), 0);
+                }
             }
         }
+        tab.savedContractedFolds = saved.foldedLines;
     }
     if (textMode) {
-        const long long length = SendMessageW(tab.editor, SCI_GETLENGTH, 0, 0);
-        const long long caret = std::clamp(saved.caret, 0ll, length);
-        const long long anchor = std::clamp(saved.anchor, 0ll, length);
-        SendMessageW(tab.editor, SCI_SETSEL, static_cast<WPARAM>(anchor),
-                     static_cast<LPARAM>(caret));
-        SendMessageW(tab.editor, SCI_SETFIRSTVISIBLELINE,
-                     static_cast<WPARAM>(std::max<long long>(0, saved.firstVisibleLine)), 0);
-        SendMessageW(tab.editor, SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, saved.xOffset)), 0);
+        ScopedTabEditor ed(tab);
+        if (ed.view) {
+            const long long length = SendMessageW(ed, SCI_GETLENGTH, 0, 0);
+            const long long caret = std::clamp(saved.caret, 0ll, length);
+            const long long anchor = std::clamp(saved.anchor, 0ll, length);
+            tab.savedAnchor = static_cast<Sci_Position>(anchor);
+            tab.savedCaret = static_cast<Sci_Position>(caret);
+            tab.savedFirstVisibleLine = static_cast<int>(std::max<long long>(0, saved.firstVisibleLine));
+            tab.savedXOffset = std::max(0, saved.xOffset);
+            SendMessageW(ed, SCI_SETSEL, static_cast<WPARAM>(anchor),
+                         static_cast<LPARAM>(caret));
+            SendMessageW(ed, SCI_SETFIRSTVISIBLELINE,
+                         static_cast<WPARAM>(std::max<long long>(0, saved.firstVisibleLine)), 0);
+            SendMessageW(ed, SCI_SETXOFFSET, static_cast<WPARAM>(std::max(0, saved.xOffset)), 0);
+        }
     }
     if (index == g_activeTab) g_dirty = tab.dirty;
     outIndex = index;
@@ -15715,15 +16584,18 @@ void sessionCheckProbe() {
     int groups = 0;
     if (g_activeTab >= 0) {
         const Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
-        caret = SendMessageW(tab.editor, SCI_GETCURRENTPOS, 0, 0);
-        groups = g_split ? 2 : 1;
-        const long long lines = SendMessageW(tab.editor, SCI_GETLINECOUNT, 0, 0);
-        for (long long line = 0; line < lines; ++line) {
-            const long long level =
-                SendMessageW(tab.editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
-            if ((level & SC_FOLDLEVELHEADERFLAG) &&
-                SendMessageW(tab.editor, SCI_GETFOLDEXPANDED, static_cast<WPARAM>(line), 0) == 0) {
-                ++folded;
+        ScopedTabEditor ed(tab);
+        if (ed.view) {
+            caret = SendMessageW(ed, SCI_GETCURRENTPOS, 0, 0);
+            groups = g_split ? 2 : 1;
+            const long long lines = SendMessageW(ed, SCI_GETLINECOUNT, 0, 0);
+            for (long long line = 0; line < lines; ++line) {
+                const long long level =
+                    SendMessageW(ed, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+                if ((level & SC_FOLDLEVELHEADERFLAG) &&
+                    SendMessageW(ed, SCI_GETFOLDEXPANDED, static_cast<WPARAM>(line), 0) == 0) {
+                    ++folded;
+                }
             }
         }
     }
@@ -16487,34 +17359,35 @@ void tabsCheckProbe() {
         // Close Saved / Close All from the tab menu: pinned and dirty tabs survive
         // Close Saved; Close All skips pinned editors (closeEditors excludeSticky).
         closeAllTabs();
-        auto hasEditor = [](HWND editor) {
+        auto hasTabId = [](uint64_t id) {
             for (const Tab &tab : g_tabs) {
-                if (tab.editor == editor) return true;
+                if (tab.id == id) return true;
             }
             return false;
         };
         newDocument();
-        const HWND pinnedEditor = g_editor;
+        const uint64_t pinnedId = g_tabs[static_cast<size_t>(g_activeTab)].id;
         togglePinActiveTab();
         newDocument();
-        const HWND dirtyEditor = g_editor;
-        SendMessageW(dirtyEditor, SCI_APPENDTEXT, 1, reinterpret_cast<LPARAM>("x"));
+        const uint64_t dirtyId = g_tabs[static_cast<size_t>(g_activeTab)].id;
+        SendMessageW(g_editor, SCI_APPENDTEXT, 1, reinterpret_cast<LPARAM>("x"));
         g_tabs[static_cast<size_t>(g_activeTab)].dirty = true;
         newDocument();
-        const HWND cleanEditor = g_editor;
+        const uint64_t cleanId = g_tabs[static_cast<size_t>(g_activeTab)].id;
         const size_t closeSavedBefore = g_tabs.size();
         closeTabsInGroup(0, true);
-        const bool closeSavedKeptPinned = hasEditor(pinnedEditor);
-        const bool closeSavedKeptDirty = hasEditor(dirtyEditor);
-        const bool closeSavedClosedClean = !hasEditor(cleanEditor);
+        const bool closeSavedKeptPinned = hasTabId(pinnedId);
+        const bool closeSavedKeptDirty = hasTabId(dirtyId);
+        const bool closeSavedClosedClean = !hasTabId(cleanId);
         for (Tab &tab : g_tabs) {
-            if (tab.editor != dirtyEditor) continue;
+            if (tab.id != dirtyId) continue;
             tab.dirty = false;
-            SendMessageW(tab.editor, SCI_SETSAVEPOINT, 0, 0);
+            ScopedTabEditor ed(tab);
+            if (ed.view) SendMessageW(ed, SCI_SETSAVEPOINT, 0, 0);
         }
         closeTabsInGroup(0, false);
-        const bool closeAllKeptPinned = hasEditor(pinnedEditor);
-        const bool closeAllClosedDirty = !hasEditor(dirtyEditor);
+        const bool closeAllKeptPinned = hasTabId(pinnedId);
+        const bool closeAllClosedDirty = !hasTabId(dirtyId);
         std::fprintf(file,
                      "closeSaved tabs=%zu pinned=%d dirty=%d clean=%d closeAll pinned=%d "
                      "dirtyClosed=%d tabsAfter=%zu\n",
@@ -16636,9 +17509,9 @@ void problemsCheckProbe() {
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
-    for (size_t i = 0; i < g_tabs.size(); ++i) {
-        if (g_tabs[i].editor == editor) return static_cast<int>(i);
-    }
+    if (!editor) return -1;
+    if (editor == g_groupViews[0]) return g_groupActive[0];
+    if (g_split && editor == g_groupViews[1]) return g_groupActive[1];
     return -1;
 }
 
@@ -17820,20 +18693,25 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_SETFOCUS) {
         // Clicking into the editor dismisses the command palette, like VS Code.
         if (g_palette.visible()) g_palette.hide();
-        // Clicking or tabbing into a group's editor makes that group active.
-        for (size_t i = 0; i < g_tabs.size(); ++i) {
-            if (g_tabs[i].editor == hwnd && g_tabs[i].group != g_activeGroup) {
-                g_activeGroup = g_tabs[i].group;
-                g_activeTab = static_cast<int>(i);
-                g_groupActive[g_activeGroup] = static_cast<int>(i);
-                g_editor = hwnd;
-                g_filePath = g_tabs[i].path;
-                g_fileName = g_tabs[i].title;
-                g_dirty = g_tabs[i].dirty;
-                updateTitle();
-                InvalidateRect(g_main, nullptr, FALSE);
-                break;
-            }
+        // Clicking or tabbing into a group's shared view makes that group active.
+        const int clickedGroup = (hwnd == g_groupViews[0]) ? 0
+                                 : (g_split && hwnd == g_groupViews[1]) ? 1
+                                                                        : -1;
+        if (clickedGroup >= 0 && clickedGroup != g_activeGroup &&
+            g_groupActive[clickedGroup] >= 0 &&
+            g_groupActive[clickedGroup] < static_cast<int>(g_tabs.size())) {
+            g_activeGroup = clickedGroup;
+            g_activeTab = g_groupActive[clickedGroup];
+            g_editor = hwnd;
+            const Tab &active = g_tabs[static_cast<size_t>(g_activeTab)];
+            g_filePath = active.path;
+            g_fileName = active.title;
+            g_dirty = active.dirty;
+            updateTitle();
+            const Layout focusLayout = computeLayout(g_main);
+            InvalidateRect(g_main, &focusLayout.tabStrip, FALSE);
+            if (g_split) InvalidateRect(g_main, &focusLayout.tabStrip2, FALSE);
+            InvalidateRect(g_main, &focusLayout.statusBar, FALSE);
         }
     }
     if (msg == WM_CHAR) {
@@ -18763,15 +19641,17 @@ void cycleRecentEditors(bool reverse) {
         for (const auto &tab : g_tabs) if (tab.group == g_activeGroup) tabs.push_back(&tab);
         if (tabs.size() < 2) return;
         std::stable_sort(tabs.begin(), tabs.end(), [](const Tab *a, const Tab *b) {
-            if ((a->editor == g_editor) != (b->editor == g_editor)) return a->editor == g_editor;
+            const bool aActive = (visibleViewForTab(*a) == g_editor);
+            const bool bActive = (visibleViewForTab(*b) == g_editor);
+            if (aActive != bActive) return aActive;
             return a->lastUsed > b->lastUsed;
         });
         std::vector<ChoiceQuickPickRow> rows;
         for (const auto *tab : tabs) {
-            const HWND editor = tab->editor;
+            const uint64_t tabId = tab->id;
             rows.push_back({tab->path.empty() || tab->mode == EditorDiff ? tab->title : quickOpenLabel(tab->path),
-                            "seti-" + setiDefinitionFor(tab->title), [editor] {
-                                const int index = tabIndexForEditor(editor);
+                            "seti-" + setiDefinitionFor(tab->title), [tabId] {
+                                const int index = tabIndexById(tabId);
                                 if (index >= 0) activateTab(index);
                             }});
         }
@@ -19024,7 +19904,12 @@ void applyLanguageToActiveTab(nc::LanguageId language) {
     Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
     tab.language = language;
     tab.languagePinned = true;
-    setEditorLanguage(tab.editor, language);
+    if (HWND view = visibleViewForTab(tab)) {
+        setEditorLanguage(view, language);
+        const int g = (view == g_groupViews[1]) ? 1 : 0;
+        g_groupViewLang[g] = language;
+        g_groupViewThemeRev[g] = g_themeRevision;
+    }
 
     // Switching modes must also switch servers; opening the document again is
     // idempotent for the new server.
@@ -19597,7 +20482,10 @@ std::string editorTextUtf8(HWND editor) {
 void replaceDocumentText(const std::wstring &path, const std::string &text) {
     const int index = findTabByPath(path);
     if (index < 0) return;
-    HWND editor = g_tabs[static_cast<size_t>(index)].editor;
+    Tab &tab = g_tabs[static_cast<size_t>(index)];
+    ScopedTabEditor ed(tab);
+    if (!ed.view) return;
+    HWND editor = ed.view;
     const long long caret = SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0);
     const long long firstLine = SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
     SendMessageW(editor, WM_SETREDRAW, FALSE, 0);
@@ -19609,8 +20497,8 @@ void replaceDocumentText(const std::wstring &path, const std::string &text) {
     SendMessageW(editor, SCI_GOTOPOS, static_cast<WPARAM>(std::min(caret, length)), 0);
     SendMessageW(editor, SCI_SETFIRSTVISIBLELINE, static_cast<WPARAM>(firstLine), 0);
     SendMessageW(editor, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(editor, nullptr, TRUE);
-    g_tabs[static_cast<size_t>(index)].dirty = false;
+    if (!ed.attachedScratch) InvalidateRect(editor, nullptr, TRUE);
+    tab.dirty = false;
     if (index == g_activeTab) {
         g_dirty = false;
         updateTitle();
@@ -19823,7 +20711,9 @@ public:
         }
         const int tab = findTabByPath(path.wstring());
         if (tab >= 0) {
-            text = editorTextUtf8(g_tabs[static_cast<size_t>(tab)].editor);
+            ScopedTabEditor ed(g_tabs[static_cast<size_t>(tab)]);
+            if (!ed.view) return false;
+            text = editorTextUtf8(ed);
             return true;
         }
         HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -19988,7 +20878,9 @@ public:
 void handleAiReadDocument(nc::AiDocRequest *request) {
     const int index = findTabByPath(request->path);
     if (index < 0) return;
-    request->text = editorTextUtf8(g_tabs[static_cast<size_t>(index)].editor);
+    ScopedTabEditor ed(g_tabs[static_cast<size_t>(index)]);
+    if (!ed.view) return;
+    request->text = editorTextUtf8(ed);
     request->ok = true;
 }
 
@@ -20370,6 +21262,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_modelDialog.setDpi(g_dpi);
             g_markdownPreview.setDpi(g_dpi);
             g_settingsEditor.setDpi(g_dpi);
+            g_diffViewer.setDpi(g_dpi);
             g_hexViewer.setDpi(g_dpi);
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
@@ -20379,11 +21272,24 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_dialog.setDpi(g_dpi);
             g_infobar.setDpi(g_dpi);
             g_minimap.setDpi(g_dpi);
+            g_minimap.invalidate();
+            ++g_themeRevision;
+            g_lastGroupViewHwnd[0] = g_lastGroupViewHwnd[1] = nullptr;
+            g_lastGroupViewRect[0] = g_lastGroupViewRect[1] = RECT{};
             if (g_infobar.visible()) g_infobar.reposition();
-            if (g_editor) {
-                SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
-                SendMessageW(g_editor, SCI_SETMARGINLEFT, 0, S(8));
-                applyThemeToEditor();
+            for (int g = 0; g < 2; ++g) {
+                if (!g_groupViews[g]) continue;
+                SendMessageW(g_groupViews[g], SCI_SETMARGINWIDTHN, 0, S(56));
+                SendMessageW(g_groupViews[g], SCI_SETMARGINLEFT, 0, S(8));
+                const int idx = g_groupActive[g];
+                const nc::LanguageId lang =
+                    (idx >= 0 && idx < static_cast<int>(g_tabs.size()) &&
+                     !g_tabs[static_cast<size_t>(idx)].largeFile)
+                        ? g_tabs[static_cast<size_t>(idx)].language
+                        : nc::LanguageId::PlainText;
+                setEditorLanguage(g_groupViews[g], lang);
+                g_groupViewLang[g] = lang;
+                g_groupViewThemeRev[g] = g_themeRevision;
             }
             layoutChildren();
             InvalidateRect(hwnd, nullptr, TRUE);
@@ -20565,17 +21471,34 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (nm->hwndFrom == g_editor) {
                 if (nm->code == SCN_UPDATEUI) {
-                    updateStatusFromCaret();
-                    g_findBar.onEditorUpdate();
+                    const int updated = reinterpret_cast<SCNotification *>(nm)->updated;
+                    const bool contentOrSelection =
+                        updated == 0 || (updated & (SC_UPDATE_CONTENT | SC_UPDATE_SELECTION)) != 0;
+                    const bool vScrollOrContent =
+                        updated == 0 || (updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_CONTENT)) != 0;
+                    const bool hScrollOrContent =
+                        updated == 0 || (updated & (SC_UPDATE_H_SCROLL | SC_UPDATE_CONTENT)) != 0;
+                    // Scrolling only moves the minimap slider and scrollbars; skip
+                    // heavy caret/occurrence/tag scans on pure scroll ticks and
+                    // keep the invalidation rect tight to the affected strips.
+                    if (vScrollOrContent || hScrollOrContent) {
+                        const Layout scrollLayout = computeLayout(g_main);
+                        if (vScrollOrContent) {
+                            InvalidateRect(g_main, &scrollLayout.minimap, FALSE);
+                            InvalidateRect(g_main, &scrollLayout.scrollbar, FALSE);
+                        }
+                        if (hScrollOrContent) {
+                            InvalidateRect(g_main, &scrollLayout.hScroll, FALSE);
+                        }
+                    }
                     syncPreviewFromEditor();
-                    // Scrolling moves the minimap slider; repaint just that strip.
-                    const Layout minimapLayout = computeLayout(g_main);
-                    InvalidateRect(g_main, &minimapLayout.minimap, FALSE);
-                    // Link underlines cover the visible lines only, so a scroll
-                    // while Ctrl is held has to recompute them.
                     if (ctrlHeld()) updateEditorLinks();
-                    updateOccurrenceHighlight();
-                    updateLinkedTag();
+                    if (contentOrSelection) {
+                        updateStatusFromCaret();
+                        g_findBar.onEditorUpdate();
+                        updateOccurrenceHighlight();
+                        updateLinkedTag();
+                    }
                 } else if (nm->code == SCN_CHARADDED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
                     // Enter indentation has to run before the HTML helpers: those
@@ -20693,14 +21616,20 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         g_tabs[static_cast<size_t>(tabIndex)].preview = false;
                     }
                     if (tabIndex == g_activeTab) g_dirty = true;
+                    g_sessionDirty = true;
                     updateTitle();
-                    InvalidateRect(g_main, nullptr, FALSE);
+                    const Layout tabLayout = computeLayout(g_main);
+                    InvalidateRect(g_main, &tabLayout.tabStrip, FALSE);
+                    if (g_split) InvalidateRect(g_main, &tabLayout.tabStrip2, FALSE);
                 } else if (nm->code == SCN_SAVEPOINTREACHED) {
                     const int tabIndex = tabIndexForEditor(nm->hwndFrom);
                     if (tabIndex >= 0) g_tabs[static_cast<size_t>(tabIndex)].dirty = false;
                     if (tabIndex == g_activeTab) g_dirty = false;
+                    g_sessionDirty = true;
                     updateTitle();
-                    InvalidateRect(g_main, nullptr, FALSE);
+                    const Layout tabLayout = computeLayout(g_main);
+                    InvalidateRect(g_main, &tabLayout.tabStrip, FALSE);
+                    if (g_split) InvalidateRect(g_main, &tabLayout.tabStrip2, FALSE);
                 }
             }
             return 0;
@@ -20718,6 +21647,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, &progressLayout.activityBar, FALSE);
                 if (g_sidebarVisible && g_activityIndex == 4) {
                     InvalidateRect(hwnd, &progressLayout.sidebar, FALSE);
+                }
+            }
+            if (wParam == kDeferredLspTimer) {
+                KillTimer(hwnd, kDeferredLspTimer);
+                syncLspToActiveTab();
+            }
+            if (wParam == kDeferredRevealTimer) {
+                KillTimer(hwnd, kDeferredRevealTimer);
+                explorerRevealActiveFile();
+            }
+            if (wParam == kDeferredPostSwitchTimer) {
+                KillTimer(hwnd, kDeferredPostSwitchTimer);
+                if (g_editor && g_activeTab >= 0 &&
+                    g_activeTab < static_cast<int>(g_tabs.size()) &&
+                    g_tabs[static_cast<size_t>(g_activeTab)].mode == EditorText) {
+                    refreshMergeConflictDecorations(g_editor);
                 }
             }
             if (wParam == kGraphHoverTimer) {
@@ -21145,10 +22090,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  std::any_of(g_treeRows.begin(), g_treeRows.end(), [&](const auto &row) { return row.path == added; }),
                                  g_settings.editor.tabSize);
                     for (const auto &tab : g_tabs) {
-                        if (!tab.editor || tab.mode > EditorMarkdownEditor) continue;
+                        if (!tab.docPtr || tab.mode > EditorMarkdownEditor) continue;
+                        ScopedTabEditor ed(tab);
+                        if (!ed.view) continue;
                         std::fprintf(file, "encoding=%s sciTabWidth=%lld updated=%d\n", nc::encodingSetting(tab.encoding),
-                                     SendMessageW(tab.editor, SCI_GETTABWIDTH, 0, 0),
-                                     SendMessageW(tab.editor, SCI_GETLENGTH, 0, 0) == 5 && editorText(tab.editor) == "after");
+                                     SendMessageW(ed, SCI_GETTABWIDTH, 0, 0),
+                                     SendMessageW(ed, SCI_GETLENGTH, 0, 0) == 5 && editorText(ed) == "after");
                     }
                     std::fclose(file);
                 }
@@ -21191,13 +22138,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     for (size_t i = 0; i < g_tabs.size(); ++i) {
                         const Tab &tab = g_tabs[i];
+                        ScopedTabEditor ed(tab);
                         std::fprintf(file,
                                      "tab[%zu] language=%s tabSize=%d insertSpaces=%d "
                                      "sciTabWidth=%lld sciUseTabs=%lld\n",
                                      i, nc::language(tab.language).vscodeId, tab.tabSize,
                                      tab.insertSpaces ? 1 : 0,
-                                     tab.editor ? SendMessageW(tab.editor, SCI_GETTABWIDTH, 0, 0) : 0,
-                                     tab.editor ? SendMessageW(tab.editor, SCI_GETUSETABS, 0, 0) : 0);
+                                     ed.view ? SendMessageW(ed, SCI_GETTABWIDTH, 0, 0) : 0,
+                                     ed.view ? SendMessageW(ed, SCI_GETUSETABS, 0, 0) : 0);
                     }
                     std::fclose(file);
                 }
@@ -21376,19 +22324,27 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  narrow(g_rootDir).c_str(), g_searchReplaceVisible ? 1 : 0,
                                  g_searchFiltersVisible ? 1 : 0);
                     // Optional throwaway fixtures exercise the real dirty-buffer/undo path.
-                    const auto probeTab = [](const wchar_t *name, const char *suffix) -> HWND {
+                    const auto probeTab = [](const wchar_t *name, const char *suffix) -> uint64_t {
                         const auto path = (fs::path(g_rootDir) / name).wstring();
-                        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
+                        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return 0;
                         openFile(path);
                         auto *tab = searchEditor(path);
-                        if (!tab || tab->dirty) return nullptr;
-                        if (*suffix) SendMessageW(tab->editor, SCI_APPENDTEXT, strlen(suffix), reinterpret_cast<LPARAM>(suffix));
-                        return tab->editor;
+                        if (!tab || tab->dirty) return 0;
+                        ScopedTabEditor ed(*tab);
+                        if (!ed.view) return 0;
+                        if (*suffix) SendMessageW(ed, SCI_APPENDTEXT, strlen(suffix), reinterpret_cast<LPARAM>(suffix));
+                        return tab->id;
                     };
-                    HWND dirty = probeTab(L"probe-dirty.txt", " alpha unsaved");
-                    HWND other = probeTab(L"probe-unrelated.txt", " unrelated unsaved");
-                    HWND clean = probeTab(L"probe-clean.txt", "");
-                    const auto before = editorText(dirty), unrelated = editorText(other), saved = editorText(clean);
+                    const auto readTabText = [](uint64_t id) -> std::string {
+                        const int idx = tabIndexById(id);
+                        if (idx < 0) return {};
+                        ScopedTabEditor ed(g_tabs[static_cast<size_t>(idx)]);
+                        return ed.view ? editorText(ed) : std::string{};
+                    };
+                    const uint64_t dirty = probeTab(L"probe-dirty.txt", " alpha unsaved");
+                    const uint64_t other = probeTab(L"probe-unrelated.txt", " unrelated unsaved");
+                    const uint64_t clean = probeTab(L"probe-clean.txt", "");
+                    const auto before = readTabText(dirty), unrelated = readTabText(other), saved = readTabText(clean);
                     SetWindowTextW(g_searchQueryEdit, L"alpha");
                     SetWindowTextW(g_searchIncludeEdit, L"*.txt");
                     g_searchReplaceVisible = true;
@@ -21426,17 +22382,28 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  narrow(historyNewest).c_str(), narrow(historyOlder).c_str(),
                                  narrow(historyForward).c_str());
                     if (dirty && other && clean) {
-                        const bool applied = editorText(dirty).ends_with(" OMEGA unsaved") &&
-                            SendMessageW(dirty, SCI_GETMODIFY, 0, 0);
-                        const bool untouched = editorText(other) == unrelated && SendMessageW(other, SCI_GETMODIFY, 0, 0);
-                        const bool written = editorText(clean) != saved && !SendMessageW(clean, SCI_GETMODIFY, 0, 0);
-                        SendMessageW(dirty, SCI_UNDO, 0, 0);
-                        SendMessageW(clean, SCI_UNDO, 0, 0);
+                        auto tabModified = [](uint64_t id) -> bool {
+                            const int idx = tabIndexById(id);
+                            if (idx < 0) return false;
+                            ScopedTabEditor ed(g_tabs[static_cast<size_t>(idx)]);
+                            return ed.view && SendMessageW(ed, SCI_GETMODIFY, 0, 0) != 0;
+                        };
+                        auto tabMsg = [](uint64_t id, UINT msg) {
+                            const int idx = tabIndexById(id);
+                            if (idx < 0) return;
+                            ScopedTabEditor ed(g_tabs[static_cast<size_t>(idx)]);
+                            if (ed.view) SendMessageW(ed, msg, 0, 0);
+                        };
+                        const bool applied = readTabText(dirty).ends_with(" OMEGA unsaved") && tabModified(dirty);
+                        const bool untouched = readTabText(other) == unrelated && tabModified(other);
+                        const bool written = readTabText(clean) != saved && !tabModified(clean);
+                        tabMsg(dirty, SCI_UNDO);
+                        tabMsg(clean, SCI_UNDO);
                         std::fprintf(file, "dirty=%d unrelated=%d clean=%d dirtyUndo=%d cleanUndo=%d\n",
-                                     applied, untouched, written, editorText(dirty) == before, editorText(clean) == saved);
-                        SendMessageW(clean, SCI_REDO, 0, 0);
-                        SendMessageW(dirty, SCI_UNDO, 0, 0);
-                        SendMessageW(other, SCI_UNDO, 0, 0);
+                                     applied, untouched, written, readTabText(dirty) == before, readTabText(clean) == saved);
+                        tabMsg(clean, SCI_REDO);
+                        tabMsg(dirty, SCI_UNDO);
+                        tabMsg(other, SCI_UNDO);
                     }
                     std::fclose(file);
                 }
@@ -21754,9 +22721,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         updateMarkdownPreview(false);
     }
             if (wParam == 49) {
-                // Periodic workspace-state capture (VS Code writes its workspace state
-                // while running, not only on exit). The timer is disabled for probes.
-                saveEditorSession(false);
+                // Periodic workspace-state capture only when something actually changed.
+                if (g_sessionDirty) {
+                    g_sessionDirty = false;
+                    saveEditorSession(false);
+                }
             }
             if (wParam == 50) {
                 // --session-check: one-process save -> close -> restore round trip.
@@ -22064,8 +23033,28 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 runFindInFilesWith("add");
             }
             return 0;
-        case WM_MOUSELEAVE:
+        case WM_MOUSELEAVE: {
             hideGraphHover();
+            const bool menuChanged = g_hoverMenu != -1 || g_hoverCommandCenter ||
+                                     g_hoverWindowControl != -1 || g_hoverTitleBarAction != -1 ||
+                                     g_hoverNavAction != -1;
+            const bool tabChanged = g_hoverTab != -1 || g_hoverTabClose;
+            const bool actChanged = g_hoverActivity != -1;
+            const bool statusChanged = g_statusHoverRect.right > g_statusHoverRect.left;
+            const bool breadChanged = g_hoverEditorType;
+            const bool edScrollChanged = g_hoverScrollbar;
+            const bool sideScrollChanged = g_hoverSidebarScroll;
+            const bool minimapChanged = g_hoverMinimap;
+            const bool sideChanged = g_hoverTreeRow != -1 || g_extensionHoverRow != -1 ||
+                                     g_extensionHoverHeaderButton != -1 || g_hoverGraphRow != -1 ||
+                                     g_hoverGraphAction != -1 || g_hoverSidebar ||
+                                     g_timelineHover != -1 || g_scmHoverRow != -1 ||
+                                     g_hoverTitleAction != -1 || g_hoverSearchRowAction != -1;
+            const bool panelSashChanged = g_terminalSashHover;
+            const bool sideSashChanged = g_sideBarSashHover;
+            const bool chatSashChanged = g_chatSashHover;
+            const bool splitSashChanged = g_splitSashHover;
+
             g_hoverMenu = -1;
             g_hoverTab = -1;
             g_hoverTabClose = false;
@@ -22079,7 +23068,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_contextCardVisible = false;
                 g_hover.hide();
             }
+            g_hoverEditorType = false;
             g_hoverScrollbar = false;
+            g_hoverSidebarScroll = false;
+            g_hoverMinimap = false;
             g_hoverTreeRow = -1;
             g_extensionHoverRow = -1;
             g_extensionHoverHeaderButton = -1;
@@ -22087,9 +23079,42 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverGraphAction = -1;
             g_hoverSidebar = false;
             g_timelineHover = -1;
+            g_scmHoverRow = -1;
+            g_hoverTitleAction = -1;
+            g_hoverSearchRowAction = -1;
+            g_hoverSearchRowActionRow = -1;
+            g_terminalSashHover = false;
+            g_sideBarSashHover = false;
+            g_chatSashHover = false;
+            g_splitSashHover = false;
             g_mousePoint = POINT{-1, -1};
-            InvalidateRect(hwnd, nullptr, FALSE);
+
+            if (menuChanged || tabChanged || actChanged || statusChanged || breadChanged ||
+                edScrollChanged || sideScrollChanged || minimapChanged || sideChanged ||
+                panelSashChanged || sideSashChanged || chatSashChanged || splitSashChanged) {
+                const Layout leaveLayout = computeLayout(hwnd);
+                if (menuChanged) InvalidateRect(hwnd, &leaveLayout.menuBar, FALSE);
+                if (tabChanged) {
+                    InvalidateRect(hwnd, &leaveLayout.tabStrip, FALSE);
+                    if (g_split) InvalidateRect(hwnd, &leaveLayout.tabStrip2, FALSE);
+                }
+                if (actChanged) InvalidateRect(hwnd, &leaveLayout.activityBar, FALSE);
+                if (statusChanged) InvalidateRect(hwnd, &leaveLayout.statusBar, FALSE);
+                if (breadChanged) InvalidateRect(hwnd, &leaveLayout.breadcrumbs, FALSE);
+                if (edScrollChanged) {
+                    InvalidateRect(hwnd, &leaveLayout.scrollbar, FALSE);
+                    InvalidateRect(hwnd, &leaveLayout.hScroll, FALSE);
+                }
+                if (sideScrollChanged) InvalidateRect(hwnd, &leaveLayout.sidebarScroll, FALSE);
+                if (minimapChanged) InvalidateRect(hwnd, &leaveLayout.minimap, FALSE);
+                if (sideChanged) InvalidateRect(hwnd, &leaveLayout.sidebar, FALSE);
+                if (panelSashChanged) InvalidateRect(hwnd, &leaveLayout.panelSash, FALSE);
+                if (sideSashChanged) InvalidateRect(hwnd, &leaveLayout.sidebarSash, FALSE);
+                if (chatSashChanged) InvalidateRect(hwnd, &leaveLayout.chatSash, FALSE);
+                if (splitSashChanged && g_split) InvalidateRect(hwnd, &leaveLayout.splitter, FALSE);
+            }
             return 0;
+        }
         case WM_CTLCOLOREDIT: {
             // Sidebar EDITs paint with input.background / input.foreground
             // (inputColors.ts:20-26); the stock control would paint them white.
@@ -22302,13 +23327,16 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            const bool scrollbarHover = PtInRect(&layout.scrollbar, pt) ||
-                                        PtInRect(&layout.hScroll, pt) ||
-                                        PtInRect(&layout.sidebarScroll, pt);
-            if (scrollbarHover != g_hoverScrollbar) {
-                g_hoverScrollbar = scrollbarHover;
+            const bool editorScrollHover =
+                PtInRect(&layout.scrollbar, pt) || PtInRect(&layout.hScroll, pt);
+            const bool sideScrollHover = PtInRect(&layout.sidebarScroll, pt) != 0;
+            if (editorScrollHover != g_hoverScrollbar) {
+                g_hoverScrollbar = editorScrollHover;
                 InvalidateRect(hwnd, &layout.scrollbar, FALSE);
                 InvalidateRect(hwnd, &layout.hScroll, FALSE);
+            }
+            if (sideScrollHover != g_hoverSidebarScroll) {
+                g_hoverSidebarScroll = sideScrollHover;
                 InvalidateRect(hwnd, &layout.sidebarScroll, FALSE);
             }
             // minimap.showSlider defaults to 'mouseover': the slider appears while
@@ -23377,6 +24405,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_DESTROY:
             g_uiShuttingDown = true;
+            discardPaintBackbuffer();
+            destroyAllScintillaViews();
             {
                 std::lock_guard<std::mutex> lock(g_asyncUiMutex);
                 g_asyncUiQueue.clear();
@@ -23456,6 +24486,19 @@ void loadTheme() {
         }
     }
     if (candidate.empty()) candidate = g_themesDir + L"\\dark_plus.json";
+
+    // Load geometry + baseline dark color tokens FIRST, then overlay the chosen
+    // VS Code theme so Light+, Dark Modern and High Contrast themes are never
+    // clobbered back to Dark+.
+    const std::wstring tokensPath = g_themesDir + L"\\tokens.json";
+    if (GetFileAttributesW(tokensPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::string tokenError;
+        if (!g_theme.loadTokensFromFile(narrow(tokensPath), &tokenError)) {
+            OutputDebugStringA("[nightcode] tokens: ");
+            OutputDebugStringA(tokenError.c_str());
+            OutputDebugStringA("\n");
+        }
+    }
     std::string error;
     if (!g_theme.loadFromFile(narrow(candidate), &error)) {
         OutputDebugStringA("[nightcode] theme: ");
@@ -23466,41 +24509,45 @@ void loadTheme() {
     OutputDebugStringA(narrow(candidate).c_str());
     OutputDebugStringA("\n");
     g_loadedThemeFile = candidate;
-
-    // The geometry + colour tokens live beside the themes. `Theme` carries the same
-    // numbers as compiled defaults, so a missing or malformed tokens.json is not an
-    // error — but loading it is what makes themes/tokens.json the single source its
-    // documentation claims (AGENTS.md: "Every geometry value comes from
-    // themes/tokens.json"). Verified neutral: every value the file names matches the
-    // compiled default, so --ui-check reports identical geometry with it loaded.
-    const std::wstring tokensPath = g_themesDir + L"\\tokens.json";
-    if (GetFileAttributesW(tokensPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        std::string tokenError;
-        if (!g_theme.loadTokensFromFile(narrow(tokensPath), &tokenError)) {
-            OutputDebugStringA("[nightcode] tokens: ");
-            OutputDebugStringA(tokenError.c_str());
-            OutputDebugStringA("\n");
-        }
-    }
     applySettingsToTheme();
 }
 
 // Re-applies the theme to every surface: Scintilla styles per tab, the shell's
 // cached brushes, and the child panels that keep their own theme copy.
 void applyThemeEverywhere() {
+    ++g_themeRevision;
     rebuildTextFormats();
     reapplyChildEditFonts();
-    for (Tab &tab : g_tabs) {
-        if (!tab.editor) continue;
-        setEditorLanguage(tab.editor, tab.language);
+    for (int g = 0; g < 2; ++g) {
+        if (!g_groupViews[g] || (!g_split && g == 1)) continue;
+        const int idx = g_groupActive[g];
+        const nc::LanguageId lang =
+            (idx >= 0 && idx < static_cast<int>(g_tabs.size()) && !g_tabs[static_cast<size_t>(idx)].largeFile)
+                ? g_tabs[static_cast<size_t>(idx)].language
+                : nc::LanguageId::PlainText;
+        setEditorLanguage(g_groupViews[g], lang);
+        g_groupViewLang[g] = lang;
+        g_groupViewThemeRev[g] = g_themeRevision;
     }
     g_chat.setTheme(g_theme);
     g_inlineChat.setTheme(g_theme);
     g_terminal.setTheme(g_theme);
     g_findBar.setTheme(g_theme);
+    g_palette.setTheme(g_theme);
+    g_settingsEditor.setTheme(g_theme);
+    g_diffViewer.setTheme(g_theme);
+    g_hover.setTheme(g_theme);
+    g_suggestDocs.setTheme(g_theme);
+    g_signaturePanel.setTheme(g_theme);
+    g_modelDialog.setTheme(g_theme);
+    g_markdownPreview.setTheme(g_theme);
+    g_hexViewer.setTheme(g_theme);
+    g_imageViewer.setTheme(g_theme);
+    g_ghost.setTheme(g_theme);
     g_dialog.setTheme(g_theme);
     g_infobar.setTheme(g_theme);
     g_minimap.setTheme(g_theme);
+    g_minimap.invalidate();
     nc::refreshSuggestPopup();
     if (g_editor) InvalidateRect(g_editor, nullptr, TRUE);
     InvalidateRect(g_main, nullptr, TRUE);
@@ -23511,12 +24558,20 @@ void applyThemeEverywhere() {
 // list metrics. VS Code pushes a configuration change to every editor; this is
 // the native equivalent, called from the editor's `apply` callback.
 void applySettingsToEditors() {
+    ++g_themeRevision;
     // editor.fontSize drives the Scintilla font, which is per-language.
-    for (Tab &tab : g_tabs) {
-        if (!tab.editor) continue;
-        applyEditorOptions(tab.editor, tab.tabSize, tab.insertSpaces);
-        setEditorLanguage(tab.editor, tab.language);
-        applyFoldingToEditor(tab.editor, tab.language);
+    for (int g = 0; g < 2; ++g) {
+        if (!g_groupViews[g]) continue;
+        const int idx = g_groupActive[g];
+        if (idx >= 0 && idx < static_cast<int>(g_tabs.size())) {
+            const Tab &tab = g_tabs[static_cast<size_t>(idx)];
+            const nc::LanguageId lang = tab.largeFile ? nc::LanguageId::PlainText : tab.language;
+            applyEditorOptions(g_groupViews[g], tab.tabSize, tab.insertSpaces);
+            setEditorLanguage(g_groupViews[g], lang);
+            applyFoldingToEditor(g_groupViews[g], lang);
+            g_groupViewLang[g] = lang;
+            g_groupViewThemeRev[g] = g_themeRevision;
+        }
     }
     // The minimap caches its rendered strip, and the shell reads the rest live.
     g_minimap.invalidate();
@@ -23557,8 +24612,36 @@ void pollWorkspaceChanges(bool fallback) {
     if (fallback || batch.resync || !batch.changes.empty()) checkDiskChanges();
     if (refreshGit || refreshGraph) {
         if (g_activityIndex == 2 && g_sidebarVisible) {
-            if (refreshGraph) refreshSourceControlView();
-            else scmReload();
+            scmReloadAsync();
+            if (refreshGraph) {
+                const std::wstring repo = g_gitGraph.repo();
+                if (!repo.empty()) {
+                    const uint64_t gen = ++g_gitGraphRefreshGen;
+                    std::thread([repo, gen] {
+                        nc::GitGraphView next;
+                        std::wstring error;
+                        next.load(repo, &error);
+                        postToUiThread([repo, gen, next = std::move(next)]() mutable {
+                            if (gen != g_gitGraphRefreshGen || g_gitGraph.repo() != repo) return;
+                            const std::wstring prevSelected = g_gitGraph.selectedHash();
+                            g_gitGraph = std::move(next);
+                            if (!prevSelected.empty()) {
+                                const auto &commits = g_gitGraph.commits();
+                                for (size_t i = 0; i < commits.size(); ++i) {
+                                    if (widen(commits[i].hash) == prevSelected) {
+                                        g_gitGraph.select(static_cast<int>(i));
+                                        break;
+                                    }
+                                }
+                            }
+                            g_statusMessage = g_gitGraph.error();
+                            clampGraphScroll();
+                            const Layout l = computeLayout(g_main);
+                            InvalidateRect(g_main, &l.sidebar, FALSE);
+                        });
+                    }).detach();
+                }
+            }
         } else g_refreshScmOnShow = true;
     }
     const auto path = nc::Settings::settingsPath();
@@ -23615,24 +24698,25 @@ void openSettingsEditor() {
             }
         }
     }
-    HWND editor = createTabEditor();
-    if (!editor) return;
+    const sptr_t docPtr = createTabDocument();
+    if (!docPtr) return;
     storeActiveTab();
 
     Tab tab;
-    tab.editor = editor;
+    tab.docPtr = docPtr;
     tab.title = nc::T(nc::Str::SettingsTitle);
     tab.group = g_activeGroup;
     tab.mode = EditorSettings;
     tab.language = nc::LanguageId::PlainText;
-    setEditorLanguage(editor, tab.language);
-    g_tabs.push_back(tab);
+    const int group = g_activeGroup;
+    g_tabs.push_back(std::move(tab));
 
     g_activeTab = static_cast<int>(g_tabs.size()) - 1;
-    g_groupActive[g_activeGroup] = g_activeTab;
-    g_editor = editor;
+    g_groupActive[group] = g_activeTab;
+    g_editor = ensureGroupView(group);
+    attachTabToGroupView(g_tabs[static_cast<size_t>(g_activeTab)], group);
     g_filePath.clear();
-    g_fileName = tab.title;
+    g_fileName = g_tabs[static_cast<size_t>(g_activeTab)].title;
     g_dirty = false;
     g_showWelcome = false;
 
@@ -24138,26 +25222,25 @@ void writeDiagnostics(const std::wstring &path) {
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETXOFFSET, 0, 0)),
                  static_cast<long long>(SendMessageW(g_editor, SCI_GETSCROLLWIDTH, 0, 0)));
     for (size_t ti = 0; ti < g_tabs.size(); ++ti) {
-        const long long length = static_cast<long long>(
-            SendMessageW(g_tabs[ti].editor, SCI_GETLENGTH, 0, 0));
+        ScopedTabEditor ed(g_tabs[ti]);
+        const long long length = ed.view
+                                     ? static_cast<long long>(SendMessageW(ed, SCI_GETLENGTH, 0, 0))
+                                     : 0;
         // Narrow the strings: mixing %ls with a narrow fprintf aborts the rest of
         // the format string on UCRT when a wide pointer is awkward.
         std::fprintf(f, "tab[%zu] group=%d len=%lld title=%s path=%s\n", ti, g_tabs[ti].group,
                      length, narrow(g_tabs[ti].title).c_str(), narrow(g_tabs[ti].path).c_str());
-        if (g_tabs[ti].editor) {
-            const long long tabWidth = SendMessageW(g_tabs[ti].editor, SCI_GETTABWIDTH, 0, 0);
-            const long long useTabs = SendMessageW(g_tabs[ti].editor, SCI_GETUSETABS, 0, 0);
-            const long long foldMargin =
-                SendMessageW(g_tabs[ti].editor, SCI_GETMARGINWIDTHN, 2, 0);
+        if (ed.view) {
+            const long long tabWidth = SendMessageW(ed, SCI_GETTABWIDTH, 0, 0);
+            const long long useTabs = SendMessageW(ed, SCI_GETUSETABS, 0, 0);
+            const long long foldMargin = SendMessageW(ed, SCI_GETMARGINWIDTHN, 2, 0);
             long long contracted = 0;
-            const long long lineCount =
-                SendMessageW(g_tabs[ti].editor, SCI_GETLINECOUNT, 0, 0);
+            const long long lineCount = SendMessageW(ed, SCI_GETLINECOUNT, 0, 0);
             for (long long line = 0; line < lineCount; ++line) {
-                const long long level = SendMessageW(g_tabs[ti].editor, SCI_GETFOLDLEVEL,
-                                                     static_cast<WPARAM>(line), 0);
+                const long long level =
+                    SendMessageW(ed, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
                 if ((level & SC_FOLDLEVELHEADERFLAG) && !(level & SC_FOLDLEVELWHITEFLAG) &&
-                    SendMessageW(g_tabs[ti].editor, SCI_GETFOLDEXPANDED,
-                                 static_cast<WPARAM>(line), 0) == 0) {
+                    SendMessageW(ed, SCI_GETFOLDEXPANDED, static_cast<WPARAM>(line), 0) == 0) {
                     ++contracted;
                 }
             }
@@ -24706,7 +25789,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // below. (The picker itself goes through showThemePicker().)
     if (!g_startupTheme.empty()) {
         loadTheme();
-        rebuildTextFormats();
+        applyThemeEverywhere();
     }
     if (!fileToOpen.empty()) {
         for (const auto &pending : filesToOpen) openFile(pending);
@@ -24722,7 +25805,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // Restore the previous editor session for this folder (or the empty window)
     // unless this is a probe/demo or the command line asked for specific files.
     if (!g_sessionDisabled && filesToOpen.empty()) restoreEditorSession();
-    if (!g_sessionDisabled) SetTimer(g_main, 49, 2000, nullptr);
+    if (!g_sessionDisabled) SetTimer(g_main, 49, 10000, nullptr);
 
     // Single rule, like VS Code: the welcome page owns the editor area until a
     // document is open. Opening a folder alone keeps it visible.

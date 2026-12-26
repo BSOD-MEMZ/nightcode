@@ -109,11 +109,7 @@ const TocGroupDef *tocGroupFor(const std::string &category, const std::string &s
 
 COLORREF toColor(const Rgba &colour) { return gdi::toColor(colour); }
 
-// The theme carries no settings.* colours (1.104.0 registers them in
-// settingsEditorColorRegistry.ts, not in the workbench theme); the Dark+
-// defaults from that file are used directly, with the modified rail and the
-// focused/hover row blends.
-constexpr COLORREF kSettingsHeaderForeground = RGB(0xE7, 0xE7, 0xE7);  // :14
+// settings.* fallback accent: VS Code's Dark+ modified gutter indicator.
 constexpr COLORREF kModifiedIndicator = RGB(0x0C, 0x7D, 0x9D);         // :14-19
 
 std::wstring widenUtf8(const std::string &text) {
@@ -231,6 +227,15 @@ void SettingsEditor::ensureFonts() {
     backgroundBrush_ = CreateSolidBrush(toColor(theme_.editorBackground));
     if (edit_) {
         SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(kSearchPaddingX), S(kSearchPaddingX)));
+        InvalidateRect(edit_, nullptr, TRUE);
+    }
+    if (valueEdit_) {
+        SendMessageW(valueEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        SendMessageW(valueEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(kTextInputPaddingX), S(kTextInputPaddingX)));
+        InvalidateRect(valueEdit_, nullptr, TRUE);
     }
 }
 
@@ -356,6 +361,7 @@ void SettingsEditor::rebuildToc() {
 
 void SettingsEditor::selectCategory(const std::string &category,
                                     const std::string &subcategory) {
+    endEdit(true);
     selectedCategory_ = category;
     selectedSubcategory_ = subcategory;
     scroll_ = 0;
@@ -481,6 +487,7 @@ int SettingsEditor::rebuildRows() {
 }
 
 void SettingsEditor::setQuery(const std::wstring &query) {
+    endEdit(true);
     query_ = query;
     scroll_ = 0;
     rebuildRows();
@@ -592,6 +599,17 @@ void SettingsEditor::clampScroll() { scroll_ = std::clamp(scroll_, 0, maxScroll(
 void SettingsEditor::scrollBy(int delta) {
     scroll_ += delta;
     clampScroll();
+    if (editingRow_ >= 0 && valueEdit_ && editingRow_ < static_cast<int>(rows_.size())) {
+        const RECT list = listRect();
+        const RECT target = gdi::offsetRect(rows_[editingRow_].control, 0, list.top - scroll_);
+        if (target.bottom <= list.top || target.top >= list.bottom) {
+            endEdit(true);
+        } else {
+            SetWindowPos(valueEdit_, HWND_TOP, target.left, target.top,
+                         target.right - target.left, target.bottom - target.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -704,28 +722,29 @@ void SettingsEditor::layout() {
 
         const int controlTop = y + S(kRowPaddingTop) + labelHeight + S(kTitleBottomPadding) +
                                descHeight + S(kValueMarginTop);
+        const int controlLeft = list.left + S(kRowPaddingX) + S(kModifiedBarBox);
+        const int maxControlW = std::max<int>(S(40), textWidth);
         int controlHeight = 0;
         if (row.type == SettingBoolean) {
             controlHeight = S(kCheckboxSize);
         } else if (row.type == SettingNumber) {
             controlHeight = S(kTextInputHeight);
-            const int w = std::max<int>(S(kNumberInputMinWidth), S(120));
-            row.control = {list.left + S(kRowPaddingX), controlTop,
-                           list.left + S(kRowPaddingX) + w, controlTop + controlHeight};
+            const int w = std::min(maxControlW, std::max<int>(S(kNumberInputMinWidth), S(120)));
+            row.control = {controlLeft, controlTop, controlLeft + w,
+                           controlTop + controlHeight};
         } else if (row.type == SettingEnum) {
             controlHeight = S(kDropdownHeight);
-            row.control = {list.left + S(kRowPaddingX), controlTop,
-                           list.left + S(kRowPaddingX) + S(kDropdownWidth),
+            const int w = std::min(maxControlW, S(kDropdownWidth));
+            row.control = {controlLeft, controlTop, controlLeft + w,
                            controlTop + controlHeight};
         } else {
             controlHeight = S(kTextInputHeight);
-            row.control = {list.left + S(kRowPaddingX), controlTop,
-                           list.left + S(kRowPaddingX) + S(kTextInputWidth),
+            const int w = std::min(maxControlW, S(kTextInputWidth));
+            row.control = {controlLeft, controlTop, controlLeft + w,
                            controlTop + controlHeight};
         }
         if (row.type == SettingBoolean) {
-            row.control = {list.left + S(kRowPaddingX), controlTop,
-                           list.left + S(kRowPaddingX) + S(kCheckboxSize),
+            row.control = {controlLeft, controlTop, controlLeft + S(kCheckboxSize),
                            controlTop + S(kCheckboxSize)};
         }
         const int bottomPad =
@@ -739,14 +758,27 @@ void SettingsEditor::layout() {
 
     clampScroll();
     if (edit_) {
-        // The EDIT lives inside the 1 px border. Its 6 px horizontal margins are
-        // the input's padding (inputBox.css:17-22); letting the child own the
-        // border would erase it and make the box look like a bare grey bar.
+        // The EDIT lives inside the 1 px border and is vertically centred so the
+        // text/cue banner does not hug the top edge. Horizontal padding is set
+        // with EM_SETMARGINS after WM_SETFONT.
         const RECT search = searchBox_;
-        SetWindowPos(edit_, HWND_TOP, search.left + S(1), search.top + S(1),
-                     std::max<int>(1, (search.right - search.left) - 2 * S(1)),
-                     std::max<int>(1, (search.bottom - search.top) - 2 * S(1)),
+        int lineH = S(18);
+        HDC editDc = GetDC(edit_);
+        if (editDc) {
+            HGDIOBJ oldF = SelectObject(editDc, uiFont_);
+            TEXTMETRICW tm{};
+            if (GetTextMetricsW(editDc, &tm) && tm.tmHeight > 0) lineH = tm.tmHeight;
+            SelectObject(editDc, oldF);
+            ReleaseDC(edit_, editDc);
+        }
+        const int innerH = std::max<int>(1, (search.bottom - search.top) - 2 * S(1));
+        const int editH = std::min(innerH, lineH);
+        const int editTop = search.top + S(1) + (innerH - editH) / 2;
+        SetWindowPos(edit_, HWND_TOP, search.left + S(1), editTop,
+                     std::max<int>(1, (search.right - search.left) - 2 * S(1)), editH,
                      SWP_NOZORDER | SWP_NOACTIVATE);
+        SendMessageW(edit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(kSearchPaddingX), S(kSearchPaddingX)));
     }
 }
 
@@ -941,7 +973,9 @@ void SettingsEditor::paintHeader(HDC dc) {
     // Search box: 1 px border, 2 px radius (inputBox.css:11), input colours.
     const RECT search = searchBox_;
     gdi::fillSolid(dc, search, toColor(theme_.inputBackground));
-    gdi::frameRounded(dc, search, toColor(theme_.inputBorder), S(2));
+    const Rgba searchBorder =
+        theme_.inputBorder.a > 0 ? theme_.inputBorder : theme_.widgetBorder;
+    gdi::frameRounded(dc, search, toColor(searchBorder), S(2));
     if (edit_ && GetFocus() == edit_) {
         gdi::frameRounded(dc, search, toColor(theme_.focusBorder), S(2));
     }
@@ -960,18 +994,22 @@ void SettingsEditor::paintHeader(HDC dc) {
 
     // Action bar: clear search then filter dropdown (settingsEditor2.ts:763-777
     // pushes clearInputAction followed by filterAction, label:false icon:true).
-    auto paintAction = [&](const RECT &button, bool hovered, bool enabled, const char *icon) {
+    auto paintAction = [&](const RECT &button, bool hovered, bool enabled, unsigned codepoint) {
         if (hovered && enabled) {
-            gdi::fillRounded(dc, button, toColor(theme_.toolbarHoverBackground), S(5));
+            gdi::fillRounded(dc, button,
+                             gdi::blend(theme_.toolbarHoverBackground, theme_.editorBackground),
+                             S(5));
         }
         RECT glyph{button.left + (button.right - button.left - S(16)) / 2,
                    button.top + (button.bottom - button.top - S(16)) / 2,
                    button.left + (button.right - button.left + S(16)) / 2,
                    button.top + (button.bottom - button.top + S(16)) / 2};
-        drawAssetIcon(dc, assetDir_, icon, enabled ? "normal" : "muted", glyph, 16, dpi_);
+        Rgba colour = theme_.iconForeground;
+        if (!enabled) colour.a = 128;
+        drawCodiconGlyph(dc, assetDir_, codepoint, 16, dpi_, colour, glyph);
     };
-    paintAction(searchClear_, hoverSearchClear_, !query_.empty(), "clear-all");
-    paintAction(searchFilter_, hoverSearchFilter_, true, "filter");
+    paintAction(searchClear_, hoverSearchClear_, !query_.empty(), 0xEABFu /* clear-all */);
+    paintAction(searchFilter_, hoverSearchFilter_, true, 0xEAF1u /* filter */);
 
     paintHeaderControls(dc);
     SelectObject(dc, oldFont);
@@ -986,15 +1024,15 @@ void SettingsEditor::paintHeaderControls(HDC dc) {
     if (userTab_.right <= userTab_.left) return;
     SelectObject(dc, uiFont_);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, kSettingsHeaderForeground);
+    const COLORREF headerFg = toColor(theme_.panelTitleActiveForeground);
+    SetTextColor(dc, headerFg);
     RECT label{userTab_.left + S(kTabPaddingX), userTab_.top, userTab_.right - S(kTabPaddingX),
                borderY};
     DrawTextW(dc, T(Str::SettingsScopeUser), -1, &label,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     // settings-tabs-widget .action-label.checked has a 1 px bottom border in
     // settings.headerForeground; it sits on top of the header rule.
-    gdi::fillSolid(dc, RECT{userTab_.left, borderY, userTab_.right, borderY + 1},
-                   kSettingsHeaderForeground);
+    gdi::fillSolid(dc, RECT{userTab_.left, borderY, userTab_.right, borderY + 1}, headerFg);
 }
 
 void SettingsEditor::paintNoResults(HDC dc) {
@@ -1039,7 +1077,7 @@ void SettingsEditor::paintToc(HDC dc) {
         // entries use foreground at 90 % (settingsEditor2.css:298-301).
         SelectObject(dc, selected ? boldFont_ : uiFont_);
         if (selected) {
-            SetTextColor(dc, kSettingsHeaderForeground);
+            SetTextColor(dc, toColor(theme_.panelTitleActiveForeground));
         } else {
             Rgba textColour = theme_.foreground;
             textColour.a = 230;
@@ -1069,13 +1107,15 @@ void SettingsEditor::paintRows(HDC dc) {
     const int content = contentHeight();
     const int view = list.bottom - list.top;
     if (content > view && view > 0) {
-        const int trackWidth = S(10);
+        const int trackWidth = S(theme_.listScrollbarWidth);
         RECT track{list.right - trackWidth, list.top, list.right, list.bottom};
-        int thumb = std::max<int>(S(20), trackWidth * view / std::max(1, content));
+        int thumb = std::max<int>(S(theme_.scrollbarMinSliderSize),
+                                  view * view / std::max(1, content));
         thumb = std::min(thumb, view);
         const int thumbTop = track.top + (view - thumb) * scroll_ / std::max(1, maxScroll());
         RECT slider{track.left + S(2), thumbTop, track.right - S(2), thumbTop + thumb};
-        gdi::fillRounded(dc, slider, toColor(theme_.scrollbarSlider), S(2));
+        gdi::fillRounded(dc, slider,
+                         gdi::blend(theme_.scrollbarSlider, theme_.editorBackground), S(2));
     }
 }
 
@@ -1092,7 +1132,7 @@ void SettingsEditor::paintRow(HDC dc, int index) {
         // 600, padding 10 px with a 15 px left inset.
         SelectObject(dc, row.headerLevel >= 2 ? groupFont2_ : groupFont1_);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, kSettingsHeaderForeground);
+        SetTextColor(dc, toColor(theme_.panelTitleActiveForeground));
         RECT text{left + S(kGroupPaddingLeft), top + S(kGroupPadding),
                   right - S(kGroupPadding), top + row.height - S(kGroupPadding)};
         DrawTextW(dc, row.title.c_str(), -1, &text,
@@ -1102,9 +1142,10 @@ void SettingsEditor::paintRow(HDC dc, int index) {
 
     const bool hovered = hoverRow_ == index;
     if (hovered) {
-        // settingsEditorColorRegistry.ts:51-56 / :44-49: settings.rowHoverBackground
-        // = #2A2D2E at 30 % for a hovered row in the settings tree.
-        const Rgba over{0x2A, 0x2D, 0x2E, 77};
+        // settingsEditorColorRegistry.ts:51-56 / :44-49: rowHoverBackground blended
+        // gently over the editor background so it works on both Dark+ and Light+.
+        const Rgba over{theme_.listHoverBackground.r, theme_.listHoverBackground.g,
+                        theme_.listHoverBackground.b, 128};
         gdi::fillSolid(dc, RECT{left, top, right, top + row.height},
                        gdi::blend(over, theme_.editorBackground));
     }
@@ -1113,7 +1154,7 @@ void SettingsEditor::paintRow(HDC dc, int index) {
     // top and 18 px from the bottom.
     if (row.modified) {
         RECT rail{left + S(kModifiedBarLeft), top + S(kModifiedBarTop),
-                  left + S(kModifiedBarLeft) + S(kModifiedBarWidth),
+                  left + S(kModifiedBarLeft) + std::max(1, S(kModifiedBarWidth)),
                   top + row.height - S(kModifiedBarBottom)};
         if (rail.bottom > rail.top) gdi::fillSolid(dc, rail, kModifiedIndicator);
     }
@@ -1122,44 +1163,52 @@ void SettingsEditor::paintRow(HDC dc, int index) {
     const int textLeft = left + S(kRowPaddingX) + S(kModifiedBarBox);
     const int textRight = right - S(kRowPaddingX);
     SelectObject(dc, boldFont_);
+    RECT labelMeasure{0, 0, std::max<int>(1, textRight - textLeft), 0};
+    DrawTextW(dc, row.title.c_str(), -1, &labelMeasure,
+              DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    const int labelHeight = labelMeasure.bottom;
     // settingsEditor2.css:184-187 / settingsTree.ts:966: label text is
     // settings.headerForeground, not the general workbench foreground.
-    SetTextColor(dc, kSettingsHeaderForeground);
-    RECT label{textLeft, top + S(kRowPaddingTop), textRight, top + S(kRowPaddingTop) + S(18)};
+    SetTextColor(dc, toColor(theme_.panelTitleActiveForeground));
+    RECT label{textLeft, top + S(kRowPaddingTop), textRight,
+               top + S(kRowPaddingTop) + labelHeight};
     DrawTextW(dc, row.title.c_str(), -1, &label,
               DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    const int labelBottom = label.bottom;
+    const int labelBottom = label.bottom + S(kTitleBottomPadding);
 
     if (!row.description.empty()) {
         SelectObject(dc, uiFont_);
         // settingsEditor2.css:497-503: the description is 90 % of the foreground.
-        SetTextColor(dc, gdi::blend(Rgba{0xCC, 0xCC, 0xCC, 230}, theme_.editorBackground));
-        RECT desc{textLeft, labelBottom, textRight, labelBottom + S(200)};
+        Rgba descColour = theme_.foreground;
+        descColour.a = 230;
+        SetTextColor(dc, gdi::blend(descColour, theme_.editorBackground));
+        RECT desc{textLeft, labelBottom, textRight, top + row.height};
         DrawTextW(dc, row.description.c_str(), -1, &desc,
                   DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
     }
 
     // The control, translated from content space to screen space.
     const RECT control = gdi::offsetRect(row.control, 0, list.top - scroll_);
+    const Rgba controlBorder =
+        theme_.inputBorder.a > 0 ? theme_.inputBorder : theme_.widgetBorder;
     if (row.type == SettingBoolean) {
-        // toggle.css:40-50: 18x18, radius 3, 1 px border; settingsWidgets.css:26-30
-        // gives Dark+ #3C3C3C / #F0F0F0 / #6B6B6B.
+        // toggle.css:40-50: 18x18, radius 3, 1 px border; settingsWidgets.css:26-30.
         const bool on = row.value == "true";
         gdi::fillRounded(dc, control, toColor(theme_.inputBackground), S(kCheckboxRadius));
-        gdi::frameRounded(dc, control, RGB(0x6B, 0x6B, 0x6B), S(kCheckboxRadius));
+        gdi::frameRounded(dc, control, toColor(controlBorder), S(kCheckboxRadius));
         if (on) {
             // toggle.css:49: the check glyph is a 16 px codicon inside the 18 px
-            // box; the font raster is the same 4x-rendered one as the other
-            // chrome, never a text checkmark substituted from a UI font.
+            // box; tinted with inputForeground for both Dark+ and Light+.
             RECT glyph{control.left + (control.right - control.left - S(16)) / 2,
                        control.top + (control.bottom - control.top - S(16)) / 2,
                        control.left + (control.right - control.left + S(16)) / 2,
                        control.top + (control.bottom - control.top + S(16)) / 2};
-            drawAssetIcon(dc, assetDir_, "check", "normal", glyph, 16, dpi_);
+            drawCodiconGlyph(dc, assetDir_, 0xEAB2u /* check */, 16, dpi_,
+                             theme_.inputForeground, glyph);
         }
     } else if (row.type == SettingEnum) {
         gdi::fillSolid(dc, control, toColor(theme_.inputBackground));
-        gdi::frameRounded(dc, control, toColor(theme_.inputBorder), S(2));
+        gdi::frameRounded(dc, control, toColor(controlBorder), S(2));
         std::wstring shown = widenUtf8(row.value);
         for (size_t i = 0; i < row.values.size(); ++i) {
             if (row.values[i] == row.value && i < row.choices.size()) {
@@ -1168,18 +1217,19 @@ void SettingsEditor::paintRow(HDC dc, int index) {
             }
         }
         SelectObject(dc, uiFont_);
-        SetTextColor(dc, RGB(0xF0, 0xF0, 0xF0));
+        SetTextColor(dc, toColor(theme_.inputForeground));
         RECT text{control.left + S(kDropdownPaddingX), control.top, control.right - S(20),
                   control.bottom};
         DrawTextW(dc, shown.c_str(), -1, &text,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         RECT chevron{control.right - S(18), control.top + S(7), control.right - S(4),
                      control.bottom - S(7)};
-        drawAssetIcon(dc, assetDir_, "chevron-down", "muted", chevron, 12, dpi_);
+        drawCodiconGlyph(dc, assetDir_, 0xEAB4u /* chevron-down */, 12, dpi_,
+                         theme_.iconForeground, chevron);
     } else {
         if (editingRow_ == index) return;  // the real EDIT is on top
         gdi::fillSolid(dc, control, toColor(theme_.inputBackground));
-        gdi::frameRounded(dc, control, toColor(theme_.inputBorder), S(2));
+        gdi::frameRounded(dc, control, toColor(controlBorder), S(2));
         SelectObject(dc, uiFont_);
         SetTextColor(dc, toColor(theme_.inputForeground));
         RECT text{control.left + S(kTextInputPaddingX), control.top,
@@ -1278,7 +1328,10 @@ LRESULT SettingsEditor::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             ScreenToClient(window_, &point);
             const int lines = delta / WHEEL_DELTA;
             if (gdi::contains(tocRect(), point)) {
-                tocScroll_ = std::max(0, tocScroll_ - lines * S(kTocRowHeight * 3));
+                const RECT toc = tocRect();
+                const int totalToc = static_cast<int>(toc_.size()) * S(kTocRowHeight);
+                const int maxToc = std::max(0, totalToc - static_cast<int>(toc.bottom - toc.top));
+                tocScroll_ = std::clamp(tocScroll_ - lines * S(kTocRowHeight * 3), 0, maxToc);
                 InvalidateRect(window_, nullptr, FALSE);
             } else {
                 scrollBy(-lines * S(kTocRowHeight * 3));
