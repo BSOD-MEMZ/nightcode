@@ -55,7 +55,74 @@ struct State {
     int windowWidth = 0;
     int windowHeight = 0;
     bool leaveTracking = false;
+
+    // Offscreen backbuffer. The popup used to paint straight into the window DC,
+    // so every hover change and the 16 ms fade timer exposed a half-painted frame
+    // (the background fill before the rows). One BitBlt of a fully composed
+    // frame makes the update atomic.
+    HDC backDc = nullptr;
+    HBITMAP backBmp = nullptr;
+    HGDIOBJ backOld = nullptr;
+    int backW = 0;
+    int backH = 0;
+
+    // Touch tracking. A tap picks the row the finger landed on (not where it
+    // lifted), so a slight drift does not fall into a separator or outside the
+    // popup. Only used when RegisterTouchWindow succeeded.
+    bool touchRegistered = false;
+    bool touchActive = false;
+    bool touchDownInside = false;
+    POINT touchDown{0, 0};
+    uint64_t openedMs = 0;
+
+    ~State() { releaseBackbuffer(); }
+
+    void releaseBackbuffer() {
+        if (backDc) {
+            if (backOld) SelectObject(backDc, backOld);
+            DeleteDC(backDc);
+            backDc = nullptr;
+            backOld = nullptr;
+        }
+        if (backBmp) {
+            DeleteObject(backBmp);
+            backBmp = nullptr;
+        }
+        backW = 0;
+        backH = 0;
+    }
+
+    bool ensureBackbuffer(HDC reference, int width, int height) {
+        if (backDc && backBmp && backW == width && backH == height) return true;
+        releaseBackbuffer();
+        backDc = CreateCompatibleDC(reference);
+        if (!backDc) return false;
+        backBmp = CreateCompatibleBitmap(reference, width, height);
+        if (!backBmp) {
+            DeleteDC(backDc);
+            backDc = nullptr;
+            return false;
+        }
+        backOld = SelectObject(backDc, backBmp);
+        backW = width;
+        backH = height;
+        return true;
+    }
 };
+
+// The popup currently pumping its modal loop, so the shell's touch handler can
+// dismiss it when a finger lands outside.
+HWND g_activePopup = nullptr;
+
+// Touch promoted to mouse input carries the tablet/touch signature in the extra
+// info; bit 0x80 distinguishes touch (1) from pen (0). The popup drives touch
+// through WM_TOUCH, so promoted touch clicks must not also run clickAt — and in
+// particular the promoted click of the tap that opened the menu (which arrives
+// right after ShowWindow) must not dismiss it.
+bool isTouchPromotedMouse() {
+    const ULONG_PTR extra = static_cast<ULONG_PTR>(GetMessageExtraInfo());
+    return (extra & 0xFFFFFF00u) == 0xFF515700u && (extra & 0x80u) != 0;
+}
 
 int S(const State &state, int value) { return MulDiv(value, state.dpi, 96); }
 
@@ -164,7 +231,10 @@ void updateWindowShape(State &state, HWND hwnd) {
         DeleteObject(subRegion);
         region = combined;
     }
-    SetWindowRgn(hwnd, region, TRUE);
+    // bRedraw FALSE: the InvalidateRect below schedules one buffered frame. A
+    // synchronous redraw here painted the new shape before the submenu rows were
+    // laid out into the backbuffer, which showed up as a torn frame on open.
+    SetWindowRgn(hwnd, region, FALSE);
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -404,37 +474,46 @@ void paintRows(State &state, HDC dc, const MenuList &list, int originX, int orig
 void paint(State &state, HWND hwnd, HDC dc) {
     RECT client{};
     GetClientRect(hwnd, &client);
+    const int width = std::max<int>(1, client.right - client.left);
+    const int height = std::max<int>(1, client.bottom - client.top);
+
+    // Compose the whole frame offscreen, then present it with a single BitBlt.
+    const bool buffered = state.ensureBackbuffer(dc, width, height);
+    HDC target = buffered ? state.backDc : dc;
 
     // The menu font must be selected *before* any text is drawn. CreateFontW in
     // showMenuPopup only measures the labels; without this SelectObject every
     // DrawTextW fell through to the DC's default System font, which is what made
     // the whole menu render in the Win3.x bitmap face.
     HGDIOBJ previousFont = nullptr;
-    if (state.font) previousFont = SelectObject(dc, state.font);
+    if (state.font) previousFont = SelectObject(target, state.font);
 
+    const RECT frame{0, 0, width, height};
     HBRUSH background = CreateSolidBrush(RGB(state.theme.widgetBackground.r,
                                              state.theme.widgetBackground.g,
                                              state.theme.widgetBackground.b));
-    FillRect(dc, &client, background);
+    FillRect(target, &frame, background);
     DeleteObject(background);
 
     const COLORREF borderColour = RGB(state.theme.widgetBorder.r, state.theme.widgetBorder.g,
                                       state.theme.widgetBorder.b);
-    strokeRounded(dc, RECT{0, 0, state.main.width, state.main.height}, borderColour, S(state, 5));
+    strokeRounded(target, RECT{0, 0, state.main.width, state.main.height}, borderColour,
+                  S(state, 5));
     if (state.submenuRow >= 0) {
-        strokeRounded(dc,
+        strokeRounded(target,
                       RECT{state.subLeft, state.subTop, state.subLeft + state.sub.width,
                            state.subTop + state.sub.height},
                       borderColour, S(state, 5));
     }
 
-    SetBkMode(dc, TRANSPARENT);
-    paintRows(state, dc, state.main, 0, 0, state.hover);
+    SetBkMode(target, TRANSPARENT);
+    paintRows(state, target, state.main, 0, 0, state.hover);
     if (state.submenuRow >= 0) {
-        paintRows(state, dc, state.sub, state.subLeft, state.subTop, state.subHover);
+        paintRows(state, target, state.sub, state.subLeft, state.subTop, state.subHover);
     }
 
-    if (previousFont) SelectObject(dc, previousFont);
+    if (previousFont) SelectObject(target, previousFont);
+    if (buffered) BitBlt(dc, 0, 0, width, height, state.backDc, 0, 0, SRCCOPY);
 }
 
 void updateMouseHover(State &state, HWND hwnd, POINT pt) {
@@ -489,6 +568,25 @@ void updateMouseHover(State &state, HWND hwnd, POINT pt) {
     }
 }
 
+void updateTouchHover(State &state, HWND hwnd, POINT pt) {
+    if (state.submenuRow >= 0) {
+        const int subIndex = hitTestList(state.sub, state.subLeft, state.subTop, pt);
+        if (subIndex >= 0) {
+            if (subIndex != state.subHover) {
+                state.subHover = subIndex;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+    }
+    const int mainIndex = hitTestList(state.main, 0, 0, pt);
+    const int next = mainIndex >= 0 && !isSeparator(state.main.items[mainIndex]) ? mainIndex : -1;
+    if (next != state.hover) {
+        state.hover = next;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
 void clickAt(State &state, HWND hwnd, POINT pt) {
     RECT client{};
     GetClientRect(hwnd, &client);
@@ -538,8 +636,13 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_ERASEBKGND:
+            // paint() fills every pixel of the backbuffer; erasing the window
+            // first is what produced the grey flash between frames.
+            return 1;
         case WM_MOUSEMOVE: {
             if (!state) return 0;
+            if (state->touchRegistered && isTouchPromotedMouse()) return 0;
             const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             updateMouseHover(*state, hwnd, pt);
             // Leaving the menu must also drop the highlight, which the capture
@@ -562,14 +665,31 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONDOWN: {
             if (!state) return 0;
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (state->touchRegistered && isTouchPromotedMouse()) {
+                // Touch is handled through WM_TOUCH. The one promoted click that
+                // matters is the opening tap arriving just after ShowWindow: it
+                // lands on the title that opened the menu (outside the popup) and
+                // would immediately close it. A real outside tap later still
+                // dismisses the menu.
+                if (GetTickCount64() - state->openedMs < 300) return 0;
+                clickAt(*state, hwnd, point);
+                return 0;
+            }
             clickAt(*state, hwnd, point);
             return 0;
         }
+        case WM_LBUTTONUP:
+        case WM_LBUTTONDBLCLK:
+            if (state && state->touchRegistered && isTouchPromotedMouse()) return 0;
+            break;
         case WM_TOUCH: {
-            // Menus are owned popups: without RegisterTouchWindow a finger arrives
-            // only as promoted mouse input, and promotion is off for a window that
-            // holds capture. Handling tap down (highlight) / tap up (commit) here
-            // makes "tap a menu item" work on a touch screen.
+            // Menus are owned popups: handling WM_TOUCH directly makes a tap
+            // highlight on finger-down and commit on finger-up. The row is taken
+            // from the finger-down point, so a small drift while lifting cannot
+            // miss the item. NOTE: the popup's modal loop must not run inside the
+            // owner's WM_TOUCH handler — Windows stops delivering further touches
+            // to it until that handler returns. The shell posts its replayed tap
+            // (kTouchTapMessage) for exactly this reason.
             if (!state) return 0;
             const UINT count = LOWORD(wParam);
             std::vector<TOUCHINPUT> inputs(count);
@@ -582,35 +702,31 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT at{static_cast<int>(TOUCH_COORD_TO_PIXEL(inputs[0].x)),
                      static_cast<int>(TOUCH_COORD_TO_PIXEL(inputs[0].y))};
             ScreenToClient(hwnd, &at);
-            const bool inside = PtInRect(&client, at) != 0;
-            const bool up = (inputs[0].dwFlags & TOUCHEVENTF_UP) != 0;
+            const DWORD flags = inputs[0].dwFlags;
             CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
 
-            if (!inside) {
-                // A finger outside the menu dismisses it, like a click elsewhere.
-                if (up) closePopup(*state, hwnd);
-                return 0;
+            const bool inside = PtInRect(&client, at) != 0;
+            const bool down = (flags & TOUCHEVENTF_DOWN) != 0;
+            const bool up = (flags & TOUCHEVENTF_UP) != 0;
+
+            if (down) {
+                state->touchActive = true;
+                state->touchDown = at;
+                state->touchDownInside = inside;
             }
-            const int subIndex = state->submenuRow >= 0
-                                     ? hitTestList(state->sub, state->subLeft, state->subTop, at)
-                                     : -1;
-            if (subIndex >= 0) {
-                state->subHover = subIndex;
-                state->subActive = true;
-                InvalidateRect(hwnd, nullptr, FALSE);
-                if (up) commitSelection(*state, hwnd);
-                return 0;
+            if ((down || (!up && state->touchActive)) && inside) {
+                updateTouchHover(*state, hwnd, at);
             }
-            const int index = hitTestList(state->main, 0, 0, at);
-            if (index != state->hover) {
-                state->hover = index;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            if (up) {
-                if (index >= 0 && hasSubmenu(state->main.items[index])) {
-                    openSubmenu(*state, hwnd, index, true);
+            if (up && state->touchActive) {
+                state->touchActive = false;
+                if (state->touchDownInside) {
+                    // Pick the row the finger landed on; a small drift while
+                    // lifting must not move the choice to a neighbour.
+                    clickAt(*state, hwnd, state->touchDown);
                 } else {
-                    commitSelection(*state, hwnd);
+                    // A finger that lands outside the menu dismisses it, like a
+                    // click elsewhere.
+                    closePopup(*state, hwnd);
                 }
             }
             return 0;
@@ -726,8 +842,10 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     SetWindowRgn(hwnd, region, FALSE);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
     // A menu on a touch screen must be usable by finger: opt in to WM_TOUCH and
-    // handle tap-down (highlight) / tap-up (commit) in popupProc.
-    RegisterTouchWindow(hwnd, 0);
+    // handle tap-down (highlight) / tap-up (commit) in popupProc. TWF_WANTPALM
+    // skips palm rejection so the first tap is not delayed.
+    state.touchRegistered = RegisterTouchWindow(hwnd, TWF_WANTPALM) != FALSE;
+    state.openedMs = GetTickCount64();
 
     nc::preparePopupFade(hwnd, 40);
     ShowWindow(hwnd, SW_SHOW);
@@ -736,10 +854,11 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     // Capture the mouse so a click anywhere outside the menu dismisses it, even
     // when the popup could not take the foreground.
     SetCapture(hwnd);
-    InvalidateRect(hwnd, nullptr, TRUE);
+    InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
     nc::startPopupFade(hwnd, 100, 0, 255);
 
+    g_activePopup = hwnd;
     MSG msg;
     while (state.running && GetMessageW(&msg, nullptr, 0, 0)) {
         if (msg.message == WM_QUIT) {
@@ -755,11 +874,18 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    g_activePopup = nullptr;
     if (GetCapture() == hwnd) ReleaseCapture();
     if (IsWindow(hwnd)) DestroyWindow(hwnd);
 
     DeleteObject(state.font);
     return state.chosen;
+}
+
+bool menuPopupVisible() { return g_activePopup != nullptr && IsWindow(g_activePopup); }
+
+void dismissMenuPopup() {
+    if (g_activePopup && IsWindow(g_activePopup)) PostMessageW(g_activePopup, WM_CLOSE, 0, 0);
 }
 
 MenuProbe probeMenuPopup(const MenuItem *items, int count, const Theme &theme,

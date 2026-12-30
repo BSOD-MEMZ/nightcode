@@ -55,52 +55,76 @@ bool extensionAllowed(const fs::path &path, const std::vector<std::string> &allo
     return false;
 }
 
-// Maps a file into memory; the view is released by MappedFile's destructor.
-class MappedFile {
+// Reads a file for scanning. Small files (the overwhelming majority in a source
+// tree) go through one buffered ReadFile into a per-worker buffer; creating a
+// file mapping and a view per 4 KB header costs more than the scan itself. Large
+// files are still mapped so they are not copied.
+class FileReader {
 public:
-    MappedFile() = default;
-    ~MappedFile() { close(); }
-    MappedFile(const MappedFile &) = delete;
-    MappedFile &operator=(const MappedFile &) = delete;
+    FileReader() = default;
+    ~FileReader() { close(); }
+    FileReader(const FileReader &) = delete;
+    FileReader &operator=(const FileReader &) = delete;
 
-    bool open(const std::wstring &path) {
-        file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file_ == INVALID_HANDLE_VALUE) return false;
+    bool open(const std::wstring &path, size_t maxSize) {
+        close();
+        handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
 
         LARGE_INTEGER size{};
-        if (!GetFileSizeEx(file_, &size) || size.QuadPart <= 0) {
+        if (!GetFileSizeEx(handle_, &size) || size.QuadPart <= 0 ||
+            static_cast<uintmax_t>(size.QuadPart) > maxSize) {
             close();
             return false;
         }
         size_ = static_cast<size_t>(size.QuadPart);
 
-        mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (size_ <= kSmallFileLimit) {
+            buffer_.resize(size_);
+            size_t done = 0;
+            while (done < size_) {
+                DWORD read = 0;
+                const DWORD want = static_cast<DWORD>(std::min<size_t>(size_ - done, 1u << 30));
+                if (!ReadFile(handle_, buffer_.data() + done, want, &read, nullptr) || read == 0) {
+                    close();
+                    return false;
+                }
+                done += read;
+            }
+            data_ = buffer_.data();
+            return true;
+        }
+
+        mapping_ = CreateFileMappingW(handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!mapping_) {
             close();
             return false;
         }
-        data_ = static_cast<const char *>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
-        if (!data_) {
+        view_ = static_cast<const char *>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
+        if (!view_) {
             close();
             return false;
         }
+        data_ = view_;
         return true;
     }
 
     void close() {
-        if (data_) {
-            UnmapViewOfFile(data_);
-            data_ = nullptr;
+        if (view_) {
+            UnmapViewOfFile(view_);
+            view_ = nullptr;
         }
         if (mapping_) {
             CloseHandle(mapping_);
             mapping_ = nullptr;
         }
-        if (file_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(file_);
-            file_ = INVALID_HANDLE_VALUE;
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
         }
+        data_ = nullptr;
         size_ = 0;
     }
 
@@ -108,10 +132,13 @@ public:
     size_t size() const { return size_; }
 
 private:
-    HANDLE file_ = INVALID_HANDLE_VALUE;
+    static constexpr size_t kSmallFileLimit = 128u * 1024u;
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
     HANDLE mapping_ = nullptr;
+    const char *view_ = nullptr;
     const char *data_ = nullptr;
     size_t size_ = 0;
+    std::string buffer_;
 };
 
 // Finds every occurrence of `needle` in `haystack`. Calls `onMatch(offset)` for each hit.
@@ -123,43 +150,69 @@ void scanLiteral(const char *haystack, size_t size, const std::string &needle,
 
     const auto &foldTable = fold();
     const unsigned char first = static_cast<unsigned char>(needle[0]);
+    const size_t last = size - n;
 
-    size_t pos = 0;
-    while (pos + n <= size) {
-        // Fast skip: find the first byte, case-folded when needed.
-        if (caseSensitive) {
-            const char *hit = static_cast<const char *>(memchr(haystack + pos, first, size - pos - n + 1));
+    if (caseSensitive) {
+        size_t pos = 0;
+        while (pos <= last) {
+            const char *hit = static_cast<const char *>(
+                memchr(haystack + pos, first, last - pos + 1));
             if (!hit) return;
             pos = static_cast<size_t>(hit - haystack);
-        } else {
-            size_t k = pos;
-            while (k + n <= size && foldTable.map[static_cast<unsigned char>(haystack[k])] !=
-                                       foldTable.map[first]) {
-                ++k;
-            }
-            if (k + n > size) return;
-            pos = k;
-        }
-
-        bool equal = true;
-        if (caseSensitive) {
-            equal = memcmp(haystack + pos, needle.data(), n) == 0;
-        } else {
-            for (size_t k = 0; k < n; ++k) {
-                if (foldTable.map[static_cast<unsigned char>(haystack[pos + k])] !=
-                    foldTable.map[static_cast<unsigned char>(needle[k])]) {
-                    equal = false;
-                    break;
+            const bool equal = n == 1 || memcmp(haystack + pos, needle.data(), n) == 0;
+            if (equal && wholeWord) {
+                if (pos > 0 && isWordByte(static_cast<unsigned char>(haystack[pos - 1]))) {
+                    pos += 1;
+                    continue;
+                }
+                if (pos + n < size && isWordByte(static_cast<unsigned char>(haystack[pos + n]))) {
+                    pos += 1;
+                    continue;
                 }
             }
+            if (equal && !onMatch(pos)) return;
+            pos += equal ? n : 1;
         }
+        return;
+    }
 
+    // Case-insensitive: fold the needle once, then skip through the haystack with
+    // memchr for both cases of the first byte. The old byte-at-a-time fold loop
+    // ran on every byte of every file; memchr is vectorised.
+    std::string foldedNeedle(n, '\0');
+    for (size_t k = 0; k < n; ++k) {
+        foldedNeedle[k] = static_cast<char>(foldTable.map[static_cast<unsigned char>(needle[k])]);
+    }
+    const unsigned char lowerFirst = foldTable.map[first];
+    const unsigned char upperFirst = (lowerFirst >= 'a' && lowerFirst <= 'z')
+                                         ? static_cast<unsigned char>(lowerFirst - 'a' + 'A')
+                                         : lowerFirst;
+    size_t pos = 0;
+    while (pos <= last) {
+        const size_t span = last - pos + 1;
+        const char *low = static_cast<const char *>(memchr(haystack + pos, lowerFirst, span));
+        const char *up = upperFirst != lowerFirst
+                             ? static_cast<const char *>(memchr(haystack + pos, upperFirst, span))
+                             : nullptr;
+        const char *hit = !low ? up : (!up ? low : (low < up ? low : up));
+        if (!hit) return;
+        pos = static_cast<size_t>(hit - haystack);
+
+        bool equal = true;
+        for (size_t k = 1; k < n; ++k) {
+            if (foldTable.map[static_cast<unsigned char>(haystack[pos + k])] !=
+                static_cast<unsigned char>(foldedNeedle[k])) {
+                equal = false;
+                break;
+            }
+        }
         if (equal && wholeWord) {
             if (pos > 0 && isWordByte(static_cast<unsigned char>(haystack[pos - 1]))) equal = false;
-            if (pos + n < size && isWordByte(static_cast<unsigned char>(haystack[pos + n])))
+            if (equal && pos + n < size &&
+                isWordByte(static_cast<unsigned char>(haystack[pos + n]))) {
                 equal = false;
+            }
         }
-
         if (equal && !onMatch(pos)) return;
         pos += equal ? n : 1; // a replacement cannot consume the same bytes twice
     }
@@ -168,11 +221,8 @@ void scanLiteral(const char *haystack, size_t size, const std::string &needle,
 }  // namespace
 
 bool looksBinary(const char *data, size_t size) {
-    size_t limit = std::min<size_t>(size, 8192);
-    for (size_t i = 0; i < limit; ++i) {
-        if (data[i] == '\0') return true;
-    }
-    return false;
+    const size_t limit = std::min<size_t>(size, 8192);
+    return memchr(data, '\0', limit) != nullptr;
 }
 
 void lineAndColumn(const char *data, size_t size, size_t offset, int *line, int *column) {
@@ -204,6 +254,15 @@ std::string linePreview(const char *data, size_t size, size_t offset, size_t cap
     return std::string(data + start, length);
 }
 
+namespace {
+std::vector<std::wstring> collectSearchFiles(const SearchRequest &request,
+                                            std::atomic<bool> *cancel, bool *cancelled);
+}
+bool buildRegex(const SearchRequest &request, std::regex *re);
+bool searchBufferCompiled(const SearchRequest &request, const std::wstring &path,
+                          std::string_view text, std::vector<SearchMatch> *matches, size_t limit,
+                          const std::regex *compiled);
+
 SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel) {
     using clock = std::chrono::steady_clock;
     const auto started = clock::now();
@@ -211,37 +270,12 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
     SearchResult result;
 
     // 1. Collect candidate files.
-    std::vector<std::wstring> files;
-    std::error_code ec;
-    fs::recursive_directory_iterator it(
-        request.root, fs::directory_options::skip_permission_denied, ec);
-    if (ec) return result;
-
-    for (; it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) break;
-        if (cancel && cancel->load(std::memory_order_relaxed)) {
-            result.cancelled = true;
-            return result;
-        }
-        const auto &entry = *it;
-        std::error_code entryEc;
-        if (entry.is_directory(entryEc)) {
-            const std::wstring name = entry.path().filename().wstring();
-            if (!request.includeHidden && (name == L".git" || name == L"node_modules" ||
-                                           name == L".vs" || name == L"build")) {
-                it.disable_recursion_pending();
-            }
-            continue;
-        }
-        if (!entry.is_regular_file(entryEc)) continue;
-
-        if (!extensionAllowed(entry.path(), request.includeExtensions)) continue;
-
-        uintmax_t size = entry.file_size(entryEc);
-        if (entryEc || size == 0 || size > request.maxFileSize) continue;
-
-        if (!request.acceptPath || request.acceptPath(entry.path().native()))
-            files.push_back(entry.path().wstring());
+    bool cancelledDuringWalk = false;
+    std::vector<std::wstring> files = collectSearchFiles(request, cancel, &cancelledDuringWalk);
+    if (cancelledDuringWalk) {
+        result.cancelled = true;
+        result.elapsedMs = std::chrono::duration<double, std::milli>(clock::now() - started).count();
+        return result;
     }
 
     if (files.empty()) {
@@ -258,32 +292,52 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
     std::atomic<int> scanned{0};
     std::atomic<int> matched{0};
     std::atomic<bool> truncated{false};
+    std::atomic<bool> badPattern{false};
+    constexpr size_t kBatch = 16;  // claim files in batches to cut atomic traffic
 
     auto worker = [&](unsigned workerId) {
-        MappedFile mapped;
+        // Compile the regex once per worker instead of once per file. The old
+        // path rebuilt std::regex inside searchBuffer() for every candidate,
+        // which dominated regex searches over large trees.
+        std::regex workerRegex;
+        const bool regexRequested = request.useRegex && !request.query.empty();
+        if (regexRequested && !buildRegex(request, &workerRegex)) {
+            badPattern.store(true, std::memory_order_relaxed);
+            return;
+        }
+        const std::regex *compiled = regexRequested ? &workerRegex : nullptr;
+
+        FileReader reader;
+        auto &out = perWorker[workerId];
         for (;;) {
             if (cancel && cancel->load(std::memory_order_relaxed)) return;
-            const size_t index = nextIndex.fetch_add(1, std::memory_order_relaxed);
-            if (index >= files.size()) return;
             if (truncated.load(std::memory_order_relaxed)) return;
+            const size_t batchStart = nextIndex.fetch_add(kBatch, std::memory_order_relaxed);
+            if (batchStart >= files.size()) return;
+            const size_t batchEnd = std::min(batchStart + kBatch, files.size());
+            for (size_t index = batchStart; index < batchEnd; ++index) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) return;
+                if (truncated.load(std::memory_order_relaxed)) return;
+                const std::wstring &path = files[index];
+                if (!reader.open(path, request.maxFileSize)) continue;
+                const char *data = reader.data();
+                const size_t size = reader.size();
+                scanned.fetch_add(1, std::memory_order_relaxed);
 
-            const std::wstring &path = files[index];
-            if (!mapped.open(path)) continue;
-            const char *data = mapped.data();
-            const size_t size = mapped.size();
-            scanned.fetch_add(1, std::memory_order_relaxed);
+                if (looksBinary(data, size)) {
+                    reader.close();
+                    continue;
+                }
 
-            if (looksBinary(data, size)) {
-                mapped.close();
-                continue;
+                const size_t previous = out.size();
+                if (!searchBufferCompiled(request, path, {data, size}, &out, request.maxResults,
+                                          compiled)) {
+                    return;
+                }
+                if (out.size() >= request.maxResults) truncated.store(true, std::memory_order_relaxed);
+                if (out.size() != previous) matched.fetch_add(1, std::memory_order_relaxed);
+                reader.close();
             }
-
-            auto &out = perWorker[workerId];
-            const size_t previous = out.size();
-            if (!searchBuffer(request, path, {data, size}, &out, request.maxResults)) return;
-            if (out.size() >= request.maxResults) truncated.store(true, std::memory_order_relaxed);
-            if (out.size() != previous) matched.fetch_add(1, std::memory_order_relaxed);
-            mapped.close();
         }
     };
 
@@ -291,6 +345,11 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
     threads.reserve(workers);
     for (unsigned i = 0; i < workers; ++i) threads.emplace_back(worker, i);
     for (auto &t : threads) t.join();
+
+    if (badPattern.load()) {
+        result.elapsedMs = std::chrono::duration<double, std::milli>(clock::now() - started).count();
+        return result;
+    }
 
     size_t total = 0;
     for (auto &v : perWorker) total += v.size();
@@ -313,25 +372,40 @@ SearchResult findInFiles(const SearchRequest &request, std::atomic<bool> *cancel
 
 namespace {
 using RegexMatch = std::match_results<const char *>;
+}  // namespace
+
+bool buildRegex(const SearchRequest &request, std::regex *re) {
+    if (!request.useRegex || request.query.empty()) return true;
+    std::string pattern = request.query;
+    if (request.wholeWord) pattern = "\\b(?:" + pattern + ")\\b";
+    auto flags = std::regex::ECMAScript;
+    if (!request.caseSensitive) flags |= std::regex::icase;
+    try {
+        *re = std::regex(pattern, flags);
+    } catch (const std::regex_error &) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
 
 template<class Record>
-bool scanMatches(const SearchRequest &request, const char *data, size_t size, Record record) {
+bool scanMatches(const SearchRequest &request, const char *data, size_t size, Record record,
+                 const std::regex *compiled) {
     if (request.query.empty()) return true;
 
     if (request.useRegex) {
-        std::string pattern = request.query;
-        if (request.wholeWord) pattern = "\\b(?:" + pattern + ")\\b";
-        auto flags = std::regex::ECMAScript;
-        if (!request.caseSensitive) flags |= std::regex::icase;
-        try {
-            const std::regex re(pattern, flags);
-            if (size == 0) return true;
-            for (std::cregex_iterator it(data, data + size, re), end; it != end; ++it) {
-                if (!record(static_cast<size_t>(it->position()), static_cast<size_t>(it->length()),
-                            &*it)) break;
-            }
-        } catch (const std::regex_error &) {
-            return false;
+        std::regex local;
+        const std::regex *re = compiled;
+        if (!re) {
+            if (!buildRegex(request, &local)) return false;
+            re = &local;
+        }
+        if (size == 0) return true;
+        for (std::cregex_iterator it(data, data + size, *re), end; it != end; ++it) {
+            if (!record(static_cast<size_t>(it->position()), static_cast<size_t>(it->length()),
+                        &*it)) break;
         }
         return true;
     }
@@ -348,11 +422,17 @@ bool findMatchesInBuffer(const SearchRequest &request, const char *data, size_t 
     return scanMatches(request, data, size, [&](size_t pos, size_t len, const RegexMatch *) {
         if (out->size() < maxMatches) out->emplace_back(pos, len);
         return out->size() < maxMatches;
-    });
+    }, nullptr);
 }
 
 bool searchBuffer(const SearchRequest &request, const std::wstring &path, std::string_view text,
                   std::vector<SearchMatch> *matches, size_t limit) {
+    return searchBufferCompiled(request, path, text, matches, limit, nullptr);
+}
+
+bool searchBufferCompiled(const SearchRequest &request, const std::wstring &path,
+                          std::string_view text, std::vector<SearchMatch> *matches, size_t limit,
+                          const std::regex *compiled) {
     size_t cursor = 0, lineStart = 0;
     int line = 1;
     const size_t first = matches->size();
@@ -385,7 +465,7 @@ bool searchBuffer(const SearchRequest &request, const std::wstring &path, std::s
         } else m.captures.emplace_back(text.substr(pos, len));
         matches->push_back(std::move(m));
         return matches->size() < limit;
-    });
+    }, compiled);
 }
 
 namespace {
@@ -566,7 +646,14 @@ ReplaceResult replaceInFiles(const SearchRequest &request, const std::string &re
     if (cancelled) return result;
 
     std::vector<SearchMatch> hits;
-    if (!searchBuffer(request, {}, {}, &hits, 0)) {
+    std::regex replaceRegex;
+    const bool regexRequested = request.useRegex && !request.query.empty();
+    if (regexRequested && !buildRegex(request, &replaceRegex)) {
+        result.patternInvalid = true;
+        return result;
+    }
+    const std::regex *compiled = regexRequested ? &replaceRegex : nullptr;
+    if (!searchBufferCompiled(request, {}, {}, &hits, 0, compiled)) {
         result.patternInvalid = true;
         return result;
     }
@@ -574,7 +661,7 @@ ReplaceResult replaceInFiles(const SearchRequest &request, const std::string &re
         std::string text;
         if (!readWholeFileBytes(path, &text) || looksBinary(text.data(), text.size())) continue;
         hits.clear();
-        if (!searchBuffer(request, path, text, &hits, request.maxResults + 1) ||
+        if (!searchBufferCompiled(request, path, text, &hits, request.maxResults + 1, compiled) ||
             hits.size() > request.maxResults) {
             result.failed.push_back(path);
             continue;

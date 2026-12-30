@@ -17244,6 +17244,14 @@ int tabIndexForEditor(HWND editor) {
 
 constexpr UINT_PTR kTouchInertiaTimer = 45;
 
+// A touch tap/context-menu request is replayed asynchronously. Running the
+// replayed WM_LBUTTONDOWN (which opens a modal menu) inside the WM_TOUCH handler
+// leaves Windows routing the next touch nowhere: the popup never receives
+// WM_TOUCH while the owner is still inside its touch handler. Posting the replay
+// lets the touch handler return first, so the menu popup gets its own touches.
+constexpr UINT kTouchTapMessage = WM_APP + 0x350;
+constexpr UINT kTouchContextMenuMessage = WM_APP + 0x351;
+
 struct TouchTargetState {
     HWND hwnd = nullptr;
     nc::TouchGesture gesture;
@@ -17327,10 +17335,9 @@ void shellTouchPan(TouchTargetState &state, int dy) {
 void shellTouchTap(POINT pt) {
     // A tap is a click. The second tap of a double tap needs no extra message:
     // the shell's double-click behaviours (the split sash reset) are timed in the
-    // WM_LBUTTONDOWN handler itself.
-    const LPARAM at = MAKELPARAM(pt.x, pt.y);
-    SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, at);
-    SendMessageW(g_main, WM_LBUTTONUP, 0, at);
+    // WM_LBUTTONDOWN handler itself. Post it so a menu opened by the click runs
+    // its modal loop outside this WM_TOUCH handler (see kTouchTapMessage).
+    PostMessageW(g_main, kTouchTapMessage, 0, MAKELPARAM(pt.x, pt.y));
 }
 
 // Finger down moves the content down: the editor scrolls up. Scintilla scrolls by
@@ -17450,14 +17457,16 @@ void applyTouchEvents(HWND hwnd, TouchTargetState &state,
                 }
                 // --touch-check cannot open a modal menu and keep running.
                 if (g_touchCheck) break;
+                // Open the menu after this WM_TOUCH handler returns; a modal
+                // popup opened inside it would never receive further touches.
                 if (editor) {
                     POINT screen{event.x, event.y};
                     ClientToScreen(hwnd, &screen);
-                    showEditorContextMenu(screen);
+                    PostMessageW(g_main, kTouchContextMenuMessage, 1,
+                                 MAKELPARAM(screen.x, screen.y));
                 } else {
-                    const LPARAM at = MAKELPARAM(event.x, event.y);
-                    SendMessageW(g_main, WM_RBUTTONDOWN, MK_RBUTTON, at);
-                    SendMessageW(g_main, WM_RBUTTONUP, 0, at);
+                    PostMessageW(g_main, kTouchContextMenuMessage, 0,
+                                 MAKELPARAM(event.x, event.y));
                 }
                 // Both menus run their own message loop and take the remaining
                 // touches themselves, so this gesture can never see its own Up.
@@ -18070,6 +18079,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     // child gets its own WM_TOUCH and no promoted mouse drag: the finger scrolls
     // and a tap is replayed as the click Scintilla expects.
     if (msg == WM_TOUCH) {
+        if (nc::menuPopupVisible()) {
+            nc::dismissMenuPopup();
+            return 0;
+        }
         handleTouchMessage(hwnd, wParam, lParam);
         return 0;
     }
@@ -20881,8 +20894,32 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TOUCH:
+            // A finger outside an open menu belongs to the menu, not the control
+            // underneath: dismiss the popup and swallow the touch.
+            if (nc::menuPopupVisible()) {
+                nc::dismissMenuPopup();
+                return 0;
+            }
             handleTouchMessage(hwnd, wParam, lParam);
             return 0;
+        case kTouchTapMessage: {
+            // Replayed tap: synchronous click, but now outside WM_TOUCH so a menu
+            // opened by the click can receive the touches that follow.
+            SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lParam);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, lParam);
+            return 0;
+        }
+        case kTouchContextMenuMessage: {
+            const POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (wParam) {
+                showEditorContextMenu(at);
+            } else {
+                const LPARAM p = MAKELPARAM(at.x, at.y);
+                SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, p);
+                SendMessageW(hwnd, WM_RBUTTONUP, 0, p);
+            }
+            return 0;
+        }
         case nc::kAiReadDocMessage:
             handleAiReadDocument(reinterpret_cast<nc::AiDocRequest *>(lParam));
             return 0;
@@ -27337,6 +27374,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             const nc::TouchPoint shellUp =
                 point(1, activityX, activityY, nc::TouchPoint::Phase::Up);
             dispatchTouch(g_main, &shellUp, 1, clock);
+            // The replayed click is posted (see kTouchTapMessage); drain it so the
+            // probe observes the same result a live message loop would.
+            MSG pending{};
+            while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+                if (pending.message == WM_QUIT) break;
+                TranslateMessage(&pending);
+                DispatchMessageW(&pending);
+            }
             shellTapOk = g_activityIndex == 1 && g_showingResults;
         }
 

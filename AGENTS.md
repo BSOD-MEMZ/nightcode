@@ -508,6 +508,16 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `findInFiles()` scans with and what `replaceInFiles()` rewrites with. Two copies of
   the matching rules is how "replace" starts touching bytes the result tree never
   showed.
+- **Compile the regex once, not once per file.** `buildRegex()` runs per worker (and in
+  `searchBuffer` / `replaceInFiles` once per call) and `searchBufferCompiled()` takes the
+  compiled `std::regex*`. Rebuilding it inside `scanMatches` for every file made regex
+  searches over a tree spend most of their time in `std::regex` construction.
+- **Small files are read, not mapped.** `FileReader` uses one buffered `ReadFile` into a
+  per-worker buffer for files <= 128 KB and only maps larger files; mapping every 4 KB
+  source file paid a `CreateFileMapping` + `MapViewOfFile` pair per file.
+- **Literal search skips with `memchr`.** Case-insensitive search does two `memchr` scans
+  (lower + upper first byte) and pre-folds the needle once; never fold the haystack byte
+  by byte in the skip loop. Workers claim files in batches of 16.
 - **`WM_COMMAND` carries two different things.** A menu command has
   `LOWORD(wParam) != 0` and `HIWORD(wParam) <= 1`; an `EN_CHANGE` from a child `EDIT`
   has `LOWORD == 0` and `HIWORD == EN_CHANGE`. Dispatching on `LOWORD` first ran
@@ -931,10 +941,22 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   phantom finger; the next tap is then read as a two-finger pinch and silently does
   nothing. Two guards: the ContextMenu branch cancels the gesture after opening the menu,
   and `TouchGesture::down` drops fingers that have been silent for `holdDelayMs`.
-  `MenuPopup` now **does** call `RegisterTouchWindow` and handles `WM_TOUCH` itself
-  (tap down highlights a row, tap up commits), because promotion is off for a window that
-  holds mouse capture and a finger could otherwise not pick a menu item at all. The other
+  `MenuPopup` calls `RegisterTouchWindow(hwnd, TWF_WANTPALM)` and handles `WM_TOUCH`
+  itself (tap down highlights, tap up commits the row the finger landed on). The other
   popups (find bar, palette) stay unregistered so their EDIT fields keep promoted input.
+- **Never open a modal menu inside a `WM_TOUCH` handler.** Windows stops delivering
+  further touches to the new popup until the owner's `WM_TOUCH` handler returns, so the
+  menu opened by a tap could not be tapped at all. `shellTouchTap` posts
+  `kTouchTapMessage` and the context-menu branches post `kTouchContextMenuMessage`; the
+  replayed click/menu then runs on the normal message loop. Two follow-ons: the popup
+  ignores touch-promoted mouse messages (`GetMessageExtraInfo` signature 0xFF515700, bit
+  0x80 = touch) for 300 ms after opening so the opening tap's promoted click does not
+  dismiss it, and while a popup is visible the shell's `WM_TOUCH` dismisses it instead of
+  clicking through.
+- **The menu popup paints into an offscreen backbuffer** (`State::backDc`) and presents
+  one `BitBlt` per frame; direct painting plus the 16 ms layered fade timer is what tore
+  the menu even with the Direct2D shell renderer. `WM_ERASEBKGND` returns 1 and
+  `SetWindowRgn` uses `bRedraw = FALSE` so no half-composed frame reaches the screen.
 - **A GDI popup must select its font before drawing text.** `menupopup.cpp` created the
   menu font and used it for measuring, but never called `SelectObject` in `paint()`, so
   every `DrawTextW` fell through to the DC's default bitmap System face — the whole menu

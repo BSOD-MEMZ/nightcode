@@ -29,6 +29,15 @@ struct MenuItem {
 int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
                   const Theme &theme, const std::wstring &assetDir = L"");
 
+// True while a menu popup is running its modal loop. The shell checks this from
+// its touch handler so a finger landing outside the menu dismisses it instead of
+// clicking the control behind it.
+bool menuPopupVisible();
+
+// Asks the active popup (if any) to close on the next loop iteration. Safe to
+// call from a touch handler on the UI thread.
+void dismissMenuPopup();
+
 // Measures the popup before it is shown, with the owner DPI and the same font
 // and layout the modal popup uses. A caller that has to run VS Code's layout2d()
 // anchor math (the activity-bar Manage menu) needs the size first.
