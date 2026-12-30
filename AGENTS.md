@@ -313,7 +313,11 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `COLORREF` (0x00BBGGRR) against a DIB pixel (0x00RRGGBB), i.e. it proved nothing. `--preview-check` wheel-scrolls the open Markdown preview 40
   steps and writes `build\preview-check.txt` (`preview= layouts= paints= ms=`), which is how
   the preview cache is measured (`NIGHTCODE_NO_MD_CACHE=1` restores the old per-paint
-  re-layout, ≈63× slower in the 3 200-line test document). `NIGHTCODE_NO_MINIMAP=1` disables
+  re-layout, ≈63× slower in the 3 200-line test document). The cached paint's
+  `clipTop`/`clipBottom` are document coordinates (`scroll_ - paddingTop`) and must be
+  compared with `block.y`, not `y + block.y`; adding the paint translation skipped the
+  visible blocks once scrolled past ~1.5 screens, which showed as a blank preview when
+  flicking fast. `NIGHTCODE_NO_MINIMAP=1` disables
   the minimap so a layout regression can be bisected.
   `--settings-check` writes `build\settings-check.txt` (resolved settings, every tab's
   tabSize/insertSpaces and what Scintilla actually received); `--fold-check` folds everything
@@ -973,6 +977,14 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   touch path scrolled. `isTouchPromotedMouseInput()` (false inside `TouchReplayGuard`,
   used around every synthetic click replay) guards the shell proc, editor subclass and
   every panel; real mouse and pen still pass.
+- **Touch text selection handles** (`NC_TouchSelectionHandle`, two tiny child windows of
+  the shell above the Scintilla child): double tap or long press on a word in the editor
+  selects it and shows a round knob under each endpoint; dragging a knob moves that end
+  (screen point is offset back by the knob's stem/outward offset before
+  `SCI_POSITIONFROMPOINTCLOSE`). Knobs are only shown by touch paths — mouse clicks hide
+  them (`mainProc` / `editorSubclass`), and the `kTouchSelectionTimer` (60 ms, id 64)
+  repositions them while the editor scrolls and hides them when the selection collapses.
+  The two knobs are pulled half a knob outward so a short word's handles do not overlap.
 - **Never open a modal menu inside a `WM_TOUCH` handler.** Windows stops delivering
   further touches to the new popup until the owner's `WM_TOUCH` handler returns, so the
   menu opened by a tap could not be tapped at all. `shellTouchTap` posts

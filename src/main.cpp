@@ -17243,6 +17243,9 @@ int tabIndexForEditor(HWND editor) {
 // The gesture rules (and why they look like this) are in touch.hpp.
 
 constexpr UINT_PTR kTouchInertiaTimer = 45;
+bool g_touchSelectionActive = false;
+void updateTouchSelectionHandles();
+void hideTouchSelectionHandles(bool clearActive);
 
 // A touch tap/context-menu request is replayed asynchronously. Running the
 // replayed WM_LBUTTONDOWN (which opens a modal menu) inside the WM_TOUCH handler
@@ -17368,6 +17371,322 @@ void editorTouchScroll(HWND editor, TouchTargetState &state, int dx, int dy) {
     }
     const Layout layout = computeLayout(g_main);
     InvalidateRect(g_main, &layout.scrollbar, FALSE);
+    if (g_touchSelectionActive) updateTouchSelectionHandles();
+}
+
+// ---------------------------------------------------- touch selection handles
+//
+// Word/VS Code touch model: a touch selection (double tap or long press on a
+// word) puts a round handle under each end of the selection; dragging a handle
+// moves that end. Handles are only created/shown by the touch paths, so a mouse
+// selection never shows them. They are tiny child windows of the shell above
+// the Scintilla child (the shell paint clips the editor out, so it cannot draw
+// over Scintilla itself).
+
+constexpr UINT_PTR kTouchSelectionTimer = 64;
+
+HWND g_touchHandleStart = nullptr;
+HWND g_touchHandleEnd = nullptr;
+int g_touchHandleDragRole = 0;      // 0 = none, 1 = start, 2 = end
+int g_touchHandleFixedPos = -1;     // the endpoint that stays put while dragging
+bool g_touchHandleMouseDrag = false;
+bool g_touchHandlePointerSeen = false;
+UINT32 g_touchHandlePointerId = 0;
+int g_touchHandleShapedDpi = 0;
+
+void updateTouchSelectionHandles();
+
+int touchHandleDiameter() { return S(22); }
+int touchHandleStemHeight() { return S(5); }
+int touchHandleWindowWidth() { return touchHandleDiameter() + S(4); }
+int touchHandleWindowHeight() { return touchHandleStemHeight() + touchHandleDiameter() + S(4); }
+
+void shapeTouchHandle(HWND hwnd) {
+    if (!hwnd) return;
+    const int d = touchHandleDiameter();
+    const int stem = touchHandleStemHeight();
+    const int w = touchHandleWindowWidth();
+    const int left = S(2);
+    const int top = stem + S(2);
+    HRGN circle = CreateEllipticRgn(left, top, left + d, top + d);
+    HRGN bar = CreateRectRgn(w / 2 - S(1), 0, w / 2 + S(1), top + d / 2);
+    if (circle && bar) {
+        CombineRgn(circle, circle, bar, RGN_OR);
+        SetWindowRgn(hwnd, circle, TRUE);
+    } else if (circle) {
+        SetWindowRgn(hwnd, circle, TRUE);
+    }
+    if (bar) DeleteObject(bar);
+}
+
+void paintTouchHandle(HWND hwnd, HDC dc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    nc::Rgba accent = g_theme.focusBorder;
+    if (accent.a == 0) accent = g_theme.buttonBackground;
+    HBRUSH fill = CreateSolidBrush(RGB(accent.r, accent.g, accent.b));
+    FillRect(dc, &rc, fill);
+    DeleteObject(fill);
+
+    const int d = touchHandleDiameter();
+    const int left = S(2);
+    const int top = touchHandleStemHeight() + S(2);
+    const nc::Rgba edge = g_theme.editorBackground;
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), RGB(edge.r, edge.g, edge.b));
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Ellipse(dc, left, top, left + d, top + d);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+void touchHandleDragToScreen(POINT screen) {
+    if (!g_editor || g_touchHandleDragRole == 0 || g_touchHandleFixedPos < 0) return;
+    POINT pt = screen;
+    MapWindowPoints(HWND_DESKTOP, g_editor, &pt, 1);
+    // The knob hangs below the line and sits slightly outside the endpoint;
+    // undo both offsets so the finger maps to the character under the endpoint.
+    pt.y -= touchHandleStemHeight() + S(2) + touchHandleDiameter() / 2;
+    const int outward = touchHandleDiameter() / 2 - S(1);
+    if (g_touchHandleDragRole == 1) pt.x += outward;
+    else pt.x -= outward;
+    Sci_Position pos = static_cast<Sci_Position>(SendMessageW(
+        g_editor, SCI_POSITIONFROMPOINTCLOSE, static_cast<WPARAM>(pt.x),
+        static_cast<LPARAM>(pt.y)));
+    if (pos < 0) {
+        pos = static_cast<Sci_Position>(SendMessageW(
+            g_editor, SCI_POSITIONFROMPOINT, static_cast<WPARAM>(pt.x),
+            static_cast<LPARAM>(pt.y)));
+    }
+    if (pos < 0) return;
+    if (g_touchHandleDragRole == 1) {
+        SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(pos),
+                     static_cast<LPARAM>(g_touchHandleFixedPos));
+    } else {
+        SendMessageW(g_editor, SCI_SETSEL, static_cast<WPARAM>(g_touchHandleFixedPos),
+                     static_cast<LPARAM>(pos));
+    }
+    updateStatusFromCaret();
+    updateTouchSelectionHandles();
+}
+
+void touchHandleBeginDrag(int role, POINT screen) {
+    if (!g_editor) return;
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) return;
+    g_touchHandleDragRole = role;
+    g_touchHandleFixedPos = static_cast<int>(role == 1 ? end : start);
+    touchHandleDragToScreen(screen);
+}
+
+void touchHandleEndDrag() {
+    g_touchHandleDragRole = 0;
+    g_touchHandleFixedPos = -1;
+    g_touchHandleMouseDrag = false;
+    updateTouchSelectionHandles();
+}
+
+LRESULT CALLBACK touchHandleProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    const int role = static_cast<int>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            if (dc) paintTouchHandle(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_POINTERDOWN: {
+            POINTER_INFO info{};
+            const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
+            if (GetPointerInfo(id, &info) &&
+                (info.pointerType == PT_TOUCH || info.pointerType == PT_PEN)) {
+                g_touchHandlePointerSeen = true;
+                g_touchHandlePointerId = id;
+                touchHandleBeginDrag(role, info.ptPixelLocation);
+            }
+            return 0;
+        }
+        case WM_POINTERUPDATE: {
+            const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
+            if (g_touchHandleDragRole == role && g_touchHandlePointerId == id) {
+                POINTER_INFO info{};
+                if (GetPointerInfo(id, &info)) touchHandleDragToScreen(info.ptPixelLocation);
+            }
+            return 0;
+        }
+        case WM_POINTERUP: {
+            const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
+            if (g_touchHandleDragRole == role && g_touchHandlePointerId == id) {
+                POINTER_INFO info{};
+                if (GetPointerInfo(id, &info)) touchHandleDragToScreen(info.ptPixelLocation);
+                touchHandleEndDrag();
+            }
+            return 0;
+        }
+        case WM_POINTERCAPTURECHANGED:
+            if (g_touchHandleDragRole == role) touchHandleEndDrag();
+            return 0;
+        case WM_LBUTTONDOWN: {
+            if (nc::isTouchPromotedMouseInput()) return 0;
+            POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ClientToScreen(hwnd, &p);
+            g_touchHandleMouseDrag = true;
+            SetCapture(hwnd);
+            touchHandleBeginDrag(role, p);
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            if (g_touchHandleMouseDrag && g_touchHandleDragRole == role) {
+                POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ClientToScreen(hwnd, &p);
+                touchHandleDragToScreen(p);
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (g_touchHandleMouseDrag && g_touchHandleDragRole == role) {
+                ReleaseCapture();
+                touchHandleEndDrag();
+            }
+            return 0;
+        case WM_TOUCH: {
+            if (g_touchHandlePointerSeen) {
+                CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
+                return 0;
+            }
+            const UINT count = LOWORD(wParam);
+            if (count == 0) return 0;
+            TOUCHINPUT input{};
+            if (GetTouchInputInfo(reinterpret_cast<HTOUCHINPUT>(lParam), 1, &input,
+                                  sizeof(TOUCHINPUT))) {
+                POINT screen{TOUCH_COORD_TO_PIXEL(input.x), TOUCH_COORD_TO_PIXEL(input.y)};
+                if (input.dwFlags & TOUCHEVENTF_DOWN) {
+                    touchHandleBeginDrag(role, screen);
+                } else if (input.dwFlags & TOUCHEVENTF_UP) {
+                    if (g_touchHandleDragRole == role) {
+                        touchHandleDragToScreen(screen);
+                        touchHandleEndDrag();
+                    }
+                } else if (g_touchHandleDragRole == role) {
+                    touchHandleDragToScreen(screen);
+                }
+            }
+            CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void ensureTouchHandleWindows() {
+    if (g_touchHandleStart && g_touchHandleEnd) return;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = touchHandleProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"NC_TouchSelectionHandle";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    auto create = [](int role) {
+        HWND hwnd = CreateWindowExW(0, L"NC_TouchSelectionHandle", L"", WS_CHILD, 0, 0, 10, 10,
+                                    g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (hwnd) {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, role);
+            RegisterTouchWindow(hwnd, TWF_WANTPALM);
+        }
+        return hwnd;
+    };
+    if (!g_touchHandleStart) g_touchHandleStart = create(1);
+    if (!g_touchHandleEnd) g_touchHandleEnd = create(2);
+    g_touchHandleShapedDpi = 0;
+}
+
+void updateTouchSelectionHandles() {
+    if (!g_touchSelectionActive || !g_editor || !IsWindowVisible(g_editor)) {
+        if (g_touchSelectionActive) g_touchSelectionActive = false;
+        if (g_touchHandleStart) ShowWindow(g_touchHandleStart, SW_HIDE);
+        if (g_touchHandleEnd) ShowWindow(g_touchHandleEnd, SW_HIDE);
+        KillTimer(g_main, kTouchSelectionTimer);
+        return;
+    }
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) {
+        g_touchSelectionActive = false;
+        if (g_touchHandleStart) ShowWindow(g_touchHandleStart, SW_HIDE);
+        if (g_touchHandleEnd) ShowWindow(g_touchHandleEnd, SW_HIDE);
+        KillTimer(g_main, kTouchSelectionTimer);
+        return;
+    }
+    ensureTouchHandleWindows();
+    if (!g_touchHandleStart || !g_touchHandleEnd) return;
+    if (g_touchHandleShapedDpi != g_dpi) {
+        shapeTouchHandle(g_touchHandleStart);
+        shapeTouchHandle(g_touchHandleEnd);
+        g_touchHandleShapedDpi = g_dpi;
+    }
+
+    RECT client{};
+    GetClientRect(g_editor, &client);
+    const int w = touchHandleWindowWidth();
+    const int h = touchHandleWindowHeight();
+    const int outward = touchHandleDiameter() / 2 - S(1);
+    auto place = [&](HWND hwnd, Sci_Position pos, bool startHandle) {
+        int x = static_cast<int>(
+            SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(pos)));
+        int yTop = static_cast<int>(
+            SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(pos)));
+        const int line = static_cast<int>(SendMessageW(
+            g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(pos), 0));
+        const int lineHeight = static_cast<int>(
+            SendMessageW(g_editor, SCI_TEXTHEIGHT, static_cast<WPARAM>(line), 0));
+        const int yBottom = yTop + lineHeight;
+        // Pull the knobs apart by half a knob so the two handles of a short word
+        // do not sit on top of each other.
+        x += startHandle ? -outward : outward;
+        const int cx = std::clamp(x, 0, std::max(0, static_cast<int>(client.right)));
+        const int top = std::clamp(yBottom + S(2), 0,
+                                   std::max(0, static_cast<int>(client.bottom) - h));
+        POINT p{cx, top};
+        MapWindowPoints(g_editor, g_main, &p, 1);
+        SetWindowPos(hwnd, HWND_TOP, p.x - w / 2, p.y, w, h, SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    };
+    place(g_touchHandleStart, start, true);
+    place(g_touchHandleEnd, end, false);
+    SetTimer(g_main, kTouchSelectionTimer, 60, nullptr);
+}
+
+void showTouchSelectionHandles() {
+    if (!g_editor) return;
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) return;
+    g_touchSelectionActive = true;
+    updateTouchSelectionHandles();
+}
+
+void hideTouchSelectionHandles(bool clearActive) {
+    if (clearActive) g_touchSelectionActive = false;
+    if (g_touchHandleStart) ShowWindow(g_touchHandleStart, SW_HIDE);
+    if (g_touchHandleEnd) ShowWindow(g_touchHandleEnd, SW_HIDE);
+    KillTimer(g_main, kTouchSelectionTimer);
 }
 
 void editorTouchTap(HWND editor, POINT pt, int tapCount) {
@@ -17388,6 +17707,8 @@ void editorTouchTap(HWND editor, POINT pt, int tapCount) {
         SendMessageW(editor, WM_LBUTTONUP, 0, at);
     }
     updateStatusFromCaret();
+    if (tapCount >= 2) showTouchSelectionHandles();
+    else hideTouchSelectionHandles(true);
 }
 
 // One pinch step is one Scintilla zoom point, the same unit Ctrl+= and Ctrl+-
@@ -17455,6 +17776,7 @@ void applyTouchEvents(HWND hwnd, TouchTargetState &state,
                         if (wordEnd > wordStart) {
                             SendMessageW(hwnd, SCI_SETSEL, static_cast<WPARAM>(wordStart),
                                          static_cast<LPARAM>(wordEnd));
+                            if (!g_touchCheck) showTouchSelectionHandles();
                         }
                     }
                 }
@@ -18055,6 +18377,11 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     // handler is scrolling the view; the touch path replays taps itself, so
     // promoted touch mouse input is dropped. Pen and real mouse are untouched.
     if (nc::isTouchMouseMessage(msg) && nc::isTouchPromotedMouseInput()) return 0;
+    // Mouse clicks and hardware typing leave touch-selection mode; the handles
+    // are only for finger-driven selections.
+    if (msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN || msg == WM_CHAR) {
+        hideTouchSelectionHandles(true);
+    }
     if (g_multiDrag == hwnd) {
         if (msg == WM_MOUSEMOVE && (wParam & MK_LBUTTON)) {
             const auto pos = SendMessageW(hwnd, SCI_CHARPOSITIONFROMPOINT, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
@@ -20845,6 +21172,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     // same finger would activate controls a second time (toggle a tree row open
     // and shut again, fire a button twice). Drop it, keep real mouse and pen.
     if (nc::isTouchMouseMessage(msg) && nc::isTouchPromotedMouseInput()) return 0;
+    if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) hideTouchSelectionHandles(true);
     switch (msg) {
         // The window is frameless: the title bar, the menu row and the window
         // buttons are all client-drawn, so there is no system caption to paint.
@@ -21421,6 +21749,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
         case WM_TIMER:
+            if (wParam == kTouchSelectionTimer) {
+                updateTouchSelectionHandles();
+                return 0;
+            }
             if (wParam == gitUi::transferTimer) {
                 gitUi::finishTransfer();
                 return 0;

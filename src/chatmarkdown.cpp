@@ -1540,9 +1540,14 @@ ChatMarkdownResult layoutChatMarkdownCached(HDC dc, ChatMarkdownCache *cache,
     SetBkMode(dc, TRANSPARENT);
     for (const LaidBlock &block : doc.blocks) {
         if (clipBottom > clipTop) {
-            const int blockTop = y + block.y;
-            const int blockBottom = blockTop + std::max<int>(block.height, 1);
-            if (blockBottom < clipTop || blockTop > clipBottom) continue;
+            // clipTop/clipBottom are document coordinates (scroll_ - paddingTop),
+            // the same space as block.y. Adding `y` (the paint translation) here
+            // compared screen coordinates against document ones: once scrolled
+            // past ~1.5 screens the visible blocks fell outside the window and
+            // the preview went blank until the scroll slowed down.
+            const int contentTop = block.y;
+            const int contentBottom = contentTop + std::max<int>(block.height, 1);
+            if (contentBottom <= clipTop || contentTop >= clipBottom) continue;
         }
         if (block.type == ChatBlock::Type::Image) {
             const ImageData *image =
