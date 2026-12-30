@@ -717,6 +717,8 @@ enum class Str {
     NewGlobalSnippetsFile,
     SnippetsPickPlaceholder,
     SnippetFileNamePrompt,
+    // Touch selection floating toolbar (Android-style text field actions).
+    Delete,
     Count
 };
 

@@ -979,12 +979,27 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   every panel; real mouse and pen still pass.
 - **Touch text selection handles** (`NC_TouchSelectionHandle`, two tiny child windows of
   the shell above the Scintilla child): double tap or long press on a word in the editor
-  selects it and shows a round knob under each endpoint; dragging a knob moves that end
-  (screen point is offset back by the knob's stem/outward offset before
-  `SCI_POSITIONFROMPOINTCLOSE`). Knobs are only shown by touch paths — mouse clicks hide
-  them (`mainProc` / `editorSubclass`), and the `kTouchSelectionTimer` (60 ms, id 64)
-  repositions them while the editor scrolls and hides them when the selection collapses.
-  The two knobs are pulled half a knob outward so a short word's handles do not overlap.
+  selects it and shows a round knob on each endpoint; dragging a knob moves that end
+  (screen point is offset back by the knob's stem/anchor offset before
+  `SCI_POSITIONFROMPOINTCLOSE`). Knobs are centred **exactly** on `POINTXFROMPOSITION` of
+  start/end — never shifted horizontally. When both would sit on the same display line
+  closer than one knob apart (a short word), the **left/start handle flips above the line**
+  (knob above, stem down) and the **right/end handle stays below**, like Android; the
+  above/below orientation is locked for the duration of a drag so a handle never swaps
+  sides mid-drag and jumps the endpoint. Knobs are only shown by touch paths — mouse
+  clicks hide them (`mainProc` / `editorSubclass`), and `kTouchSelectionTimer` (60 ms,
+  id 64) repositions them while scrolling.
+- **Touch floating selection toolbar** (`NC_TouchSelectionToolbar`, child window of the
+  shell): Android-textfield-style pill with Select All / Copy / Cut / Delete (Cut/Delete
+  omitted when `SCI_GETREADONLY`) and a `…` overflow button that opens the full editor
+  context menu. Shown after a touch selection appears and whenever a handle is released
+  (hidden while a handle is dragged); positioned above the first selected line (below
+  handles) or below the last, and stays hidden rather than cover selected text when
+  neither side fits. Copy/Cut/Delete are immediate; `…` posts `kTouchContextMenuMessage`
+  out of the touch handler and re-shows the bar on close. Its menu anchor must lie
+  **inside** the selection: `showEditorContextMenu` calls `SCI_GOTOPOS` on its anchor
+  when that point is outside `[selStart, selEnd]`, which collapses the selection. Labels
+  come from `nc::T` (`nc::Str::Delete` was appended before `Str::Count`).
 - **Never open a modal menu inside a `WM_TOUCH` handler.** Windows stops delivering
   further touches to the new popup until the owner's `WM_TOUCH` handler returns, so the
   menu opened by a tap could not be tapped at all. `shellTouchTap` posts
@@ -1330,8 +1345,9 @@ so the cheap path stays an opt-in env var rather than a silent flip.
 - Touch: the editor, explorer list/graph, chrome, chat, terminal, Markdown preview, hex/image
   viewers and title menus respond to a finger: tap, 700 ms hold (word selected, then the
   context menu), two-finger tap (context menu), drag-to-scroll with release inertia,
-  pinch-to-zoom, double-tap word selection. The panels share `src/touchwin.*`. Still missing:
-  selection handles / drag-to-extend selection, minimap touch, touch-dragging the scrollbar
+  pinch-to-zoom, double-tap word selection with endpoint handles and the floating selection
+  toolbar. The panels share `src/touchwin.*`. Still missing:
+  minimap touch, touch-dragging the scrollbar
   slider, and pinch on the chat/terminal/preview (no zoom state there).
 - Dialogs: the widget covers message + detail, an optional choice list (checkbox for
   `multi_select`, radio behaviour for single select, with a dimmed per-option description) and

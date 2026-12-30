@@ -17393,23 +17393,66 @@ bool g_touchHandleMouseDrag = false;
 bool g_touchHandlePointerSeen = false;
 UINT32 g_touchHandlePointerId = 0;
 int g_touchHandleShapedDpi = 0;
+bool g_touchHandleStartAbove = false;
+bool g_touchHandleShapedAbove = false;
+
+// Floating selection toolbar (Android-style text field toolbar): a small pill
+// above the selection with Select All / Copy / Cut / Delete and a "..." button
+// that opens the full editor context menu. It is a child of the shell so it
+// travels with the window, never covers the selected text and never takes
+// activation away from the editor.
+enum SelectionToolbarAction {
+    kToolbarSelectAll = 0,
+    kToolbarCopy,
+    kToolbarCut,
+    kToolbarDelete,
+    kToolbarMore,
+};
+
+HWND g_touchToolbar = nullptr;
+bool g_touchToolbarWanted = false;
+bool g_touchToolbarShown = false;
+bool g_touchToolbarPointerSeen = false;
+UINT32 g_touchToolbarPointerId = 0;
+bool g_touchToolbarMouseDown = false;
+int g_toolbarHover = -1;
+int g_toolbarPressed = -1;
+bool g_toolbarLeaveTracking = false;
+int g_toolbarX = 0, g_toolbarY = 0, g_toolbarW = 0, g_toolbarH = 0;
+HFONT g_toolbarFont = nullptr;
+int g_toolbarFontDpi = 0;
+int g_toolbarFontPx = 0;
+int g_toolbarShapedW = 0, g_toolbarShapedH = 0, g_toolbarShapedDpi = 0;
 
 void updateTouchSelectionHandles();
+void updateTouchSelectionToolbar();
+void showTouchSelectionToolbar();
+void hideTouchSelectionToolbar();
 
 int touchHandleDiameter() { return S(22); }
 int touchHandleStemHeight() { return S(5); }
 int touchHandleWindowWidth() { return touchHandleDiameter() + S(4); }
 int touchHandleWindowHeight() { return touchHandleStemHeight() + touchHandleDiameter() + S(4); }
+// Circle top inside the handle window. A normal handle hangs below the line
+// (stem above, knob below); when two handles would collide on a short selection
+// the start handle flips above the line (knob above, stem below) like Android.
+int touchHandleCircleTop(bool aboveLine) {
+    return aboveLine ? S(2) : touchHandleStemHeight() + S(2);
+}
+int touchHandleKnobCenterY(bool aboveLine) {
+    return touchHandleCircleTop(aboveLine) + touchHandleDiameter() / 2;
+}
 
-void shapeTouchHandle(HWND hwnd) {
+void shapeTouchHandle(HWND hwnd, bool aboveLine) {
     if (!hwnd) return;
     const int d = touchHandleDiameter();
-    const int stem = touchHandleStemHeight();
     const int w = touchHandleWindowWidth();
     const int left = S(2);
-    const int top = stem + S(2);
+    const int top = touchHandleCircleTop(aboveLine);
+    const int h = touchHandleWindowHeight();
     HRGN circle = CreateEllipticRgn(left, top, left + d, top + d);
-    HRGN bar = CreateRectRgn(w / 2 - S(1), 0, w / 2 + S(1), top + d / 2);
+    HRGN bar = aboveLine ? CreateRectRgn(w / 2 - S(1), top + d / 2, w / 2 + S(1), h)
+                         : CreateRectRgn(w / 2 - S(1), 0, w / 2 + S(1), top + d / 2);
     if (circle && bar) {
         CombineRgn(circle, circle, bar, RGN_OR);
         SetWindowRgn(hwnd, circle, TRUE);
@@ -17419,7 +17462,7 @@ void shapeTouchHandle(HWND hwnd) {
     if (bar) DeleteObject(bar);
 }
 
-void paintTouchHandle(HWND hwnd, HDC dc) {
+void paintTouchHandle(HWND hwnd, HDC dc, bool aboveLine) {
     RECT rc{};
     GetClientRect(hwnd, &rc);
     nc::Rgba accent = g_theme.focusBorder;
@@ -17430,7 +17473,7 @@ void paintTouchHandle(HWND hwnd, HDC dc) {
 
     const int d = touchHandleDiameter();
     const int left = S(2);
-    const int top = touchHandleStemHeight() + S(2);
+    const int top = touchHandleCircleTop(aboveLine);
     const nc::Rgba edge = g_theme.editorBackground;
     HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), RGB(edge.r, edge.g, edge.b));
     HGDIOBJ oldPen = SelectObject(dc, pen);
@@ -17445,12 +17488,18 @@ void touchHandleDragToScreen(POINT screen) {
     if (!g_editor || g_touchHandleDragRole == 0 || g_touchHandleFixedPos < 0) return;
     POINT pt = screen;
     MapWindowPoints(HWND_DESKTOP, g_editor, &pt, 1);
-    // The knob hangs below the line and sits slightly outside the endpoint;
-    // undo both offsets so the finger maps to the character under the endpoint.
-    pt.y -= touchHandleStemHeight() + S(2) + touchHandleDiameter() / 2;
-    const int outward = touchHandleDiameter() / 2 - S(1);
-    if (g_touchHandleDragRole == 1) pt.x += outward;
-    else pt.x -= outward;
+    // Undo the handle geometry: for a knob below the line its centre is
+    // (circleTop + d/2 + 2 px) below the line bottom; for a flipped start handle
+    // above the line its centre is above the line top. Map onto the centre of
+    // that text line so the endpoint lands under the finger.
+    const bool aboveLine = (g_touchHandleDragRole == 1 && g_touchHandleStartAbove);
+    const int lineHeight =
+        std::max(1, static_cast<int>(SendMessageW(g_editor, SCI_TEXTHEIGHT, 0, 0)));
+    if (aboveLine) {
+        pt.y += (touchHandleWindowHeight() - touchHandleKnobCenterY(true)) + S(2) + lineHeight / 2;
+    } else {
+        pt.y -= touchHandleKnobCenterY(false) + S(2) + lineHeight / 2;
+    }
     Sci_Position pos = static_cast<Sci_Position>(SendMessageW(
         g_editor, SCI_POSITIONFROMPOINTCLOSE, static_cast<WPARAM>(pt.x),
         static_cast<LPARAM>(pt.y)));
@@ -17480,6 +17529,7 @@ void touchHandleBeginDrag(int role, POINT screen) {
     if (start == end) return;
     g_touchHandleDragRole = role;
     g_touchHandleFixedPos = static_cast<int>(role == 1 ? end : start);
+    hideTouchSelectionToolbar();
     touchHandleDragToScreen(screen);
 }
 
@@ -17488,6 +17538,9 @@ void touchHandleEndDrag() {
     g_touchHandleFixedPos = -1;
     g_touchHandleMouseDrag = false;
     updateTouchSelectionHandles();
+    // Releasing the knob reveals the floating toolbar again at the new
+    // selection position.
+    if (g_touchSelectionActive) showTouchSelectionToolbar();
 }
 
 LRESULT CALLBACK touchHandleProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -17498,7 +17551,7 @@ LRESULT CALLBACK touchHandleProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd, &ps);
-            if (dc) paintTouchHandle(hwnd, dc);
+            if (dc) paintTouchHandle(hwnd, dc, role == 1 && g_touchHandleStartAbove);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -17613,11 +17666,622 @@ void ensureTouchHandleWindows() {
     g_touchHandleShapedDpi = 0;
 }
 
+// ---- floating selection toolbar -------------------------------------------
+
+struct SelectionToolbarButton {
+    int action = -1;
+    const wchar_t *label = nullptr;
+    bool dots = false;
+    RECT rect{0, 0, 0, 0};
+};
+
+struct SelectionToolbarLayout {
+    std::vector<SelectionToolbarButton> buttons;
+    int width = 0;
+    int height = 0;
+    int separatorX = -1;
+};
+
+HFONT touchToolbarFont() {
+    const int px = g_theme.uiFontSizePx;
+    if (g_toolbarFont && g_toolbarFontDpi == g_dpi && g_toolbarFontPx == px) return g_toolbarFont;
+    if (g_toolbarFont) DeleteObject(g_toolbarFont);
+    g_toolbarFont = CreateFontW(-MulDiv(px, g_dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                                nc::uiFontFamily());
+    g_toolbarFontDpi = g_dpi;
+    g_toolbarFontPx = px;
+    return g_toolbarFont;
+}
+
+int toolbarTextWidth(HDC dc, HFONT font, const wchar_t *text) {
+    if (!text || !text[0]) return 0;
+    HGDIOBJ old = SelectObject(dc, font);
+    SIZE size{};
+    GetTextExtentPoint32W(dc, text, static_cast<int>(wcslen(text)), &size);
+    SelectObject(dc, old);
+    return size.cx;
+}
+
+SelectionToolbarLayout buildSelectionToolbarLayout() {
+    SelectionToolbarLayout layout;
+    const bool readOnly =
+        g_editor && SendMessageW(g_editor, SCI_GETREADONLY, 0, 0) != 0;
+    struct Spec {
+        int action;
+        const wchar_t *label;
+        bool dots;
+    };
+    Spec specs[6];
+    int count = 0;
+    specs[count++] = {kToolbarSelectAll, nc::T(nc::Str::SelectAll), false};
+    specs[count++] = {kToolbarCopy, nc::T(nc::Str::Copy), false};
+    if (!readOnly) {
+        specs[count++] = {kToolbarCut, nc::T(nc::Str::Cut), false};
+        specs[count++] = {kToolbarDelete, nc::T(nc::Str::Delete), false};
+    }
+    specs[count++] = {kToolbarMore, L"…", true};
+
+    const int padOuter = S(4);
+    const int btnPadX = S(12);
+    const int btnHeight = S(32);
+    const int buttonGap = S(2);
+    const int separatorSlot = S(9);
+    const int dotsWidth = S(40);
+
+    HDC dc = GetDC(nullptr);
+    HFONT font = touchToolbarFont();
+    int x = padOuter;
+    for (int k = 0; k < count; ++k) {
+        if (specs[k].action == kToolbarMore) {
+            x += separatorSlot;
+            layout.separatorX = x - separatorSlot / 2;
+        }
+        const int width = specs[k].dots
+                              ? dotsWidth
+                              : toolbarTextWidth(dc, font, specs[k].label) + btnPadX * 2;
+        SelectionToolbarButton button;
+        button.action = specs[k].action;
+        button.label = specs[k].label;
+        button.dots = specs[k].dots;
+        button.rect = RECT{x, padOuter, x + width, padOuter + btnHeight};
+        layout.buttons.push_back(button);
+        x += width;
+        if (k + 1 < count) x += buttonGap;
+    }
+    ReleaseDC(nullptr, dc);
+    layout.width = x + padOuter;
+    layout.height = padOuter * 2 + btnHeight;
+    return layout;
+}
+
+int selectionToolbarActionAt(POINT pt) {
+    const SelectionToolbarLayout layout = buildSelectionToolbarLayout();
+    for (const SelectionToolbarButton &button : layout.buttons) {
+        if (pt.x >= button.rect.left && pt.x < button.rect.right && pt.y >= button.rect.top &&
+            pt.y < button.rect.bottom) {
+            return button.action;
+        }
+    }
+    return -1;
+}
+
+void toolbarFillRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    HBRUSH brush = CreateSolidBrush(colour);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(brush);
+}
+
+void toolbarStrokeRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    HPEN pen = CreatePen(PS_SOLID, 1, colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+void paintSelectionToolbar(HWND hwnd, HDC dc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int width = std::max<int>(1, rc.right - rc.left);
+    const int height = std::max<int>(1, rc.bottom - rc.top);
+    const SelectionToolbarLayout layout = buildSelectionToolbarLayout();
+    if (layout.width <= 0 || layout.height <= 0) return;
+
+    // Compose the whole pill into an offscreen bitmap and Blit once, so a hover
+    // change cannot expose a half-painted frame.
+    HDC bufferDc = CreateCompatibleDC(dc);
+    HBITMAP bufferBmp = bufferDc ? CreateCompatibleBitmap(dc, width, height) : nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    if (bufferDc && bufferBmp) oldBmp = SelectObject(bufferDc, bufferBmp);
+    HDC target = (bufferDc && bufferBmp) ? bufferDc : dc;
+
+    HBRUSH background = CreateSolidBrush(RGB(g_theme.widgetBackground.r, g_theme.widgetBackground.g,
+                                             g_theme.widgetBackground.b));
+    FillRect(target, &rc, background);
+    DeleteObject(background);
+
+    HFONT font = touchToolbarFont();
+    HGDIOBJ oldFont = font ? SelectObject(target, font) : nullptr;
+    SetBkMode(target, TRANSPARENT);
+
+    const int padOuter = S(4);
+    if (layout.separatorX >= 0) {
+        HPEN separator = CreatePen(PS_SOLID, std::max(1, S(1)),
+                                   RGB(g_theme.menuSeparatorBackground.r,
+                                       g_theme.menuSeparatorBackground.g,
+                                       g_theme.menuSeparatorBackground.b));
+        HGDIOBJ oldPen = SelectObject(target, separator);
+        const int top = padOuter + S(7);
+        const int bottom = height - padOuter - S(7);
+        MoveToEx(target, layout.separatorX, top, nullptr);
+        LineTo(target, layout.separatorX, bottom);
+        SelectObject(target, oldPen);
+        DeleteObject(separator);
+    }
+
+    for (const SelectionToolbarButton &button : layout.buttons) {
+        const bool active = button.action == g_toolbarPressed ||
+                            (g_toolbarPressed < 0 && button.action == g_toolbarHover);
+        if (active) {
+            toolbarFillRound(target, button.rect,
+                             RGB(g_theme.menuSelectionBackground.r,
+                                 g_theme.menuSelectionBackground.g,
+                                 g_theme.menuSelectionBackground.b),
+                             S(6));
+        }
+        const nc::Rgba fg = active ? g_theme.menuSelectionForeground : g_theme.foreground;
+        if (button.dots && (!button.label || !button.label[0])) {
+            const int dot = std::max(2, S(3));
+            const int dotGap = S(4);
+            const int total = dot * 3 + dotGap * 2;
+            const int left = button.rect.left + ((button.rect.right - button.rect.left) - total) / 2;
+            const int top = (button.rect.top + button.rect.bottom - dot) / 2;
+            const COLORREF colour = RGB(fg.r, fg.g, fg.b);
+            for (int d = 0; d < 3; ++d) {
+                const int x = left + d * (dot + dotGap);
+                toolbarFillRound(target, RECT{x, top, x + dot, top + dot}, colour, dot);
+            }
+        } else if (button.label && button.label[0]) {
+            SetTextColor(target, RGB(fg.r, fg.g, fg.b));
+            RECT textRect = button.rect;
+            DrawTextW(target, button.label, -1, &textRect,
+                      DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    toolbarStrokeRound(target, RECT{0, 0, width, height},
+                       RGB(g_theme.widgetBorder.r, g_theme.widgetBorder.g, g_theme.widgetBorder.b),
+                       S(10));
+
+    if (oldFont) SelectObject(target, oldFont);
+    if (bufferDc && bufferBmp) {
+        BitBlt(dc, 0, 0, width, height, bufferDc, 0, 0, SRCCOPY);
+        SelectObject(bufferDc, oldBmp);
+        DeleteObject(bufferBmp);
+        DeleteDC(bufferDc);
+    }
+}
+
+LRESULT CALLBACK touchToolbarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+void ensureTouchSelectionToolbarWindow() {
+    if (g_touchToolbar) return;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = touchToolbarProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"NC_TouchSelectionToolbar";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    HWND hwnd = CreateWindowExW(0, L"NC_TouchSelectionToolbar", L"", WS_CHILD | WS_CLIPSIBLINGS,
+                                0, 0, 10, 10, g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hwnd) return;
+    g_touchToolbar = hwnd;
+    RegisterTouchWindow(hwnd, TWF_WANTPALM);
+}
+
+void performSelectionToolbarAction(int action) {
+    if (!g_editor || action < 0) return;
+    const bool readOnly = SendMessageW(g_editor, SCI_GETREADONLY, 0, 0) != 0;
+    switch (action) {
+        case kToolbarSelectAll:
+            SendMessageW(g_editor, SCI_SELECTALL, 0, 0);
+            updateStatusFromCaret();
+            updateTouchSelectionHandles();
+            SetFocus(g_editor);
+            break;
+        case kToolbarCopy:
+            executeCommand(CmdCopy);
+            hideTouchSelectionToolbar();
+            SetFocus(g_editor);
+            break;
+        case kToolbarCut:
+            if (readOnly) break;
+            executeCommand(CmdCut);
+            updateStatusFromCaret();
+            hideTouchSelectionToolbar();
+            updateTouchSelectionHandles();
+            break;
+        case kToolbarDelete:
+            if (readOnly) break;
+            SendMessageW(g_editor, WM_CLEAR, 0, 0);
+            updateStatusFromCaret();
+            hideTouchSelectionToolbar();
+            updateTouchSelectionHandles();
+            break;
+        case kToolbarMore: {
+            // Defer the modal menu out of this pointer/touch handler, exactly
+            // like the long-press path, so the popup receives its own touches.
+            // Anchor the menu *inside* the selection: showEditorContextMenu
+            // moves the caret to its anchor when the point is outside the
+            // selection, which would collapse the selection on open.
+            const Sci_Position selStart = static_cast<Sci_Position>(
+                SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+            const int lineHeight =
+                std::max(1, static_cast<int>(SendMessageW(g_editor, SCI_TEXTHEIGHT, 0, 0)));
+            POINT anchor{static_cast<LONG>(
+                             SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0,
+                                          static_cast<LPARAM>(selStart))) + 2,
+                         static_cast<LONG>(
+                             SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0,
+                                          static_cast<LPARAM>(selStart))) + lineHeight / 2};
+            MapWindowPoints(g_editor, HWND_DESKTOP, &anchor, 1);
+            hideTouchSelectionToolbar();
+            PostMessageW(g_main, kTouchContextMenuMessage, 1, MAKELPARAM(anchor.x, anchor.y));
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+LRESULT CALLBACK touchToolbarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            if (dc) paintSelectionToolbar(hwnd, dc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (nc::isTouchPromotedMouseInput()) return 0;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (!g_touchToolbarMouseDown) {
+                const int hit = selectionToolbarActionAt(pt);
+                if (hit != g_toolbarHover) {
+                    g_toolbarHover = hit;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            if (!g_toolbarLeaveTracking) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+                g_toolbarLeaveTracking = TrackMouseEvent(&track) != 0;
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_toolbarLeaveTracking = false;
+            if (g_toolbarHover >= 0) {
+                g_toolbarHover = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            if (nc::isTouchPromotedMouseInput()) return 0;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            g_touchToolbarMouseDown = true;
+            g_toolbarPressed = selectionToolbarActionAt(pt);
+            g_toolbarHover = g_toolbarPressed;
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (nc::isTouchPromotedMouseInput()) return 0;
+            if (!g_touchToolbarMouseDown) return 0;
+            const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            g_touchToolbarMouseDown = false;
+            const int pressed = g_toolbarPressed;
+            g_toolbarPressed = -1;
+            g_toolbarHover = -1;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            if (pressed >= 0 && selectionToolbarActionAt(pt) == pressed) {
+                performSelectionToolbarAction(pressed);
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            if (g_touchToolbarMouseDown) {
+                g_touchToolbarMouseDown = false;
+                g_toolbarPressed = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_POINTERDOWN: {
+            const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
+            POINTER_INFO info{};
+            if (GetPointerInfo(id, &info) &&
+                (info.pointerType == PT_TOUCH || info.pointerType == PT_PEN)) {
+                POINT pt{info.ptPixelLocation.x, info.ptPixelLocation.y};
+                ScreenToClient(hwnd, &pt);
+                g_touchToolbarPointerSeen = true;
+                g_touchToolbarPointerId = id;
+                g_toolbarPressed = selectionToolbarActionAt(pt);
+                g_toolbarHover = g_toolbarPressed;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_POINTERUPDATE: {
+            const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
+            if (id == g_touchToolbarPointerId && g_toolbarPressed >= 0) {
+                POINTER_INFO info{};
+                if (GetPointerInfo(id, &info)) {
+                    POINT pt{info.ptPixelLocation.x, info.ptPixelLocation.y};
+                    ScreenToClient(hwnd, &pt);
+                    const int hit = selectionToolbarActionAt(pt);
+                    if (hit != g_toolbarHover) {
+                        g_toolbarHover = hit;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_POINTERUP: {
+            const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
+            if (id == g_touchToolbarPointerId) {
+                POINT pt{-1, -1};
+                POINTER_INFO info{};
+                if (GetPointerInfo(id, &info)) {
+                    pt.x = info.ptPixelLocation.x;
+                    pt.y = info.ptPixelLocation.y;
+                    ScreenToClient(hwnd, &pt);
+                }
+                const int pressed = g_toolbarPressed;
+                g_toolbarPressed = -1;
+                g_toolbarHover = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (pressed >= 0 && selectionToolbarActionAt(pt) == pressed) {
+                    performSelectionToolbarAction(pressed);
+                }
+            }
+            return 0;
+        }
+        case WM_POINTERCAPTURECHANGED:
+            if (g_toolbarPressed >= 0) {
+                g_toolbarPressed = -1;
+                g_toolbarHover = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_TOUCH: {
+            if (g_touchToolbarPointerSeen) {
+                CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
+                return 0;
+            }
+            const UINT count = LOWORD(wParam);
+            if (count == 0) return 0;
+            TOUCHINPUT input{};
+            if (GetTouchInputInfo(reinterpret_cast<HTOUCHINPUT>(lParam), 1, &input,
+                                  sizeof(TOUCHINPUT))) {
+                POINT pt{static_cast<LONG>(TOUCH_COORD_TO_PIXEL(input.x)),
+                         static_cast<LONG>(TOUCH_COORD_TO_PIXEL(input.y))};
+                ScreenToClient(hwnd, &pt);
+                if (input.dwFlags & TOUCHEVENTF_DOWN) {
+                    g_toolbarPressed = selectionToolbarActionAt(pt);
+                    g_toolbarHover = g_toolbarPressed;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else if (input.dwFlags & TOUCHEVENTF_UP) {
+                    const int pressed = g_toolbarPressed;
+                    g_toolbarPressed = -1;
+                    g_toolbarHover = -1;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    if (pressed >= 0 && selectionToolbarActionAt(pt) == pressed) {
+                        performSelectionToolbarAction(pressed);
+                    }
+                } else if (g_toolbarPressed >= 0) {
+                    const int hit = selectionToolbarActionAt(pt);
+                    if (hit != g_toolbarHover) {
+                        g_toolbarHover = hit;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                }
+            }
+            CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void hideTouchSelectionToolbar() {
+    g_touchToolbarWanted = false;
+    g_toolbarPressed = -1;
+    g_toolbarHover = -1;
+    if (g_touchToolbar && g_touchToolbarShown) {
+        ShowWindow(g_touchToolbar, SW_HIDE);
+        g_touchToolbarShown = false;
+    }
+    if (g_touchToolbar) InvalidateRect(g_touchToolbar, nullptr, FALSE);
+}
+
+void showTouchSelectionToolbar() {
+    if (!g_editor || g_touchHandleDragRole != 0) return;
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) {
+        hideTouchSelectionToolbar();
+        return;
+    }
+    g_touchToolbarWanted = true;
+    g_toolbarHover = -1;
+    g_toolbarPressed = -1;
+    updateTouchSelectionToolbar();
+}
+
+void updateTouchSelectionToolbar() {
+    if (!g_touchToolbarWanted || !g_editor || !IsWindowVisible(g_editor) ||
+        g_touchHandleDragRole != 0) {
+        if (g_touchToolbar && g_touchToolbarShown) {
+            ShowWindow(g_touchToolbar, SW_HIDE);
+            g_touchToolbarShown = false;
+        }
+        return;
+    }
+    const Sci_Position start =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONSTART, 0, 0));
+    const Sci_Position end =
+        static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETSELECTIONEND, 0, 0));
+    if (start == end) {
+        g_touchToolbarWanted = false;
+        if (g_touchToolbar && g_touchToolbarShown) {
+            ShowWindow(g_touchToolbar, SW_HIDE);
+            g_touchToolbarShown = false;
+        }
+        return;
+    }
+
+    ensureTouchSelectionToolbarWindow();
+    if (!g_touchToolbar) return;
+    const SelectionToolbarLayout layout = buildSelectionToolbarLayout();
+    if (layout.width <= 0 || layout.height <= 0) return;
+
+    if (g_toolbarShapedW != layout.width || g_toolbarShapedH != layout.height ||
+        g_toolbarShapedDpi != g_dpi) {
+        HRGN region = CreateRoundRectRgn(0, 0, layout.width + 1, layout.height + 1, S(10), S(10));
+        if (region) SetWindowRgn(g_touchToolbar, region, FALSE);
+        g_toolbarShapedW = layout.width;
+        g_toolbarShapedH = layout.height;
+        g_toolbarShapedDpi = g_dpi;
+    }
+
+    RECT editorClient{};
+    GetClientRect(g_editor, &editorClient);
+    const int lineHeight =
+        std::max(1, static_cast<int>(SendMessageW(g_editor, SCI_TEXTHEIGHT, 0, 0)));
+    const int startY =
+        static_cast<int>(SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0,
+                                      static_cast<LPARAM>(start)));
+    const Sci_Position lastPos = end > start ? end - 1 : end;
+    const int endY =
+        static_cast<int>(SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0,
+                                      static_cast<LPARAM>(lastPos)));
+    const int selTop = startY;
+    const int selBottom = endY + lineHeight;
+    const int visibleTop = std::max(0, selTop);
+    const int visibleBottom = std::min(static_cast<int>(editorClient.bottom), selBottom);
+    if (visibleBottom <= visibleTop) {
+        // The selection scrolled out of view; keep the toolbar wanted so it
+        // comes back when the selection is scrolled into view again.
+        if (g_touchToolbarShown) {
+            ShowWindow(g_touchToolbar, SW_HIDE);
+            g_touchToolbarShown = false;
+        }
+        return;
+    }
+
+    POINT origin{0, 0};
+    MapWindowPoints(g_editor, g_main, &origin, 1);
+    RECT mainClient{};
+    GetClientRect(g_main, &mainClient);
+    const int mainWidth = static_cast<int>(mainClient.right);
+    const int mainHeight = static_cast<int>(mainClient.bottom);
+    const int topMain = origin.y + visibleTop;
+    const int bottomMain = origin.y + visibleBottom;
+    const int w = layout.width;
+    const int h = layout.height;
+
+    // Prefer above the first selected line; if there is no room above (or the
+    // selection starts at the very top), go below the last line past the knobs.
+    // If neither side has room the bar stays hidden instead of covering text.
+    const int gapAbove = S(6);
+    const int gapBelow = touchHandleWindowHeight() + S(4);
+    const int aboveTop = topMain - gapAbove - h;
+    const int belowTop = bottomMain + gapBelow;
+    int top = 0;
+    bool hasPlace = false;
+    if (g_touchHandleStartAbove) {
+        // The flipped start knob already sits above the selection; put the bar
+        // below the end knob instead of covering the flipped start knob.
+        if (belowTop + h <= mainHeight) {
+            top = belowTop;
+            hasPlace = true;
+        } else {
+            const int aboveKnob = topMain - S(2) - touchHandleWindowHeight() - S(4) - h;
+            if (aboveKnob >= 0) {
+                top = aboveKnob;
+                hasPlace = true;
+            }
+        }
+    } else if (aboveTop >= 0) {
+        top = aboveTop;
+        hasPlace = true;
+    } else if (belowTop + h <= mainHeight) {
+        top = belowTop;
+        hasPlace = true;
+    }
+    if (!hasPlace) {
+        if (g_touchToolbarShown) {
+            ShowWindow(g_touchToolbar, SW_HIDE);
+            g_touchToolbarShown = false;
+        }
+        return;
+    }
+
+    int startX = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(start)));
+    int endX = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(end)));
+    startX = std::clamp(startX, 0, std::max(0, static_cast<int>(editorClient.right)));
+    endX = std::clamp(endX, 0, std::max(0, static_cast<int>(editorClient.right)));
+    const int centerMain = origin.x + (startX + endX) / 2;
+    const int margin = S(4);
+    int left = centerMain - w / 2;
+    left = std::clamp(left, margin, std::max(margin, mainWidth - w - margin));
+
+    const bool moved = !g_touchToolbarShown || left != g_toolbarX || top != g_toolbarY ||
+                       w != g_toolbarW || h != g_toolbarH;
+    if (moved) {
+        g_toolbarX = left;
+        g_toolbarY = top;
+        g_toolbarW = w;
+        g_toolbarH = h;
+        SetWindowPos(g_touchToolbar, HWND_TOP, left, top, w, h, SWP_NOACTIVATE);
+        if (!g_touchToolbarShown) {
+            ShowWindow(g_touchToolbar, SW_SHOWNOACTIVATE);
+            g_touchToolbarShown = true;
+        }
+        InvalidateRect(g_touchToolbar, nullptr, FALSE);
+    }
+}
+
 void updateTouchSelectionHandles() {
     if (!g_touchSelectionActive || !g_editor || !IsWindowVisible(g_editor)) {
         if (g_touchSelectionActive) g_touchSelectionActive = false;
         if (g_touchHandleStart) ShowWindow(g_touchHandleStart, SW_HIDE);
         if (g_touchHandleEnd) ShowWindow(g_touchHandleEnd, SW_HIDE);
+        hideTouchSelectionToolbar();
         KillTimer(g_main, kTouchSelectionTimer);
         return;
     }
@@ -17629,46 +18293,67 @@ void updateTouchSelectionHandles() {
         g_touchSelectionActive = false;
         if (g_touchHandleStart) ShowWindow(g_touchHandleStart, SW_HIDE);
         if (g_touchHandleEnd) ShowWindow(g_touchHandleEnd, SW_HIDE);
+        hideTouchSelectionToolbar();
         KillTimer(g_main, kTouchSelectionTimer);
         return;
     }
     ensureTouchHandleWindows();
     if (!g_touchHandleStart || !g_touchHandleEnd) return;
-    if (g_touchHandleShapedDpi != g_dpi) {
-        shapeTouchHandle(g_touchHandleStart);
-        shapeTouchHandle(g_touchHandleEnd);
-        g_touchHandleShapedDpi = g_dpi;
-    }
 
     RECT client{};
     GetClientRect(g_editor, &client);
     const int w = touchHandleWindowWidth();
     const int h = touchHandleWindowHeight();
-    const int outward = touchHandleDiameter() / 2 - S(1);
-    auto place = [&](HWND hwnd, Sci_Position pos, bool startHandle) {
-        int x = static_cast<int>(
-            SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(pos)));
-        int yTop = static_cast<int>(
-            SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(pos)));
-        const int line = static_cast<int>(SendMessageW(
-            g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(pos), 0));
-        const int lineHeight = static_cast<int>(
-            SendMessageW(g_editor, SCI_TEXTHEIGHT, static_cast<WPARAM>(line), 0));
-        const int yBottom = yTop + lineHeight;
-        // Pull the knobs apart by half a knob so the two handles of a short word
-        // do not sit on top of each other.
-        x += startHandle ? -outward : outward;
+    const int lineHeight =
+        std::max(1, static_cast<int>(SendMessageW(g_editor, SCI_TEXTHEIGHT, 0, 0)));
+    const int startX = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(start)));
+    const int startY = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(start)));
+    const int endX = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(end)));
+    const int endY = static_cast<int>(
+        SendMessageW(g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(end)));
+
+    // Exact alignment first: every knob is centred on its text boundary, never
+    // pushed sideways. When both knobs would sit on the same line too close
+    // together to fit, Android's layout is used: the left (start) knob flips
+    // above the line with its stem pointing down, the right (end) knob stays
+    // below the line. Their vertical separation lets both touch the exact
+    // endpoints without overlapping.
+    const int aboveTop = startY - S(2) - h;
+    const bool narrow = std::abs(startY - endY) <= 1 &&
+                        (endX - startX) < touchHandleDiameter() + S(4);
+    // Keep the knob's above/below orientation fixed while it is being dragged:
+    // flipping mid-drag moves the knob relative to the finger and the next
+    // coordinate mapping jumps the endpoint to another line.
+    const bool startAbove = g_touchHandleDragRole != 0
+                                ? g_touchHandleStartAbove
+                                : (narrow && aboveTop >= 0);
+    g_touchHandleStartAbove = startAbove;
+    if (g_touchHandleShapedDpi != g_dpi || g_touchHandleShapedAbove != startAbove) {
+        shapeTouchHandle(g_touchHandleStart, startAbove);
+        shapeTouchHandle(g_touchHandleEnd, false);
+        g_touchHandleShapedDpi = g_dpi;
+        g_touchHandleShapedAbove = startAbove;
+    }
+
+    auto place = [&](HWND hwnd, int x, int top) {
         const int cx = std::clamp(x, 0, std::max(0, static_cast<int>(client.right)));
-        const int top = std::clamp(yBottom + S(2), 0,
-                                   std::max(0, static_cast<int>(client.bottom) - h));
-        POINT p{cx, top};
+        const int y = std::clamp(top, 0, std::max(0, static_cast<int>(client.bottom) - h));
+        POINT p{cx, y};
         MapWindowPoints(g_editor, g_main, &p, 1);
         SetWindowPos(hwnd, HWND_TOP, p.x - w / 2, p.y, w, h, SWP_NOACTIVATE);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     };
-    place(g_touchHandleStart, start, true);
-    place(g_touchHandleEnd, end, false);
+    if (startAbove) {
+        place(g_touchHandleStart, startX, aboveTop);
+    } else {
+        place(g_touchHandleStart, startX, startY + lineHeight + S(2));
+    }
+    place(g_touchHandleEnd, endX, endY + lineHeight + S(2));
     SetTimer(g_main, kTouchSelectionTimer, 60, nullptr);
+    updateTouchSelectionToolbar();
 }
 
 void showTouchSelectionHandles() {
@@ -17680,12 +18365,15 @@ void showTouchSelectionHandles() {
     if (start == end) return;
     g_touchSelectionActive = true;
     updateTouchSelectionHandles();
+    showTouchSelectionToolbar();
 }
 
 void hideTouchSelectionHandles(bool clearActive) {
     if (clearActive) g_touchSelectionActive = false;
     if (g_touchHandleStart) ShowWindow(g_touchHandleStart, SW_HIDE);
     if (g_touchHandleEnd) ShowWindow(g_touchHandleEnd, SW_HIDE);
+    hideTouchSelectionToolbar();
+    // Hide the floating toolbar as well.
     KillTimer(g_main, kTouchSelectionTimer);
 }
 
@@ -21255,6 +21943,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             nc::TouchReplayGuard replay;
             if (wParam) {
                 showEditorContextMenu(at);
+                // The "..." button (and long-press) hides the floating bar while
+                // the full menu runs. Bring it back afterwards if a touch
+                // selection still exists; the menu may have changed or cleared it.
+                if (g_touchSelectionActive) {
+                    updateTouchSelectionHandles();
+                    showTouchSelectionToolbar();
+                }
             } else {
                 const LPARAM p = MAKELPARAM(at.x, at.y);
                 SendMessageW(hwnd, WM_RBUTTONDOWN, MK_RBUTTON, p);

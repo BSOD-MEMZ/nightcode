@@ -2698,6 +2698,7 @@ constexpr Entry kStrings[] = {
      L"键入代码段文件名",
      L"鍵入程式碼片段檔案名稱",
      L"スニペット ファイル名の入力"}, // SnippetFileNamePrompt
+    {L"Delete", L"删除", L"刪除", L"削除"}, // Delete
 };
 
 Language g_language = Language::English;
