@@ -8,10 +8,26 @@
 
 #include "touchwin.hpp"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
 namespace nc {
+
+namespace {
+thread_local int g_touchReplayDepth = 0;
+}  // namespace
+
+bool isTouchPromotedMouseInput() {
+    if (g_touchReplayDepth > 0) return false;
+    const ULONG_PTR extra = static_cast<ULONG_PTR>(GetMessageExtraInfo());
+    // 0xFF515700..0xFF5157FF is the tablet/touch signature; bit 0x80 is set for
+    // touch contacts and clear for pen. Pen stays on the mouse path.
+    return (extra & 0xFFFFFF00u) == 0xFF515700u && (extra & 0x80u) != 0;
+}
+
+TouchReplayGuard::TouchReplayGuard() { ++g_touchReplayDepth; }
+TouchReplayGuard::~TouchReplayGuard() { --g_touchReplayDepth; }
 
 TouchWindow::~TouchWindow() { detach(); }
 
@@ -25,6 +41,8 @@ bool TouchWindow::attach(HWND hwnd, TouchCallbacks callbacks, const TouchConfig 
     hwnd_ = hwnd;
     callbacks_ = std::move(callbacks);
     gesture_.setConfig(config);
+    pointerSeen_ = false;
+    activePointers_.clear();
     registered_ = false;
     if (hwnd_) {
         // TWF_WANTPALM: a resting palm must not scroll the panel.
@@ -56,6 +74,12 @@ void TouchWindow::cancel() {
 bool TouchWindow::handleTouchMessage(WPARAM wParam, LPARAM lParam) {
     const UINT count = static_cast<UINT>(wParam);
     if (!hwnd_ || count == 0) return false;
+    if (pointerSeen_) {
+        // The pointer path already owns this window's contacts (see
+        // handlePointerMessage); WM_TOUCH is the same fingers again.
+        CloseTouchInputHandle(reinterpret_cast<HTOUCHINPUT>(lParam));
+        return true;
+    }
     std::vector<TOUCHINPUT> inputs(count);
     const BOOL ok = GetTouchInputInfo(reinterpret_cast<HTOUCHINPUT>(lParam), count,
                                       inputs.data(), sizeof(TOUCHINPUT));
@@ -84,6 +108,71 @@ bool TouchWindow::handleTouchMessage(WPARAM wParam, LPARAM lParam) {
     if (!ok) return true;
     dispatch(points.data(), points.size(), static_cast<long long>(GetTickCount64()));
     return true;
+}
+
+bool TouchWindow::handlePointerMessage(UINT msg, WPARAM wParam, LPARAM) {
+    if (!hwnd_) return false;
+    const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
+    auto findPointer = [this](UINT32 pointerId) {
+        return std::find_if(activePointers_.begin(), activePointers_.end(),
+                            [pointerId](const ActivePointer &p) { return p.id == pointerId; });
+    };
+
+    if (msg == WM_POINTERCAPTURECHANGED) {
+        activePointers_.clear();
+        cancel();
+        return true;
+    }
+
+    if (msg == WM_POINTERDOWN) {
+        POINTER_INFO info{};
+        if (!GetPointerInfo(id, &info)) return false;
+        if (info.pointerType != PT_TOUCH && info.pointerType != PT_PEN) return false;
+        pointerSeen_ = true;
+        POINT point = info.ptPixelLocation;
+        ScreenToClient(hwnd_, &point);
+        if (findPointer(id) == activePointers_.end()) activePointers_.push_back({id, point});
+        std::vector<TouchEvent> events;
+        const long long now = static_cast<long long>(GetTickCount64());
+        gesture_.down(static_cast<int>(id), point.x, point.y, now, events);
+        apply(events, now);
+        return true;
+    }
+
+    if (msg == WM_POINTERUPDATE) {
+        auto it = findPointer(id);
+        if (it == activePointers_.end()) return false;
+        POINTER_INFO info{};
+        if (GetPointerInfo(id, &info)) {
+            POINT point = info.ptPixelLocation;
+            ScreenToClient(hwnd_, &point);
+            it->last = point;
+        }
+        std::vector<TouchEvent> events;
+        const long long now = static_cast<long long>(GetTickCount64());
+        gesture_.move(static_cast<int>(id), it->last.x, it->last.y, now, events);
+        apply(events, now);
+        return true;
+    }
+
+    if (msg == WM_POINTERUP) {
+        auto it = findPointer(id);
+        if (it == activePointers_.end()) return false;
+        POINT point = it->last;
+        POINTER_INFO info{};
+        if (GetPointerInfo(id, &info)) {
+            point = info.ptPixelLocation;
+            ScreenToClient(hwnd_, &point);
+        }
+        activePointers_.erase(it);
+        std::vector<TouchEvent> events;
+        const long long now = static_cast<long long>(GetTickCount64());
+        gesture_.up(static_cast<int>(id), point.x, point.y, now, events);
+        apply(events, now);
+        return true;
+    }
+
+    return false;
 }
 
 void TouchWindow::dispatch(const TouchPoint *points, size_t count, long long nowMs) {

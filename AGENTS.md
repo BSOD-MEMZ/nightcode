@@ -20,6 +20,16 @@ Hard constraints — do not violate these without asking:
    values for the chat/welcome/Markdown surfaces the user asked to modernise. "以后你写的
    东西都必须完完全全 1:1 和 vscode 对齐，不能自己编" — no invented icons, no invented
    metrics, no invented layout. The user notices immediately.
+7. **Every performance change must be benchmarked before and after** on the same corpus
+   and flags (build the pre-change file via `git show <rev>:src/<file>.cpp`, run both
+   with the same `-O2` harness, keep the numbers in the commit message). A change that
+   is not measurably faster, or that regresses another query, does not ship. The first
+   "two memchr" case-insensitive literal scan was 4x slower on common first bytes
+   ("style") than the old fold-table loop; only the SSE2 one-pass scan fixed it.
+8. **Touch changes must be exercised with real injected touch input**
+   (`InitializeTouchInjection` + `InjectTouchInput`), not only with synthetic
+   `dispatchTouch()` probes. The probes passed while every panel still ignored touch
+   scrolling because of the WM_TOUCHCANCEL collision below.
 
 ## Architecture
 
@@ -515,9 +525,14 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **Small files are read, not mapped.** `FileReader` uses one buffered `ReadFile` into a
   per-worker buffer for files <= 128 KB and only maps larger files; mapping every 4 KB
   source file paid a `CreateFileMapping` + `MapViewOfFile` pair per file.
-- **Literal search skips with `memchr`.** Case-insensitive search does two `memchr` scans
-  (lower + upper first byte) and pre-folds the needle once; never fold the haystack byte
-  by byte in the skip loop. Workers claim files in batches of 16.
+- **Literal search skips with one vectorised pass.** Case-insensitive search pre-folds
+  the needle once and scans the first byte's lower/upper pair together (SSE2 in
+  `findFirstEither`, scalar tail otherwise); never fold the haystack byte by byte in the
+  skip loop, and never run two memchr calls — the rarer case re-scans the rest of the
+  buffer on every hit of the common case. Workers claim files in batches of 16; small
+  files are read into a per-worker buffer, large ones mapped. Measured on this repo
+  (283 files, 3.9 MB): `style` ci 31.7→25.6 ms, `SetText` ci 31.7→23.4 ms, `SCI_` cs
+  27.6→23.0 ms, regex ~10% faster with per-worker compile + `std::regex::optimize`.
 - **`WM_COMMAND` carries two different things.** A menu command has
   `LOWORD(wParam) != 0` and `HIWORD(wParam) <= 1`; an `EN_CHANGE` from a child `EDIT`
   has `LOWORD == 0` and `HIWORD == EN_CHANGE`. Dispatching on `LOWORD` first ran
@@ -944,6 +959,20 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `MenuPopup` calls `RegisterTouchWindow(hwnd, TWF_WANTPALM)` and handles `WM_TOUCH`
   itself (tap down highlights, tap up commits the row the finger landed on). The other
   popups (find bar, palette) stay unregistered so their EDIT fields keep promoted input.
+- **There is no `WM_TOUCHCANCEL`; 0x0245 is `WM_POINTERUPDATE`.** `touchwin.hpp` used to
+  invent a `WM_TOUCHCANCEL 0x0245` fallback, so every panel's `case WM_TOUCHCANCEL:
+  touch_.cancel()` swallowed each touch move as pointer input — Windows then stopped
+  sending WM_TOUCH moves, and Markdown preview / image / hex / chat / terminal panels
+  appeared to ignore touch entirely. `TouchWindow` now handles `WM_POINTERDOWN/UPDATE/UP/
+  CAPTURECHANGED` explicitly (`GetPointerInfo`, `pointerSeen_` suppresses duplicate
+  WM_TOUCH) and keeps WM_TOUCH as the fallback for systems without pointer messages.
+  DiffViewer panes and SettingsEditor attach the same `TouchWindow`.
+- **Promoted touch mouse messages must be dropped.** Even registered windows receive
+  promoted `WM_LBUTTONDOWN/MOUSEMOVE/UP` (extra info `0xFF515700`, bit `0x80` = touch).
+  The editor subclass let them reach Scintilla, so dragging selected text while the
+  touch path scrolled. `isTouchPromotedMouseInput()` (false inside `TouchReplayGuard`,
+  used around every synthetic click replay) guards the shell proc, editor subclass and
+  every panel; real mouse and pen still pass.
 - **Never open a modal menu inside a `WM_TOUCH` handler.** Windows stops delivering
   further touches to the new popup until the owner's `WM_TOUCH` handler returns, so the
   menu opened by a tap could not be tapped at all. `shellTouchTap` posts

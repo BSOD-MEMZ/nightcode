@@ -19,6 +19,7 @@
 
 #include "settings.hpp"
 #include "theme.hpp"
+#include "touchwin.hpp"
 
 namespace nc {
 
@@ -129,6 +130,11 @@ private:
     int tocRowAt(POINT point) const;
     void scrollBy(int delta);
     void clampScroll();
+    // Touch: drag scrolls the list (or the TOC when it started there), a tap
+    // replays a click through the same hit test as the mouse.
+    void touchPan(int dx, int dy);
+    void touchEvent(const TouchEvent &event);
+    void touchClickAt(int x, int y);
     int contentHeight() const;
     int maxScroll() const;
     RECT tocRect() const;
@@ -178,6 +184,9 @@ private:
     HGDIOBJ memOld_ = nullptr;
     int memWidth_ = 0;
     int memHeight_ = 0;
+
+    TouchWindow touch_;
+    bool touchInToc_ = false;
 
     RECT pane_{};             // the centred 1200 px Settings pane
     RECT header_{};           // the header's inner box (24 px side padding applied)

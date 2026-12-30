@@ -12,6 +12,10 @@
 
 #include "textcase.hpp"
 
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -141,6 +145,36 @@ private:
     std::string buffer_;
 };
 
+// First byte matching either `a` or `b` in one pass. Scanning with two memchr
+// calls looked vectorised but the rarer case scanned the whole remaining buffer
+// on every hit of the common case (O(n^2) on "style" / "SetText"); SSE2 checks
+// both bytes in the same 16-byte load, with a scalar tail for other targets.
+const char *findFirstEither(const char *p, size_t len, unsigned char a, unsigned char b) {
+    if (a == b) return static_cast<const char *>(memchr(p, a, len));
+#ifdef __SSE2__
+    const __m128i va = _mm_set1_epi8(static_cast<char>(a));
+    const __m128i vb = _mm_set1_epi8(static_cast<char>(b));
+    size_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+        const __m128i m = _mm_or_si128(_mm_cmpeq_epi8(v, va), _mm_cmpeq_epi8(v, vb));
+        const int mask = _mm_movemask_epi8(m);
+        if (mask) return p + i + __builtin_ctz(static_cast<unsigned>(mask));
+    }
+    for (; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c == a || c == b) return p + i;
+    }
+    return nullptr;
+#else
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c == a || c == b) return p + i;
+    }
+    return nullptr;
+#endif
+}
+
 // Finds every occurrence of `needle` in `haystack`. Calls `onMatch(offset)` for each hit.
 template <typename OnMatch>
 void scanLiteral(const char *haystack, size_t size, const std::string &needle,
@@ -176,9 +210,8 @@ void scanLiteral(const char *haystack, size_t size, const std::string &needle,
         return;
     }
 
-    // Case-insensitive: fold the needle once, then skip through the haystack with
-    // memchr for both cases of the first byte. The old byte-at-a-time fold loop
-    // ran on every byte of every file; memchr is vectorised.
+    // Case-insensitive: fold the needle once, then skip through the haystack
+    // with a vectorised scan for both cases of the first byte.
     std::string foldedNeedle(n, '\0');
     for (size_t k = 0; k < n; ++k) {
         foldedNeedle[k] = static_cast<char>(foldTable.map[static_cast<unsigned char>(needle[k])]);
@@ -189,12 +222,7 @@ void scanLiteral(const char *haystack, size_t size, const std::string &needle,
                                          : lowerFirst;
     size_t pos = 0;
     while (pos <= last) {
-        const size_t span = last - pos + 1;
-        const char *low = static_cast<const char *>(memchr(haystack + pos, lowerFirst, span));
-        const char *up = upperFirst != lowerFirst
-                             ? static_cast<const char *>(memchr(haystack + pos, upperFirst, span))
-                             : nullptr;
-        const char *hit = !low ? up : (!up ? low : (low < up ? low : up));
+        const char *hit = findFirstEither(haystack + pos, last - pos + 1, lowerFirst, upperFirst);
         if (!hit) return;
         pos = static_cast<size_t>(hit - haystack);
 
@@ -378,7 +406,7 @@ bool buildRegex(const SearchRequest &request, std::regex *re) {
     if (!request.useRegex || request.query.empty()) return true;
     std::string pattern = request.query;
     if (request.wholeWord) pattern = "\\b(?:" + pattern + ")\\b";
-    auto flags = std::regex::ECMAScript;
+    auto flags = std::regex::ECMAScript | std::regex::optimize;
     if (!request.caseSensitive) flags |= std::regex::icase;
     try {
         *re = std::regex(pattern, flags);

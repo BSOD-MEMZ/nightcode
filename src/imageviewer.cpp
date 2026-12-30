@@ -376,6 +376,7 @@ LRESULT CALLBACK ImageViewer::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 }
 
 LRESULT ImageViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (isTouchMouseMessage(msg) && isTouchPromotedMouseInput()) return 0;
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
@@ -392,8 +393,11 @@ LRESULT ImageViewer::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TOUCH:
             touch_.handleTouchMessage(wParam, lParam);
             return 0;
-        case WM_TOUCHCANCEL:
-            touch_.cancel();
+        case WM_POINTERDOWN:
+        case WM_POINTERUPDATE:
+        case WM_POINTERUP:
+        case WM_POINTERCAPTURECHANGED:
+            touch_.handlePointerMessage(msg, wParam, lParam);
             return 0;
         case WM_TIMER:
             if (wParam == kTouchInertiaTimerId) {

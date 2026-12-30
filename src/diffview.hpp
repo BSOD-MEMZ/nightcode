@@ -22,6 +22,7 @@
 #include "diff.hpp"
 #include "languages.hpp"
 #include "theme.hpp"
+#include "touchwin.hpp"
 
 namespace nc {
 
@@ -83,6 +84,8 @@ private:
     struct Pane {
         HWND editor = nullptr;
         std::wstring label;
+        TouchWindow touch;
+        int touchCarry = 0;
     };
 
     static LRESULT CALLBACK windowProc(HWND, UINT, WPARAM, LPARAM);
@@ -90,6 +93,8 @@ private:
     LRESULT handle(UINT msg, WPARAM wParam, LPARAM lParam);
 
     void createPane(Pane &pane);
+    Pane *paneFor(HWND hwnd);
+    void paneTouchPan(Pane &pane, int dx, int dy);
     void applyPaneConfig(Pane &pane, bool modified);
     void fillPane(Pane &pane, bool modified);
     void paintHeader(HDC dc);

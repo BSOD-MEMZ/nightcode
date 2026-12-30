@@ -26,13 +26,38 @@ namespace nc {
 // the End event and kills it when the flick stops.
 inline constexpr UINT_PTR kTouchInertiaTimerId = 0x7A01;
 
-// MinGW's winuser.h (and the Windows SDK) has no WM_TOUCHCANCEL: a cancelled
-// contact arrives as a final WM_TOUCH / TOUCHEVENTF_UP. Keep a shared fallback
-// so the panels' cancel path compiles and a probe can exercise it with a
-// window message; a future SDK definition wins.
-#ifndef WM_TOUCHCANCEL
-#define WM_TOUCHCANCEL 0x0245
-#endif
+// NOTE: there is no WM_TOUCHCANCEL in Win32. An earlier fallback defined it as
+// 0x0245, which is WM_POINTERUPDATE: every touch move on Windows 10/11 was
+// swallowed by the "cancel" case, which is why the preview/image/hex/chat/
+// terminal panels ignored touch scrolling. Pointer input is handled explicitly
+// through WM_POINTER now.
+
+// True when a mouse message was synthesised from a touch contact (the
+// GetMessageExtraInfo tablet signature with the touch bit set). Windows posts
+// these even to windows registered for touch, so a touch drag would otherwise
+// run both the WM_TOUCH/WM_POINTER handler and Scintilla's/panel's mouse
+// handler (selecting text while scrolling, double-activating links, double
+// panning). Panels drop them at the top of their window proc.
+bool isTouchPromotedMouseInput();
+
+// True for the mouse messages a touch contact can be promoted into.
+inline bool isTouchMouseMessage(UINT msg) {
+    return msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+           msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
+           msg == WM_RBUTTONDBLCLK || msg == WM_MOUSEWHEEL;
+}
+
+// While a touch handler replays a synthetic mouse click with SendMessage the
+// thread's "last message" extra info still belongs to the touch, which would
+// make the replayed click look touch-promoted. Constructing this guard around
+// the replay keeps isTouchPromotedMouseInput() false for it.
+class TouchReplayGuard {
+public:
+    TouchReplayGuard();
+    ~TouchReplayGuard();
+    TouchReplayGuard(const TouchReplayGuard &) = delete;
+    TouchReplayGuard &operator=(const TouchReplayGuard &) = delete;
+};
 
 // What a panel does with the recognised gestures. A callback left empty is a
 // no-op: chat / terminal / preview set pan and event, and the image viewer also
@@ -73,6 +98,12 @@ public:
 
     // Handles WM_TOUCH (wParam = touch count, lParam = HTOUCHINPUT).
     bool handleTouchMessage(WPARAM wParam, LPARAM lParam);
+    // Handles WM_POINTERDOWN / UPDATE / UP / CAPTURECHANGED. Windows 10/11
+    // delivers touch as pointer messages (GetPointerInfo gives the client
+    // position); once a touch pointer is seen the panel stops consuming
+    // WM_TOUCH so one contact is never fed to the recogniser twice. Falls back
+    // to WM_TOUCH alone on systems that do not send pointer messages.
+    bool handlePointerMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     // WM_TOUCHCANCEL: forget the fingers and stop any glide.
     void cancel();
 
@@ -97,6 +128,14 @@ private:
     HWND hwnd_ = nullptr;
     bool registered_ = false;
     bool inertiaEnabled_ = true;
+    // Pointer input path (WM_POINTER). pointerSeen_ latches on the first touch
+    // pointer so WM_TOUCH duplicates of the same contacts are ignored.
+    bool pointerSeen_ = false;
+    struct ActivePointer {
+        UINT32 id;
+        POINT last;
+    };
+    std::vector<ActivePointer> activePointers_;
     TouchGesture gesture_;
     TouchInertia inertia_;
     TouchPinch pinch_;

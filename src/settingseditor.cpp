@@ -22,6 +22,15 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"NC_SettingsEditor";
 
+TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
+}
+
 // ---------------------------------------------------------------- metrics
 //
 // settingsEditor2.css / settingsTree.ts / tocTree.ts, all from 1.104.0.
@@ -183,6 +192,10 @@ bool SettingsEditor::create(HWND owner, const std::wstring &assetDir) {
     }
 
     ensureFonts();
+    TouchCallbacks touchCallbacks;
+    touchCallbacks.pan = [this](int dx, int dy) { touchPan(dx, dy); };
+    touchCallbacks.event = [this](const TouchEvent &event) { touchEvent(event); };
+    touch_.attach(window_, std::move(touchCallbacks), touchConfigFor(theme_, dpi_));
     rebuildToc();
     rebuildRows();
     ShowWindow(window_, SW_HIDE);
@@ -241,6 +254,7 @@ void SettingsEditor::ensureFonts() {
 
 void SettingsEditor::setTheme(const Theme &theme) {
     theme_ = theme;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     ensureFonts();
     if (window_) {
         layout();
@@ -251,6 +265,7 @@ void SettingsEditor::setTheme(const Theme &theme) {
 void SettingsEditor::setDpi(int dpi) {
     if (dpi <= 0 || dpi == dpi_) return;
     dpi_ = dpi;
+    touch_.setConfig(touchConfigFor(theme_, dpi_));
     ensureFonts();
     if (window_) {
         layout();
@@ -611,6 +626,34 @@ void SettingsEditor::scrollBy(int delta) {
         }
     }
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+void SettingsEditor::touchPan(int, int dy) {
+    if (dy == 0) return;
+    if (touchInToc_) {
+        const RECT toc = tocRect();
+        const int totalToc = static_cast<int>(toc_.size()) * S(kTocRowHeight);
+        const int maxToc = std::max(0, totalToc - static_cast<int>(toc.bottom - toc.top));
+        tocScroll_ = std::clamp(tocScroll_ - dy, 0, maxToc);
+        InvalidateRect(window_, nullptr, FALSE);
+        return;
+    }
+    scrollBy(-dy);
+}
+
+void SettingsEditor::touchEvent(const TouchEvent &event) {
+    if (event.type == TouchEventType::Start) {
+        touchInToc_ = gdi::contains(tocRect(), POINT{event.x, event.y});
+    } else if (event.type == TouchEventType::Tap) {
+        touchClickAt(event.x, event.y);
+    }
+}
+
+void SettingsEditor::touchClickAt(int x, int y) {
+    if (!window_) return;
+    TouchReplayGuard replay;
+    SendMessageW(window_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    SendMessageW(window_, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
 }
 
 void SettingsEditor::layout() {
@@ -1275,6 +1318,7 @@ LRESULT CALLBACK SettingsEditor::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
 }
 
 LRESULT SettingsEditor::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (isTouchMouseMessage(msg) && isTouchPromotedMouseInput()) return 0;
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -1302,6 +1346,24 @@ LRESULT SettingsEditor::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE:
             layout();
             InvalidateRect(window_, nullptr, FALSE);
+            return 0;
+        case WM_TOUCH:
+            touch_.handleTouchMessage(wParam, lParam);
+            return 0;
+        case WM_POINTERDOWN:
+        case WM_POINTERUPDATE:
+        case WM_POINTERUP:
+        case WM_POINTERCAPTURECHANGED:
+            touch_.handlePointerMessage(msg, wParam, lParam);
+            return 0;
+        case WM_TIMER:
+            if (wParam == kTouchInertiaTimerId) {
+                touch_.tickInertia(static_cast<long long>(GetTickCount64()));
+                return 0;
+            }
+            break;
+        case WM_DESTROY:
+            touch_.detach();
             return 0;
         case WM_SETFOCUS:
             if (edit_) SetFocus(edit_);

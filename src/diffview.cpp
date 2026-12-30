@@ -24,6 +24,15 @@ constexpr int kMarkerFiller = 1;    // Scintilla marker slot for alignment fille
 constexpr int kMarkerGutterBar = 2; // Scintilla marker slot for VS Code '+' / '−' gutter bar
 constexpr int kStyleLineNum = 240;  // custom margin text style (avoids Lexilla styles 0..kStyleCount)
 
+TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
+}
+
 // Blends a translucent theme colour over the editor background, because Scintilla
 // markers and margins take an opaque COLORREF.
 Rgba blendOver(const Rgba &colour, const Rgba &background) {
@@ -79,6 +88,9 @@ void DiffViewer::createPane(Pane &pane) {
                                   GetModuleHandleW(nullptr), nullptr);
     if (!pane.editor) return;
     SetWindowSubclass(pane.editor, paneProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    TouchCallbacks touchCallbacks;
+    touchCallbacks.pan = [this, &pane](int dx, int dy) { paneTouchPan(pane, dx, dy); };
+    pane.touch.attach(pane.editor, std::move(touchCallbacks), touchConfigFor(theme_, dpi_));
     SendMessageW(pane.editor, SCI_SETREADONLY, 1, 0);
     SendMessageW(pane.editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
     SendMessageW(pane.editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
@@ -123,6 +135,7 @@ void DiffViewer::setUseDirectWrite(bool enabled) {
 
 void DiffViewer::setTheme(const Theme &theme) {
     theme_ = theme;
+    for (Pane *pane : {&left_, &right_}) pane->touch.setConfig(touchConfigFor(theme_, dpi_));
     if (editBrush_) {
         DeleteObject(editBrush_);
         editBrush_ = nullptr;
@@ -137,11 +150,32 @@ void DiffViewer::setTheme(const Theme &theme) {
 void DiffViewer::setDpi(int dpi) {
     dpi_ = dpi > 0 ? dpi : 96;
     for (Pane *pane : {&left_, &right_}) {
+        pane->touch.setConfig(touchConfigFor(theme_, dpi_));
         if (!pane->editor) continue;
         applyPaneConfig(*pane, pane == &right_);
         fillPane(*pane, pane == &right_);
     }
     layout(area_);
+}
+
+DiffViewer::Pane *DiffViewer::paneFor(HWND hwnd) {
+    if (hwnd && hwnd == left_.editor) return &left_;
+    if (hwnd && hwnd == right_.editor) return &right_;
+    return nullptr;
+}
+
+void DiffViewer::paneTouchPan(Pane &pane, int, int dy) {
+    if (!pane.editor || dy == 0) return;
+    const long long first = SendMessageW(pane.editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    const int lineHeight = std::max(
+        1, static_cast<int>(SendMessageW(pane.editor, SCI_TEXTHEIGHT,
+                                         static_cast<WPARAM>(first < 0 ? 0 : first), 0)));
+    pane.touchCarry -= dy;
+    const int lines = pane.touchCarry / lineHeight;
+    if (lines == 0) return;
+    pane.touchCarry -= lines * lineHeight;
+    SendMessageW(pane.editor, SCI_LINESCROLL, 0, static_cast<LPARAM>(lines));
+    syncScrollFrom(pane.editor);
 }
 
 void DiffViewer::setCloseHandler(std::function<void()> handler) {
@@ -809,6 +843,31 @@ LRESULT CALLBACK DiffViewer::windowProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 LRESULT CALLBACK DiffViewer::paneProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                       UINT_PTR, DWORD_PTR ref) {
     auto *self = reinterpret_cast<DiffViewer *>(ref);
+    if (isTouchMouseMessage(msg) && isTouchPromotedMouseInput()) return 0;
+    if (self) {
+        Pane *pane = self->paneFor(hwnd);
+        if (pane) {
+            switch (msg) {
+                case WM_TOUCH:
+                    pane->touch.handleTouchMessage(wParam, lParam);
+                    return 0;
+                case WM_POINTERDOWN:
+                case WM_POINTERUPDATE:
+                case WM_POINTERUP:
+                case WM_POINTERCAPTURECHANGED:
+                    pane->touch.handlePointerMessage(msg, wParam, lParam);
+                    return 0;
+                case WM_TIMER:
+                    if (wParam == kTouchInertiaTimerId) {
+                        pane->touch.tickInertia(static_cast<long long>(GetTickCount64()));
+                        return 0;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
     switch (msg) {
         case WM_MOUSEWHEEL:
         case WM_VSCROLL:

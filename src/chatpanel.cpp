@@ -901,6 +901,7 @@ void ChatPanel::touchPan(int, int dy) {
 void ChatPanel::touchClickAt(int x, int y) {
     if (!window_) return;
     const LPARAM at = MAKELPARAM(x, y);
+    TouchReplayGuard replay;
     SendMessageW(window_, WM_LBUTTONDOWN, MK_LBUTTON, at);
     SendMessageW(window_, WM_LBUTTONUP, 0, at);
 }
@@ -2445,6 +2446,7 @@ LRESULT CALLBACK ChatPanel::editProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 }
 
 LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (isTouchMouseMessage(msg) && isTouchPromotedMouseInput()) return 0;
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
@@ -2462,8 +2464,11 @@ LRESULT ChatPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TOUCH:
             touch_.handleTouchMessage(wParam, lParam);
             return 0;
-        case WM_TOUCHCANCEL:
-            touch_.cancel();
+        case WM_POINTERDOWN:
+        case WM_POINTERUPDATE:
+        case WM_POINTERUP:
+        case WM_POINTERCAPTURECHANGED:
+            touch_.handlePointerMessage(msg, wParam, lParam);
             return 0;
         case WM_TIMER:
             if (wParam == kTouchInertiaTimerId) {

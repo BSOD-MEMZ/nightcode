@@ -17382,8 +17382,11 @@ void editorTouchTap(HWND editor, POINT pt, int tapCount) {
     // WM_LBUTTONDOWNs at the same point with GetDoubleClickTime(), so the second
     // tap of a double tap is simply another DOWN. Sending DBLCLK instead would
     // reach DefWindowProc and select nothing.
-    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, at);
-    SendMessageW(editor, WM_LBUTTONUP, 0, at);
+    {
+        nc::TouchReplayGuard replay;
+        SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, at);
+        SendMessageW(editor, WM_LBUTTONUP, 0, at);
+    }
     updateStatusFromCaret();
 }
 
@@ -18047,6 +18050,11 @@ bool beginMultiDrag(HWND hwnd, Sci_Position pos, bool alt, bool shift) {
 
 LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                 UINT_PTR, DWORD_PTR) {
+    // Windows still posts promoted mouse messages for a registered touch window.
+    // Letting a finger drag reach Scintilla makes it select text while the touch
+    // handler is scrolling the view; the touch path replays taps itself, so
+    // promoted touch mouse input is dropped. Pen and real mouse are untouched.
+    if (nc::isTouchMouseMessage(msg) && nc::isTouchPromotedMouseInput()) return 0;
     if (g_multiDrag == hwnd) {
         if (msg == WM_MOUSEMOVE && (wParam & MK_LBUTTON)) {
             const auto pos = SendMessageW(hwnd, SCI_CHARPOSITIONFROMPOINT, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
@@ -20833,6 +20841,10 @@ int runAiCheck(const std::wstring &prompt, bool withTools) {
 }
 
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // Touch taps are replayed as posted clicks; the promoted mouse copy of the
+    // same finger would activate controls a second time (toggle a tree row open
+    // and shut again, fire a button twice). Drop it, keep real mouse and pen.
+    if (nc::isTouchMouseMessage(msg) && nc::isTouchPromotedMouseInput()) return 0;
     switch (msg) {
         // The window is frameless: the title bar, the menu row and the window
         // buttons are all client-drawn, so there is no system caption to paint.
@@ -20905,12 +20917,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kTouchTapMessage: {
             // Replayed tap: synchronous click, but now outside WM_TOUCH so a menu
             // opened by the click can receive the touches that follow.
+            nc::TouchReplayGuard replay;
             SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lParam);
             SendMessageW(hwnd, WM_LBUTTONUP, 0, lParam);
             return 0;
         }
         case kTouchContextMenuMessage: {
             const POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            nc::TouchReplayGuard replay;
             if (wParam) {
                 showEditorContextMenu(at);
             } else {
