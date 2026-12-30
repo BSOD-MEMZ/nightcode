@@ -2663,6 +2663,41 @@ constexpr Entry kStrings[] = {
      L"使用 DirectWrite/Direct2D 繪製工作台介面與編輯器文字，而不是記憶體佔用較低的 GDI 管線。立即生效。",
      L"より省メモリな GDI パイプラインの代わりに、DirectWrite/Direct2D でワークベンチと"
      L"エディターのテキストを描画します。すぐに反映されます。"}, // SettingDirectWriteDescription
+    // Activity-bar gear menu. Labels and translations follow VS Code 1.104's
+    // preferences/snippets/tasks/themes contributions; UI language packs are the
+    // source for the three localisations.
+    {L"Keyboard Shortcuts",
+     L"键盘快捷方式",
+     L"鍵盤快速鍵",
+     L"キーボード ショートカット"}, // KeyboardShortcuts
+    {L"Snippets", L"代码片段", L"程式碼片段", L"スニペット"}, // Snippets
+    {L"Tasks", L"任务", L"工作", L"タスク"}, // Tasks
+    {L"Themes", L"主题", L"主題", L"テーマ"}, // Themes
+    {L"File Icon Theme",
+     L"文件图标主题",
+     L"檔案圖示佈景主題",
+     L"ファイル アイコンのテーマ"}, // FileIconTheme
+    {L"Product Icon Theme",
+     L"产品图标主题",
+     L"產品圖示主題",
+     L"製品アイコンのテーマ"}, // ProductIconTheme
+    {L"Seti (Visual Studio Code)",
+     L"Seti (Visual Studio Code)",
+     L"Seti (Visual Studio Code)",
+     L"Seti (Visual Studio Code)"}, // SetiFileIconTheme
+    {L"Default", L"默认", L"預設", L"既定"}, // DefaultTheme
+    {L"New Global Snippets file...",
+     L"新建全局代码片段文件...",
+     L"新增全域程式碼片段檔案...",
+     L"新しいグローバル スニペット ファイル..."}, // NewGlobalSnippetsFile
+    {L"Select Snippets File or Create Snippets",
+     L"选择代码片段文件或创建代码片段",
+     L"選取程式碼片段檔案或建立程式碼片段",
+     L"スニペット ファイルの選択もしくはスニペットの作成"}, // SnippetsPickPlaceholder
+    {L"Type snippet file name",
+     L"键入代码段文件名",
+     L"鍵入程式碼片段檔案名稱",
+     L"スニペット ファイル名の入力"}, // SnippetFileNamePrompt
 };
 
 Language g_language = Language::English;

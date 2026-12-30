@@ -13,15 +13,31 @@
 namespace nc {
 
 struct MenuItem {
-    int command;        // 0 = separator
+    int command;        // 0 = separator (when submenu is null)
     const wchar_t *label;
     const wchar_t *shortcut;
+    // A submenu row is drawn with a chevron and opens its items beside the
+    // parent row. `command` is ignored for such a row. One level is what VS
+    // Code's Manage menu uses, and this popup supports exactly that level.
+    const MenuItem *submenu = nullptr;
+    int submenuCount = 0;
 };
 
 // Shows the popup at screen position (x, y) and blocks until the user picks an
 // item, presses Escape, or clicks elsewhere. Returns the chosen command, or 0.
+// `assetDir` is needed only to rasterise the submenu chevron from codicon.ttf.
 int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
-                  const Theme &theme);
+                  const Theme &theme, const std::wstring &assetDir = L"");
+
+// Measures the popup before it is shown, with the owner DPI and the same font
+// and layout the modal popup uses. A caller that has to run VS Code's layout2d()
+// anchor math (the activity-bar Manage menu) needs the size first.
+struct MenuMetrics {
+    int width = 0;
+    int height = 0;
+};
+MenuMetrics measureMenuPopup(HWND owner, const MenuItem *items, int count,
+                             const Theme &theme, const std::wstring &assetDir = L"");
 
 // Non-modal inspection used by --menu-check. A popup cannot be screenshotted
 // reliably (it is a captured, topmost popup), so its font, measured width and
@@ -37,6 +53,7 @@ struct MenuProbe {
     int rowAboveMenu = -1;    // y inside a row but x left of the menu
     int rowPastRight = -1;    // y inside a row but x right of the menu
 };
-MenuProbe probeMenuPopup(const MenuItem *items, int count, const Theme &theme);
+MenuProbe probeMenuPopup(const MenuItem *items, int count, const Theme &theme,
+                         const std::wstring &assetDir = L"");
 
 }  // namespace nc

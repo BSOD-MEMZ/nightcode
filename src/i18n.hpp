@@ -705,6 +705,18 @@ enum class Str {
     GitBlameNoFile,
     GitLoadMoreCommits,
     SettingDirectWriteLabel, SettingDirectWriteDescription,
+    // Activity-bar gear menu (VS Code MenuId.GlobalActivity).
+    KeyboardShortcuts,
+    Snippets,
+    Tasks,
+    Themes,
+    FileIconTheme,
+    ProductIconTheme,
+    SetiFileIconTheme,
+    DefaultTheme,
+    NewGlobalSnippetsFile,
+    SnippetsPickPlaceholder,
+    SnippetFileNamePrompt,
     Count
 };
 

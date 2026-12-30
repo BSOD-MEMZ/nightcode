@@ -276,6 +276,14 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   a row no longer highlights from its y coordinate alone), plus the finger-sized target
   height. The popup is a captured topmost window, so this is the only reliable signal: a
   desktop capture of it comes back blank or identical between runs.
+  `--gear-check` writes `build\gear-check.txt`: `activityActionAt` for each of the seven
+  activity-bar icons (the gear is `manage`, not a view), the gear anchor rect and the
+  Manage menu's computed `layout2d` position, the managed rows (Command Palette,
+  Settings, Extensions, Keyboard Shortcuts, Snippets, Tasks, Themes > Color Theme /
+  File Icon Theme / Product Icon Theme) and `aboutInGear=0` — the proof the gear no
+  longer runs About. The popup's submenu is not exercised by the probe; drive the real
+  popup with posted WM_MOUSEMOVE / WM_LBUTTONDOWN to check hover opens the child and a
+  child click executes the command.
   `--pair-check` types `print(` through the real WM_CHAR path and writes
   `build\pair-check.txt` (five probes: pair, overtype, backspace, before-a-word, wrap).
   `--hover-check` waits for the language server, requests hover on the first identifier that

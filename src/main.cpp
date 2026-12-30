@@ -344,6 +344,9 @@ bool g_touchCheck = false;
 // (build\menu-check.txt). A popup is a captured topmost window, so it cannot be
 // screenshotted reliably; this is how the font and the hover band are asserted.
 bool g_menuCheck = false;
+// --gear-check: reports the activity-bar gear's click routing (the Manage menu,
+// not About) and the rows the Manage popup is built from.
+bool g_gearCheck = false;
 // How often a long press asked for the editor context menu. The menu is modal, so
 // --touch-check counts the request instead of opening it.
 int g_touchContextMenus = 0;
@@ -716,6 +719,8 @@ struct ChoiceQuickPickRow {
     std::wstring label;
     std::string icon;
     std::function<void()> run;
+    // Optional right-aligned keybinding column (the Keyboard Shortcuts picker).
+    const wchar_t *shortcut = L"";
 };
 // The choice list behind the current PaletteChoice palette, in paint order.
 std::vector<ChoiceQuickPickRow> g_choiceEntries;
@@ -965,6 +970,16 @@ void openLanguagePicker();
 void applyLanguageToActiveTab(nc::LanguageId language);
 void loadTheme();
 void showThemePicker();
+void showFileIconThemePicker();
+void showProductIconThemePicker();
+void showKeyboardShortcutsPicker();
+void configureSnippets();
+void openUserTasksFile();
+void focusExtensionsView();
+void buildManageMenu(std::vector<nc::MenuItem> &items,
+                     std::vector<nc::MenuItem> &themeItems);
+void showManageMenu(const RECT &gear);
+POINT manageMenuPosition(const RECT &gear, const nc::MenuMetrics &metrics);
 std::vector<std::wstring> availableThemeLabels();
 void showDisplayLanguagePicker();
 void applyDisplayLanguage(nc::Language language);
@@ -2058,6 +2073,13 @@ enum Command {
     CmdExplorerDeletePermanent = 136,  // deleteFile (Shift+Delete)
     CmdExplorerReveal = 137,      // revealFileInOS from the Explorer context menu
     CmdColumnSelection = 138,
+    // Activity-bar gear menu (VS Code MenuId.GlobalActivity).
+    CmdShowExtensions = 139,       // workbench.view.extensions
+    CmdKeyboardShortcuts = 140,   // workbench.action.openGlobalKeybindings
+    CmdConfigureSnippets = 141,   // workbench.action.openSnippets
+    CmdOpenUserTasks = 142,       // workbench.action.tasks.openUserTasks
+    CmdSelectFileIconTheme = 143, // workbench.action.selectIconTheme
+    CmdSelectProductIconTheme = 144, // workbench.action.selectProductIconTheme
 };
 
 struct MenuEntry {
@@ -3909,6 +3931,43 @@ void paintActivityBar(const Layout &l) {
     }
 }
 
+// Activity-bar click routing. The icons are laid out top to bottom by
+// paintActivityBar (files, search, scm, run, extensions, gear, chat-sparkle);
+// the gear is not a view container — VS Code binds it to the `GlobalActivity`
+// action, which opens the Manage menu (globalCompositeBar.ts). Keeping the
+// routing in one function is what lets --gear-check prove the gear opens the
+// Manage menu instead of the About dialog it used to open.
+enum class ActivityAction { None, View, SourceControl, Chat, Manage };
+
+struct ActivityHit {
+    ActivityAction action = ActivityAction::None;
+    int index = -1;
+};
+
+ActivityHit activityActionAt(const Layout &l, POINT pt) {
+    if (!PtInRect(&l.activityBar, pt)) return {};
+    const int index = (pt.y - l.activityBar.top) / S(g_theme.activityBarActionSize);
+    if (index < 0) return {};
+    if (index == 6) return {ActivityAction::Chat, index};
+    if (index == 5) return {ActivityAction::Manage, index};
+    if (index == 2) return {ActivityAction::SourceControl, index};
+    if (index < 5) return {ActivityAction::View, index};
+    return {};
+}
+
+// Screen rectangle of the gear button: the Manage menu's anchor for VS Code's
+// layout2d() math (see showManageMenu).
+RECT manageMenuAnchorRect(const Layout &l) {
+    const int action = S(g_theme.activityBarActionSize);
+    RECT rect{l.activityBar.left, l.activityBar.top + 5 * action, l.activityBar.right,
+              l.activityBar.top + 6 * action};
+    POINT topLeft{rect.left, rect.top};
+    POINT bottomRight{rect.right, rect.bottom};
+    ClientToScreen(g_main, &topLeft);
+    ClientToScreen(g_main, &bottomRight);
+    return RECT{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+}
+
 // VS Code shows Chinese menu titles with their mnemonic, e.g. 文件(F). The
 // English UI leaves them out; the same labels feed the command palette, so the
 // decoration is applied only while painting/hit-testing the bar.
@@ -5740,6 +5799,85 @@ void writeMenuCheck() {
     fwprintf(file, L"touch targetHeight=%ld (>=32 is finger friendly)\n",
              l.menuBar.bottom - l.menuBar.top);
 
+    std::fclose(file);
+}
+
+// --gear-check: the gear in the activity bar is VS Code's GlobalActivity
+// action, so it must open the Manage menu (and leave the selected view alone)
+// rather than run About. The popup is modal, so this dumps the same routing the
+// click handler calls, the rows the popup is built from, and the popup's
+// measured geometry.
+void writeGearCheck() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    PathRemoveFileSpecW(exe);
+    const std::wstring path = std::wstring(exe) + L"\\gear-check.txt";
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") != 0 || !file) return;
+
+    const Layout l = computeLayout(g_main);
+    const int action = S(g_theme.activityBarActionSize);
+    const int centerX = (l.activityBar.left + l.activityBar.right) / 2;
+    static const wchar_t *const kNames[] = {L"none", L"view", L"sourceControl", L"chat",
+                                            L"manage"};
+    fwprintf(file, L"activityBar=%ld,%ld,%ld,%ld actionSize=%d\n", l.activityBar.left,
+             l.activityBar.top, l.activityBar.right, l.activityBar.bottom, action);
+    for (int k = 0; k < 7; ++k) {
+        const POINT p{centerX, l.activityBar.top + k * action + action / 2};
+        const ActivityHit hit = activityActionAt(l, p);
+        fwprintf(file, L"icon[%d] action=%ls index=%d\n", k, kNames[static_cast<int>(hit.action)],
+                 hit.index);
+    }
+    // A point below the last icon must do nothing, not wrap into a view.
+    const ActivityHit outside = activityActionAt(
+        l, POINT{centerX, l.activityBar.top + 7 * action + action / 2});
+    fwprintf(file, L"belowIcons action=%ls\n", kNames[static_cast<int>(outside.action)]);
+
+    const RECT gear = manageMenuAnchorRect(l);
+    fwprintf(file, L"gear=%ld,%ld,%ld,%ld\n", gear.left, gear.top, gear.right, gear.bottom);
+
+    std::vector<nc::MenuItem> items;
+    std::vector<nc::MenuItem> themeItems;
+    buildManageMenu(items, themeItems);
+    const nc::MenuMetrics metrics = nc::measureMenuPopup(
+        g_main, items.data(), static_cast<int>(items.size()), g_theme, g_assetDir);
+    const POINT position = manageMenuPosition(gear, metrics);
+    fwprintf(file, L"menuPos=%ld,%ld size=%d,%d\n", position.x, position.y, metrics.width,
+             metrics.height);
+    fwprintf(file, L"rows=%d themes=%d\n", static_cast<int>(items.size()),
+             static_cast<int>(themeItems.size()));
+    int aboutRows = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const nc::MenuItem &item = items[i];
+        if (item.submenu) {
+            fwprintf(file, L"row[%zu] submenu=%ls items=%d\n", i, item.label,
+                     item.submenuCount);
+            continue;
+        }
+        if (item.command == 0) {
+            fwprintf(file, L"row[%zu] ---\n", i);
+            continue;
+        }
+        if (item.command == CmdAbout) ++aboutRows;
+        fwprintf(file, L"row[%zu] cmd=%d label=%ls shortcut=%ls\n", i, item.command, item.label,
+                 item.shortcut ? item.shortcut : L"");
+    }
+    for (size_t i = 0; i < themeItems.size(); ++i) {
+        const nc::MenuItem &item = themeItems[i];
+        fwprintf(file, L"theme[%zu] cmd=%d label=%ls shortcut=%ls\n", i, item.command, item.label,
+                 item.shortcut ? item.shortcut : L"");
+    }
+    fwprintf(file, L"aboutInGear=%d\n", aboutRows);
+
+    // The popup is measured from the same item array with the real menu font, so
+    // the chevron/row layout is what the modal call would use.
+    const nc::MenuProbe probe = nc::probeMenuPopup(
+        items.data(), static_cast<int>(items.size()), g_theme, g_assetDir);
+    fwprintf(file, L"popup font=%d truetype=%d width=%d height=%d rowHeight=%d\n",
+             probe.fontHeight, probe.fontIsTrueType ? 1 : 0, probe.width, probe.height,
+             probe.firstRowHeight);
+    fwprintf(file, L"popupRows inside=%d leftOfMenu=%d rightOfMenu=%d\n",
+             probe.rowInsideMenu, probe.rowAboveMenu, probe.rowPastRight);
     std::fclose(file);
 }
 
@@ -18965,6 +19103,7 @@ void showChoiceQuickPick(const std::wstring &placeholder,
         item.command = kChoiceCommandBase + static_cast<int>(i);
         item.text = g_choiceEntries[i].label;
         item.icon = g_choiceEntries[i].icon;
+        item.shortcut = g_choiceEntries[i].shortcut;
         items.push_back(std::move(item));
     }
     g_palette.setItems(std::move(items));
@@ -19788,6 +19927,13 @@ void executeCommand(int command) {
         case CmdColorTheme: showThemePicker(); break;
         case CmdOpenSettings: openSettingsFile(); break;
     case CmdOpenSettingsUI: openSettingsEditor(); break;
+        // Activity-bar Manage menu (VS Code MenuId.GlobalActivity).
+        case CmdShowExtensions: focusExtensionsView(); break;
+        case CmdKeyboardShortcuts: showKeyboardShortcutsPicker(); break;
+        case CmdConfigureSnippets: configureSnippets(); break;
+        case CmdOpenUserTasks: openUserTasksFile(); break;
+        case CmdSelectFileIconTheme: showFileIconThemePicker(); break;
+        case CmdSelectProductIconTheme: showProductIconThemePicker(); break;
         case CmdExplorerNewFile: explorerNewFile(); break;
         case CmdExplorerNewFolder: explorerNewFolder(); break;
         case CmdExplorerRename: explorerBeginRename(g_selectedTreeRow); break;
@@ -23673,36 +23819,43 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
 
-            // Activity bar: switch the side view.
+            // Activity bar: switch the side view. The gear (index 5) is not a
+            // view: it opens the Manage menu beside the bar and leaves the
+            // selected view untouched (globalCompositeBar.ts GlobalActivity).
             if (PtInRect(&layout.activityBar, pt)) {
-                const int index = (pt.y - layout.activityBar.top) / S(g_theme.activityBarActionSize);
-                if (index == 6) {
-                    toggleChat();
-                    return 0;
-                }
-                if (index >= 0 && index < 6) {
-                    if (index == 2) {
+                const ActivityHit hit = activityActionAt(layout, pt);
+                switch (hit.action) {
+                    case ActivityAction::None:
+                        break;
+                    case ActivityAction::Chat:
+                        toggleChat();
+                        break;
+                    case ActivityAction::Manage:
+                        showManageMenu(manageMenuAnchorRect(layout));
+                        break;
+                    case ActivityAction::SourceControl:
                         // Source Control: the sidebar hosts the Graph view, like VS
                         // Code's Source Control container (Ctrl+Shift+G).
                         showSourceControlView(false);
                         focusShellForGraph();
-                        return 0;
+                        break;
+                    case ActivityAction::View: {
+                        const int index = hit.index;
+                        g_activityIndex = index;
+                        if (index == 0) {
+                            g_showingResults = false;
+                            refreshTimeline();
+                        } else if (index == 1) {
+                            g_showingResults = true;
+                        } else if (index == 4) {
+                            // The market list is fetched on first open, and on demand
+                            // afterwards (the title-bar refresh button re-runs it).
+                            if (!g_marketLoaded && !g_marketLoading) extensionRefreshMarket();
+                        }
+                        if (index < 2) SetFocus(g_editor);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        break;
                     }
-                    g_activityIndex = index;
-                    if (index == 0) {
-                        g_showingResults = false;
-                        refreshTimeline();
-                    } else if (index == 1) {
-                        g_showingResults = true;
-                    } else if (index == 5) {
-                        executeCommand(CmdAbout);
-                    } else if (index == 4) {
-                        // The market list is fetched on first open, and on demand
-                        // afterwards (the title-bar refresh button re-runs it).
-                        if (!g_marketLoaded && !g_marketLoading) extensionRefreshMarket();
-                    }
-                    if (index < 2) SetFocus(g_editor);
-                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -24563,6 +24716,292 @@ void showThemePicker() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// ------------------------------------------------------- activity-bar Manage menu
+//
+// The gear in the activity bar is VS Code's `GlobalActivity` action, not an
+// About shortcut. 1.104.0 contributes, in group order:
+//
+//   1_command       Command Palette... (Ctrl+Shift+P)
+//   2_configuration Profiles / Settings / Extensions / Keyboard Shortcuts /
+//                   Snippets / Tasks / Themes > (Color Theme, File Icon Theme,
+//                   Product Icon Theme)
+//   3_configuration Settings Sync (Backup and Sync Settings...)
+//   7_update        Check for Updates...
+//
+// Profiles, Settings Sync and the update service are separate NightCode
+// subsystems that do not exist yet (the repo has no profile store, no sync
+// backend and no update service), so those rows are not invented here. The
+// rest of the menu is the same order and wording VS Code uses. About stays in
+// the Help menu, where VS Code puts it.
+std::wstring nightCodeUserDir() {
+    const std::wstring settings = nc::Settings::settingsPath();
+    const fs::path path(settings);
+    return path.has_parent_path() ? path.parent_path().wstring() : std::wstring(L".");
+}
+
+void showFileIconThemePicker() {
+    std::vector<ChoiceQuickPickRow> rows;
+    rows.push_back({nc::T(nc::Str::SetiFileIconTheme), "check", [] {}});
+    showChoiceQuickPick(nc::T(nc::Str::FileIconTheme), std::move(rows));
+}
+
+void showProductIconThemePicker() {
+    std::vector<ChoiceQuickPickRow> rows;
+    rows.push_back({nc::T(nc::Str::DefaultTheme), "check", [] {}});
+    showChoiceQuickPick(nc::T(nc::Str::ProductIconTheme), std::move(rows));
+}
+
+// "Keyboard Shortcuts". NightCode has no editable keybinding store yet, so the
+// picker is the shortcut reference that the commands themselves expose: every
+// command with a binding, searchable through the same quick-input widget the
+// command palette uses. Choosing a row runs the command.
+void showKeyboardShortcutsPicker() {
+    std::vector<ChoiceQuickPickRow> rows;
+    std::set<int> seen;
+    auto add = [&](int command, nc::Str label, const wchar_t *shortcut) {
+        if (command == 0 || !shortcut || !shortcut[0] || seen.count(command)) return;
+        seen.insert(command);
+        rows.push_back(
+            {nc::T(label), "", [command] { executeCommand(command); }, shortcut});
+    };
+    for (const MenuDef &menu : kMenus) {
+        for (int i = 0; i < menu.count; ++i) {
+            const MenuEntry &entry = menu.entries[i];
+            if (entry.command == 0) continue;
+            const wchar_t *shortcut = entry.shortcut;
+            // View > Color Theme is the command from the Themes submenu; its
+            // keybinding is not repeated in the View menu.
+            if (entry.command == CmdColorTheme) shortcut = L"Ctrl+K Ctrl+T";
+            add(entry.command, entry.label, shortcut);
+        }
+    }
+    // Commands that are reachable by a binding but are not in the menu bar.
+    add(CmdPalette, nc::Str::CommandPalette, L"Ctrl+Shift+P");
+    add(CmdShowExtensions, nc::Str::ExtensionsViewTitle, L"Ctrl+Shift+X");
+    add(CmdKeyboardShortcuts, nc::Str::KeyboardShortcuts, L"Ctrl+K Ctrl+S");
+    add(CmdChangeLanguage, nc::Str::ChangeLanguageMode, L"Ctrl+K M");
+    add(CmdFindNext, nc::Str::NextMatch, L"F3");
+    add(CmdFindPrevious, nc::Str::PreviousMatch, L"Shift+F3");
+    add(CmdGoToDefinition, nc::Str::GoToDefinition, L"F12");
+    add(CmdRenameSymbol, nc::Str::RenameSymbol, L"F2");
+    showChoiceQuickPick(nc::T(nc::Str::KeyboardShortcuts), std::move(rows));
+}
+
+void focusExtensionsView() {
+    if (!g_sidebarVisible) g_sidebarVisible = true;
+    g_activityIndex = 4;
+    if (!g_marketLoaded && !g_marketLoading) extensionRefreshMarket();
+    extensionEnsureSearchEdit();
+    extensionSetQuery(g_extensionQuery, true);
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+// "Snippets" opens the same picker VS Code uses: existing user snippet files,
+// plus "New Global Snippets file...". NightCode does not expand user snippets
+// yet (the completion engine only understands LSP snippets); the picker still
+// manages the files in the user snippets folder, exactly where a later
+// completion provider will find them.
+void configureSnippets() {
+    const std::wstring snippetsDir = nightCodeUserDir() + L"\\snippets";
+    std::vector<std::wstring> files;
+    std::error_code error;
+    if (fs::exists(snippetsDir, error) && fs::is_directory(snippetsDir, error)) {
+        for (const fs::directory_entry &entry : fs::directory_iterator(snippetsDir, error)) {
+            if (!entry.is_regular_file()) continue;
+            std::wstring extension = entry.path().extension().wstring();
+            std::transform(extension.begin(), extension.end(), extension.begin(), towlower);
+            if (extension == L".json" || extension == L".code-snippets") {
+                files.push_back(entry.path().filename().wstring());
+            }
+        }
+    }
+    std::sort(files.begin(), files.end(), [](const std::wstring &a, const std::wstring &b) {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+
+    std::vector<ChoiceQuickPickRow> rows;
+    for (const std::wstring &name : files) {
+        const std::wstring path = snippetsDir + L"\\" + name;
+        rows.push_back({name, "file", [path] { openFile(path); }});
+    }
+    rows.push_back({nc::T(nc::Str::NewGlobalSnippetsFile), "", [snippetsDir] {
+        std::wstring name =
+            promptForText(nc::T(nc::Str::SnippetFileNamePrompt), std::wstring());
+        if (name.empty()) return;
+        // VS Code appends .code-snippets unless the input already names one.
+        constexpr size_t suffixLength = 14;  // strlen(".code-snippets")
+        if (name.size() < suffixLength ||
+            _wcsicmp(name.c_str() + name.size() - suffixLength, L".code-snippets") != 0) {
+            name += L".code-snippets";
+        }
+        std::wstring normalized;
+        const nc::ExplorerNameStatus status =
+            nc::validateExplorerName(name, snippetsDir, L"", &normalized);
+        if (status != nc::ExplorerNameStatus::Ok &&
+            status != nc::ExplorerNameStatus::WarningWhitespace) {
+            wchar_t message[1024]{};
+            if (status == nc::ExplorerNameStatus::Empty) {
+                wcscpy_s(message, nc::T(nc::Str::ExplorerNameEmpty));
+            } else if (status == nc::ExplorerNameStatus::StartsWithSlash) {
+                wcscpy_s(message, nc::T(nc::Str::ExplorerNameStartsWithSlash));
+            } else if (status == nc::ExplorerNameStatus::Exists) {
+                swprintf_s(message, nc::T(nc::Str::ExplorerNameExists), name.c_str());
+            } else {
+                swprintf_s(message, nc::T(nc::Str::ExplorerNameInvalid), name.c_str());
+            }
+            notify(nc::InfobarSeverity::Error, message);
+            return;
+        }
+        std::wstring path;
+        std::wstring createError;
+        if (!nc::createExplorerItem(snippetsDir, name, false, path, createError)) {
+            notify(nc::InfobarSeverity::Error, createError);
+            return;
+        }
+        static const wchar_t *const kTemplate = LR"SNIPPET({
+	// Place your global snippets here. Each snippet is defined under a snippet name and has a scope, prefix, body and
+	// description. Add comma separated ids of the languages where the snippet is applicable in the scope field. If scope
+	// is left empty or omitted, the snippet gets applied to all languages. The prefix is what is
+	// used to trigger the snippet and the body will be expanded and inserted. Possible variables are:
+	// $1, $2 for tab stops, $0 for the final cursor position, and ${1:label}, ${2:another} for placeholders.
+	// Placeholders with the same ids are connected.
+	// Example:
+	// "Print to console": {
+	// 	"scope": "javascript,typescript",
+	// 	"prefix": "log",
+	// 	"body": [
+	// 		"console.log('$1');",
+	// 		"$2"
+	// 	],
+	// 	"description": "Log output to console"
+	// }
+}
+)SNIPPET";
+        std::wstring writeError;
+        if (!writeFileAtomic(path, narrow(kTemplate), writeError)) {
+            notify(nc::InfobarSeverity::Error, writeError);
+            return;
+        }
+        openFile(path);
+    }});
+    showChoiceQuickPick(nc::T(nc::Str::SnippetsPickPlaceholder), std::move(rows));
+}
+
+// The Tasks row opens the user tasks file, exactly the command VS Code's Tasks
+// menu item executes (`workbench.action.tasks.openUserTasks`). NightCode has
+// no task runner yet; this is the file the eventually wired runner will read.
+void openUserTasksFile() {
+    const std::wstring userDir = nightCodeUserDir();
+    const std::wstring path = userDir + L"\\tasks.json";
+    std::error_code error;
+    if (!fs::exists(path, error)) {
+        std::wstring created;
+        std::wstring createError;
+        if (!nc::createExplorerItem(userDir, L"tasks.json", false, created, createError)) {
+            notify(nc::InfobarSeverity::Error, createError);
+            return;
+        }
+        static const wchar_t *const kTemplate = LR"TASKS({
+	// See https://go.microsoft.com/fwlink/?LinkId=733558
+	// for the documentation about the tasks.json format
+	"version": "2.0.0",
+	"tasks": []
+}
+)TASKS";
+        std::wstring writeError;
+        if (!writeFileAtomic(created, narrow(kTemplate), writeError)) {
+            notify(nc::InfobarSeverity::Error, writeError);
+            return;
+        }
+    }
+    openFile(path);
+}
+
+// Builds the Manage menu's rows (VS Code 1.104.0 MenuId.GlobalActivity, groups
+// 1_command and 2_configuration). Label pointers are T() strings with static
+// storage, so both vectors stay valid after the call; the Themes row points at
+// themeItems. --gear-check dumps this and measures the popup from it.
+void buildManageMenu(std::vector<nc::MenuItem> &items,
+                     std::vector<nc::MenuItem> &themeItems) {
+    themeItems.clear();
+    themeItems.push_back({CmdColorTheme, nc::T(nc::Str::ColorTheme), L"Ctrl+K Ctrl+T"});
+    themeItems.push_back({CmdSelectFileIconTheme, nc::T(nc::Str::FileIconTheme), L""});
+    themeItems.push_back({CmdSelectProductIconTheme, nc::T(nc::Str::ProductIconTheme), L""});
+
+    items.clear();
+    auto add = [&](int command, nc::Str label, const wchar_t *shortcut) {
+        items.push_back({command, nc::T(label), shortcut});
+    };
+    auto separator = [&] { items.push_back({0, L"", L""}); };
+
+    add(CmdPalette, nc::Str::CommandPalette, L"Ctrl+Shift+P");
+    separator();
+    add(CmdOpenSettingsUI, nc::Str::SettingsTitle, L"Ctrl+,");
+    add(CmdShowExtensions, nc::Str::ExtensionsViewTitle, L"Ctrl+Shift+X");
+    add(CmdKeyboardShortcuts, nc::Str::KeyboardShortcuts, L"Ctrl+K Ctrl+S");
+    add(CmdConfigureSnippets, nc::Str::Snippets, L"");
+    add(CmdOpenUserTasks, nc::Str::Tasks, L"");
+    items.push_back({0, nc::T(nc::Str::Themes), L"", themeItems.data(),
+                     static_cast<int>(themeItems.size())});
+}
+
+// VS Code 1.104.0 GlobalActivity menu placement: the gear's context menu is
+// opened with anchorAlignment RIGHT (workbench.sideBar.location === 'left'),
+// anchorAxisAlignment HORIZONTAL and anchorPosition BELOW
+// (globalCompositeBar.ts:66-72, :255-267). That is layout2d() in
+// base/common/layout.ts with the workbench client rect as the viewport: the
+// menu sits beside the gear, top-aligned with it when it fits below, otherwise
+// bottom-aligned with it, and flips to the right of the gear if aligning to
+// its left edge would leave the workbench.
+POINT manageMenuPosition(const RECT &gear, const nc::MenuMetrics &metrics) {
+    RECT client{};
+    GetClientRect(g_main, &client);
+    POINT viewportTopLeft{0, 0};
+    ClientToScreen(g_main, &viewportTopLeft);
+    const int viewportLeft = viewportTopLeft.x;
+    const int viewportTop = viewportTopLeft.y;
+    const int viewportWidth = client.right;
+    const int viewportHeight = client.bottom;
+
+    const int gearLeft = gear.left - viewportLeft;   // viewport-relative anchor
+    const int gearRight = gear.right - viewportLeft;
+    const int gearTop = gear.top - viewportTop;
+    const int gearHeight = gear.bottom - gear.top;
+
+    int left;
+    if (metrics.width <= gearLeft) {
+        left = gear.left - metrics.width;            // before the anchor
+    } else if (metrics.width <= viewportWidth - gearRight &&
+               gearLeft < metrics.width / 2) {
+        left = gear.right;                           // flipped after the anchor
+    } else {
+        left = viewportLeft;
+    }
+    int top;
+    if (metrics.height <= viewportHeight - gearTop) {
+        top = gear.top;
+    } else if (metrics.height <= gearTop + gearHeight) {
+        top = gear.bottom - metrics.height;
+    } else {
+        top = viewportTop + std::max(viewportHeight - metrics.height, 0);
+    }
+    return POINT{left, top};
+}
+
+void showManageMenu(const RECT &gear) {
+    std::vector<nc::MenuItem> items;
+    std::vector<nc::MenuItem> themeItems;
+    buildManageMenu(items, themeItems);
+    // themeItems must outlive the modal popup: the Themes row points into it.
+    const nc::MenuMetrics metrics = nc::measureMenuPopup(
+        g_main, items.data(), static_cast<int>(items.size()), g_theme, g_assetDir);
+    const POINT position = manageMenuPosition(gear, metrics);
+    const int chosen = nc::showMenuPopup(g_main, position.x, position.y, items.data(),
+                                         static_cast<int>(items.size()), g_theme, g_assetDir);
+    if (chosen) executeCommand(chosen);
+}
+
 bool handleShortcut(WPARAM key) {
     // Free-text QuickInput owns editing shortcuts (particularly paste).
     if (g_palette.inputActive() && IsChild(g_palette.hwnd(), GetFocus())) return false;
@@ -24599,8 +25038,19 @@ bool handleShortcut(WPARAM key) {
                 case 'U': toggleLineComment(); return true;
                 // workbench.action.closeAllEditors: Ctrl+K Ctrl+W.
                 case 'W': executeCommand(CmdCloseAllTabs); return true;
-                // workbench.action.files.saveAll: Ctrl+K S.
-                case 'S': saveAllDocuments(); return true;
+                // workbench.action.files.saveAll: Ctrl+K S; the same chord with
+                // Ctrl still held is workbench.action.openGlobalKeybindings
+                // (Ctrl+K Ctrl+S). The two bindings differ only in the second
+                // key's modifier, so the chord has to look at it.
+                case 'S':
+                    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                        executeCommand(CmdKeyboardShortcuts);
+                    } else {
+                        saveAllDocuments();
+                    }
+                    return true;
+                // workbench.action.selectTheme: Ctrl+K Ctrl+T.
+                case 'T': executeCommand(CmdColorTheme); return true;
                 // editor.toggleFold: Ctrl+K Ctrl+L.
                 case 'L': executeCommand(CmdFoldToggle); return true;
                 // editor.foldAll: Ctrl+K Ctrl+0.
@@ -25503,6 +25953,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_touchCheck = true;
                 } else if (arg == L"--menu-check") {
                     g_menuCheck = true;
+                } else if (arg == L"--gear-check") {
+                    g_gearCheck = true;
                 } else if (arg == L"--mention-check") {
                     g_mentionCheck = true;
                 } else if (arg == L"--mention-insert-check") {
@@ -26949,6 +27401,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         // painter uses, so it is deterministic even on a window that never showed.
         layoutChildren();
         writeMenuCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+    if (g_gearCheck) {
+        // No paint: the routing and the popup's measured geometry come from the
+        // same functions the click handler and the modal popup call.
+        layoutChildren();
+        writeGearCheck();
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
     if (g_uiCheck) {

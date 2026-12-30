@@ -8,6 +8,7 @@
 
 #include "anim.hpp"
 #include "i18n.hpp"
+#include "icons.hpp"
 
 namespace nc {
 namespace {
@@ -21,23 +22,39 @@ constexpr int kPadX = 26;
 constexpr int kPadY = 4;
 constexpr int kMinWidth = 160;
 constexpr int kShortcutGap = 32;
+constexpr int kSubmenuArrowSize = 16;
 constexpr int kSeparatorHeight = 11;
 constexpr int kRowInset = 4;
 
-struct State {
+// One laid-out list: the main menu or its (single) submenu. The geometry is
+// shared so the probe can report the same values the painter uses.
+struct MenuList {
     const MenuItem *items = nullptr;
     int count = 0;
+    int width = 0;
+    int height = 0;
+    std::vector<int> itemTop;
+    std::vector<int> itemHeight;
+};
+
+struct State {
+    MenuList main;
+    MenuList sub;
     int hover = -1;
+    int subHover = -1;
+    int submenuRow = -1;
+    int subLeft = 0;
+    int subTop = 0;
+    bool subActive = false;
     int chosen = 0;
     bool running = true;
     Theme theme;
     HFONT font = nullptr;
     int dpi = 96;
-    int width = 0;
-    int height = 0;
+    std::wstring assetDir;
+    int windowWidth = 0;
+    int windowHeight = 0;
     bool leaveTracking = false;
-    std::vector<int> itemTop;
-    std::vector<int> itemHeight;
 };
 
 int S(const State &state, int value) { return MulDiv(value, state.dpi, 96); }
@@ -51,68 +68,252 @@ int textWidth(HDC dc, HFONT font, const wchar_t *text) {
     return size.cx;
 }
 
-void computeLayout(State &state, HDC dc) {
+// A submenu row and a separator both have command 0, so the presence of a
+// submenu is what distinguishes them.
+bool isSeparator(const MenuItem &item) { return item.command == 0 && item.submenu == nullptr; }
+bool hasSubmenu(const MenuItem &item) { return item.submenu != nullptr && item.submenuCount > 0; }
+
+void layoutList(State &state, MenuList &list, HDC dc) {
     int widest = S(state, kMinWidth);
-    for (int k = 0; k < state.count; ++k) {
-        const MenuItem &item = state.items[k];
-        if (item.command == 0) continue;
+    for (int k = 0; k < list.count; ++k) {
+        const MenuItem &item = list.items[k];
+        if (isSeparator(item)) continue;
         const int labelWidth = textWidth(dc, state.font, item.label);
-        const int shortcutWidth = textWidth(dc, state.font, item.shortcut);
-        const int total = S(state, kPadX) * 2 + labelWidth +
-                          (shortcutWidth > 0 ? S(state, kShortcutGap) + shortcutWidth : 0);
+        int total = S(state, kPadX) * 2 + labelWidth;
+        if (hasSubmenu(item)) {
+            total += S(state, kShortcutGap) + S(state, kSubmenuArrowSize);
+        } else if (item.shortcut && item.shortcut[0]) {
+            total += S(state, kShortcutGap) + textWidth(dc, state.font, item.shortcut);
+        }
         widest = std::max(widest, total);
     }
-    state.width = widest;
+    list.width = widest;
 
-    state.itemTop.assign(static_cast<size_t>(state.count), 0);
-    state.itemHeight.assign(static_cast<size_t>(state.count), 0);
+    list.itemTop.assign(static_cast<size_t>(list.count), 0);
+    list.itemHeight.assign(static_cast<size_t>(list.count), 0);
 
     int y = S(state, kPadY);
-    for (int k = 0; k < state.count; ++k) {
-        const int h = (state.items[k].command == 0) ? S(state, kSeparatorHeight)
-                                                    : S(state, kItemHeight);
-        state.itemTop[static_cast<size_t>(k)] = y;
-        state.itemHeight[static_cast<size_t>(k)] = h;
+    for (int k = 0; k < list.count; ++k) {
+        const int h = isSeparator(list.items[k]) ? S(state, kSeparatorHeight)
+                                                 : S(state, kItemHeight);
+        list.itemTop[static_cast<size_t>(k)] = y;
+        list.itemHeight[static_cast<size_t>(k)] = h;
         y += h;
     }
-    state.height = y + S(state, kPadY);
+    list.height = y + S(state, kPadY);
 }
 
-// The popup holds mouse capture, so WM_MOUSEMOVE keeps arriving after the cursor
-// has left the menu entirely: coordinates can be negative or past the right edge.
-// Comparing only y highlighted a row for a cursor that was never over it, which
-// read as "the row lights up just because of the y coordinate". Both axes are
-// checked, and anything outside the client rectangle is not a row.
-int hitTest(const State &state, POINT pt) {
-    if (pt.x < 0 || pt.x >= state.width || pt.y < 0 || pt.y >= state.height) return -1;
-    for (int k = 0; k < state.count; ++k) {
-        const int top = state.itemTop[static_cast<size_t>(k)];
-        const int bottom = top + state.itemHeight[static_cast<size_t>(k)];
-        if (pt.y >= top && pt.y < bottom) return k;
+// A point is over a row only when it is inside the menu horizontally too. The
+// old coordinate-only hit test highlighted a row for a cursor that was left of
+// the menu (the y coordinate alone decided it).
+int hitTestList(const MenuList &list, int originX, int originY, POINT pt) {
+    const int x = pt.x - originX;
+    const int y = pt.y - originY;
+    if (x < 0 || x >= list.width || y < 0 || y >= list.height) return -1;
+    for (int k = 0; k < list.count; ++k) {
+        const int top = list.itemTop[static_cast<size_t>(k)];
+        const int bottom = top + list.itemHeight[static_cast<size_t>(k)];
+        if (y >= top && y < bottom) return k;
     }
     return -1;
 }
 
-void moveSelection(State &state, HWND hwnd, int delta) {
-    int index = state.hover;
-    for (int step = 0; step < state.count; ++step) {
-        index += delta;
-        if (index < 0) index = state.count - 1;
-        if (index >= state.count) index = 0;
-        if (state.items[index].command != 0) break;
+int firstSelectable(const MenuList &list) {
+    for (int k = 0; k < list.count; ++k) {
+        if (!isSeparator(list.items[k])) return k;
     }
-    state.hover = index;
+    return -1;
+}
+
+int moveSelectionInList(const MenuList &list, int index, int delta) {
+    if (list.count <= 0) return -1;
+    for (int step = 0; step < list.count; ++step) {
+        index += delta;
+        if (index < 0) index = list.count - 1;
+        if (index >= list.count) index = 0;
+        if (!isSeparator(list.items[index])) return index;
+    }
+    return -1;
+}
+
+void updateWindowShape(State &state, HWND hwnd) {
+    int width = state.main.width;
+    int height = state.main.height;
+    if (state.submenuRow >= 0) {
+        width = std::max(width, state.subLeft + state.sub.width);
+        height = std::max(height, state.subTop + state.sub.height);
+    }
+    state.windowWidth = width;
+    state.windowHeight = height;
+
+    RECT current{};
+    GetClientRect(hwnd, &current);
+    if (current.right - current.left != width || current.bottom - current.top != height)
+        SetWindowPos(hwnd, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    HRGN region = CreateRoundRectRgn(0, 0, state.main.width + 1, state.main.height + 1,
+                                     S(state, 10), S(state, 10));
+    if (state.submenuRow >= 0) {
+        HRGN subRegion =
+            CreateRoundRectRgn(state.subLeft, state.subTop, state.subLeft + state.sub.width + 1,
+                               state.subTop + state.sub.height + 1, S(state, 10), S(state, 10));
+        // CombineRgn cannot use the same region as an input and the destination.
+        HRGN combined = CreateRectRgn(0, 0, 0, 0);
+        CombineRgn(combined, region, subRegion, RGN_OR);
+        DeleteObject(region);
+        DeleteObject(subRegion);
+        region = combined;
+    }
+    SetWindowRgn(hwnd, region, TRUE);
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-void commit(State &state, HWND hwnd) {
-    if (state.hover >= 0 && state.hover < state.count) {
-        const int command = state.items[state.hover].command;
-        if (command != 0) {
-            state.chosen = command;
+void openSubmenu(State &state, HWND hwnd, int row, bool selectFirst) {
+    if (row < 0 || row >= state.main.count) return;
+    const MenuItem &item = state.main.items[row];
+    if (!hasSubmenu(item)) return;
+    if (state.submenuRow == row) {
+        if (selectFirst && state.subHover < 0) {
+            state.subHover = firstSelectable(state.sub);
+            state.subActive = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+
+    state.submenuRow = row;
+    state.sub.items = item.submenu;
+    state.sub.count = item.submenuCount;
+    state.subHover = -1;
+    state.subActive = false;
+
+    HDC screen = GetDC(nullptr);
+    layoutList(state, state.sub, screen);
+    ReleaseDC(nullptr, screen);
+
+    state.subLeft = std::max(0, state.main.width - 1);
+    state.subTop = std::max(0, state.main.itemTop[static_cast<size_t>(row)] - S(state, kPadY));
+
+    // Keep the child inside the monitor's work area: the parent popup was
+    // clamped there, but growing down/right for the child can push it off screen
+    // (e.g. a low row in a short window). Shift it up, like layout2d does.
+    RECT windowRect{};
+    GetWindowRect(hwnd, &windowRect);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const int workBottom = static_cast<int>(monitor.rcWork.bottom) - windowRect.top;
+        if (state.subTop + state.sub.height > workBottom) {
+            state.subTop = std::max(0, workBottom - state.sub.height);
+        }
+    }
+
+    if (selectFirst) {
+        state.subHover = firstSelectable(state.sub);
+        state.subActive = true;
+    }
+    updateWindowShape(state, hwnd);
+}
+
+void closeSubmenu(State &state, HWND hwnd) {
+    if (state.submenuRow < 0) return;
+    state.submenuRow = -1;
+    state.sub.items = nullptr;
+    state.sub.count = 0;
+    state.sub.width = 0;
+    state.sub.height = 0;
+    state.sub.itemTop.clear();
+    state.sub.itemHeight.clear();
+    state.subHover = -1;
+    state.subActive = false;
+    updateWindowShape(state, hwnd);
+}
+
+void commitSelection(State &state, HWND hwnd) {
+    if (state.subActive && state.submenuRow >= 0) {
+        if (state.subHover >= 0 && state.subHover < state.sub.count) {
+            const int command = state.sub.items[state.subHover].command;
+            if (command != 0) {
+                state.chosen = command;
+                state.running = false;
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        return;
+    }
+    if (state.hover >= 0 && state.hover < state.main.count) {
+        const MenuItem &item = state.main.items[state.hover];
+        if (hasSubmenu(item)) {
+            openSubmenu(state, hwnd, state.hover, true);
+            return;
+        }
+        if (item.command != 0) {
+            state.chosen = item.command;
             state.running = false;
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
+    }
+}
+
+void closePopup(State &state, HWND hwnd) {
+    state.running = false;
+    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
+void moveActiveSelection(State &state, HWND hwnd, int delta) {
+    if (state.subActive && state.submenuRow >= 0) {
+        const int next = moveSelectionInList(state.sub, state.subHover, delta);
+        if (next >= 0 && next != state.subHover) {
+            state.subHover = next;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return;
+    }
+    const int next = moveSelectionInList(state.main, state.hover, delta);
+    if (next < 0) return;
+    if (next == state.hover) return;
+    state.hover = next;
+    state.subActive = false;
+    if (hasSubmenu(state.main.items[next])) {
+        openSubmenu(state, hwnd, next, false);
+    } else if (state.submenuRow >= 0) {
+        closeSubmenu(state, hwnd);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void handleKey(State &state, HWND hwnd, WPARAM key) {
+    switch (key) {
+        case VK_ESCAPE:
+            closePopup(state, hwnd);
+            break;
+        case VK_RETURN:
+            commitSelection(state, hwnd);
+            break;
+        case VK_UP:
+            moveActiveSelection(state, hwnd, -1);
+            break;
+        case VK_DOWN:
+            moveActiveSelection(state, hwnd, 1);
+            break;
+        case VK_LEFT:
+            if (state.submenuRow >= 0) {
+                closeSubmenu(state, hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case VK_RIGHT:
+            if (state.submenuRow >= 0) {
+                if (state.subHover < 0) state.subHover = firstSelectable(state.sub);
+                state.subActive = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (state.hover >= 0 && state.hover < state.main.count &&
+                       hasSubmenu(state.main.items[state.hover])) {
+                openSubmenu(state, hwnd, state.hover, true);
+            }
+            break;
+        default:
+            break;
     }
 }
 
@@ -124,6 +325,80 @@ void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
     SelectObject(dc, oldPen);
     SelectObject(dc, oldBrush);
     DeleteObject(brush);
+}
+
+void strokeRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    HPEN pen = CreatePen(PS_SOLID, 1, colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+void paintRows(State &state, HDC dc, const MenuList &list, int originX, int originY, int hover) {
+    for (int k = 0; k < list.count; ++k) {
+        const MenuItem &item = list.items[k];
+        const int top = originY + list.itemTop[static_cast<size_t>(k)];
+        const int height = list.itemHeight[static_cast<size_t>(k)];
+
+        if (isSeparator(item)) {
+            HPEN separator = CreatePen(PS_SOLID, 1, RGB(state.theme.menuSeparatorBackground.r,
+                                                        state.theme.menuSeparatorBackground.g,
+                                                        state.theme.menuSeparatorBackground.b));
+            HGDIOBJ previous = SelectObject(dc, separator);
+            const int y = top + height / 2;
+            MoveToEx(dc, originX, y, nullptr);
+            LineTo(dc, originX + list.width, y);
+            SelectObject(dc, previous);
+            DeleteObject(separator);
+            continue;
+        }
+
+        const bool selected = k == hover;
+        RECT row{originX + S(state, kRowInset), top, originX + list.width - S(state, kRowInset),
+                 top + height};
+        if (selected) {
+            fillRounded(dc, row,
+                        RGB(state.theme.menuSelectionBackground.r,
+                            state.theme.menuSelectionBackground.g,
+                            state.theme.menuSelectionBackground.b),
+                        S(state, 4));
+        }
+
+        const Rgba fg =
+            selected ? state.theme.menuSelectionForeground : state.theme.foreground;
+        SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
+
+        RECT label{row.left + S(state, kPadX), top, row.right - S(state, kPadX), top + height};
+        DrawTextW(dc, item.label, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        if (hasSubmenu(item)) {
+            const int icon = S(state, kSubmenuArrowSize);
+            // menu.ts: the indicator is a 16 px Codicon.menuSubmenu (chevron-right)
+            // at the row's right edge; its ::before has a -20 px right margin
+            // after the 1.8em padding, which leaves the glyph ~9 px from the row
+            // edge (the row itself is inset 4 px).
+            RECT arrow{row.right - S(state, 9) - icon, top, row.right - S(state, 9),
+                       top + height};
+            // The chevron is a codicon, not a hand-drawn glyph. The menu popup
+            // is GDI, so it goes through the same vector rasteriser the chrome
+            // uses. A caller that did not pass its asset directory simply has no
+            // affordance rather than an invented triangle.
+            if (!state.assetDir.empty()) {
+                drawCodiconGlyph(dc, state.assetDir, 0xEAB6u, kSubmenuArrowSize, state.dpi, fg,
+                                 arrow);
+            }
+        } else if (item.shortcut && item.shortcut[0]) {
+            const Rgba dim = selected ? state.theme.menuSelectionForeground
+                                      : state.theme.descriptionForeground;
+            SetTextColor(dc, RGB(dim.r, dim.g, dim.b));
+            RECT shortcut{row.left, top, row.right - S(state, kPadX), top + height};
+            DrawTextW(dc, item.shortcut, -1, &shortcut,
+                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
 }
 
 void paint(State &state, HWND hwnd, HDC dc) {
@@ -143,67 +418,110 @@ void paint(State &state, HWND hwnd, HDC dc) {
     FillRect(dc, &client, background);
     DeleteObject(background);
 
-    HPEN border = CreatePen(PS_SOLID, 1, RGB(state.theme.widgetBorder.r,
-                                             state.theme.widgetBorder.g,
-                                             state.theme.widgetBorder.b));
-    HGDIOBJ oldPen = SelectObject(dc, border);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    // A square frame clipped by the rounded window region leaves chamfered
-    // corners that read as an octagon; stroke the rounded outline instead.
-    RoundRect(dc, 0, 0, client.right, client.bottom, S(state, 10), S(state, 10));
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(border);
+    const COLORREF borderColour = RGB(state.theme.widgetBorder.r, state.theme.widgetBorder.g,
+                                      state.theme.widgetBorder.b);
+    strokeRounded(dc, RECT{0, 0, state.main.width, state.main.height}, borderColour, S(state, 5));
+    if (state.submenuRow >= 0) {
+        strokeRounded(dc,
+                      RECT{state.subLeft, state.subTop, state.subLeft + state.sub.width,
+                           state.subTop + state.sub.height},
+                      borderColour, S(state, 5));
+    }
 
     SetBkMode(dc, TRANSPARENT);
-
-    for (int k = 0; k < state.count; ++k) {
-        const MenuItem &item = state.items[k];
-        const int top = state.itemTop[static_cast<size_t>(k)];
-        const int height = state.itemHeight[static_cast<size_t>(k)];
-
-        if (item.command == 0) {
-            HPEN separator = CreatePen(PS_SOLID, 1, RGB(state.theme.menuSeparatorBackground.r,
-                                                        state.theme.menuSeparatorBackground.g,
-                                                        state.theme.menuSeparatorBackground.b));
-            HGDIOBJ previous = SelectObject(dc, separator);
-            const int y = top + height / 2;
-            MoveToEx(dc, 0, y, nullptr);
-            LineTo(dc, client.right, y);
-            SelectObject(dc, previous);
-            DeleteObject(separator);
-            continue;
-        }
-
-        const bool selected = k == state.hover;
-        RECT row{S(state, kRowInset), top, client.right - S(state, kRowInset), top + height};
-        if (selected) {
-            fillRounded(dc, row,
-                        RGB(state.theme.menuSelectionBackground.r,
-                            state.theme.menuSelectionBackground.g,
-                            state.theme.menuSelectionBackground.b),
-                        S(state, 4));
-        }
-
-        const Rgba fg = selected ? state.theme.menuSelectionForeground
-                                 : state.theme.foreground;
-        SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
-
-        RECT label{row.left + S(state, kPadX), top,
-                   row.right - S(state, kPadX), top + height};
-        DrawTextW(dc, item.label, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        if (item.shortcut && item.shortcut[0]) {
-            const Rgba dim = selected ? state.theme.menuSelectionForeground
-                                      : state.theme.descriptionForeground;
-            SetTextColor(dc, RGB(dim.r, dim.g, dim.b));
-            RECT shortcut{row.left, top, row.right - S(state, kPadX), top + height};
-            DrawTextW(dc, item.shortcut, -1, &shortcut,
-                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        }
+    paintRows(state, dc, state.main, 0, 0, state.hover);
+    if (state.submenuRow >= 0) {
+        paintRows(state, dc, state.sub, state.subLeft, state.subTop, state.subHover);
     }
 
     if (previousFont) SelectObject(dc, previousFont);
+}
+
+void updateMouseHover(State &state, HWND hwnd, POINT pt) {
+    if (state.submenuRow >= 0) {
+        const int subIndex = hitTestList(state.sub, state.subLeft, state.subTop, pt);
+        if (subIndex >= 0) {
+            if (subIndex != state.subHover || !state.subActive) {
+                state.subHover = subIndex;
+                state.subActive = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+    }
+
+    const int mainIndex = hitTestList(state.main, 0, 0, pt);
+    if (mainIndex >= 0 && !isSeparator(state.main.items[mainIndex])) {
+        bool changed = false;
+        if (mainIndex != state.hover) {
+            state.hover = mainIndex;
+            changed = true;
+        }
+        if (mainIndex == state.submenuRow) {
+            // The pointer is back over the parent row; keyboard focus returns to
+            // the main list while the child stays visible.
+            if (state.subActive) {
+                state.subActive = false;
+                changed = true;
+            }
+        } else {
+            if (state.submenuRow >= 0) {
+                closeSubmenu(state, hwnd);
+                changed = true;
+            }
+            if (hasSubmenu(state.main.items[mainIndex])) {
+                openSubmenu(state, hwnd, mainIndex, false);
+                changed = true;
+            }
+        }
+        if (changed) InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+
+    // The pointer is inside the main rectangle but over padding/separator, or
+    // outside the popup altogether. Clear the main highlight and close the child
+    // rather than leaving it floating over nothing.
+    const int nextHover = mainIndex >= 0 ? mainIndex : -1;
+    if (state.hover != nextHover || state.submenuRow >= 0) {
+        state.hover = nextHover;
+        if (state.submenuRow >= 0) closeSubmenu(state, hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
+void clickAt(State &state, HWND hwnd, POINT pt) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const bool inMain = pt.x >= 0 && pt.x < state.main.width && pt.y >= 0 &&
+                        pt.y < state.main.height;
+    const bool inSub = state.submenuRow >= 0 && pt.x >= state.subLeft &&
+                       pt.x < state.subLeft + state.sub.width && pt.y >= state.subTop &&
+                       pt.y < state.subTop + state.sub.height;
+    if (!inMain && !inSub) {
+        closePopup(state, hwnd);
+        return;
+    }
+
+    if (inSub) {
+        const int index = hitTestList(state.sub, state.subLeft, state.subTop, pt);
+        if (index >= 0) {
+            state.subHover = index;
+            state.subActive = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            commitSelection(state, hwnd);
+        }
+        return;
+    }
+
+    const int index = hitTestList(state.main, 0, 0, pt);
+    if (index < 0) return;
+    state.hover = index;
+    if (hasSubmenu(state.main.items[index])) {
+        openSubmenu(state, hwnd, index, true);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    commitSelection(state, hwnd);
 }
 
 LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -223,16 +541,9 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEMOVE: {
             if (!state) return 0;
             const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            const int index = hitTest(*state, pt);
-            if (index != state->hover) {
-                state->hover = index;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
+            updateMouseHover(*state, hwnd, pt);
             // Leaving the menu must also drop the highlight, which the capture
             // prevents WM_MOUSELEAVE from doing on its own.
-            if (index < 0 && state->leaveTracking) {
-                state->leaveTracking = false;
-            }
             if (!state->leaveTracking) {
                 TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
                 state->leaveTracking = TrackMouseEvent(&track) != 0;
@@ -242,23 +553,16 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSELEAVE:
             if (!state) return 0;
             state->leaveTracking = false;
-            if (state->hover != -1) {
+            if (state->hover != -1 || state->submenuRow >= 0) {
                 state->hover = -1;
+                if (state->submenuRow >= 0) closeSubmenu(*state, hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_LBUTTONDOWN: {
             if (!state) return 0;
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            if (!PtInRect(&client, point)) {
-                state->running = false;
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                return 0;
-            }
-            state->hover = hitTest(*state, point);
-            commit(*state, hwnd);
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            clickAt(*state, hwnd, point);
             return 0;
         }
         case WM_TOUCH: {
@@ -284,40 +588,37 @@ LRESULT CALLBACK popupProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (!inside) {
                 // A finger outside the menu dismisses it, like a click elsewhere.
-                if (up) {
-                    state->running = false;
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                }
+                if (up) closePopup(*state, hwnd);
                 return 0;
             }
-            const int index = hitTest(*state, at);
+            const int subIndex = state->submenuRow >= 0
+                                     ? hitTestList(state->sub, state->subLeft, state->subTop, at)
+                                     : -1;
+            if (subIndex >= 0) {
+                state->subHover = subIndex;
+                state->subActive = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                if (up) commitSelection(*state, hwnd);
+                return 0;
+            }
+            const int index = hitTestList(state->main, 0, 0, at);
             if (index != state->hover) {
                 state->hover = index;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            if (up) commit(*state, hwnd);
+            if (up) {
+                if (index >= 0 && hasSubmenu(state->main.items[index])) {
+                    openSubmenu(*state, hwnd, index, true);
+                } else {
+                    commitSelection(*state, hwnd);
+                }
+            }
             return 0;
         }
-        case WM_KEYDOWN: {
+        case WM_KEYDOWN:
             if (!state) return 0;
-            switch (wParam) {
-                case VK_ESCAPE:
-                    state->running = false;
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                    return 0;
-                case VK_RETURN:
-                    commit(*state, hwnd);
-                    return 0;
-                case VK_UP:
-                    moveSelection(*state, hwnd, -1);
-                    return 0;
-                case VK_DOWN:
-                    moveSelection(*state, hwnd, 1);
-                    return 0;
-                default:
-                    return 0;
-            }
-        }
+            handleKey(*state, hwnd, wParam);
+            return 0;
         case WM_ACTIVATE:
             // A menu must not close just because activation failed (a background
             // process cannot always take the foreground). Outside clicks are
@@ -346,8 +647,31 @@ HFONT createMenuFont(const Theme &theme, int dpi) {
 
 }  // namespace
 
+MenuMetrics measureMenuPopup(HWND owner, const MenuItem *items, int count,
+                             const Theme &theme, const std::wstring &assetDir) {
+    MenuMetrics metrics;
+    if (!items || count <= 0) return metrics;
+    HDC screen = GetDC(nullptr);
+    const int dpi = owner ? static_cast<int>(GetDpiForWindow(owner))
+                          : GetDeviceCaps(screen, LOGPIXELSY);
+    State state;
+    state.main.items = items;
+    state.main.count = count;
+    state.theme = theme;
+    state.dpi = dpi > 0 ? dpi : 96;
+    state.assetDir = assetDir;
+    state.font = createMenuFont(theme, state.dpi);
+    layoutList(state, state.main, screen);
+    metrics.width = state.main.width;
+    metrics.height = state.main.height;
+    ReleaseDC(nullptr, screen);
+    DeleteObject(state.font);
+    return metrics;
+}
+
 int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
-                  const Theme &theme) {    if (!items || count <= 0) return 0;
+                  const Theme &theme, const std::wstring &assetDir) {
+    if (!items || count <= 0) return 0;
 
     static bool registered = false;
     if (!registered) {
@@ -366,12 +690,13 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     const int dpi = owner ? static_cast<int>(GetDpiForWindow(owner))
                           : GetDeviceCaps(screen, LOGPIXELSY);
     State state;
-    state.items = items;
-    state.count = count;
+    state.main.items = items;
+    state.main.count = count;
     state.theme = theme;
     state.dpi = dpi > 0 ? dpi : 96;
+    state.assetDir = assetDir;
     state.font = createMenuFont(theme, state.dpi);
-    computeLayout(state, screen);
+    layoutList(state, state.main, screen);
     ReleaseDC(nullptr, screen);
 
     MONITORINFO monitor{};
@@ -381,21 +706,23 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
         const int bottom = static_cast<int>(monitor.rcWork.bottom);
         const int left = static_cast<int>(monitor.rcWork.left);
         const int top = static_cast<int>(monitor.rcWork.top);
-        if (x + state.width > right) x = right - state.width;
-        if (y + state.height > bottom) y = std::max(top, y - state.height);
+        if (x + state.main.width > right) x = right - state.main.width;
+        if (y + state.main.height > bottom) y = std::max(top, y - state.main.height);
         x = std::max(x, left);
         y = std::max(y, top);
     }
 
     HWND hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"NC_MenuPopup", L"",
-                                WS_POPUP, x, y, state.width, state.height, owner, nullptr,
+                                WS_POPUP, x, y, state.main.width, state.main.height, owner, nullptr,
                                 GetModuleHandleW(nullptr), nullptr);
     if (!hwnd) {
         DeleteObject(state.font);
         return 0;
     }
-    HRGN region = CreateRoundRectRgn(0, 0, state.width + 1, state.height + 1,
-                                     MulDiv(10, state.dpi, 96), MulDiv(10, state.dpi, 96));
+    state.windowWidth = state.main.width;
+    state.windowHeight = state.main.height;
+    HRGN region = CreateRoundRectRgn(0, 0, state.main.width + 1, state.main.height + 1,
+                                     S(state, 10), S(state, 10));
     SetWindowRgn(hwnd, region, FALSE);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&state));
     // A menu on a touch screen must be usable by finger: opt in to WM_TOUCH and
@@ -422,23 +749,7 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
         // Keyboard is handled here rather than in the window proc so menu
         // navigation works even if the popup never receives focus.
         if (msg.message == WM_KEYDOWN) {
-            switch (msg.wParam) {
-                case VK_ESCAPE:
-                    state.running = false;
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                    break;
-                case VK_RETURN:
-                    commit(state, hwnd);
-                    break;
-                case VK_UP:
-                    moveSelection(state, hwnd, -1);
-                    break;
-                case VK_DOWN:
-                    moveSelection(state, hwnd, 1);
-                    break;
-                default:
-                    break;
-            }
+            handleKey(state, hwnd, msg.wParam);
             continue;
         }
         TranslateMessage(&msg);
@@ -451,19 +762,21 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     return state.chosen;
 }
 
-MenuProbe probeMenuPopup(const MenuItem *items, int count, const Theme &theme) {
+MenuProbe probeMenuPopup(const MenuItem *items, int count, const Theme &theme,
+                         const std::wstring &assetDir) {
     MenuProbe probe;
     if (!items || count <= 0) return probe;
 
     HDC screen = GetDC(nullptr);
     State state;
-    state.items = items;
-    state.count = count;
+    state.main.items = items;
+    state.main.count = count;
     state.theme = theme;
+    state.assetDir = assetDir;
     const int dpi = GetDeviceCaps(screen, LOGPIXELSY);
     state.dpi = dpi > 0 ? dpi : 96;
     state.font = createMenuFont(theme, state.dpi);
-    computeLayout(state, screen);
+    layoutList(state, state.main, screen);
 
     // What the painter will actually select: the height and the TrueType flag are
     // read back from GDI, not from the request, because a missing family silently
@@ -478,18 +791,20 @@ MenuProbe probeMenuPopup(const MenuItem *items, int count, const Theme &theme) {
         SelectObject(screen, previous);
     }
 
-    probe.width = state.width;
-    probe.height = state.height;
-    probe.firstRowHeight = state.itemHeight.empty() ? 0 : state.itemHeight[0];
+    probe.width = state.main.width;
+    probe.height = state.main.height;
+    probe.firstRowHeight =
+        state.main.itemHeight.empty() ? 0 : state.main.itemHeight[0];
 
     // Hit test the first item from three places: over it, left of the menu, and
     // right of it. The last two must report "no row" — the coordinate-only hit
     // test highlighted a row for a cursor that was never horizontally over it.
-    if (!state.itemTop.empty()) {
-        const int rowY = state.itemTop[0] + state.itemHeight[0] / 2;
-        probe.rowInsideMenu = hitTest(state, POINT{state.width / 2, rowY});
-        probe.rowAboveMenu = hitTest(state, POINT{-10, rowY});
-        probe.rowPastRight = hitTest(state, POINT{state.width + 10, rowY});
+    if (!state.main.itemTop.empty()) {
+        const int rowY = state.main.itemTop[0] + state.main.itemHeight[0] / 2;
+        probe.rowInsideMenu = hitTestList(state.main, 0, 0, POINT{state.main.width / 2, rowY});
+        probe.rowAboveMenu = hitTestList(state.main, 0, 0, POINT{-10, rowY});
+        probe.rowPastRight =
+            hitTestList(state.main, 0, 0, POINT{state.main.width + 10, rowY});
     }
 
     ReleaseDC(nullptr, screen);
