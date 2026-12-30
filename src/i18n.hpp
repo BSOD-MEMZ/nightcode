@@ -704,6 +704,7 @@ enum class Str {
     GitBlameUncommitted,
     GitBlameNoFile,
     GitLoadMoreCommits,
+    SettingDirectWriteLabel, SettingDirectWriteDescription,
     Count
 };
 

@@ -661,6 +661,10 @@ std::vector<SettingDescriptor> buildDescriptors() {
              "Dark High Contrast", "Light High Contrast", "Default Light+"});
     add("workbench.tree.indent", SettingNumber, Str::SettingIndentLabel,
         Str::SettingIndentDescription, kWorkbench, "Appearance");
+    // NightCode-specific renderer switch. The GDI pipeline is the default; this
+    // row is the user-facing counterpart of --directwrite / NIGHTCODE_DIRECTWRITE.
+    add("nightcode.useDirectWrite", SettingBoolean, Str::SettingDirectWriteLabel,
+        Str::SettingDirectWriteDescription, kWorkbench, "Appearance");
     // Text Editor / Files (files.* belongs to the Text Editor TOC, not Features)
     addEnum("files.encoding", Str::SettingEncodingLabel, Str::SettingEncodingDescription, kEditor, "Files",
             {L"UTF-8", L"UTF-8 with BOM", L"UTF-16 LE", L"UTF-16 BE", L"GBK", L"GB18030", L"Big5",
@@ -771,6 +775,10 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     if (key == "editor.guides.indentation") { *value = boolString(e.guidesIndentation); return true; }
     if (key == "workbench.colorTheme") { *value = settings.colorTheme; return true; }
     if (key == "workbench.tree.indent") { *value = intString(settings.treeIndent); return true; }
+    if (key == "nightcode.useDirectWrite") {
+        *value = boolString(settings.useDirectWrite);
+        return true;
+    }
     if (key == "files.autoSave") { *value = autoSaveToString(settings.autoSave); return true; }
     if (key == "files.autoSaveDelay") { *value = intString(settings.autoSaveDelay); return true; }
     if (key == "kanadeai.compact.thresholdRatio") {
@@ -869,6 +877,9 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
         if (!parseIntValue(value, &number)) return false;
         settings->treeIndent = std::clamp(number, 4, 40);
         return true;
+    }
+    if (key == "nightcode.useDirectWrite") {
+        return parseBoolValue(value, &settings->useDirectWrite);
     }
     if (key == "files.autoSave") {
         if (value != "off" && value != "afterDelay" && value != "onFocusChange" &&

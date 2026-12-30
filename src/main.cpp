@@ -146,8 +146,11 @@ HWND g_main = nullptr;
 HWND g_editor = nullptr;
 
 // Dual-backend shell renderer: Pure GDI by default (zero D2D/DWrite/D3D11 DLLs);
-// Direct2D/DirectWrite opt-in via --directwrite or NIGHTCODE_DIRECTWRITE=1.
+// Direct2D/DirectWrite is selected by the nightcode.useDirectWrite setting, and
+// explicit environment/command-line overrides win over that setting.
 bool g_useDirectWrite = false;
+bool g_rendererOverride = false;
+bool g_rendererOverrideValue = false;
 nc::ShellRenderer g_render;
 
 constexpr nc::TextStyle g_fmtUi = nc::TextStyle::Ui;
@@ -238,6 +241,10 @@ bool g_settingsUiCheck = false;
 // rendered editor can be captured (the widget is GDI, so a capture is the only
 // visual check; the probe's text output is the behavioural one).
 bool g_settingsUiHold = false;
+// --renderer-check: toggles nightcode.useDirectWrite through the same setting
+// and applyRendererSetting path the Settings editor uses, proves the shell and
+// Scintilla technology changed immediately, then restores the original value.
+bool g_rendererCheck = false;
 // --tab-check: pins/unpins, closes others and copies a relative path through the
 // real code paths, then writes build\tab-check.txt.
 bool g_tabCheck = false;
@@ -965,6 +972,7 @@ void openSettingsFile();
 void openSettingsEditor();
 void applySettingsToTheme();
 void applySettingsToEditors();
+void applyRendererSetting();
 void scmReload();
 void scmCommit();
 void scmStageAll();
@@ -988,6 +996,7 @@ void sessionCheckProbe();
 void explorerCheckProbe();
 void tabsCheckProbe();
 void revealCheckProbe();
+void rendererCheckProbe();
 void problemsCheckProbe();
 void quickOpenCheckProbe();
 void cycleRecentEditors(bool reverse);
@@ -2848,6 +2857,15 @@ void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
     SendMessageW(editor, SCI_SETFOLDMARGINHICOLOUR, 1, g_theme.editorBackground.colorref());
 }
 
+// Applies the renderer-dependent Scintilla technology to one editor view. Called
+// when a view is created and again when the Settings editor switches renderer.
+void applyEditorTechnology(HWND editor) {
+    if (!editor) return;
+    SendMessageW(editor, SCI_SETTECHNOLOGY,
+                 g_useDirectWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT, 0);
+    SendMessageW(editor, SCI_SETBUFFEREDDRAW, g_useDirectWrite ? 0 : 1, 0);
+}
+
 // Applies tab size, insert-spaces and the white-space/indent-guide display
 // settings. Called whenever a tab's model options are known or change.
 void applyEditorOptions(HWND editor, int tabSize, bool insertSpaces) {
@@ -2873,10 +2891,8 @@ void applyEditorOptions(HWND editor, int tabSize, bool insertSpaces) {
 }
 
 void configureEditor() {
-    // Pure GDI by default (zero D2D/DWrite/D3D11 DLLs loaded). Opt in to
-    // DirectWriteDC with --directwrite or NIGHTCODE_DIRECTWRITE=1.
-    SendMessageW(g_editor, SCI_SETTECHNOLOGY,
-                 g_useDirectWrite ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT, 0);
+    // The backend follows nightcode.useDirectWrite plus explicit overrides.
+    applyEditorTechnology(g_editor);
 
     SendMessageW(g_editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     // Indentation comes from settings (editor.tabSize / insertSpaces) and is
@@ -2895,11 +2911,9 @@ void configureEditor() {
     SendMessageW(g_editor, SCI_SETHSCROLLBAR, 0, 0);
     // Keep a page-sized layout cache and style only up to the visible range
     // during idle ticks so large files don't eagerly allocate full-document styling.
-    // DirectWrite already double-buffers its swap chain, so only enable Scintilla's
-    // buffered GDI bitmap in GDI mode.
+    // applyEditorTechnology() enables Scintilla's buffered bitmap for GDI only.
     SendMessageW(g_editor, SCI_SETLAYOUTCACHE, SC_CACHE_PAGE, 0);
     SendMessageW(g_editor, SCI_SETIDLESTYLING, SC_IDLESTYLING_TOVISIBLE, 0);
-    SendMessageW(g_editor, SCI_SETBUFFEREDDRAW, g_useDirectWrite ? 0 : 1, 0);
 
     SendMessageW(g_editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
     SendMessageW(g_editor, SCI_SETMARGINWIDTHN, 0, S(56));
@@ -17012,6 +17026,59 @@ void problemsCheckProbe() {
     PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+void rendererCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    if (!g_editor) newDocument();
+
+    const bool beforeSetting = g_settings.useDirectWrite;
+    const bool beforeBackend = g_useDirectWrite;
+    const long long beforeTechnology =
+        g_editor ? static_cast<long long>(SendMessageW(g_editor, SCI_GETTECHNOLOGY, 0, 0))
+                 : -1LL;
+    std::string beforeValue;
+    nc::settingGet(g_settings, "nightcode.useDirectWrite", &beforeValue);
+
+    // These are the same two calls SettingsEditor::commit makes: settingSet,
+    // then the shell's apply callback (which calls applyRendererSetting).
+    const bool toggled =
+        nc::settingSet(&g_settings, "nightcode.useDirectWrite", beforeSetting ? "false" : "true");
+    applyRendererSetting();
+    const bool afterBackend = g_useDirectWrite;
+    const long long afterTechnology =
+        g_editor ? static_cast<long long>(SendMessageW(g_editor, SCI_GETTECHNOLOGY, 0, 0))
+                 : -1LL;
+    std::string afterValue;
+    nc::settingGet(g_settings, "nightcode.useDirectWrite", &afterValue);
+
+    const bool restoredSet =
+        nc::settingSet(&g_settings, "nightcode.useDirectWrite", beforeSetting ? "true" : "false");
+    applyRendererSetting();
+    const bool restoredBackend = g_useDirectWrite == beforeBackend;
+    const long long restoredTechnology =
+        g_editor ? static_cast<long long>(SendMessageW(g_editor, SCI_GETTECHNOLOGY, 0, 0))
+                 : -1LL;
+
+    FILE *file = nullptr;
+    const std::wstring path = std::wstring(module) + L"\\renderer-check.txt";
+    if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+        std::fprintf(file,
+                     "before_setting=%s before_backend=%s before_technology=%lld toggled=%d "
+                     "after_setting=%s after_backend=%s after_technology=%lld changed=%d "
+                     "restore_set=%d restored=%d restored_technology=%lld setting_override=%d "
+                     "renderer_override=%d\n",
+                     beforeValue.c_str(), beforeBackend ? "directwrite" : "gdi",
+                     beforeTechnology, toggled ? 1 : 0, afterValue.c_str(),
+                     afterBackend ? "directwrite" : "gdi", afterTechnology,
+                     (afterBackend != beforeBackend && afterTechnology != beforeTechnology) ? 1 : 0,
+                     restoredSet ? 1 : 0, restoredBackend ? 1 : 0, restoredTechnology,
+                     g_settings.useDirectWrite ? 1 : 0, g_rendererOverride ? 1 : 0);
+        std::fclose(file);
+    }
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
@@ -18367,6 +18434,7 @@ void openWorkspaceFolder(const std::wstring &path) {
         g_settings = std::move(fresh);
         applySettingsToTheme();
         applySettingsToEditors();
+        applyRendererSetting();
     }
     if (!g_sessionDisabled) nc::rememberRecentFolder(path);
     g_expanded.clear();
@@ -22336,6 +22404,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 KillTimer(hwnd, 62);
                 problemsCheckProbe();
             }
+            if (wParam == 63) {
+                KillTimer(hwnd, 63);
+                rendererCheckProbe();
+            }
             if (wParam == 53) {
                 KillTimer(hwnd, 53);
                 outlineRequestSymbols();
@@ -22459,6 +22531,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     fwprintf(file, L"searchModified %ls\n", g_settingsEditor.diagnostics().c_str());
                     g_settingsEditor.setQueryForTest(L"");
                     fwprintf(file, L"searchCleared %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.setQueryForTest(L"DirectWrite");
+                    fwprintf(file, L"searchDirectWrite %ls\n", g_settingsEditor.diagnostics().c_str());
+                    g_settingsEditor.setQueryForTest(L"");
                     // Restore the value so the probe is idempotent.
                     nc::settingSet(&g_settings, "editor.formatOnSave", before ? "true" : "false");
 
@@ -24212,6 +24287,32 @@ void applySettingsToEditors() {
     InvalidateRect(g_main, nullptr, TRUE);
 }
 
+// Applies nightcode.useDirectWrite to a running window. The shell renderer is
+// reinitialised in place (its constructor's init() already supports this) and
+// every live Scintilla view changes technology without losing its document.
+// Explicit environment variables / --directwrite keep overriding the setting.
+void applyRendererSetting() {
+    if (!g_settingsLoaded) return;
+    const bool requested =
+        g_rendererOverride ? g_rendererOverrideValue : g_settings.useDirectWrite;
+    if (requested == g_useDirectWrite) return;
+
+    discardRenderTarget();
+    g_useDirectWrite = requested;
+    g_render.init(requested ? nc::ShellRenderer::Backend::Direct2D
+                            : nc::ShellRenderer::Backend::Gdi);
+    g_useDirectWrite = g_render.isDirect2D();
+    rebuildTextFormats();
+    for (int g = 0; g < 2; ++g) {
+        if (!g_groupViews[g] || !IsWindow(g_groupViews[g])) continue;
+        applyEditorTechnology(g_groupViews[g]);
+        InvalidateRect(g_groupViews[g], nullptr, TRUE);
+    }
+    if (g_diffViewer.hwnd()) g_diffViewer.setUseDirectWrite(g_useDirectWrite);
+    g_minimap.invalidate();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
 // ReadDirectoryChangesW is armed before the initial file walk. UI updates are
 // coalesced on timer 33; a directory rename or an overflow needs one tree rebuild.
 void pollWorkspaceChanges(bool fallback) {
@@ -24298,6 +24399,7 @@ void pollWorkspaceChanges(bool fallback) {
     loadTheme();
     applyThemeEverywhere();
     applySettingsToEditors();
+    applyRendererSetting();
     if (g_settingsEditor.hwnd()) {
         g_settingsEditor.setTheme(g_theme);
         g_settingsEditor.reload();
@@ -24361,6 +24463,7 @@ void openSettingsEditor() {
                 loadTheme();
                 applyThemeEverywhere();
                 applySettingsToEditors();
+                applyRendererSetting();
                 if (g_settingsEditor.hwnd()) g_settingsEditor.setTheme(g_theme);
             });
         }
@@ -24746,6 +24849,13 @@ void writeDiagnostics(const std::wstring &path) {
     if (!f) return;
 
     const nc::LanguageDef &diagnosticLanguage = nc::language(activeLanguage());
+    std::fprintf(f, "renderer=%s setting=%d override=%d technology=%lld\n",
+                 g_useDirectWrite ? "directwrite" : "gdi",
+                 g_settings.useDirectWrite ? 1 : 0,
+                 g_rendererOverride ? 1 : 0,
+                 g_editor ? static_cast<long long>(
+                                SendMessageW(g_editor, SCI_GETTECHNOLOGY, 0, 0))
+                          : -1LL);
     std::fprintf(f, "theme name=%s file=%s editor=%06X/%06X keyword=%06X comment=%06X\n",
                  g_theme.name.c_str(), narrow(g_loadedThemeFile).c_str(),
                  g_theme.editorForeground.colorref(),
@@ -25075,8 +25185,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     g_aiHostPtr = new EditorAiHost();
 
     // Determine rendering backend before initializing the shell renderer:
-    // Pure GDI is the default; DirectWrite/Direct2D is opt-in via --directwrite
-    // or NIGHTCODE_DIRECTWRITE=1 (unless NIGHTCODE_GDI=1 forces GDI).
+    // Pure GDI is the default; nightcode.useDirectWrite opts into
+    // DirectWrite/Direct2D, while --directwrite / NIGHTCODE_DIRECTWRITE and
+    // NIGHTCODE_GDI are explicit overrides (GDI wins if both are present).
     {
         const bool envGdi = std::getenv("NIGHTCODE_GDI") != nullptr;
         const bool envDw = std::getenv("NIGHTCODE_DIRECTWRITE") != nullptr;
@@ -25084,7 +25195,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         if (commandLine && std::wcsstr(commandLine, L"--directwrite") != nullptr) {
             cliDw = true;
         }
-        g_useDirectWrite = !envGdi && (cliDw || envDw);
+        g_rendererOverride = envGdi || envDw || cliDw;
+        g_rendererOverrideValue = !envGdi && (cliDw || envDw);
+        g_useDirectWrite = g_rendererOverride ? g_rendererOverrideValue
+                                              : g_settings.useDirectWrite;
     }
     g_render.init(g_useDirectWrite ? nc::ShellRenderer::Backend::Direct2D
                                    : nc::ShellRenderer::Backend::Gdi);
@@ -25175,6 +25289,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             loadTheme();
             applyThemeEverywhere();
             applySettingsToEditors();
+            applyRendererSetting();
             if (g_settingsEditor.hwnd()) g_settingsEditor.setTheme(g_theme);
         });
     }
@@ -25229,7 +25344,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                 std::wstring arg = argv[k];
                 // Any --flag is a probe/demo: do not read or write the user's real
                 // workspace session from it. --session-check drives an explicit file.
-                if (arg.size() >= 2 && arg[0] == L'-' && arg[1] == L'-') g_sessionDisabled = true;
+                // The two runtime switches below are not probes: they must not
+                // disable session restore or the async file-loading path.
+                const bool runtimeFlag =
+                    arg == L"--directwrite" || arg == L"--no-anim";
+                if (arg.size() >= 2 && arg[0] == L'-' && arg[1] == L'-' &&
+                    !runtimeFlag) {
+                    g_sessionDisabled = true;
+                }
                 if (arg == L"--demo") {
                     demoMode = true;
                 } else if (arg == L"--demo-find") {
@@ -25347,6 +25469,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_settingsUiCheck = true;
                 } else if (arg == L"--settings-ui-hold") {
                     g_settingsUiHold = true;
+                } else if (arg == L"--renderer-check") {
+                    g_rendererCheck = true;
                 } else if (arg == L"--session-check") {
                     g_sessionCheck = true;
                 } else if (arg == L"--explorer-check") {
@@ -26574,6 +26698,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_settingsCheck) SetTimer(g_main, 35, 900, nullptr);
     if (g_workspaceCheck) SetTimer(g_main, 59, 3500, nullptr);
     if (g_settingsUiCheck) SetTimer(g_main, 48, 900, nullptr);
+    if (g_rendererCheck) SetTimer(g_main, 63, 1200, nullptr);
     if (g_tabCheck) SetTimer(g_main, 36, 900, nullptr);
     if (g_codeActionCheck) SetTimer(g_main, 37, 1200, nullptr);
     if (g_findCheck) SetTimer(g_main, 38, 900, nullptr);

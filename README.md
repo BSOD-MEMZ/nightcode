@@ -159,8 +159,11 @@ winget install MartinStorsjo.LLVM-MinGW.UCRT   # clang + UCRT, no MSVC needed
 .\build\NightCode.exe samples\demo.cpp
 ```
 
-`NIGHTCODE_GDI=1` switches text rendering from DirectWrite to GDI: **−21 MB** working set,
-slightly softer glyphs. `--demo`, `--demo-find`, `--demo-search`, `--demo-terminal`,
+The renderer is `nightcode.useDirectWrite` (Ctrl+, → Workbench > Appearance > DirectWrite
+Mode): off is the pure GDI pipeline (the default, lower memory), on loads Direct2D/DirectWrite
+for the shell and editor. Changes apply immediately. `NIGHTCODE_DIRECTWRITE=1` /
+`--directwrite` force it on and `NIGHTCODE_GDI=1` forces GDI for probes. `--demo`,
+`--demo-find`, `--demo-search`, `--demo-terminal`,
 `--demo-terminal-find`, `--demo-palette`, `--demo-split`, `--demo-new`, `--demo-chat`,
 `--demo-inline`, `--demo-ghost`, `--demo-language` set up deterministic
 states for screenshots; `--language <id>` pins a language, `--tag-check` drives HTML

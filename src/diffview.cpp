@@ -6,7 +6,6 @@
 #include <windowsx.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <string>
 
 #include "ILexer.h"
@@ -83,12 +82,10 @@ void DiffViewer::createPane(Pane &pane) {
     SendMessageW(pane.editor, SCI_SETREADONLY, 1, 0);
     SendMessageW(pane.editor, SCI_SETWRAPMODE, SC_WRAP_NONE, 0);
     SendMessageW(pane.editor, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
-    // Pure GDI by default; DirectWriteDC is opt-in via --directwrite / NIGHTCODE_DIRECTWRITE=1.
-    const bool useDw = useDirectWrite_ ||
-                       (std::getenv("NIGHTCODE_DIRECTWRITE") != nullptr &&
-                        std::getenv("NIGHTCODE_GDI") == nullptr);
+    // The shell passes the effective backend in; it already resolves the
+    // nightcode.useDirectWrite setting and any environment/CLI overrides.
     SendMessageW(pane.editor, SCI_SETTECHNOLOGY,
-                 useDw ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT, 0);
+                 useDirectWrite_ ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT, 0);
     // Margin 0: real original/modified line numbers (right-aligned text so filler rows stay blank).
     SendMessageW(pane.editor, SCI_SETMARGINTYPEN, 0, SC_MARGIN_RTEXT);
     SendMessageW(pane.editor, SCI_SETMARGINLEFT, 0, 0);
@@ -109,6 +106,19 @@ void DiffViewer::createPane(Pane &pane) {
     SendMessageW(pane.editor, SCI_SETSCROLLWIDTHTRACKING, 1, 0);
     SendMessageW(pane.editor, SCI_SETSCROLLWIDTH, 1, 0);
     applyPaneConfig(pane, &pane == &right_);
+}
+
+void DiffViewer::setUseDirectWrite(bool enabled) {
+    useDirectWrite_ = enabled;
+    const auto apply = [this](Pane &pane) {
+        if (!pane.editor) return;
+        SendMessageW(pane.editor, SCI_SETTECHNOLOGY,
+                     useDirectWrite_ ? SC_TECHNOLOGY_DIRECTWRITEDC : SC_TECHNOLOGY_DEFAULT, 0);
+        SendMessageW(pane.editor, SCI_SETBUFFEREDDRAW, useDirectWrite_ ? 0 : 1, 0);
+        InvalidateRect(pane.editor, nullptr, TRUE);
+    };
+    apply(left_);
+    apply(right_);
 }
 
 void DiffViewer::setTheme(const Theme &theme) {

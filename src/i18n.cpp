@@ -2653,6 +2653,16 @@ constexpr Entry kStrings[] = {
      L"加载更多提交",
      L"載入更多提交",
      L"さらにコミットを読み込む"}, // GitLoadMoreCommits
+    {L"DirectWrite Mode",
+     L"DirectWrite 模式",
+     L"DirectWrite 模式",
+     L"DirectWrite モード"}, // SettingDirectWriteLabel
+    {L"Render the workbench and editor text with DirectWrite/Direct2D instead of the "
+     L"lower-memory GDI pipeline. Applies immediately.",
+     L"使用 DirectWrite/Direct2D 渲染工作台界面和编辑器文本，而不是内存占用更低的 GDI 管线。立即生效。",
+     L"使用 DirectWrite/Direct2D 繪製工作台介面與編輯器文字，而不是記憶體佔用較低的 GDI 管線。立即生效。",
+     L"より省メモリな GDI パイプラインの代わりに、DirectWrite/Direct2D でワークベンチと"
+     L"エディターのテキストを描画します。すぐに反映されます。"}, // SettingDirectWriteDescription
 };
 
 Language g_language = Language::English;

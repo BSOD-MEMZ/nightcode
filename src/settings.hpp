@@ -66,6 +66,9 @@ struct Settings {
     // workbench.colorTheme. VS Code stores the theme's label here; NightCode
     // accepts either the label or the theme file's base name.
     std::string colorTheme = "Default Dark+";
+    // nightcode.useDirectWrite. NightCode-specific: use DirectWrite/Direct2D
+    // for the shell and editor text instead of the lower-memory GDI pipeline.
+    bool useDirectWrite = false;
     // workbench.tree.indent / workbench.list.scrollbarSize / workbench.editor.tabSizing.
     int treeIndent = 8;
     int listScrollbarSize = 10;

@@ -33,6 +33,7 @@ int main() {
     check(defaults.autoSaveDelay == 1000, "default files.autoSaveDelay is 1000");
     check(defaults.saveConflictResolution == nc::SaveConflictResolution::AskUser,
           "default saveConflictResolution is askUser");
+    check(!defaults.useDirectWrite, "default nightcode.useDirectWrite is false (GDI)");
 
     wchar_t directory[MAX_PATH]{};
     GetTempPathW(MAX_PATH, directory);
@@ -41,6 +42,7 @@ int main() {
         // a comment, like VS Code's JSONC
         "editor": { "tabSize": 2, "insertSpaces": false, "folding": false },
         "files": { "autoSave": "afterDelay", "autoSaveDelay": 250, "encoding": "gbk" },
+        "nightcode.useDirectWrite": true,
         "[python]": { "editor.tabSize": 8, "editor.insertFinalNewline": true,
                       "files.encoding": "utf8", "files.autoGuessEncoding": true }
     })";
@@ -60,6 +62,7 @@ int main() {
     check(!settings.editor.folding, "editor.folding parsed");
     check(settings.autoSave == nc::AutoSaveMode::AfterDelay, "files.autoSave parsed");
     check(settings.autoSaveDelay == 250, "files.autoSaveDelay parsed");
+    check(settings.useDirectWrite, "nightcode.useDirectWrite parsed");
 
     const nc::EditorSettings python = settings.forLanguage("python");
     check(python.tabSize == 8, "[python].editor.tabSize overrides");
@@ -74,6 +77,7 @@ int main() {
     check(reloaded.loadFrom(path, &error), "saved settings re-parse");
     check(reloaded.editor.tabSize == 2, "round trip keeps editor.tabSize");
     check(reloaded.autoSave == nc::AutoSaveMode::AfterDelay, "round trip keeps files.autoSave");
+    check(reloaded.useDirectWrite, "round trip keeps nightcode.useDirectWrite");
     check(reloaded.forLanguage("python").tabSize == 8, "round trip keeps [python] override");
     check(defaults.editor.encoding == "utf8" && !defaults.editor.autoGuessEncoding, "encoding defaults");
     check(reloaded.forLanguage("python").encoding == "utf8" && reloaded.forLanguage("python").autoGuessEncoding,
@@ -138,6 +142,10 @@ int main() {
               "input formatting is opt-in");
         check(nc::settingSet(&formatting, "editor.foldingStrategy", "indentation") && formatting.editor.indentationFolding &&
               !nc::settingSet(&formatting, "editor.foldingStrategy", "bogus"), "folding strategy is an enum");
+        check(nc::settingSet(&formatting, "nightcode.useDirectWrite", "true") &&
+                  formatting.useDirectWrite &&
+                  !nc::settingSet(&formatting, "nightcode.useDirectWrite", "sometimes"),
+              "DirectWrite mode is a boolean");
         bool allPresent = true;
         for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
             std::string value;
@@ -160,6 +168,18 @@ int main() {
             }
         }
         check(filesInTextEditor, "files.autoSave is under Text Editor / Files");
+        // The renderer switch is a NightCode feature, so the user finds it
+        // under Workbench / Appearance next to the colour theme.
+        bool rendererInWorkbench = false;
+        for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
+            if (descriptor.key == "nightcode.useDirectWrite") {
+                rendererInWorkbench = descriptor.category == "Workbench" &&
+                                      descriptor.subcategory == "Appearance" &&
+                                      descriptor.type == nc::SettingBoolean;
+            }
+        }
+        check(rendererInWorkbench,
+              "DirectWrite mode is a boolean under Workbench / Appearance");
 
         // The colour-theme row is an enum. A legacy file-base value still loads
         // and is normalised to the label VS Code shows in the dropdown.

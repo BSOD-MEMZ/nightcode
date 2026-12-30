@@ -45,7 +45,8 @@ public:
     bool create(HWND parent, const std::wstring &assetDir);
     void setTheme(const Theme &theme);
     void setDpi(int dpi);
-    void setUseDirectWrite(bool enabled) { useDirectWrite_ = enabled; }
+    // Re-applies SCI_SETTECHNOLOGY to both panes when the shell switches renderer.
+    void setUseDirectWrite(bool enabled);
     void setCloseHandler(std::function<void()> handler);
     // Called when the user selects a file entry whose diff has not been loaded yet.
     void setFileSelectHandler(std::function<void(int)> handler);

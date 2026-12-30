@@ -38,8 +38,9 @@ enum class TextStyle : int {
 //   - Backend::Gdi (default): zero Direct2D/DirectWrite/D3D11 DLLs loaded;
 //     ClearType GDI fonts + AlphaBlend premultiplied DIBs + 4x supersampled AA
 //     curves/arcs/rounded rects.
-//   - Backend::Direct2D (opt-in via --directwrite / NIGHTCODE_DIRECTWRITE=1):
-//     dynamically loads d2d1.dll and dwrite.dll via LoadLibraryW.
+//   - Backend::Direct2D (nightcode.useDirectWrite; --directwrite and
+//     NIGHTCODE_DIRECTWRITE override it for probes): dynamically loads d2d1.dll
+//     and dwrite.dll via LoadLibraryW.
 class ShellRenderer {
 public:
     enum class Backend { Gdi, Direct2D };
