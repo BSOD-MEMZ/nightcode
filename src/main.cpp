@@ -92,6 +92,7 @@
 #include "imageviewer.hpp"
 #include "gitgraphview.hpp"
 #include "languages.hpp"
+#include "widgets.hpp"
 #include "icons.hpp"
 #include "minimap.hpp"
 #include "vcdialog.hpp"
@@ -2633,8 +2634,36 @@ void drawText(const std::wstring &text, nc::TextStyle fmt, nc::Rgba color, float
               float w, float h) {
     g_render.drawText(text, fmt, color, x, y, w, h);
 }
+void drawTextCentered(const std::wstring &text, nc::TextStyle fmt, nc::Rgba color, float x,
+                      float y, float w, float h) {
+    g_render.drawText(text, fmt, color, x, y, w, h, true);
+}
+
 float measureText(nc::TextStyle fmt, const std::wstring &text) {
     return g_render.measureText(fmt, text);
+}
+
+// The one count badge for the renderer path. Geometry and colours come from
+// widgets.hpp so the search results, Extensions, Source Control and every other
+// badge stay identical; the digits are centred in the pill.
+RECT paintCountBadge(const RECT &anchor, const std::wstring &text, nc::TextStyle font,
+                     nc::widget::BadgeKind kind, bool alignRight = true) {
+    const int textWidth = static_cast<int>(measureText(font, text));
+    const nc::widget::BadgeMetrics m =
+        nc::widget::badgeMetrics(g_theme, kind, textWidth, g_dpi);
+    const int height = anchor.bottom - anchor.top;
+    const int left = alignRight ? anchor.right - m.width : anchor.left;
+    const int top = anchor.top + (height - m.height) / 2;
+    RECT pill{left, top, left + m.width, top + m.height};
+    const nc::widget::BadgeColors c = nc::widget::badgeColors(g_theme, kind);
+    fillRound(pill, c.background, static_cast<float>(m.radius));
+    if (g_theme.contrastBorder.a > 0) {
+        drawRoundRect(pill, g_theme.contrastBorder, static_cast<float>(m.radius), 1.0f);
+    }
+    drawTextCentered(text, font, c.foreground, static_cast<float>(pill.left),
+                     static_cast<float>(pill.top), static_cast<float>(m.width),
+                     static_cast<float>(m.height));
+    return pill;
 }
 std::wstring elideText(const std::wstring &text, nc::TextStyle fmt, float maxWidth) {
     return g_render.elideText(text, fmt, maxWidth);
@@ -4570,8 +4599,9 @@ void paintWelcome(const Layout &l) {
     drawRun(recent.suffix, (g_theme.descriptionForeground));
 
     // Footer: the "Show welcome page on startup" checkbox, centred (css:173-177,
-    // :839-845). Checkbox is 18 px with a 3 px radius and a 9 px right margin.
-    const int checkbox = S(18);
+    // :839-845). Shared checkbox geometry/colours (checkbox.*, widgets.hpp).
+    const nc::widget::CheckboxPaint checkboxPaint = nc::widget::checkboxPaint(g_theme, g_dpi);
+    const int checkbox = checkboxPaint.size;
     const int footerY = geometry.footer.top;
     int footerContentWidth =
         checkbox + S(9) +
@@ -4580,13 +4610,13 @@ void paintWelcome(const Layout &l) {
                                           footerContentWidth) / 2;
     RECT box{footerX, footerY + (S(24) - checkbox) / 2, footerX + checkbox,
              footerY + (S(24) - checkbox) / 2 + checkbox};
-    fillRound(box, g_theme.inputBackground, static_cast<float>(S(3)));
-    if (g_theme.inputBorder.a > 0) {
-        drawRoundRect(box, g_theme.inputBorder, static_cast<float>(S(3)), 1.0f);
+    fillRound(box, checkboxPaint.background, static_cast<float>(checkboxPaint.radius));
+    if (checkboxPaint.border.a > 0) {
+        drawRoundRect(box, checkboxPaint.border, static_cast<float>(checkboxPaint.radius), 1.0f);
     }
     // A tick: VS Code uses the `check` codicon inside the box when checked.
     if (g_welcomeOnStartup) {
-        drawIconTinted("check", box, g_theme.inputForeground, 16);
+        drawIconTinted("check", box, checkboxPaint.foreground, 16);
     }
     drawText(nc::T(nc::Str::ShowWelcomeOnStartup), g_fmtUi, (g_theme.foreground),
              static_cast<float>(box.right + S(9)), static_cast<float>(footerY),
@@ -5211,21 +5241,17 @@ void paintInputBox(const RECT &box, bool focused) {
     }
 }
 
-// Aa / ab / .* and the other in-input toggles: a 20x20 box with a 3 px radius; the
-// checked state is inputOption.activeBackground with an activeBorder outline
-// (toggle.css:6-19, toggle.ts:236-242).
+// Aa / ab / .* and the other in-input toggles: shared geometry and colours from
+// widgets.hpp (toggle.css:6-19, inputColors.ts:32-47).
 void paintInputOption(const RECT &box, const char *icon, bool on, bool hovered) {
-    const float radius = static_cast<float>(S(g_theme.inputOptionRadius));
-    if (on) {
-        fillRound(box, g_theme.inputOptionActiveBackground, radius);
-        drawRoundRect(box, g_theme.inputOptionActiveBorder, radius, 1.0f);
-    } else if (hovered) {
-        fillRound(box, g_theme.toolbarHoverBackground, radius);
-    }
+    const nc::widget::OptionPaint paint = nc::widget::inputOptionPaint(
+        g_theme, g_dpi, g_theme.inputBackground, on, hovered);
+    const float radius = static_cast<float>(paint.radius);
+    if (paint.background.a > 0) fillRound(box, paint.background, radius);
+    if (paint.border.a > 0) drawRoundRect(box, paint.border, radius, 1.0f);
     const int inset = S(g_theme.inputOptionInset) + 1;  // padding + 1 px border
     RECT glyph{box.left + inset, box.top + inset, box.right - inset, box.bottom - inset};
-    drawIconTinted(icon, glyph,
-                   on ? g_theme.inputOptionActiveForeground : g_theme.iconForeground,
+    drawIconTinted(icon, glyph, paint.foreground,
                    std::max(1, g_theme.inputOptionSize - 2 * (g_theme.inputOptionInset + 1)));
 }
 
@@ -5684,19 +5710,11 @@ void paintSearchRows(const Layout &l) {
                 if (!showActions) {
                     wchar_t count[16]{};
                     swprintf_s(count, L"%d", static_cast<int>(file.matches.size()));
-                    const int textWidth = static_cast<int>(measureText(g_fmtUiTiny, count));
-                    const int badgeWidth =
-                        std::max(S(g_theme.countBadgeMinSize),
-                                 textWidth + 2 * S(g_theme.countBadgePaddingX));
-                    const int badgeHeight = S(g_theme.countBadgeMinSize);
-                    RECT badge{textRight - badgeWidth, y + (row - badgeHeight) / 2, textRight,
-                               y + (row - badgeHeight) / 2 + badgeHeight};
-                    fillRound(badge, g_theme.badgeBackground,
-                              static_cast<float>(S(g_theme.countBadgeRadius)));
-                    drawText(count, g_fmtUiTiny, g_theme.badgeForeground,
-                             static_cast<float>(badge.left), static_cast<float>(badge.top),
-                             static_cast<float>(badgeWidth), static_cast<float>(badgeHeight));
-                    textRight = badge.left - S(4);
+                    RECT anchor{textRight - S(g_theme.countBadgeMinSize), y, textRight,
+                                y + row};
+                    const RECT pill = paintCountBadge(anchor, count, g_fmtUiTiny,
+                                                      nc::widget::BadgeKind::Count);
+                    textRight = pill.left - S(4);
                 }
 
                 const int labelLeft = contents + S(g_theme.listIconSize) + S(g_theme.listIconGap);
@@ -7756,22 +7774,18 @@ int paintScmBody(const Layout &l) {
             drawText(row.label, g_fmtUi, g_theme.foreground, static_cast<float>(contents),
                      static_cast<float>(y),
                      static_cast<float>(rowRight - contents), static_cast<float>(rowHeight));
-            // Count badge: 16 px tall, 11 px semibold digits, radius 4
-            // (scm.css:353-392).
+            // Group count: the ordinary CountBadge (countBadge.css:6-17), not a
+            // private 16 px / radius 4 pill. The 1.148 SCM override (scm.css:353-376)
+            // keeps the base rules and only shrinks the inline padding to
+            // (16px - 1ch)/2 with an aspect-ratio:1 ::before pill at height 100%,
+            // which still renders as the same 18 px / radius 11 pill.
             const int groupCount = row.stagedGroup ? g_scm.stagedCount() : g_scm.unstagedCount();
             if (groupCount > 0) {
                 wchar_t count[16]{};
                 swprintf_s(count, L"%d", groupCount);
-                const int badgeWidth =
-                    std::max(S(g_theme.scmStatusBadgeSize),
-                             static_cast<int>(measureText(g_fmtUiTiny, count)) + S(8));
-                const int badgeHeight = S(g_theme.scmStatusBadgeSize);
-                RECT badge{rowRight - S(3) - badgeWidth, y + (rowHeight - badgeHeight) / 2,
-                           rowRight - S(3), y + (rowHeight - badgeHeight) / 2 + badgeHeight};
-                fillRound(badge, g_theme.badgeBackground, static_cast<float>(S(4)));
-                drawText(count, g_fmtUiTiny, g_theme.badgeForeground,
-                         static_cast<float>(badge.left), static_cast<float>(badge.top),
-                         static_cast<float>(badgeWidth), static_cast<float>(badgeHeight));
+                // .count { margin-right: 3px } (scm.css:345-351)
+                RECT anchor{rowRight - S(3), y, rowRight - S(3), y + rowHeight};
+                paintCountBadge(anchor, count, g_fmtUiTiny, nc::widget::BadgeKind::Count);
             }
             // Group actions (visible on hover): view changes, discard all, stage /
             // unstage all (ext:git/package.json:2268-2363).
@@ -8744,29 +8758,22 @@ void paintExtensionSectionHeader(const RECT &header, const nc::ExtensionRow &row
     wchar_t count[16]{};
     swprintf_s(count, L"%d", row.count);
     const int countWidth = static_cast<int>(measureText(g_fmtUiTiny, count));
-    const int badgeWidth =
-        std::max(S(g_theme.countBadgeMinSize), countWidth + 2 * S(g_theme.countBadgePaddingX));
-    const int badgeHeight = S(g_theme.countBadgeMinSize);
     const int badgeRight = header.right - S(g_theme.extensionsBadgePadRight);
-    RECT badge{badgeRight - badgeWidth, header.top + (height - badgeHeight) / 2, badgeRight,
-               header.top + (height - badgeHeight) / 2 + badgeHeight};
+    const RECT badgeAnchor{badgeRight, header.top, badgeRight, header.bottom};
+    const nc::widget::BadgeMetrics badge =
+        nc::widget::badgeMetrics(g_theme, nc::widget::BadgeKind::Count, countWidth, g_dpi);
+    const int badgeLeft = badgeRight - badge.width;
 
     std::wstring text = row.label;
     if (!nc::isCjk()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
     const int labelLeft = header.left + S(g_theme.graphHeaderTitleInset);
     const int labelWidth = std::max(
-        0, static_cast<int>(badge.left - S(g_theme.extensionsBadgePadRight) - labelLeft));
+        0, static_cast<int>(badgeLeft - S(g_theme.extensionsBadgePadRight) - labelLeft));
     drawText(elideText(text, g_fmtUiTinyBold, static_cast<float>(labelWidth)), g_fmtUiTinyBold,
              g_theme.sideBarTitleForeground, static_cast<float>(labelLeft),
              static_cast<float>(header.top), static_cast<float>(labelWidth),
              static_cast<float>(height));
-    if (badgeWidth > 0) {
-        fillRound(badge, g_theme.badgeBackground, static_cast<float>(S(g_theme.countBadgeRadius)));
-        drawText(count, g_fmtUiTiny, g_theme.badgeForeground,
-                 static_cast<float>(badge.left + (badgeWidth - countWidth) / 2),
-                 static_cast<float>(badge.top), static_cast<float>(badgeWidth),
-                 static_cast<float>(badgeHeight));
-    }
+    paintCountBadge(badgeAnchor, count, g_fmtUiTiny, nc::widget::BadgeKind::Count);
 }
 
 // One extension row, top-to-bottom extension.css:

@@ -20,6 +20,7 @@
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "menupopup.hpp"
+#include "widgets.hpp"
 
 namespace nc {
 namespace {
@@ -605,7 +606,10 @@ void TerminalPanel::composeBounds(Bounds *b) const {
                                       &badgeSize);
                 SelectObject(dc, oldBadge);
             }
-            tabWidth += std::max(px(16), static_cast<int>(badgeSize.cx) + px(8)) + px(6);
+            // Same metrics as paintHeader's badge (widgets.hpp PanelTitle kind).
+            const nc::widget::BadgeMetrics badgeMetrics = nc::widget::badgeMetrics(
+                theme_, nc::widget::BadgeKind::PanelTitle, badgeSize.cx, dpi_);
+            tabWidth += badgeMetrics.width + px(6);
         }
         b->viewTab[i] = RECT{x, 0, x + tabWidth, header};
         b->viewTabLabel[i] = RECT{x + padding, 0, x + padding + size.cx, header};
@@ -1277,16 +1281,13 @@ void TerminalPanel::paintHeader(HDC dc, const Bounds &bounds) {
             HGDIOBJ oldFont = SelectObject(dc, smallFont_);
             SIZE countSize{};
             GetTextExtentPoint32W(dc, count, static_cast<int>(wcslen(count)), &countSize);
-            const int badgeHeight = px(16);
-            const int badgeWidth = std::max(px(16), static_cast<int>(countSize.cx) + px(8));
-            RECT badge{bounds.viewTabLabel[i].right + px(4), (headerHeight - badgeHeight) / 2,
-                       bounds.viewTabLabel[i].right + px(4) + badgeWidth,
-                       (headerHeight + badgeHeight) / 2};
-            fillRounded(dc, badge, toColor(theme_.badgeBackground), badgeHeight);
-            SetTextColor(dc, toColor(theme_.badgeForeground));
-            RECT textRect = badge;
-            DrawTextW(dc, count, -1, &textRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
             SelectObject(dc, oldFont);
+            // Panel tab badge: .badge .badge-content (1.104 paneCompositePart.css:194-206),
+            // 16 px tall, radius 10, 10 px text, left of the tab after a 4 px gap.
+            const RECT anchor{bounds.viewTabLabel[i].right + px(4), 0,
+                              bounds.viewTabLabel[i].right + px(4), headerHeight};
+            nc::widget::paintBadge(dc, anchor, count, countSize.cx, smallFont_,
+                                   nc::widget::BadgeKind::PanelTitle, theme_, dpi_, false);
         }
     }
     SelectObject(dc, previous);
@@ -1799,39 +1800,34 @@ void TerminalPanel::paintFind(HDC dc, const Bounds &bounds) {
         RECT rect;
         bool hovered;
     } buttons[] = {
-        {bounds.findButton[0], hoveredCase}, {bounds.findButton[1], hoveredWord},
-        {bounds.findButton[2], hoveredRegex}, {bounds.findNav[0], hoveredPrev},
-        {bounds.findNav[1], hoveredNext},     {bounds.findNav[2], hoveredClose},
+        {bounds.findNav[0], hoveredPrev},
+        {bounds.findNav[1], hoveredNext},
+        {bounds.findNav[2], hoveredClose},
     };
     for (const auto &button : buttons) {
         if (!button.hovered) continue;
-        fillRounded(dc, button.rect,
-                    toColor(blendOver(theme_.toolbarHoverBackground, theme_.widgetBackground)),
-                    px(5));
+        nc::gdi::fillRounded(
+            dc, button.rect,
+            toColor(blendOver(theme_.toolbarHoverBackground, theme_.widgetBackground)), px(5));
     }
-    const Rgba activeBg = blendOver(theme_.inputOptionActiveBackground, theme_.inputBackground);
-    const int activeLum = (activeBg.r * 299 + activeBg.g * 587 + activeBg.b * 114) / 1000;
-    const Rgba activeFg =
-        activeLum > 140 ? theme_.editorForeground : theme_.inputOptionActiveForeground;
-    auto drawToggle = [&](const RECT &rect, const char *icon, bool active) {
-        if (active) {
-            fillRounded(dc, rect, toColor(activeBg), px(theme_.inputOptionRadius));
-            HPEN pen = CreatePen(PS_SOLID, 1, toColor(theme_.inputOptionActiveBorder));
-            HGDIOBJ oldPen = SelectObject(dc, pen);
-            HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom,
-                      px(theme_.inputOptionRadius) * 2, px(theme_.inputOptionRadius) * 2);
-            SelectObject(dc, oldBrush);
-            SelectObject(dc, oldPen);
-            DeleteObject(pen);
+    // Aa / ab / .* toggles: shared inputOption geometry + colours. Checked fill is
+    // inputOption.activeBackground over input.background, hover is
+    // inputOption.hoverBackground, and the foreground flips on light themes.
+    auto drawToggle = [&](const RECT &rect, const char *icon, bool active, bool hovered) {
+        const nc::widget::OptionPaint paint = nc::widget::inputOptionPaint(
+            theme_, dpi_, theme_.inputBackground, active, hovered);
+        if (paint.background.a > 0) {
+            nc::gdi::fillRounded(dc, rect, toColor(paint.background), paint.radius);
+        }
+        if (paint.border.a > 0) {
+            nc::gdi::frameRounded(dc, rect, toColor(paint.border), paint.radius);
         }
         const unsigned cp = terminalCodicon(icon);
-        nc::drawCodiconGlyph(dc, assetDir_, cp, 16, dpi_,
-                             active ? activeFg : theme_.iconForeground, rect);
+        nc::drawCodiconGlyph(dc, assetDir_, cp, 16, dpi_, paint.foreground, rect);
     };
-    drawToggle(bounds.findButton[0], "case-sensitive", caseSensitive_);
-    drawToggle(bounds.findButton[1], "whole-word", wholeWord_);
-    drawToggle(bounds.findButton[2], "regex", regex_);
+    drawToggle(bounds.findButton[0], "case-sensitive", caseSensitive_, hoveredCase);
+    drawToggle(bounds.findButton[1], "whole-word", wholeWord_, hoveredWord);
+    drawToggle(bounds.findButton[2], "regex", regex_, hoveredRegex);
     drawIcon(dc, "arrow-up", "muted", bounds.findNav[0], 16);
     drawIcon(dc, "arrow-down", "muted", bounds.findNav[1], 16);
     drawIcon(dc, "close", "muted", bounds.findNav[2], 16);

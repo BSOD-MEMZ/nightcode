@@ -17,6 +17,7 @@
 #include "icons.hpp"
 #include "lsp.hpp"
 #include "syntax.hpp"
+#include "widgets.hpp"
 
 namespace nc {
 namespace {
@@ -1056,29 +1057,19 @@ void PeekView::paintTree(HDC dc) {
                 RECT dirRc{dirX + scale(4), y, tr.right - scale(34), y + rh};
                 drawTextAt(dc, group.dirName, smallFont_, dirFg, dirX + scale(4), dirRc);
             }
-            // Count badge right-aligned, 12 px margin (reference-file .count).
+            // Count badge right-aligned with a 12 px margin. Standard
+            // .monaco-count-badge (countBadge.css:6-17), shared with the other
+            // count badges via widgets.hpp.
             const std::wstring count = std::to_wstring(group.entries.size());
             HGDIOBJ bf = SelectObject(dc, smallFont_);
             SIZE countSize{};
             GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()),
                                   &countSize);
             SelectObject(dc, bf);
-            const int badgeW =
-                std::max(scale(18), static_cast<int>(countSize.cx) + scale(10));
-            const int badgeH = scale(16);
-            RECT badge{tr.right - scale(12) - badgeW, y + (rh - badgeH) / 2,
-                       tr.right - scale(12), y + (rh + badgeH) / 2};
-            HBRUSH badgeBrush = CreateSolidBrush(toColor(theme_.badgeBackground));
-            HGDIOBJ oldBrush = SelectObject(dc, badgeBrush);
-            HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-            RoundRect(dc, badge.left, badge.top, badge.right, badge.bottom, badgeH, badgeH);
-            SelectObject(dc, oldPen);
-            SelectObject(dc, oldBrush);
-            DeleteObject(badgeBrush);
-            drawTextAt(dc, count, smallFont_,
-                       toColor(selected ? theme_.badgeForeground : theme_.badgeForeground),
-                       badge.left + (badgeW - countSize.cx) / 2, badge,
-                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            const RECT anchor{tr.right - scale(12), y, tr.right - scale(12), y + rh};
+            nc::widget::paintBadge(dc, anchor, count.c_str(),
+                                   static_cast<int>(countSize.cx), smallFont_,
+                                   nc::widget::BadgeKind::Count, theme_, dpi_);
         } else {
             const Entry &entry = entries_[static_cast<size_t>(row.entry)];
             const int indent = groups_.size() > 1 ? scale(18) : 0;

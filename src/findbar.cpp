@@ -15,6 +15,7 @@
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "textcase.hpp"
+#include "widgets.hpp"
 
 namespace nc {
 namespace {
@@ -899,10 +900,14 @@ void FindBar::paint(HDC dc) {
                              kClose,   kReplaceOne, kReplaceAll, kPreserveCase};
     for (int i = 0; i < 9; ++i) {
         if (mode_ != Mode::Replace && i >= 6) continue;
-        if (hoverButton_ == buttonIds[i]) {
+        const int id = buttonIds[i];
+        // Toggles paint their own hover state through the shared inputOption
+        // helper below; only the plain action labels use toolbar.hoverBackground.
+        if (id == kCase || id == kWord || id == kRegex || id == kPreserveCase) continue;
+        if (hoverButton_ == id) {
             fillRounded(target, *buttons[i],
                         toColor(blendOver(theme_.toolbarHoverBackground, theme_.widgetBackground)),
-                        S(4));
+                        S(5));
         }
     }
 
@@ -914,27 +919,31 @@ void FindBar::paint(HDC dc) {
     }();
 
     const Rgba iconFg = theme_.iconForeground;
-    const Rgba activeBg = blendOver(theme_.inputOptionActiveBackground, theme_.inputBackground);
-    const int activeLum = (activeBg.r * 299 + activeBg.g * 587 + activeBg.b * 114) / 1000;
-    const Rgba activeFg = activeLum > 140 ? theme_.editorForeground : theme_.inputOptionActiveForeground;
-
-    // Active toggles get the VS Code inputOption background (translucent blue) + border.
-    auto drawToggle = [&](const RECT &box, unsigned codepoint, bool active) {
-        if (active) {
-            fillRounded(target, box, toColor(activeBg), S(theme_.inputOptionRadius));
-            frameRound(target, box, toColor(theme_.inputOptionActiveBorder),
-                       S(theme_.inputOptionRadius));
+    // Checked/hovered toggles use the shared inputOption geometry and colours
+    // (toggle.css:6-19, inputColors.ts:32-47): active fill = inputOption
+    // .activeBackground over input.background, hover = inputOption
+    // .hoverBackground, foreground flips on light themes.
+    auto drawToggle = [&](const RECT &box, unsigned codepoint, bool active, bool hovered) {
+        const nc::widget::OptionPaint paint = nc::widget::inputOptionPaint(
+            theme_, dpi_, theme_.inputBackground, active, hovered);
+        if (paint.background.a > 0) {
+            nc::gdi::fillRounded(target, box, toColor(paint.background), paint.radius);
         }
-        drawCodiconGlyph(target, iconsDir, codepoint, 16, dpi_, active ? activeFg : iconFg, box);
+        if (paint.border.a > 0) {
+            nc::gdi::frameRounded(target, box, toColor(paint.border), paint.radius);
+        }
+        drawCodiconGlyph(target, iconsDir, codepoint, 16, dpi_, paint.foreground, box);
     };
-    drawToggle(g.caseSensitive, 0xEAB1u /* case-sensitive */, caseSensitive_);
-    drawToggle(g.word, 0xEB7Eu /* whole-word */, wholeWord_);
-    drawToggle(g.regex, 0xEB38u /* regex */, useRegex_);
+    drawToggle(g.caseSensitive, 0xEAB1u /* case-sensitive */, caseSensitive_,
+               hoverButton_ == kCase);
+    drawToggle(g.word, 0xEB7Eu /* whole-word */, wholeWord_, hoverButton_ == kWord);
+    drawToggle(g.regex, 0xEB38u /* regex */, useRegex_, hoverButton_ == kRegex);
     drawCodiconGlyph(target, iconsDir, 0xEAA1u /* arrow-up */, 16, dpi_, iconFg, g.prev);
     drawCodiconGlyph(target, iconsDir, 0xEA9Au /* arrow-down */, 16, dpi_, iconFg, g.next);
     drawCodiconGlyph(target, iconsDir, 0xEA76u /* close */, 16, dpi_, iconFg, g.close);
     if (mode_ == Mode::Replace) {
-        drawToggle(g.preserveCase, 0xEB2Eu /* preserve-case */, preserveCase_);
+        drawToggle(g.preserveCase, 0xEB2Eu /* preserve-case */, preserveCase_,
+                   hoverButton_ == kPreserveCase);
         drawCodiconGlyph(target, iconsDir, 0xEB3Du /* replace */, 16, dpi_, iconFg, g.replaceOne);
         drawCodiconGlyph(target, iconsDir, 0xEB3Cu /* replace-all */, 16, dpi_, iconFg, g.replaceAll);
     }

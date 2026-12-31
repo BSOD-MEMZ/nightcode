@@ -247,6 +247,15 @@ struct Theme {
     Rgba searchReplaceMatch{156, 204, 44, 51};             // diffEditor.insertedTextBackground #9CCC2C33
     Rgba inputOptionActiveBorder{0, 122, 204, 255};      // inputOption.activeBorder #007ACC (inputColors.ts:32)
     Rgba inputOptionActiveForeground{255, 255, 255, 255};// inputOption.activeForeground
+    Rgba inputOptionHoverBackground{90, 93, 94, 128};    // inputOption.hoverBackground #5A5D5E80 (inputColors.ts:47)
+    // Panel title badge (1.104 paneCompositePart.css:194-206) falls back to the
+    // activity bar badge colours; checkbox follows selectBackground/Foreground/Border
+    // (inputColors.ts:83-91, Dark+ #3C3C3C / #F0F0F0 / #6B6B6B).
+    Rgba panelTitleBadgeBackground{0, 122, 204, 255};    // panelTitleBadge.background
+    Rgba panelTitleBadgeForeground{255, 255, 255, 255};  // panelTitleBadge.foreground
+    Rgba checkboxBackground{60, 60, 60, 255};            // checkbox.background #3C3C3C
+    Rgba checkboxForeground{240, 240, 240, 255};         // checkbox.foreground #F0F0F0
+    Rgba checkboxBorder{107, 107, 107, 255};             // checkbox.border #6B6B6B
     // Git graph lanes (charts.* in VS Code: src/vs/platform/theme/common/colors/
     // chartsColors.ts). red/blue/yellow alias editorError/Info/Warning.foreground,
     // orange is minimap.findMatch, green and purple are their own dark values.
@@ -437,6 +446,12 @@ struct Theme {
     int countBadgeRadius = 11;       // countBadge.css:8 border-radius: 11px
     int countBadgePaddingX = 5;      // countBadge.css:7 padding: 3px 5px
     int countBadgeMinSize = 18;      // countBadge.css:10-11 min-width/min-height
+    int countBadgeLongRadius = 2;    // countBadge.css:20 .long border-radius: 2px
+    int countBadgeLongPaddingX = 3;  // countBadge.css:19 .long padding: 2px 3px
+    // Panel title badge (1.104 paneCompositePart.css:194-206 .badge-content).
+    int panelTitleBadgeRadius = 10;  // :197 border-radius: 10px
+    int panelTitleBadgePaddingX = 5; // :196 padding: 3px 5px
+    int panelTitleBadgeHeight = 16;  // :200 height: 16px
     // Search view (1.148.0 src/vs/workbench/contrib/search/browser/media/
     // searchview.css:19-170, searchWidget.ts:50).
     int searchWidgetMarginLeft = 2;  // searchview.css:19 margin: 0 12px 0 2px

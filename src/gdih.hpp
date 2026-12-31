@@ -31,6 +31,19 @@ inline COLORREF blend(const Rgba &foreground, const Rgba &background) {
     return toColor(out);
 }
 
+// Blend two translucent theme colours into an opaque theme colour (used when a
+// control has to make a luminance decision, e.g. the inputOption foreground).
+inline Rgba blendRgba(const Rgba &foreground, const Rgba &background) {
+    if (foreground.a >= 255) return foreground;
+    if (foreground.a <= 0) return Rgba{background.r, background.g, background.b, 255};
+    const int a = foreground.a;
+    auto mix = [a](uint8_t f, uint8_t b) {
+        return static_cast<uint8_t>((f * a + b * (255 - a) + 127) / 255);
+    };
+    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
+                mix(foreground.b, background.b), 255};
+}
+
 // GDI's RoundRect takes the corner ellipse DIAMETER, not the radius, so every
 // caller would otherwise multiply by two by hand (and forget to).
 inline void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {

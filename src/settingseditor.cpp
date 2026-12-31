@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cwctype>
 #include "gdih.hpp"
+#include "widgets.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "menupopup.hpp"
@@ -713,18 +714,24 @@ void SettingsEditor::layout() {
                      buttonTop + actionSize};
     searchClear_ = {searchFilter_.left - actionSize, buttonTop, searchFilter_.left,
                     buttonTop + actionSize};
-    const int countWidth = countText.empty() ? 0 : badgeTextWidth + 2 * S(kCountPaddingX) + S(3);
+    // "N Settings Found" is the .monaco-count-badge.long variant: radius 2,
+    // 3 px horizontal padding, with min-width 18 px inherited from the base rule.
+    const nc::widget::BadgeMetrics badge =
+        countText.empty()
+            ? nc::widget::BadgeMetrics{}
+            : nc::widget::badgeMetrics(theme_, nc::widget::BadgeKind::Long, badgeTextWidth,
+                                       dpi_);
+    const int countWidth = countText.empty() ? 0 : badge.width + S(3);
     const int innerWidth = std::max<int>(0, header_.right - header_.left);
     int searchWidth = innerWidth - S(10) - countWidth - controlsWidth - S(12);
     searchWidth = std::max(1, searchWidth);
     searchBox_ = {header_.left, searchTop, header_.left + searchWidth, searchTop + searchHeight};
     countBadge_ = {};
     if (!countText.empty()) {
-        const int badgeWidth = badgeTextWidth + 2 * S(kCountPaddingX);
-        countBadge_ = {searchClear_.left - S(3) - badgeWidth,
-                       searchTop + (searchHeight - S(18)) / 2,
+        countBadge_ = {searchClear_.left - S(3) - badge.width,
+                       searchTop + (searchHeight - badge.height) / 2,
                        searchClear_.left - S(3),
-                       searchTop + (searchHeight + S(18)) / 2};
+                       searchTop + (searchHeight + badge.height) / 2};
     }
 
     // Settings header controls: one "User" scope tab, the same 32-ish pixel row
@@ -1023,16 +1030,17 @@ void SettingsEditor::paintHeader(HDC dc) {
         gdi::frameRounded(dc, search, toColor(theme_.focusBorder), S(2));
     }
 
-    // "N Settings Found" badge, present only while a search is active. The long
-    // badge uses padding 2px 3px and radius 2px (countBadge.css:6-24).
+    // "N Settings Found" badge, present only while a search is active. Uses the
+    // shared .monaco-count-badge.long painter (countBadge.css:19-24, widgets.hpp).
     if (countBadge_.right > countBadge_.left && countBadge_.bottom > countBadge_.top) {
-        gdi::fillRounded(dc, countBadge_, toColor(theme_.badgeBackground), S(2));
-        SelectObject(dc, smallFont_);
-        SetTextColor(dc, toColor(theme_.badgeForeground));
-        RECT text = countBadge_;
-        InflateRect(&text, -S(kCountPaddingX), 0);
-        DrawTextW(dc, resultCountText().c_str(), -1, &text,
-                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        const std::wstring count = resultCountText();
+        HGDIOBJ oldFont = SelectObject(dc, smallFont_);
+        RECT measure{0, 0, 0, 0};
+        DrawTextW(dc, count.c_str(), -1, &measure,
+                  DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        nc::widget::paintBadge(dc, countBadge_, count.c_str(), measure.right, smallFont_,
+                               nc::widget::BadgeKind::Long, theme_, dpi_);
     }
 
     // Action bar: clear search then filter dropdown (settingsEditor2.ts:763-777
@@ -1235,19 +1243,23 @@ void SettingsEditor::paintRow(HDC dc, int index) {
     const Rgba controlBorder =
         theme_.inputBorder.a > 0 ? theme_.inputBorder : theme_.widgetBorder;
     if (row.type == SettingBoolean) {
-        // toggle.css:40-50: 18x18, radius 3, 1 px border; settingsWidgets.css:26-30.
+        // Shared .monaco-checkbox geometry/colours: 18x18, radius 3, checkbox.*
+        // (checkbox.css, inputColors.ts:83-91).
         const bool on = row.value == "true";
-        gdi::fillRounded(dc, control, toColor(theme_.inputBackground), S(kCheckboxRadius));
-        gdi::frameRounded(dc, control, toColor(controlBorder), S(kCheckboxRadius));
+        const nc::widget::CheckboxPaint check = nc::widget::checkboxPaint(theme_, dpi_);
+        gdi::fillRounded(dc, control, toColor(check.background), check.radius);
+        if (check.border.a > 0) {
+            gdi::frameRounded(dc, control, toColor(check.border), check.radius);
+        }
         if (on) {
             // toggle.css:49: the check glyph is a 16 px codicon inside the 18 px
-            // box; tinted with inputForeground for both Dark+ and Light+.
+            // box, tinted with checkbox.foreground.
             RECT glyph{control.left + (control.right - control.left - S(16)) / 2,
                        control.top + (control.bottom - control.top - S(16)) / 2,
                        control.left + (control.right - control.left + S(16)) / 2,
                        control.top + (control.bottom - control.top + S(16)) / 2};
-            drawCodiconGlyph(dc, assetDir_, 0xEAB2u /* check */, 16, dpi_,
-                             theme_.inputForeground, glyph);
+            drawCodiconGlyph(dc, assetDir_, 0xEAB2u /* check */, 16, dpi_, check.foreground,
+                             glyph);
         }
     } else if (row.type == SettingEnum) {
         gdi::fillSolid(dc, control, toColor(theme_.inputBackground));

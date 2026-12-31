@@ -465,6 +465,16 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "inputOption.activeBackground", &inputOptionActiveBackground);
         applyColor(*colors, "inputOption.activeBorder", &inputOptionActiveBorder);
         applyColor(*colors, "inputOption.activeForeground", &inputOptionActiveForeground);
+        applyColor(*colors, "inputOption.hoverBackground", &inputOptionHoverBackground);
+        applyColor(*colors, "checkbox.background", &checkboxBackground);
+        applyColor(*colors, "checkbox.foreground", &checkboxForeground);
+        applyColor(*colors, "checkbox.border", &checkboxBorder);
+        if (!applyColor(*colors, "panelTitleBadge.background", &panelTitleBadgeBackground)) {
+            panelTitleBadgeBackground = activityBarBadgeBackground;
+        }
+        if (!applyColor(*colors, "panelTitleBadge.foreground", &panelTitleBadgeForeground)) {
+            panelTitleBadgeForeground = activityBarBadgeForeground;
+        }
     }
 
     if (const Json *tokenColors = root.find("tokenColors");
@@ -740,6 +750,26 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("graphBadgeDescriptionMaxWidth", &graphBadgeDescriptionMaxWidth);
     metric("graphBadgeGap", &graphBadgeGap);
     metric("graphBadgeMarginLeft", &graphBadgeMarginLeft);
+    // Count badges, in-input toggles and panel badges: these used to sit in
+    // tokens.json unread, with theme.hpp defaults happening to match. Wire them.
+    metric("activityBarBadgeSize", &activityBarBadgeSize);
+    metric("activityBarBadgeTop", &activityBarBadgeTop);
+    metric("activityBarBadgeIconSize", &activityBarBadgeIconSize);
+    metric("countBadgeRadius", &countBadgeRadius);
+    metric("countBadgePaddingX", &countBadgePaddingX);
+    metric("countBadgeMinSize", &countBadgeMinSize);
+    metric("countBadgeLongRadius", &countBadgeLongRadius);
+    metric("countBadgeLongPaddingX", &countBadgeLongPaddingX);
+    metric("panelTitleBadgeRadius", &panelTitleBadgeRadius);
+    metric("panelTitleBadgePaddingX", &panelTitleBadgePaddingX);
+    metric("panelTitleBadgeHeight", &panelTitleBadgeHeight);
+    metric("inputOptionSize", &inputOptionSize);
+    metric("inputOptionGap", &inputOptionGap);
+    metric("inputOptionInset", &inputOptionInset);
+    metric("inputOptionRadius", &inputOptionRadius);
+    metric("inputOptionTop", &inputOptionTop);
+    metric("inputOptionRight", &inputOptionRight);
+    metric("scmStatusBadgeSize", &scmStatusBadgeSize);
     metric("graphContentPaddingRight", &graphContentPaddingRight);
     metric("graphHeaderActionsMarginRight", &graphHeaderActionsMarginRight);
     metric("graphHeaderTitleInset", &graphHeaderTitleInset);
@@ -1019,6 +1049,16 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "inputOption.activeBackground", &inputOptionActiveBackground);
         applyColor(*colors, "inputOption.activeBorder", &inputOptionActiveBorder);
         applyColor(*colors, "inputOption.activeForeground", &inputOptionActiveForeground);
+        applyColor(*colors, "inputOption.hoverBackground", &inputOptionHoverBackground);
+        applyColor(*colors, "checkbox.background", &checkboxBackground);
+        applyColor(*colors, "checkbox.foreground", &checkboxForeground);
+        applyColor(*colors, "checkbox.border", &checkboxBorder);
+        if (!applyColor(*colors, "panelTitleBadge.background", &panelTitleBadgeBackground)) {
+            panelTitleBadgeBackground = activityBarBadgeBackground;
+        }
+        if (!applyColor(*colors, "panelTitleBadge.foreground", &panelTitleBadgeForeground)) {
+            panelTitleBadgeForeground = activityBarBadgeForeground;
+        }
     }
     return true;
 }

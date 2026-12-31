@@ -131,3 +131,36 @@ build\NightCode.exe --ui-check       # diff against build\ui-check-before.txt (b
 leave it byte-identical apart from the lines the change adds. Token edits are proved
 live by editing the copy under `build\themes\` (the app reads the file beside the
 exe) and re-running `--ui-check`.
+
+## 7. Shared widgets (`src/widgets.hpp`)
+
+Several controls had been re-implemented per module with drifting geometry. They now
+have a single definition in `src/widgets.hpp`; the renderer paths (`main.cpp`) read the
+geometry/colour helpers and paint through `ShellRenderer`, the GDI modules paint through
+`nc::widget::paintBadge` / `inputOptionPaint` / `checkboxPaint`.
+
+- **Count badge.** One `BadgeKind` switch: `Count` (`.monaco-count-badge`: min 18,
+  radius 11, padding 3/5), `Long` (`.long`: radius 2, padding 3, min-width 18 kept),
+  `PanelTitle` (1.104 `.badge .badge-content`: 16 high, radius 10, padding 3/5,
+  `panelTitleBadge.*` colours falling back to `activityBarBadge.*`). Search results,
+  Extensions section headers, SCM group headers, Settings "N Settings Found", Peek View
+  reference counts and the Problems tab badge all go through it, with centred digits
+  and the `contrastBorder` outline when a theme defines one. The SCM group count had
+  been a private 16 px / radius 4 pill; the 1.148 SCM override keeps the base badge
+  rules, so it is now the ordinary 18 px / radius 11 count badge.
+- **inputOption toggle.** `inputOptionPaint` owns radius 3, hover
+  `inputOption.hoverBackground`, checked `inputOption.activeBackground` over the input
+  surface + `activeBorder`, and the luminance-based foreground flip. Used by the
+  Search view toggles, the editor find widget and the terminal find widget.
+- **Checkbox.** `checkboxPaint` owns 18x18 / radius 3 and `checkbox.*` colours; used by
+  the Settings editor and the welcome page.
+- **Token wiring.** `countBadgeRadius`, `countBadgePaddingX`, `countBadgeMinSize`,
+  `countBadgeLongRadius`, `countBadgeLongPaddingX`, `panelTitleBadge*`,
+  `activityBarBadge*`, `inputOption*`, `scmStatusBadgeSize` were present in
+  `themes/tokens.json` but never read by `Theme::loadTokens`; only the matching C++
+  defaults kept them from diverging. They are wired now, and the new colours
+  (`inputOption.hoverBackground`, `checkbox.*`, `panelTitleBadge.*`) are read in
+  `loadFromVsCodeTheme` and `loadTokens`.
+
+`tests/widgets_test.cpp` checks the geometry table, the toggle/checkbox colour
+selection and that `tokens.json` reaches `Theme`.
