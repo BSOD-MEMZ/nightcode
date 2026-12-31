@@ -4899,11 +4899,20 @@ void paintWelcome(const Layout &l) {
         const int blockHeight = padTop + h1Line + subtitleMarginTop + subtitleLine +
                                 subtitleMarginBottom;
         const int headerTop = geometry.header.bottom - blockHeight;
+        // CSS keeps h1's line box at 16px (inherited) and lets the 35.1px glyphs
+        // overflow it visibly: the negative half-leading centres the font's natural
+        // line box on the 16px box. DrawText/DrawTextLayout clip to the rect, so
+        // paint into the natural-height box with the same centre instead of the
+        // 16px line box (which cut off the top and the descender of "NightCode").
+        const int h1Natural =
+            static_cast<int>(std::lround(h1Dip * 1.330078f * g_dpi / 96.0));
+        const int h1DrawH = std::max(h1Line, h1Natural);
+        const int h1DrawY = headerTop + padTop - (h1DrawH - h1Line) / 2;
         g_render.drawTextSized(nc::T(nc::Str::AppName), h1Dip, g_theme.foreground,
                                static_cast<float>(geometry.header.left),
-                               static_cast<float>(headerTop + padTop),
+                               static_cast<float>(h1DrawY),
                                static_cast<float>(geometry.header.right - geometry.header.left),
-                               static_cast<float>(h1Line));
+                               static_cast<float>(h1DrawH));
         g_render.drawTextSized(nc::T(nc::Str::EditingEvolved), subtitleDip,
                                g_theme.descriptionForeground,
                                static_cast<float>(geometry.header.left),
