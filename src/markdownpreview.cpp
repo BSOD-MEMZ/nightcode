@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "i18n.hpp"
+#include "widgets.hpp"
 
 namespace nc {
 namespace {
@@ -384,9 +385,9 @@ void MarkdownPreview::paint(HDC dc) {
         const int thumbTop = trackTop + (trackHeight - thumb) * scroll_ /
                                               std::max(1, maxScroll());
         RECT thumbRect{trackLeft + S(1), thumbTop, trackRight - S(1), thumbTop + thumb};
-        Rgba slider = theme_.scrollbarSlider;
-        slider.a = std::max<int>(slider.a, 180);
-        fillRounded(target, thumbRect, blend(slider, theme_.editorBackground), S(3));
+        // Shared VS Code scrollbar thumb (square corners, scrollbarSlider.*).
+        nc::widget::paintScrollbarThumb(target, thumbRect, nc::widget::ScrollbarState::Normal,
+                                        theme_.editorBackground, theme_, dpi_);
     }
 
     if (target != dc) BitBlt(dc, 0, 0, width, height, target, 0, 0, SRCCOPY);

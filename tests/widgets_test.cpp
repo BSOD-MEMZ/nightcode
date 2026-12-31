@@ -67,6 +67,17 @@ int main() {
     check(box.background.r == 60 && box.foreground.r == 240 && box.border.r == 107,
           "checkbox: Dark+ checkbox.* colours");
 
+    // scrollbar: one slider style, square corners (scrollbarSliderRadius 0) and
+    // the three scrollbarSlider.* states.
+    check(theme.scrollbarSliderRadius == 0, "scrollbar: square slider (radius 0)");
+    check(nc::widget::scrollbarThumbColour(theme, nc::widget::ScrollbarState::Normal).g ==
+                  theme.scrollbarSlider.g &&
+              nc::widget::scrollbarThumbColour(theme, nc::widget::ScrollbarState::Hover).g ==
+                  theme.scrollbarSliderHover.g &&
+              nc::widget::scrollbarThumbColour(theme, nc::widget::ScrollbarState::Active).g ==
+                  theme.scrollbarSliderActive.g,
+          "scrollbar: normal/hover/active use scrollbarSlider.*");
+
     // tokens.json metrics and colours actually reach Theme.
     nc::Theme tokens;
     std::string error;
@@ -80,6 +91,20 @@ int main() {
               "tokens.json: hover/checkbox colours wired into Theme");
     } else {
         std::printf("skip tokens.json check (%s)\n", error.c_str());
+    }
+
+    // Light themes must not inherit the dark checkbox defaults: dropdown.*
+    // light defaults are #FFFFFF / foreground / #CECECE, hover is #b8b8b850.
+    nc::Theme lightTheme;
+    if (lightTheme.loadFromFile("themes/light_plus.json", &error)) {
+        const auto lightBox = nc::widget::checkboxPaint(lightTheme, 96);
+        check(lightBox.background.r == 255 && lightBox.border.r == 206,
+              "checkbox: Light+ uses light checkbox defaults");
+        check(lightTheme.inputOptionHoverBackground.a == 80 &&
+                  lightTheme.inputOptionHoverBackground.r == 184,
+              "toggle: Light+ hoverBackground is #b8b8b850");
+    } else {
+        std::printf("skip light theme check (%s)\n", error.c_str());
     }
 
     if (failures == 0) std::printf("all widget checks passed\n");

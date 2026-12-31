@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "i18n.hpp"
+#include "widgets.hpp"
 
 namespace nc {
 namespace {
@@ -256,9 +257,9 @@ void HexViewer::scrollThumb(HDC dc, const RECT &client) {
     DeleteObject(track);
 
     const RECT thumb = thumbRect(client);
-    HBRUSH brush = CreateSolidBrush(toColor(theme_.scrollbarSlider));
-    FillRect(dc, &thumb, brush);
-    DeleteObject(brush);
+    // Shared VS Code scrollbar thumb (square corners, scrollbarSlider.*).
+    nc::widget::paintScrollbarThumb(dc, thumb, nc::widget::ScrollbarState::Normal,
+                                    theme_.editorBackground, theme_, dpi_);
 }
 
 void HexViewer::paint(HDC dc) {

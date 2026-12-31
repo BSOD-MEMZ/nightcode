@@ -8,6 +8,7 @@
 #include "anim.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
+#include "widgets.hpp"
 
 namespace nc {
 namespace {
@@ -244,7 +245,7 @@ void VcDialog::layout() {
     int natural = MulDiv(theme_.dialogMinWidth, dpi_, 96);
     natural = std::max(natural, measureWidth(dc, messageFont, message_) + textLeft + pad);
     natural = std::max(natural, measureWidth(dc, detailFont, detail_) + textLeft + pad);
-    const int choiceCheck = MulDiv(16, dpi_, 96);
+    const int choiceCheck = nc::widget::checkboxPaint(theme_, dpi_).size;
     const int choiceGap = MulDiv(8, dpi_, 96);
     const int choiceDescGap = MulDiv(12, dpi_, 96);
     for (const DialogChoice &choice : choices_) {
@@ -270,7 +271,7 @@ void VcDialog::layout() {
         std::max(iconSize, messageHeight + detailGap + detailTextHeight);
 
     // Choice rows sit between the text block and the button row. Each row is one
-    // line: a 16 px checkbox, the label, then the description in the dim colour.
+    // line: an 18 px checkbox, the label, then the description in the dim colour.
     const int choiceRowHeight = std::max(MulDiv(theme_.listRowHeight, dpi_, 96),
                                          MulDiv(theme_.dialogButtonFontSize + 8, dpi_, 96));
     const int choiceBlockHeight =
@@ -380,10 +381,12 @@ void VcDialog::paint(HDC dc) {
                   DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
     }
 
-    // Choice rows: a 16 px checkbox, the label, then the description dimmed.
-    // `buttonBackground` marks a checked box; the row highlight is VS Code's
-    // list.hoverBackground so a focused row reads the same as a hovered list row.
-    const int choiceCheck = MulDiv(16, dpi_, 96);
+    // Choice rows: the shared .monaco-checkbox (18 px, radius 3, checkbox.*),
+    // the label, then the description dimmed. VS Code's dialog Checkbox is the
+    // same toggle/toggle.js widget (dialog.ts:210-214). The row highlight is
+    // VS Code's list.hoverBackground.
+    const nc::widget::CheckboxPaint check = nc::widget::checkboxPaint(theme_, dpi_);
+    const int choiceCheck = check.size;
     for (size_t i = 0; i < choices_.size(); ++i) {
         const DialogChoice &choice = choices_[i];
         const RECT &rect = choiceRects_[i];
@@ -395,16 +398,11 @@ void VcDialog::paint(HDC dc) {
         }
         RECT box{rect.left, rect.top + (rect.bottom - rect.top - choiceCheck) / 2,
                  rect.left + choiceCheck, rect.top + (rect.bottom - rect.top + choiceCheck) / 2};
-        fillRound(mem, box, toColor(choice.checked ? theme_.buttonBackground
-                                                   : theme_.inputBackground),
-                  MulDiv(3, dpi_, 96));
-        const Rgba uncheckedBorder =
-            theme_.inputBorder.a > 0 ? theme_.inputBorder : theme_.widgetBorder;
-        frameRound(mem, box, toColor(choice.checked ? theme_.buttonBackground : uncheckedBorder),
-                   MulDiv(3, dpi_, 96));
+        fillRound(mem, box, toColor(check.background), check.radius);
+        if (check.border.a > 0) frameRound(mem, box, toColor(check.border), check.radius);
         if (choice.checked) {
             drawCodiconGlyph(mem, assetDir_, 0xEAB2 /* codicon check */,
-                             MulDiv(12, dpi_, 96), dpi_, theme_.buttonForeground, box);
+                             MulDiv(16, dpi_, 96), dpi_, check.foreground, box);
         }
         SelectObject(mem, dlgFont(theme_.dialogMessageFontSize, dpi_));
         SetTextColor(mem, toColor(theme_.dialogForeground));

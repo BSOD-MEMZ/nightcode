@@ -154,13 +154,28 @@ geometry/colour helpers and paint through `ShellRenderer`, the GDI modules paint
   Search view toggles, the editor find widget and the terminal find widget.
 - **Checkbox.** `checkboxPaint` owns 18x18 / radius 3 and `checkbox.*` colours; used by
   the Settings editor and the welcome page.
+- **Scrollbar.** `paintScrollbarThumb` follows `scrollbars.css:62-72`: square slider
+  (`scrollbarSliderRadius` 0) with `scrollbarSlider.background` / `:hover` / `.active`
+  blended over the surface. Chat, Settings, terminal output/terminal view, hex viewer,
+  inline chat and the Markdown preview now share it instead of each choosing radius 2/3
+  or a raw `FillRect`. Per-surface track widths stay with the callers.
+- **Dialog choice checkbox.** `vcdialog` now draws the shared `.monaco-checkbox`
+  (18 px, checkbox.*) instead of a 16 px `buttonBackground` box; VS Code's dialog uses
+  the same toggle.ts Checkbox widget (`dialog.ts:210-214`).
+- **Direct2D text alignment.** `ShellRenderer::drawText` ignored `centerH` on the
+  Direct2D path (the DWrite format's alignment is fixed at creation), so centred labels
+  such as count-badge digits stayed left-aligned in D2D while GDI centred them. The
+  alignment is now applied per call on both backends.
 - **Token wiring.** `countBadgeRadius`, `countBadgePaddingX`, `countBadgeMinSize`,
   `countBadgeLongRadius`, `countBadgeLongPaddingX`, `panelTitleBadge*`,
   `activityBarBadge*`, `inputOption*`, `scmStatusBadgeSize` were present in
   `themes/tokens.json` but never read by `Theme::loadTokens`; only the matching C++
   defaults kept them from diverging. They are wired now, and the new colours
   (`inputOption.hoverBackground`, `checkbox.*`, `panelTitleBadge.*`) are read in
-  `loadFromVsCodeTheme` and `loadTokens`.
+  `loadFromVsCodeTheme` and `loadTokens`. Light themes reset checkbox defaults to the
+  VS Code light values (`#FFFFFF` / `foreground` / `#CECECE`, hover `#b8b8b850`)
+  instead of inheriting the dark tokens baseline.
 
-`tests/widgets_test.cpp` checks the geometry table, the toggle/checkbox colour
-selection and that `tokens.json` reaches `Theme`.
+`tests/widgets_test.cpp` checks the geometry table, the toggle/checkbox/scrollbar
+colour selection, the light-theme checkbox defaults and that `tokens.json` reaches
+`Theme`.

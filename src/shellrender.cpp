@@ -725,6 +725,14 @@ void ShellRenderer::drawText(const std::wstring &text, TextStyle style, Rgba col
     if (isDirect2D()) {
         IDWriteTextFormat *fmt = dwFormats_[idx];
         if (!fmt) return;
+        // GDI honours centerH per call; a DWrite format's alignment is fixed
+        // when it is created, so apply the same rule here (badges and other
+        // centred labels silently stayed left-aligned on the Direct2D path).
+        const bool centered = centerH || style == TextStyle::Icons ||
+                              style == TextStyle::Codicon || style == TextStyle::Seti;
+        fmt->SetTextAlignment(centered ? DWRITE_TEXT_ALIGNMENT_CENTER
+                                       : DWRITE_TEXT_ALIGNMENT_LEADING);
+        fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         brush_->SetColor(toD2DColor(color));
         renderTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), fmt,
                                 D2D1::RectF(x, y, x + w, y + h), brush_,

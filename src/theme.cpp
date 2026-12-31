@@ -214,6 +214,20 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
     peekViewEditorMatchHighlight = light ? Rgba{245, 216, 2, 222} : Rgba{255, 143, 0, 153};
     peekViewEditorMatchHighlightBorder = Rgba{0, 0, 0, 0};
 
+    // Checkbox / inputOption defaults follow the theme kind (inputColors.ts:
+    // checkbox.background = dropdown.background, checkbox.foreground =
+    // dropdown.foreground, checkbox.border = dropdown.border; light
+    // inputOption.hoverBackground is #b8b8b850). Dark keeps the tokens.json
+    // baseline (Dark+ / dark_vs); light needs its own defaults before the theme
+    // colours are applied so a light theme never paints a dark checkbox.
+    if (light) {
+        checkboxBackground = Rgba{255, 255, 255, 255};         // dropdown.background (light)
+        checkboxForeground = Rgba{97, 97, 97, 255};            // replaced by foreground below
+        checkboxBorder = Rgba{206, 206, 206, 255};             // dropdown.border (light #CECECE)
+        inputOptionHoverBackground = Rgba{184, 184, 184, 80};  // #b8b8b850
+    }
+    bool checkboxForegroundSet = false;
+
     if (const Json *colors = root.find("colors"); colors && colors->isObject()) {
         applyColor(*colors, "descriptionForeground", &descriptionForeground);
         applyColor(*colors, "editorError.foreground", &editorErrorForeground);
@@ -467,7 +481,7 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "inputOption.activeForeground", &inputOptionActiveForeground);
         applyColor(*colors, "inputOption.hoverBackground", &inputOptionHoverBackground);
         applyColor(*colors, "checkbox.background", &checkboxBackground);
-        applyColor(*colors, "checkbox.foreground", &checkboxForeground);
+        checkboxForegroundSet = applyColor(*colors, "checkbox.foreground", &checkboxForeground);
         applyColor(*colors, "checkbox.border", &checkboxBorder);
         if (!applyColor(*colors, "panelTitleBadge.background", &panelTitleBadgeBackground)) {
             panelTitleBadgeBackground = activityBarBadgeBackground;
@@ -475,6 +489,10 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         if (!applyColor(*colors, "panelTitleBadge.foreground", &panelTitleBadgeForeground)) {
             panelTitleBadgeForeground = activityBarBadgeForeground;
         }
+    }
+    if (light && !checkboxForegroundSet) {
+        // dropdown.foreground light default is the theme's foreground.
+        checkboxForeground = foreground;
     }
 
     if (const Json *tokenColors = root.find("tokenColors");

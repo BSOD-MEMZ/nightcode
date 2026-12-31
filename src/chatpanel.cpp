@@ -15,6 +15,7 @@
 
 #include "i18n.hpp"
 #include "icons.hpp"
+#include "widgets.hpp"
 #include "json.hpp"
 #include "menupopup.hpp"
 
@@ -1972,10 +1973,13 @@ void ChatPanel::paintScrollbar(HDC dc) {
     if (content <= view || view <= 0) return;
     const RECT thumb = scrollThumb();
     if (thumb.bottom <= thumb.top) return;
-    const Rgba colour = (hover_ == kHoverScrollbar || draggingThumb_)
-                            ? theme_.scrollbarSliderHover
-                            : theme_.scrollbarSlider;
-    fillRounded(dc, thumb, blend(colour, theme_.sideBarBackground), S(2));
+    // VS Code slider states: .active while dragged, :hover on hover, else base
+    // (scrollbars.css:62-72). Shared thumb helper (widgets.hpp).
+    const nc::widget::ScrollbarState state =
+        draggingThumb_ ? nc::widget::ScrollbarState::Active
+                       : (hover_ == kHoverScrollbar ? nc::widget::ScrollbarState::Hover
+                                                    : nc::widget::ScrollbarState::Normal);
+    nc::widget::paintScrollbarThumb(dc, thumb, state, theme_.sideBarBackground, theme_, dpi_);
 }
 
 RECT ChatPanel::scrollTrack() const {

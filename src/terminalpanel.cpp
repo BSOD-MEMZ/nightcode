@@ -1490,10 +1490,8 @@ void TerminalPanel::paintOutput(HDC dc, const Bounds &bounds) {
                                                 (maxOffset - outputScrollOffset_) / std::max(1, maxOffset);
             RECT thumb{bounds.scrollbar.left + px(2), thumbTop, bounds.scrollbar.right - px(2),
                        thumbTop + thumbHeight};
-            HBRUSH brush = CreateSolidBrush(toColor(
-                blendOver(theme_.scrollbarSlider, theme_.panelBackground)));
-            FillRect(dc, &thumb, brush);
-            DeleteObject(brush);
+            nc::widget::paintScrollbarThumb(dc, thumb, nc::widget::ScrollbarState::Normal,
+                                            theme_.panelBackground, theme_, dpi_);
         }
     }
 }
@@ -1768,10 +1766,8 @@ void TerminalPanel::paintScrollbar(HDC dc, const Bounds &bounds) {
                                          (maxOffset - std::min(fromBottom, maxOffset)) / maxOffset;
     RECT thumb{bounds.scrollbar.left + px(2), thumbTop, bounds.scrollbar.right - px(2),
                thumbTop + thumbHeight};
-    HBRUSH brush = CreateSolidBrush(toColor(
-        blendOver(theme_.scrollbarSlider, theme_.panelBackground)));
-    FillRect(dc, &thumb, brush);
-    DeleteObject(brush);
+    nc::widget::paintScrollbarThumb(dc, thumb, nc::widget::ScrollbarState::Normal,
+                                    theme_.panelBackground, theme_, dpi_);
 }
 
 void TerminalPanel::paintFind(HDC dc, const Bounds &bounds) {

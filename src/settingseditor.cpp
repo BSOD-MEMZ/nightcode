@@ -1165,8 +1165,9 @@ void SettingsEditor::paintRows(HDC dc) {
         thumb = std::min(thumb, view);
         const int thumbTop = track.top + (view - thumb) * scroll_ / std::max(1, maxScroll());
         RECT slider{track.left + S(2), thumbTop, track.right - S(2), thumbTop + thumb};
-        gdi::fillRounded(dc, slider,
-                         gdi::blend(theme_.scrollbarSlider, theme_.editorBackground), S(2));
+        // Shared VS Code scrollbar thumb (square corners, scrollbarSlider.*).
+        nc::widget::paintScrollbarThumb(dc, slider, nc::widget::ScrollbarState::Normal,
+                                        theme_.editorBackground, theme_, dpi_);
     }
 }
 

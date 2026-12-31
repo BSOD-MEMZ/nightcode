@@ -9,6 +9,7 @@
 
 #include "i18n.hpp"
 #include "icons.hpp"
+#include "widgets.hpp"
 
 namespace nc {
 namespace {
@@ -775,8 +776,9 @@ void InlineChat::paint(HDC dc) {
             const int thumbTop =
                 trackTop + (trackHeight - thumb) * responseScroll_ / responseMaxScroll_;
             RECT thumbRect{trackLeft, thumbTop, trackRight, thumbTop + thumb};
-            fillRounded(target, thumbRect,
-                        blend(theme_.scrollbarSlider, theme_.editorBackground), S(2));
+            nc::widget::paintScrollbarThumb(target, thumbRect,
+                                            nc::widget::ScrollbarState::Normal,
+                                            theme_.editorBackground, theme_, dpi_);
         }
     }
 

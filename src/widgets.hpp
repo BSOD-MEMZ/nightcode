@@ -146,6 +146,37 @@ inline OptionPaint inputOptionPaint(const Theme &theme, int dpi, const Rgba &sur
     return paint;
 }
 
+// ---------------------------------------------------------------- scrollbar
+
+// VS Code's ScrollableElement draws every slider the same way: scrollbars.css:62-72
+// gives it no border-radius (the square slider, scrollbarSliderRadius 0) and three
+// colours (scrollbarSlider.background / :hover / .active). Track widths differ per
+// surface and stay with each caller.
+enum class ScrollbarState { Normal, Hover, Active };
+
+inline Rgba scrollbarThumbColour(const Theme &theme, ScrollbarState state) {
+    switch (state) {
+        case ScrollbarState::Hover:
+            return theme.scrollbarSliderHover;
+        case ScrollbarState::Active:
+            return theme.scrollbarSliderActive;
+        default:
+            return theme.scrollbarSlider;
+    }
+}
+
+inline void paintScrollbarThumb(HDC dc, const RECT &thumb, ScrollbarState state,
+                                const Rgba &surface, const Theme &theme, int dpi) {
+    if (thumb.right <= thumb.left || thumb.bottom <= thumb.top) return;
+    const Rgba colour = gdi::blendRgba(scrollbarThumbColour(theme, state), surface);
+    const int radius = scalePx(theme.scrollbarSliderRadius, dpi);
+    if (radius > 0) {
+        gdi::fillRounded(dc, thumb, gdi::toColor(colour), radius);
+    } else {
+        gdi::fillSolid(dc, thumb, gdi::toColor(colour));
+    }
+}
+
 // ---------------------------------------------------------------- checkbox
 
 // .monaco-checkbox: 18x18 box, radius 3, checkbox.* colours (Dark+ #3C3C3C
