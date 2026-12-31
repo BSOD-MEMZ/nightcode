@@ -178,13 +178,21 @@ Write-Host "Linking $exe..."
     '-static' '-o' $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed ($LASTEXITCODE)" }
 
-foreach ($folder in @('themes', 'prompts')) {
-    $destination = Join-Path $outDir $folder
-    Remove-Item $destination -Recurse -Force -ErrorAction SilentlyContinue
-    Copy-Item (Join-Path $root $folder) $destination -Recurse -Force
+# Copy directory *contents* into an existing destination. The old
+# `Copy-Item source dest -Recurse` form nests source under dest when dest still
+# exists (e.g. Remove-Item could not delete a file locked by a running app),
+# which left build\assets\assets\... and dropped fonts\vs-seti-icon-theme.json
+# from its expected path — every Seti file icon then went blank.
+function Copy-AppDirectory([string]$source, [string]$destination) {
+    if (Test-Path $destination) {
+        Remove-Item $destination -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    New-Item -ItemType Directory -Force -Path $destination | Out-Null
+    Copy-Item (Join-Path $source '*') $destination -Recurse -Force
 }
-Remove-Item (Join-Path $outDir 'assets') -Recurse -Force -ErrorAction SilentlyContinue
-Copy-Item (Join-Path $root 'assets') (Join-Path $outDir 'assets') -Recurse -Force
+foreach ($folder in @('themes', 'prompts', 'assets')) {
+    Copy-AppDirectory (Join-Path $root $folder) (Join-Path $outDir $folder)
+}
 
 $info = Get-Item $exe
 Write-Host ("Built {0} ({1:N0} KB)" -f $info.Name, ($info.Length / 1KB))

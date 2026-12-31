@@ -170,13 +170,20 @@ std::vector<unsigned char> resampleMask(const std::vector<unsigned char> &src, i
 bool ensureGlyphFont(const std::wstring &assetDir, int fontIndex) {
     static bool registered[2] = {false, false};
     static std::wstring registeredDir[2];
+    static std::string fontData[2];
     if (registered[fontIndex] && registeredDir[fontIndex] == assetDir) return true;
     const std::wstring path =
         assetDir + (fontIndex == 0 ? L"\\fonts\\codicon.ttf" : L"\\fonts\\seti.ttf");
-    // FR_PRIVATE keeps this process-only, matching VS Code's @font-face. A
-    // failure here is not fatal when main already loaded the same font with
-    // AddFontMemResourceEx; the face check after CreateFontW is authoritative.
-    AddFontResourceExW(path.c_str(), FR_PRIVATE, nullptr);
+    // Register from memory rather than AddFontResourceExW: GDI keeps a file font
+    // mapped for the process lifetime, which locks assets/fonts/*.ttf and makes the
+    // next build fail to replace build/assets while NightCode.exe is still open.
+    fontData[fontIndex] = readTextFile(path);
+    if (!fontData[fontIndex].empty()) {
+        DWORD installed = 0;
+        AddFontMemResourceEx(fontData[fontIndex].data(),
+                             static_cast<DWORD>(fontData[fontIndex].size()), nullptr,
+                             &installed);
+    }
     registered[fontIndex] = true;
     registeredDir[fontIndex] = assetDir;
     return true;

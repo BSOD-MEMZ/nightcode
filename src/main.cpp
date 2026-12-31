@@ -2705,12 +2705,38 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     setElement(SC_ELEMENT_LIST_SELECTED, g_theme.suggestSelectedForeground);
     setElement(SC_ELEMENT_LIST_SELECTED_BACK, g_theme.suggestSelectedBackground);
 
-    // Diagnostic squiggles: 8 = error, 9 = warning. Scintilla stores one colour
-    // per indicator, so severities need separate identifiers.
+    // Diagnostic squiggles need one indicator per severity because Scintilla
+    // stores one colour per indicator: 8 error, 9 warning, 16 info, 17 hint.
     SendMessageW(editor, SCI_INDICSETSTYLE, 8, INDIC_SQUIGGLE);
     SendMessageW(editor, SCI_INDICSETFORE, 8, g_theme.editorErrorForeground.colorref());
     SendMessageW(editor, SCI_INDICSETSTYLE, 9, INDIC_SQUIGGLE);
     SendMessageW(editor, SCI_INDICSETFORE, 9, g_theme.editorWarningForeground.colorref());
+    SendMessageW(editor, SCI_INDICSETSTYLE, 16, INDIC_SQUIGGLE);
+    SendMessageW(editor, SCI_INDICSETFORE, 16, g_theme.editorInfoForeground.colorref());
+    SendMessageW(editor, SCI_INDICSETSTYLE, 17, INDIC_DOTS);
+    SendMessageW(editor, SCI_INDICSETFORE, 17, g_theme.editorInfoForeground.colorref());
+
+    // DiagnosticTag.Unnecessary (14) is VS Code's faded text, not a squiggle:
+    // `editorUnnecessaryCode.opacity` is #000a on dark themes and #0007 on light
+    // ones, applied as opacity on the token colour over editor.background.
+    // Scintilla's INDIC_TEXTFORE replaces the glyph colour for a range, so blend
+    // the theme foreground against the editor background at that alpha.
+    {
+        const nc::Rgba bg = g_theme.editorBackground;
+        const int luminance = (bg.r * 299 + bg.g * 587 + bg.b * 114) / 1000;
+        const int alpha = luminance > 128 ? 0x77 : 0xAA;
+        auto blend = [&](int top, int base) {
+            return static_cast<uint8_t>((top * alpha + base * (255 - alpha) + 127) / 255);
+        };
+        const nc::Rgba faded{blend(g_theme.editorForeground.r, bg.r),
+                             blend(g_theme.editorForeground.g, bg.g),
+                             blend(g_theme.editorForeground.b, bg.b), 255};
+        SendMessageW(editor, SCI_INDICSETSTYLE, 14, INDIC_TEXTFORE);
+        SendMessageW(editor, SCI_INDICSETFORE, 14, faded.colorref());
+    }
+    // DiagnosticTag.Deprecated (15): VS Code renders a line-through.
+    SendMessageW(editor, SCI_INDICSETSTYLE, 15, INDIC_STRIKE);
+    SendMessageW(editor, SCI_INDICSETFORE, 15, g_theme.editorForeground.colorref());
 
     // Link underline (10): VS Code draws `.detected-link` with an underline in
     // editorLink.activeForeground while Ctrl is held.
@@ -11893,7 +11919,7 @@ bool ensureLspFor(nc::LanguageId language) {
     if (g_editor) {
         // Drop squiggles from the previous server rather than showing stale ones.
         const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
-        for (int indicator : {8, 9}) {
+        for (int indicator : {8, 9, 14, 15, 16, 17}) {
             SendMessageW(g_editor, SCI_SETINDICATORCURRENT, indicator, 0);
             SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0,
                          static_cast<LPARAM>(length));
@@ -11985,13 +12011,15 @@ bool lspHandlesPath(const std::wstring &path) {
     return nc::languageIdForPath(path) == g_lspLanguage;
 }
 
-// Paints clangd's diagnostics as squiggles through a Scintilla indicator, and
-// keeps the status bar counters in sync for the active file.
+// Paints clangd's diagnostics into the Scintilla indicators, and keeps the
+// status bar counters in sync for the active file.
 void renderDiagnosticsForActiveEditor() {
     if (!g_editor) return;
     const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
-    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, 8, 0);
-    SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+    for (int indicator : {8, 9, 14, 15, 16, 17}) {
+        SendMessageW(g_editor, SCI_SETINDICATORCURRENT, indicator, 0);
+        SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+    }
     for (const nc::LspDiagnostic &diagnostic : g_lspDiagnostics) {
         const Sci_Position lineStart = static_cast<Sci_Position>(
             SendMessageW(g_editor, SCI_POSITIONFROMLINE,
@@ -12009,6 +12037,19 @@ void renderDiagnosticsForActiveEditor() {
         const Sci_Position start = lineStart + startByte;
         const Sci_Position end = std::min<Sci_Position>(lineStart + endByte, lineEnd);
         if (end > start) {
+            int indicator = 8;
+            if (diagnostic.hasTag(2)) {
+                indicator = 15;  // Deprecated: strikethrough, even if severity is warning
+            } else if (diagnostic.hasTag(1)) {
+                indicator = 14;  // Unnecessary: VS Code fades the range without a squiggle
+            } else if (diagnostic.severity == 2) {
+                indicator = 9;
+            } else if (diagnostic.severity == 3) {
+                indicator = 16;
+            } else if (diagnostic.severity == 4) {
+                indicator = 17;
+            }
+            SendMessageW(g_editor, SCI_SETINDICATORCURRENT, indicator, 0);
             SendMessageW(g_editor, SCI_INDICATORFILLRANGE,
                          static_cast<WPARAM>(start),
                          static_cast<LPARAM>(end - start));

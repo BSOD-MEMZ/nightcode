@@ -39,8 +39,16 @@ struct LspDiagnostic {
     int startChar = 0;
     int endChar = 0;
     int severity = 1;   // 1 error, 2 warning, 3 info, 4 hint
+    std::vector<int> tags;  // LSP DiagnosticTag: 1 Unnecessary, 2 Deprecated
     std::string message;
     std::string rawJson; // preserve code, source, data and multiline ranges for quick fixes
+
+    bool hasTag(int tag) const {
+        for (int value : tags) {
+            if (value == tag) return true;
+        }
+        return false;
+    }
 };
 
 // One `TextEdit` from textDocument/formatting or a completion item's `textEdit` /

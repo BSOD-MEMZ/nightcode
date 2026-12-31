@@ -1326,6 +1326,12 @@ LspEvents LspClient::pump() {
                     }
                     if (const Json *severity = item.find("severity"))
                         diagnostic.severity = static_cast<int>(severity->numberValue);
+                    if (const Json *tags = item.find("tags"); tags && tags->isArray()) {
+                        for (const Json &tag : tags->arrayValue) {
+                            if (tag.type == Json::Type::Number)
+                                diagnostic.tags.push_back(static_cast<int>(tag.numberValue));
+                        }
+                    }
                     if (const Json *text = item.find("message"))
                         diagnostic.message = text->stringValue;
                     list.push_back(std::move(diagnostic));
