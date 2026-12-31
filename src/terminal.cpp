@@ -185,6 +185,78 @@ std::wstring utf8ToWide(const std::string &text) {
     return out;
 }
 
+int hexDigit(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+// OSC 633 values escape control characters, ';' and '\' as \xHH (or \\), while
+// OSC 7 uses percent encoding. Decode both forms to one UTF-8 path.
+std::wstring decodeOscValue(const std::string &value) {
+    std::string bytes;
+    bytes.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '\\' && i + 1 < value.size()) {
+            if (value[i + 1] == 'x' && i + 3 < value.size()) {
+                const int hi = hexDigit(value[i + 2]);
+                const int lo = hexDigit(value[i + 3]);
+                if (hi >= 0 && lo >= 0) {
+                    bytes.push_back(static_cast<char>(hi * 16 + lo));
+                    i += 3;
+                    continue;
+                }
+            } else if (value[i + 1] == '\\') {
+                bytes.push_back('\\');
+                ++i;
+                continue;
+            }
+        }
+        bytes.push_back(value[i]);
+    }
+    return utf8ToWide(bytes);
+}
+
+std::wstring percentDecode(const std::string &value) {
+    std::string bytes;
+    bytes.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '%' && i + 2 < value.size()) {
+            const int hi = hexDigit(value[i + 1]);
+            const int lo = hexDigit(value[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                bytes.push_back(static_cast<char>(hi * 16 + lo));
+                i += 2;
+                continue;
+            }
+        }
+        bytes.push_back(value[i]);
+    }
+    return utf8ToWide(bytes);
+}
+
+std::wstring fileUrlToPath(const std::string &url) {
+    if (url.rfind("file://", 0) != 0) return {};
+    std::string rest = url.substr(7);
+    const bool driveRelative =
+        rest.size() > 1 && ((rest[0] >= 'a' && rest[0] <= 'z') ||
+                            (rest[0] >= 'A' && rest[0] <= 'Z')) &&
+        rest[1] == ':';
+    if (!rest.empty() && rest[0] != '/' && !driveRelative) {
+        // file://server/share -> \\server\share
+        const size_t slash = rest.find('/');
+        if (slash == std::string::npos) return {};
+        rest = "//" + rest;
+    } else {
+        while (!rest.empty() && rest[0] == '/') rest.erase(0, 1);
+    }
+    for (char &ch : rest) {
+        if (ch == '/') ch = '\\';
+    }
+    return percentDecode(rest);
+}
+
 }  // namespace
 
 // ---- VtScreen --------------------------------------------------------------
@@ -390,6 +462,7 @@ void VtScreen::newline() {
     } else {
         ++cursorRow_;
     }
+    dirty_ = true;
 }
 
 void VtScreen::carriageReturn() {
@@ -406,17 +479,20 @@ void VtScreen::carriageReturn() {
         }
     }
     cursorColumn_ = 0;
+    dirty_ = true;
 }
 
 void VtScreen::backspace() {
     if (eraseArmed_ && erase_.active) cancelCookedErase();
     if (cursorColumn_ > 0) --cursorColumn_;
+    dirty_ = true;
 }
 
 void VtScreen::tab() {
     if (eraseArmed_ && erase_.active) cancelCookedErase();
     const int next = ((cursorColumn_ / 8) + 1) * 8;
     cursorColumn_ = std::min(next, columns_ - 1);
+    dirty_ = true;
 }
 
 void VtScreen::scrollUp() {
@@ -432,16 +508,87 @@ void VtScreen::scrollUp() {
 }
 
 void VtScreen::finishOsc() {
-    // OSC 0 (icon + title) and OSC 2 (title) carry the window title. Everything
-    // else (hyperlinks, colours, cwd) is dropped.
-    if (osc_.size() > 3 && osc_[1] == ';' && (osc_[0] == '0' || osc_[0] == '2')) {
-        const std::wstring title = utf8ToWide(osc_.substr(2));
-        if (!title.empty() && title != title_) {
-            title_ = title;
-            titleChanged_ = true;
+    // OSC 0 (icon + title) and OSC 2 (title) carry the window title. OSC 633
+    // (VS Code shell integration), OSC 133 (FinalTerm), OSC 7 (cwd) and
+    // OSC 1337;CurrentDir are parsed for the shell's current directory and
+    // command state; everything else is dropped.
+    const size_t separator = osc_.find(';');
+    if (separator != std::string::npos) {
+        const std::string code = osc_.substr(0, separator);
+        const std::string payload = osc_.substr(separator + 1);
+        if (code == "0" || code == "2") {
+            const std::wstring title = utf8ToWide(payload);
+            if (!title.empty() && title != title_) {
+                title_ = title;
+                titleChanged_ = true;
+            }
+        } else if (code == "7" || code == "633" || code == "133" || code == "1337") {
+            handleShellSequence(code, payload);
         }
     }
     osc_.clear();
+}
+
+void VtScreen::handleShellSequence(const std::string &code, const std::string &payload) {
+    if (code == "7") {
+        const std::wstring path = fileUrlToPath(payload);
+        if (!path.empty()) {
+            currentDirectory_ = path;
+            shellIntegration_ = true;
+        }
+        return;
+    }
+    if (code == "1337") {
+        if (payload.rfind("CurrentDir=", 0) == 0) {
+            const std::wstring path = decodeOscValue(payload.substr(11));
+            if (!path.empty()) {
+                currentDirectory_ = path;
+                shellIntegration_ = true;
+            }
+        }
+        return;
+    }
+
+    shellIntegration_ = true;
+    // 633;P;<property>=<value>[;<nonce>] reports shell capabilities and cwd.
+    if (code == "633" && payload.rfind("P;", 0) == 0) {
+        const std::string property = payload.substr(2);
+        const size_t equals = property.find('=');
+        if (equals == std::string::npos) return;
+        std::string name = property.substr(0, equals);
+        std::string value = property.substr(equals + 1);
+        // An unescaped ';' after the value is the optional nonce.
+        const size_t semi = value.find(';');
+        if (semi != std::string::npos) value.resize(semi);
+        if (name == "Cwd") {
+            currentDirectory_ = decodeOscValue(value);
+        } else if (name == "HasRichCommandDetection") {
+            richCommandDetection_ = value == "True";
+        }
+        return;
+    }
+
+    if (payload.rfind("E;", 0) == 0) {
+        lastCommand_ = decodeOscValue(payload.substr(2));
+        return;
+    }
+    if (payload.empty()) return;
+    switch (payload[0]) {
+        case 'C':
+            commandRunning_ = true;
+            break;
+        case 'D':
+            commandRunning_ = false;
+            if (payload.size() > 2 && payload[1] == ';') {
+                lastExitCode_ = std::atoi(payload.c_str() + 2);
+                hasLastExitCode_ = true;
+            } else {
+                hasLastExitCode_ = false;
+            }
+            break;
+        default:
+            break;  // A (prompt start) and B (prompt end) need no extra state yet
+    }
 }
 
 void VtScreen::eraseInDisplay(int mode) {
@@ -510,6 +657,10 @@ void VtScreen::insertCharacters(int count) {
 void VtScreen::moveCursor(int row, int column) {
     row = std::max(0, std::min(row, rows_ - 1));
     column = std::max(0, std::min(column, columns_ - 1));
+    // A cursor move alone still changes what the panel draws. Without this the
+    // shell's Left/Right echo (which repaints only the caret on PSReadLine)
+    // left the block cursor frozen until a mouse click invalidated the window.
+    dirty_ = true;
 
     if (eraseArmed_) {
         if (erase_.active && erase_.wroteSpace && row == erase_.row && column == erase_.column) {

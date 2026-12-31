@@ -167,8 +167,9 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
 | 集成终端、多会话、滚动、鼠标选择、find | 已有 | — | — |
-| 终端颜色 / PSReadLine 补全与历史 / 全角与 emoji / 工作区目录 | **已有**：真正的 ConPTY 控制台句柄、16/256/24-bit SGR、东亚宽字符双格、astral 符号字体回退、Ctrl+字母转发、新终端从工作区启动 | 没有 shell integration（OSC 633 的 cwd/命令装饰） | — |
-| 终端 split / shell integration / session restore / alt-screen | 没有 | 见 AGENTS 终端限制 | P2 |
+| 终端颜色 / PSReadLine 补全与历史 / 全角与 emoji / 工作区目录 / Ctrl+Click 链接 | **已有**：真正的 ConPTY 控制台句柄、16/256/24-bit SGR、东亚宽字符双格、astral 符号字体回退、Ctrl+字母与修饰方向键转发、新终端从工作区启动、URL/文件路径链接 | 没有 Shell integration 的命令装饰、导航与 sticky scroll | — |
+| 默认 profile + PowerShell shell integration | **已有**：`terminal.integrated.defaultProfile.windows`（自动：PowerShell 7 → Windows PowerShell → cmd → Git Bash）与 `terminal.integrated.shellIntegration.enabled`；PowerShell 5.1/7 自动注入 OSC 633 脚本，解析 cwd/命令/退出码 | cmd 与 Git Bash 暂不注入脚本 | P2 |
+| 终端 split / session restore / alt-screen | 没有 | 见 AGENTS 终端限制 | P2 |
 | 调试器（Run and Debug） | 没有；Run 菜单故意省略 | 需要 DAP 客户端、断点、变量、调用栈 | 超出当前范围 |
 | 任务（Tasks）/ 问题匹配器 | 没有 | 可以后做 | P2 |
 | 端口 / 调试控制台 | 占位 | 依赖调试器 | 超出当前范围 |

@@ -2731,6 +2731,22 @@ constexpr Entry kStrings[] = {
      L"正在加载...",
      L"正在載入...",
      L"読み込み中..."}, // PeekLoading
+    {L"Default Profile: Windows",
+     L"默认配置文件：Windows",
+     L"預設設定檔：Windows",
+     L"既定のプロファイル: Windows"}, // SettingTerminalDefaultProfileLabel
+    {L"The default terminal profile on Windows.",
+     L"Windows 上默认使用的终端配置文件。",
+     L"Windows 上預設使用的終端機設定檔。",
+     L"Windows で既定で使用するターミナル プロファイル。"}, // SettingTerminalDefaultProfileDescription
+    {L"Shell Integration: Enabled",
+     L"Shell 集成：启用",
+     L"Shell 整合：啟用",
+     L"シェル統合: 有効"}, // SettingTerminalShellIntegrationLabel
+    {L"Automatically inject shell integration scripts into the terminal.",
+     L"自动将 shell 集成脚本注入终端。",
+     L"自動將 Shell 整合指令碼插入終端機。",
+     L"シェル統合スクリプトをターミナルに自動的に挿入します。"}, // SettingTerminalShellIntegrationDescription
 };
 
 Language g_language = Language::English;

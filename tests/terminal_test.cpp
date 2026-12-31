@@ -31,6 +31,24 @@ int main() {
     }
 
     {
+        // The block cursor is painted from queue state, so a bare cursor move
+        // must mark the screen dirty or the panel has no reason to repaint.
+        nc::VtScreen screen(10, 2);
+        feed(screen, "abc");
+        screen.clearDirty();
+        feed(screen, "\x1b[D");
+        check(screen.cursorColumn() == 2, "CSI D moves the cursor one column left");
+        check(screen.dirty(), "cursor-only movement marks the screen dirty");
+        screen.clearDirty();
+        feed(screen, "\b");
+        check(screen.cursorColumn() == 1, "C0 backspace moves the cursor left");
+        check(screen.dirty(), "backspace marks the screen dirty");
+        screen.clearDirty();
+        feed(screen, "\t");
+        check(screen.dirty(), "tab marks the screen dirty");
+    }
+
+    {
         nc::VtScreen screen(5, 3);
         feed(screen, "abcdef");
         check(screen.cell(0, 4).codepoint == L'e', "line wraps after the last column");
@@ -325,6 +343,40 @@ int main() {
         feed(screen, "\x1b]2;another\x1b\\");
         check(screen.title() == L"another", "OSC 2 with ST sets the title too");
         check(screen.titleChanged(), "the second title change is reported");
+    }
+
+    // ---- shell integration (OSC 633 / 133 / 7) ---------------------------
+    {
+        nc::VtScreen screen(20, 4);
+        feed(screen, "\x1b]633;P;Cwd=D:\\x5cDev\\x5cnightcode\x07");
+        check(screen.shellIntegrationActive(), "OSC 633 activates shell integration");
+        check(screen.currentDirectory() == L"D:\\Dev\\nightcode",
+              "OSC 633 P;Cwd decodes the escaped path");
+        feed(screen, "\x1b]633;P;HasRichCommandDetection=True\x07");
+        check(screen.richCommandDetection(), "rich command detection is reported");
+        feed(screen, "\x1b]633;E;echo hi\x07");
+        check(screen.lastCommand() == L"echo hi", "the executed command line is decoded");
+        feed(screen, "\x1b]633;C\x07");
+        check(screen.commandRunning(), "C marks command execution");
+        feed(screen, "\x1b]633;D;7\x07");
+        check(!screen.commandRunning(), "D marks command completion");
+        check(screen.hasLastExitCode() && screen.lastExitCode() == 7,
+              "D carries the exit code");
+        feed(screen, "\x1b]633;A\x07\x1b]633;B\x07");
+        check(screen.lineText(0).empty(), "prompt markers do not draw glyphs");
+    }
+
+    {
+        nc::VtScreen screen(20, 4);
+        feed(screen, "\x1b]7;file:///C:/Temp/hello%20world\x07");
+        check(screen.currentDirectory() == L"C:\\Temp\\hello world",
+              "OSC 7 file URL becomes a Windows path");
+        feed(screen, "\x1b]133;D;3\x07");
+        check(screen.hasLastExitCode() && screen.lastExitCode() == 3,
+              "FinalTerm OSC 133 D is accepted too");
+        feed(screen, "\x1b]1337;CurrentDir=C:\\Temp\x07");
+        check(screen.currentDirectory() == L"C:\\Temp",
+              "iTerm2 OSC 1337 CurrentDir is accepted");
     }
 
     // ---- ConPTY: a real child gets the pseudo console, not NightCode's std handles.

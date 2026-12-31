@@ -122,6 +122,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | **Panel maximise/restore and draggable 4 px sash** | ✅ | panel rect h 220 ↔ 474, drag to 300 |
 | UTF-8 terminal output and banner (nested cmd + `chcp 65001`) | ✅ | Chinese banner renders correctly |
 | Terminal colour, PSReadLine prediction/menu, CJK width and astral glyphs | ✅ | `tests/terminal_test.cpp` (ConPTY child sees no redirected stdout; wide/astral cell layout); manual colour/PSReadLine probe |
+| Terminal default profile, PowerShell shell integration (cwd/command state), Ctrl+Click links | ✅ | `tests/terminal_test.cpp` (OSC 633/7 parsing), `tests/settings_test.cpp`, live `cd` updates diagnostics to `cwd=C:\Windows`, Ctrl+Click README opens a tab |
 | LSP client: per-language server discovery/start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua/Ruby/PHP/CMake/TOML/HTML/CSS/JSON/YAML servers), diagnostics, Ctrl+Space completion, F12 definition, formatting; one server process at a time | ✅ servers optional | `tests/lsp_test.cpp`; `--lsp-check` with pyright → `language=python errors=2 completion=200` |
 | i18n (en / sc / tc / ja, follows Windows UI language, switchable live) | ✅ | static_assert on table size, `tests/i18n_test.cpp` |
 | Settings model (`%APPDATA%\NightCode\settings.json`): `editor.*` + `files.*` + `workbench.colorTheme`, `[language]` overrides, JSONC (comments, trailing commas) | ✅ | `tests/settings_test.cpp`, `--settings-check` |
@@ -607,7 +608,7 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Auto save | `files.autoSave` cannot save untitled buffers (VS Code asks for a name first); `onWindowChange` behaves like `onFocusChange` because there is one window. |
 | External change | Detected with a 2 s `GetFileAttributesEx` poll (timestamp + size), not `ReadDirectoryChangesW`, so a change with an identical size and timestamp within the same 2 s window can be missed. |
 | No terminal split panes | `+` creates a new session (new tab), not a side-by-side split; VS Code's Ctrl+Shift+5 is not implemented |
-| No shell integration | No OSC 633 cwd/command decorations or task detection; the tab title comes from the shell's OSC 0/2 title. New terminals start in the opened workspace folder (a session started before the folder and not yet typed into is respawned there; one already in use keeps its cwd). |
+| Shell integration is PowerShell-only | PowerShell 5.1/7 get an injected OSC 633 script (cwd, command line, running state, exit code) and the parser also accepts OSC 7/133/1337; cmd and Git Bash do not get an injected script yet. Command decorations, command navigation and sticky scroll are not drawn. New terminals start in the opened workspace folder (a session started before the folder and not yet typed into is respawned there; one already in use keeps its cwd). The default profile is automatic: PowerShell 7, then Windows PowerShell, then Command Prompt, then Git Bash; `terminal.integrated.defaultProfile.windows` pins another. |
 | Output / Debug Console / Ports | Empty placeholder bodies; only Problems and Terminal have content |
 | Scrollback reflow | 1000 lines per session; resizing truncates history to the new column count instead of reflowing |
 | Terminal context menu | Right-click is copyPaste (VS Code's Windows default); Shift+right-click does not open a menu |
@@ -665,6 +666,20 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
   time with fallback faces (Microsoft YaHei UI, SimSun, Segoe UI Symbol/Emoji). Windows'
   conhost uses ECH (`CSI n X`) while rewriting a cooked prompt line; `VtScreen` implements
   `X`, `P` and `@`, so Backspace no longer leaves the old command tail visible.
+- Cursor-only repaints are real: `moveCursor`, newline, carriage return, backspace and tab set
+  `dirty_`, so the shell's Left/Right echo repaints the block cursor without a mouse click.
+- Shell integration: `src/shellintegration.cpp` writes
+  `%LOCALAPPDATA%\NightCode\shell\NightCodeShellIntegration.ps1`; the PowerShell profiles
+  launch it with `-ExecutionPolicy Bypass -NoExit -Command . $env:NIGHTCODE_SHELL_INTEGRATION`.
+  The script emits OSC 633 `A/B/C/D/E/P;Cwd` (and the `HasRichCommandDetection`/
+  `IsWindows` properties). `VtScreen::finishOsc` parses OSC 633, FinalTerm OSC 133,
+  OSC 7 and iTerm2 OSC 1337; cwd, command running, last command and exit code are exposed on
+  the screen. There is no polling and no per-frame cost. `cmd`/Git Bash are not injected.
+- Ctrl+Click links: `TerminalPanel::linkAtCell` builds a one-byte-per-column row (non-ASCII
+  cells become spaces), runs the existing LinkComputer for `http(s)/file` URLs, and resolves
+  absolute or cwd-relative Windows paths that exist on disk. Hover under Ctrl underlines the
+  link and switches to the hand cursor; the callback opens URLs via the shell, files as editor
+  tabs, and directories in Explorer.
 - `TerminalPanel` is one GDI window: offscreen `BitBlt`, header, session list, terminal grid,
   scrollbar, find widget. It owns all mouse/keyboard handling, so the shell only docks it.
 - The find widget is a real `EDIT` child (IME/caret for free) with codicon toggles and count
@@ -679,7 +694,8 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Shell, layout, tabs/split, explorer, status bar, scrollbars, encoding pickers | `src/main.cpp` |
 | Git model (`git log`, lanes, status/diff) | `src/gitgraph.cpp` |
 | Source Control Graph view state + sidebar rows | `src/gitgraphview.cpp`, `src/main.cpp` (`paintSourceControlSidebar`) |
-| Panel window, title bar, sessions, find, selection | `src/terminalpanel.cpp` |
+| Panel window, title bar, sessions, find, selection, Ctrl+Click links | `src/terminalpanel.cpp` |
+| Generated PowerShell shell-integration script | `src/shellintegration.cpp` |
 | VT parser + scrollback + title + ConPTY | `src/terminal.cpp` |
 | Command palette model | `src/palette.cpp` |
 | LSP client | `src/lsp.cpp` |
@@ -728,7 +744,7 @@ The latest audit lives in `docs/vscode-feature-gaps.md`. The remaining high-valu
 5. Language features beyond Signature Help: semantic tokens, inlay hints, call/type hierarchy,
    real Peek References and completion-item documentation toggled behind Show More. (Peek
    Definition now uses a real inline peek widget: header, preview highlight and result tree.)
-6. Terminal split panes and shell integration; Sticky Scroll; snippet transformations
+6. Terminal split panes and shell-integration decorations/navigation (cwd + command detection are in; Git Bash/cmd injection is not); Sticky Scroll; snippet transformations
    (`${var/regex/format}`); full KaTeX and remote images in the Markdown preview.
 
 Debugger/DAP, arbitrary-code plugins and remote development stay out of scope for the current

@@ -14,12 +14,15 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <filesystem>
 #include <iterator>
 #include <regex>
 
 #include "i18n.hpp"
 #include "icons.hpp"
+#include "links.hpp"
 #include "menupopup.hpp"
+#include "shellintegration.hpp"
 #include "widgets.hpp"
 
 namespace nc {
@@ -161,20 +164,32 @@ std::wstring upperCase(std::wstring text) {
 }
 
 std::wstring trimTitle(const std::wstring &title) {
-    // ConPTY shells report their executable path as the window title; VS Code
-    // keeps only the file name, so "C:\WINDOWS\system32\cmd.exe" becomes "cmd".
+    // ConPTY titles are "C:\Windows\system32\cmd.exe - <program> <args>". Take
+    // the program after the first separator, then its basename, then drop the
+    // arguments: "cmd.exe - C:\...\pwsh.exe  -NoLogo ..." becomes "pwsh".
     std::wstring result = title;
+    const size_t dash = result.find(L" - ");
+    if (dash != std::wstring::npos) result = result.substr(dash + 3);
+    while (!result.empty() && result.front() == L' ') result.erase(0, 1);
     const size_t slash = result.find_last_of(L"\\/");
     if (slash != std::wstring::npos && slash + 1 < result.size()) {
         result = result.substr(slash + 1);
     }
+    // Drop command arguments only when the first token is an executable name;
+    // a friendly title such as "Windows PowerShell" must keep its spaces.
+    const size_t space = result.find_first_of(L" \t");
+    if (space != std::wstring::npos && space >= 4) {
+        const std::wstring first = result.substr(0, space);
+        if (_wcsicmp(first.c_str() + first.size() - 4, L".exe") == 0) {
+            result = first;
+        }
+    }
+    if (!result.empty() && result.front() == L'"') result.erase(0, 1);
+    if (!result.empty() && result.back() == L'"') result.pop_back();
     if (result.size() > 4) {
         const wchar_t *tail = result.c_str() + result.size() - 4;
         if (_wcsicmp(tail, L".exe") == 0) result.resize(result.size() - 4);
     }
-    // Strip a trailing " - <program>" / " - cmd" decoration cmd.exe adds.
-    const size_t dash = result.find(L" - ");
-    if (dash != std::wstring::npos) result = result.substr(0, dash);
     return result;
 }
 
@@ -213,11 +228,19 @@ std::wstring comspecPath() {
 // Starts `exe` from a cmd that switches the console to UTF-8 first. The outer
 // cmd is what makes the profile's output UTF-8 without a re-render (see the
 // comment in Terminal::start).
-std::wstring profileCommandLine(const std::wstring &exe, const std::wstring &args) {
+std::wstring profileCommandLine(const std::wstring &exe, const std::wstring &args,
+                                const std::wstring &integrationScript = std::wstring()) {
     std::wstring inner = exe;
     if (inner.find(L' ') != std::wstring::npos) inner = L"\"" + inner + L"\"";
     if (!args.empty()) inner += L" " + args;
-    return comspecPath() + L" /k \"chcp 65001>nul & " + inner + L"\"";
+    // TERM_PROGRAM identifies the terminal to profile scripts and CLI tools.
+    // The PowerShell integration script path travels in an environment variable
+    // so a user name with spaces in %LOCALAPPDATA% cannot break the command line.
+    std::wstring setup = L"chcp 65001>nul & set \"TERM_PROGRAM=nightcode\"";
+    if (!integrationScript.empty()) {
+        setup += L" & set \"NIGHTCODE_SHELL_INTEGRATION=" + integrationScript + L"\"";
+    }
+    return comspecPath() + L" /k \"" + setup + L" & " + inner + L"\"";
 }
 
 std::wstring findGitBash() {
@@ -551,6 +574,8 @@ void TerminalPanel::setTheme(const Theme &theme) {
 void TerminalPanel::setActionHandler(ActionHandler handler) {
     actionHandler_ = std::move(handler);
 }
+
+void TerminalPanel::setLinkHandler(LinkHandler handler) { linkHandler_ = std::move(handler); }
 
 void TerminalPanel::setProblemCount(int errors, int warnings) {
     if (errors == errors_ && warnings == warnings_) return;
@@ -934,6 +959,7 @@ TerminalPanel::Hit TerminalPanel::hitTest(int x, int y) {
 void TerminalPanel::setView(View view) {
     if (view_ == view) return;
     view_ = view;
+    clearHoverLink();
     if (view_ == View::Terminal) ensureSession();
     updateFindGeometry();
     if (window_) InvalidateRect(window_, nullptr, TRUE);
@@ -960,13 +986,22 @@ void TerminalPanel::ensureProfiles() {
     if (!profiles_.empty()) return;
     profiles_.clear();
 
-    // VS Code's default Windows profile is PowerShell, but NightCode has always
-    // opened the Windows command prompt, and the panel's tab title, the
-    // `Ctrl+Shift+\`` binding and the docs all assume it. Keep cmd as the
-    // default and list it first, like VS Code lists the default profile first.
+    // These are VS Code's detected Windows profiles. The command is built here
+    // (not at the call site) because the PowerShell profiles carry the shell
+    // integration script, which is written lazily to %LOCALAPPDATA%.
+    const std::wstring integrationScript =
+        shellIntegrationEnabled_ ? ensurePowerShellIntegrationScript() : std::wstring();
+    std::wstring powershellArgs;
+    if (!integrationScript.empty()) {
+        powershellArgs =
+            L"-NoLogo -ExecutionPolicy Bypass -NoExit -Command . $env:NIGHTCODE_SHELL_INTEGRATION";
+    }
+
     Profile commandPrompt;
     commandPrompt.name = T(Str::ProfileCommandPrompt);
     commandPrompt.icon = "terminal-cmd";
+    commandPrompt.key = L"Command Prompt";
+    commandPrompt.command = profileCommandLine(comspecPath(), L"");
     profiles_.push_back(commandPrompt);
 
     wchar_t systemRoot[MAX_PATH]{};
@@ -976,8 +1011,9 @@ void TerminalPanel::ensureProfiles() {
             L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
         if (fileExists(powershell)) {
             profiles_.push_back(Profile{T(Str::ProfileWindowsPowerShell),
-                                        profileCommandLine(powershell, L""),
-                                        "terminal-powershell"});
+                                        profileCommandLine(powershell, powershellArgs,
+                                                           integrationScript),
+                                        "terminal-powershell", L"Windows PowerShell"});
         }
     }
 
@@ -992,16 +1028,63 @@ void TerminalPanel::ensureProfiles() {
     }
     if (!pwsh.empty()) {
         profiles_.push_back(
-            Profile{T(Str::ProfilePowerShell7), profileCommandLine(pwsh, L""),
-                    "terminal-powershell"});
+            Profile{T(Str::ProfilePowerShell7),
+                    profileCommandLine(pwsh, powershellArgs, integrationScript),
+                    "terminal-powershell", L"PowerShell 7"});
     }
 
     const std::wstring bash = findGitBash();
     if (!bash.empty()) {
         profiles_.push_back(Profile{T(Str::ProfileGitBash),
                                     profileCommandLine(bash, L"--login -i"),
-                                    "terminal-bash"});
+                                    "terminal-bash", L"Git Bash"});
     }
+    chooseDefaultProfile();
+}
+
+// terminal.integrated.defaultProfile.windows: empty/"Automatic" picks the
+// modern shell (PowerShell 7, Windows PowerShell, Command Prompt, Git Bash);
+// an explicit profile key wins when that shell is installed, and an unknown
+// key falls back to automatic rather than failing to start a terminal.
+void TerminalPanel::chooseDefaultProfile() {
+    defaultProfile_ = 0;
+    if (profiles_.empty()) return;
+    auto findProfile = [this](const std::wstring &key) {
+        for (size_t i = 0; i < profiles_.size(); ++i) {
+            if (_wcsicmp(profiles_[i].key.c_str(), key.c_str()) == 0) return static_cast<int>(i);
+            if (_wcsicmp(profiles_[i].name.c_str(), key.c_str()) == 0) return static_cast<int>(i);
+        }
+        return -1;
+    };
+    if (!preferredProfile_.empty()) {
+        const int explicitIndex = findProfile(preferredProfile_);
+        if (explicitIndex >= 0) {
+            defaultProfile_ = explicitIndex;
+            return;
+        }
+    }
+    for (const wchar_t *key : {L"PowerShell 7", L"Windows PowerShell", L"Command Prompt",
+                               L"Git Bash"}) {
+        const int index = findProfile(key);
+        if (index >= 0) {
+            defaultProfile_ = index;
+            return;
+        }
+    }
+}
+
+void TerminalPanel::setDefaultProfile(const std::wstring &key) {
+    if (key == preferredProfile_) return;
+    preferredProfile_ = key;
+    if (!profiles_.empty()) chooseDefaultProfile();
+}
+
+void TerminalPanel::setShellIntegrationEnabled(bool enabled) {
+    if (enabled == shellIntegrationEnabled_) return;
+    shellIntegrationEnabled_ = enabled;
+    // Rebuild the profile command lines on the next session. Existing sessions
+    // keep their current script until they exit; no running command is killed.
+    profiles_.clear();
     defaultProfile_ = 0;
 }
 
@@ -1164,6 +1247,7 @@ void TerminalPanel::setActiveSession(int index) {
     if (index < 0 || index >= static_cast<int>(sessions_.size())) return;
     if (activeSession_ == index) return;
     activeSession_ = index;
+    clearHoverLink();
     if (findOpen_) refreshFindMatches();
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -1181,6 +1265,7 @@ void TerminalPanel::previousSession() {
 
 void TerminalPanel::killActiveSession() {
     if (activeSession_ < 0 || activeSession_ >= static_cast<int>(sessions_.size())) return;
+    clearHoverLink();
     stopSession(*sessions_[static_cast<size_t>(activeSession_)]);
     sessions_.erase(sessions_.begin() + activeSession_);
     if (sessions_.empty()) {
@@ -1223,6 +1308,7 @@ void TerminalPanel::pump() {
                 session->viewOffset = std::min(screen.scrollbackLines(),
                                                 session->viewOffset + screen.scrolledLines());
             }
+            if (session.get() == active()) linkHoverActive_ = false;
         }
         screen.clearScrollFlag();
         if (screen.dirty()) {
@@ -1301,11 +1387,16 @@ unsigned long TerminalPanel::sessionReadError(int index) const {
 std::wstring TerminalPanel::sessionDetail(int index) const {
     if (index < 0 || index >= static_cast<int>(sessions_.size())) return {};
     const Session &session = *sessions_[static_cast<size_t>(index)];
-    if (!session.terminal) return L"start=0x0 resizes=0 cwd=";
-    wchar_t buffer[512]{};
-    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, L"start=%dx%d resizes=%d cwd=%ls",
-                 session.terminal->startColumns(), session.terminal->startRows(),
-                 session.terminal->resizeCount(), session.terminal->workingDirectory().c_str());
+    if (!session.terminal) return L"start=0x0 resizes=0 cwd= shell=0";
+    const VtScreen &screen = session.terminal->screen();
+    const std::wstring cwd = screen.currentDirectory().empty()
+                                 ? session.terminal->workingDirectory()
+                                 : screen.currentDirectory();
+    wchar_t buffer[768]{};
+    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE,
+                 L"start=%dx%d resizes=%d cwd=%ls shell=%d", session.terminal->startColumns(),
+                 session.terminal->startRows(), session.terminal->resizeCount(), cwd.c_str(),
+                 screen.shellIntegrationActive() ? 1 : 0);
     return buffer;
 }
 
@@ -1862,6 +1953,26 @@ void TerminalPanel::paintTerminal(HDC dc, const Bounds &bounds) {
                 if (underline) drawUnderline(x, width, y, colour);
             }
             column += cells;
+        }
+    }
+
+    // 4b. Ctrl+hover link underline. The link keeps its own text colour; the
+    // underline and hand cursor are the affordance (VS Code's terminal link
+    // preview does not recolour the output).
+    if (linkHoverActive_ && columns > 0 && linkHoverLine_ >= top &&
+        linkHoverLine_ < top + rows) {
+        const int row = linkHoverLine_ - top;
+        const int startColumn = std::clamp(linkHoverStart_, 0, columns);
+        const int endColumn = std::clamp(linkHoverEnd_, 0, columns);
+        if (endColumn > startColumn) {
+            const COLORREF colour = cellColour(screen.lineCell(linkHoverLine_, startColumn));
+            RECT underlineRect{left + startColumn * cellWidth_,
+                               topY + row * cellHeight_ + cellHeight_ - px(2),
+                               left + endColumn * cellWidth_,
+                               topY + row * cellHeight_ + cellHeight_ - px(2) + std::max(1, px(1))};
+            HBRUSH brush = CreateSolidBrush(colour);
+            FillRect(dc, &underlineRect, brush);
+            DeleteObject(brush);
         }
     }
 
@@ -2458,6 +2569,7 @@ void TerminalPanel::scrollBy(int lines) {
     const int next = std::clamp(session->viewOffset + lines, 0, limit);
     if (next == session->viewOffset) return;
     session->viewOffset = next;
+    clearHoverLink();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -2466,7 +2578,149 @@ void TerminalPanel::scrollToBottom() {
     if (!session) return;
     if (session->viewOffset == 0) return;
     session->viewOffset = 0;
+    clearHoverLink();
     InvalidateRect(window_, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------- links
+
+// Finds the URL or file path under one cell. The grid is converted to one byte
+// per column (non-ASCII cells become spaces), so a URL scanner's byte offsets
+// are cell columns and wide glyphs cannot shift a highlight. URLs come from the
+// editor's LinkComputer; absolute and cwd-relative Windows paths are accepted
+// when they exist on disk. File URLs are left as URLs for the shell to open.
+std::wstring TerminalPanel::linkAtCell(int line, int column, int *start, int *end) const {
+    const Session *session = active();
+    if (!session || !session->terminal) return {};
+    const VtScreen &screen = session->terminal->screen();
+    const int columns = screen.columns();
+    if (column < 0 || column >= columns) return {};
+
+    std::string text(static_cast<size_t>(columns), ' ');
+    for (int c = 0; c < columns; ++c) {
+        const TermCell &cell = screen.lineCell(line, c);
+        if (cell.width == 1 && cell.codepoint >= 0x20 && cell.codepoint < 0x7F) {
+            text[static_cast<size_t>(c)] = static_cast<char>(cell.codepoint);
+        }
+    }
+    std::vector<unsigned char> covered(static_cast<size_t>(columns), 0);
+    auto covers = [column](int s, int e) { return column >= s && column < e; };
+    for (const EditorLink &link : nc::computeUrlLinks(text)) {
+        const int s = static_cast<int>(link.start);
+        const int e = static_cast<int>(link.end);
+        if (s < 0 || e > columns || e <= s) continue;
+        for (int c = s; c < e; ++c) covered[static_cast<size_t>(c)] = 1;
+        if (covers(s, e)) {
+            if (start) *start = s;
+            if (end) *end = e;
+            return utf8ToWide(link.target);
+        }
+    }
+
+    const std::wstring cwd =
+        !screen.currentDirectory().empty() ? screen.currentDirectory() : workingDirectory_;
+    int i = 0;
+    while (i < columns) {
+        while (i < columns && text[static_cast<size_t>(i)] == ' ') ++i;
+        if (i >= columns) break;
+        const int tokenStart = i;
+        while (i < columns) {
+            const char ch = text[static_cast<size_t>(i)];
+            if (ch == ' ' || ch == '"' || ch == '\'' || ch == '<' || ch == '>' || ch == '|') break;
+            ++i;
+        }
+        int s = tokenStart;
+        int e = i;
+        if (e <= s) {
+            ++i;
+            continue;
+        }
+        bool overlaps = false;
+        for (int c = s; c < e; ++c) {
+            if (covered[static_cast<size_t>(c)]) overlaps = true;
+        }
+        if (overlaps) continue;
+        while (s < e && (text[static_cast<size_t>(s)] == '(' ||
+                         text[static_cast<size_t>(s)] == '[' ||
+                         text[static_cast<size_t>(s)] == '{')) {
+            ++s;
+        }
+        while (e > s) {
+            const char last = text[static_cast<size_t>(e - 1)];
+            if (last != '.' && last != ',' && last != ';' && last != ':' && last != ')' &&
+                last != ']' && last != '}') {
+                break;
+            }
+            --e;
+        }
+        if (e <= s) continue;
+        const std::string token = text.substr(static_cast<size_t>(s), static_cast<size_t>(e - s));
+        if (token.find("://") != std::string::npos) continue;
+        if (token.find('\\') == std::string::npos && token.find('/') == std::string::npos &&
+            token.find('.') == std::string::npos) {
+            continue;
+        }
+        const std::wstring raw = utf8ToWide(token);
+        const bool drive = raw.size() >= 3 &&
+                           ((raw[0] >= L'a' && raw[0] <= L'z') ||
+                            (raw[0] >= L'A' && raw[0] <= L'Z')) &&
+                           raw[1] == L':' && (raw[2] == L'\\' || raw[2] == L'/');
+        const bool unc = raw.rfind(L"\\\\", 0) == 0;
+        std::wstring resolved = raw;
+        if (!drive && !unc) {
+            if (cwd.empty()) continue;
+            resolved = (std::filesystem::path(cwd) / std::filesystem::path(raw))
+                           .lexically_normal()
+                           .wstring();
+        }
+        if (GetFileAttributesW(resolved.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (covers(s, e)) {
+            if (start) *start = s;
+            if (end) *end = e;
+            return resolved;
+        }
+    }
+    return {};
+}
+
+void TerminalPanel::updateHoverLink(int x, int y) {
+    bool active = false;
+    int line = 0;
+    int start = 0;
+    int end = 0;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) && view_ == View::Terminal &&
+        hitTest(x, y).target == Target::Grid) {
+        int cellLine = 0;
+        int cellColumn = 0;
+        if (cellFromPoint(x, y, &cellLine, &cellColumn) &&
+            !linkAtCell(cellLine, cellColumn, &start, &end).empty()) {
+            active = true;
+            line = cellLine;
+        }
+    }
+    if (active == linkHoverActive_ && line == linkHoverLine_ && start == linkHoverStart_ &&
+        end == linkHoverEnd_) {
+        return;
+    }
+    linkHoverActive_ = active;
+    linkHoverLine_ = line;
+    linkHoverStart_ = start;
+    linkHoverEnd_ = end;
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::clearHoverLink() {
+    if (!linkHoverActive_) return;
+    linkHoverActive_ = false;
+    if (window_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void TerminalPanel::activateLinkAt(int x, int y) {
+    int line = 0;
+    int column = 0;
+    if (!cellFromPoint(x, y, &line, &column)) return;
+    const std::wstring target = linkAtCell(line, column);
+    if (!target.empty() && linkHandler_) linkHandler_(target);
 }
 
 // ---------------------------------------------------------------- touch
@@ -2761,6 +3015,7 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_SETFOCUS:
         case WM_KILLFOCUS:
+            if (msg == WM_KILLFOCUS) clearHoverLink();
             InvalidateRect(window_, nullptr, FALSE);
             return 0;
         case WM_SETCURSOR:
@@ -2770,6 +3025,14 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 ScreenToClient(window_, &point);
                 const Hit hit = hitTest(point.x, point.y);
                 const bool text = hit.target == Target::Grid;
+                if (text && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                    int line = 0, column = 0;
+                    if (cellFromPoint(point.x, point.y, &line, &column) &&
+                        !linkAtCell(line, column).empty()) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
                 SetCursor(LoadCursorW(nullptr, text ? IDC_IBEAM : IDC_ARROW));
                 return TRUE;
             }
@@ -2778,6 +3041,7 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
             if (selecting_) {
+                clearHoverLink();
                 updateSelection(x, y);
                 return 0;
             }
@@ -2788,11 +3052,13 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 hoverIndex_ = hit.index;
                 InvalidateRect(window_, nullptr, FALSE);
             }
+            updateHoverLink(x, y);
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window_, 0};
             TrackMouseEvent(&track);
             return 0;
         }
         case WM_MOUSELEAVE:
+            clearHoverLink();
             if (hoverTarget_ != -1) {
                 hoverTarget_ = -1;
                 hoverIndex_ = -1;
@@ -2804,6 +3070,10 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
             const Hit hit = hitTest(x, y);
+            if (hit.target == Target::Grid && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                activateLinkAt(x, y);
+                return 0;
+            }
             switch (hit.target) {
                 case Target::ViewTab: setView(static_cast<View>(hit.index)); break;
                 case Target::ActionNew: newSession(); break;
@@ -2921,9 +3191,24 @@ LRESULT TerminalPanel::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL) {
+                POINT point{};
+                GetCursorPos(&point);
+                ScreenToClient(window_, &point);
+                updateHoverLink(point.x, point.y);
+            }
             keyDown(static_cast<UINT>(wParam), ctrl, shift, alt);
             return 0;
         }
+        case WM_KEYUP:
+            if (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL) {
+                POINT point{};
+                GetCursorPos(&point);
+                ScreenToClient(window_, &point);
+                updateHoverLink(point.x, point.y);
+                return 0;
+            }
+            break;
         case WM_CHAR: {
             const uint32_t codepoint = static_cast<uint32_t>(wParam);
             if (codepoint < 0x20) return 0;

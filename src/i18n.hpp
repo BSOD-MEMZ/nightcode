@@ -728,6 +728,11 @@ enum class Str {
     // Peek view (VS Code referencesWidget.ts / goToCommands.ts).
     PeekDefinitions,
     PeekLoading,
+    // Terminal settings (default profile + shell integration).
+    SettingTerminalDefaultProfileLabel,
+    SettingTerminalDefaultProfileDescription,
+    SettingTerminalShellIntegrationLabel,
+    SettingTerminalShellIntegrationDescription,
     Count
 };
 

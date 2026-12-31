@@ -39,6 +39,8 @@ enum class PanelAction {
 class TerminalPanel {
 public:
     using ActionHandler = std::function<void(PanelAction)>;
+    // A URL or local file path the shell asked to open (Ctrl+Click).
+    using LinkHandler = std::function<void(const std::wstring &)>;
 
     // One row of the Problems view. `file` is a full path (the view shows the
     // basename, like VS Code's list).
@@ -56,6 +58,7 @@ public:
     bool create(HWND owner);
     void setTheme(const Theme &theme);
     void setActionHandler(ActionHandler handler);
+    void setLinkHandler(LinkHandler handler);
     // Problems badge (errors + warnings). 0 hides the badge, like VS Code.
     void setProblemCount(int errors, int warnings);
     void setProblems(std::vector<Problem> problems);
@@ -84,6 +87,10 @@ public:
     // untouched session is respawned there (see restartIdleSessionsInWorkingDirectory).
     void setWorkingDirectory(const std::wstring &path);
     const std::wstring &workingDirectory() const { return workingDirectory_; }
+    // Applies terminal.integrated.defaultProfile.windows. Empty means automatic
+    // (PowerShell 7, then Windows PowerShell, then Command Prompt, then Git Bash).
+    void setDefaultProfile(const std::wstring &key);
+    void setShellIntegrationEnabled(bool enabled);
 
     // Recomputes the grid size for the current client rect and forwards it to
     // every session (ConPTY receives a real resize).
@@ -153,11 +160,13 @@ private:
     };
     // A shell the "+" dropdown can start. `command` is the finished command
     // line; empty means Terminal::start()'s default (the nested cmd with
-    // chcp 65001). Icon names are codicon assets ("terminal-cmd", ...).
+    // chcp 65001). `key` is the stable English name used by
+    // terminal.integrated.defaultProfile.windows; `name` is localized.
     struct Profile {
         std::wstring name;
         std::wstring command;
         const char *icon = "terminal";
+        std::wstring key;
     };
 
     struct Session {
@@ -227,6 +236,10 @@ private:
     void paint(HDC dc);
     void paintHeader(HDC dc, const Bounds &bounds);
     void paintTerminal(HDC dc, const Bounds &bounds);
+    std::wstring linkAtCell(int line, int column, int *start = nullptr, int *end = nullptr) const;
+    void updateHoverLink(int x, int y);
+    void clearHoverLink();
+    void activateLinkAt(int x, int y);
     void paintEmptyView(HDC dc, const Bounds &bounds);
     void paintSessionList(HDC dc, const Bounds &bounds);
     void paintProblems(HDC dc, const Bounds &bounds);
@@ -238,6 +251,7 @@ private:
 
     void ensureSession();
     void ensureProfiles();
+    void chooseDefaultProfile();
     void startSession(Session &session);
     void startSession(Session &session, const Profile &profile);
     // Restarts sessions the user has not typed into yet, so a terminal opened
@@ -293,7 +307,10 @@ private:
     HWND edit_ = nullptr;
     Theme theme_;
     ActionHandler actionHandler_;
+    LinkHandler linkHandler_;
     std::wstring workingDirectory_;
+    std::wstring preferredProfile_;
+    bool shellIntegrationEnabled_ = true;
 
     bool visible_ = false;
     bool maximized_ = false;
@@ -307,6 +324,10 @@ private:
     View view_ = View::Terminal;
     int hoverTarget_ = -1;  // Target as int, -1 = nothing
     int hoverIndex_ = -1;
+    bool linkHoverActive_ = false;
+    int linkHoverLine_ = 0;   // absolute line (history + visible)
+    int linkHoverStart_ = 0;  // screen columns
+    int linkHoverEnd_ = 0;
 
     std::vector<std::unique_ptr<Session>> sessions_;
     // Profiles are resolved once (lazily) from the environment, in VS Code's

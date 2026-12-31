@@ -616,6 +616,7 @@ std::vector<SettingDescriptor> buildDescriptors() {
     const char *const kEditor = "Text Editor";
     const char *const kWorkbench = "Workbench";
     const char *const kChat = "Features";
+    const char *const kTerminal = "Terminal";
 
     // Text Editor / Font. Labels are the names VS Code's settings model derives
     // from the key (`wordifyKey`), descriptions come from the settings' own
@@ -680,6 +681,17 @@ std::vector<SettingDescriptor> buildDescriptors() {
             {"off", "afterDelay", "onFocusChange", "onWindowChange"});
     add("files.autoSaveDelay", SettingNumber, Str::SettingAutoSaveDelayLabel,
         Str::SettingAutoSaveDelayDescription, kEditor, "Files");
+    // Terminal (VS Code's Terminal TOC). Empty is the automatic choice; the
+    // values are the stable English profile keys in terminalpanel.cpp.
+    addEnum("terminal.integrated.defaultProfile.windows",
+            Str::SettingTerminalDefaultProfileLabel, Str::SettingTerminalDefaultProfileDescription,
+            kTerminal, "",
+            {L"Automatic", L"Command Prompt", L"Windows PowerShell", L"PowerShell 7",
+             L"Git Bash"},
+            {"", "Command Prompt", "Windows PowerShell", "PowerShell 7", "Git Bash"});
+    add("terminal.integrated.shellIntegration.enabled", SettingBoolean,
+        Str::SettingTerminalShellIntegrationLabel, Str::SettingTerminalShellIntegrationDescription,
+        kTerminal, "");
     // KanadeAI (Features / Chat)
     add("kanadeai.compact.thresholdRatio", SettingNumber, Str::SettingCompactThresholdLabel,
         Str::SettingCompactThresholdDescription, kChat, "Chat");
@@ -781,6 +793,14 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     }
     if (key == "files.autoSave") { *value = autoSaveToString(settings.autoSave); return true; }
     if (key == "files.autoSaveDelay") { *value = intString(settings.autoSaveDelay); return true; }
+    if (key == "terminal.integrated.defaultProfile.windows") {
+        *value = settings.terminalDefaultProfile;
+        return true;
+    }
+    if (key == "terminal.integrated.shellIntegration.enabled") {
+        *value = boolString(settings.terminalShellIntegration);
+        return true;
+    }
     if (key == "kanadeai.compact.thresholdRatio") {
         *value = doubleString(g_compactPolicy.thresholdRatio);
         return true;
@@ -893,6 +913,13 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
         if (!parseIntValue(value, &number)) return false;
         settings->autoSaveDelay = std::clamp(number, 0, 100000);
         return true;
+    }
+    if (key == "terminal.integrated.defaultProfile.windows") {
+        settings->terminalDefaultProfile = value;
+        return true;
+    }
+    if (key == "terminal.integrated.shellIntegration.enabled") {
+        return parseBoolValue(value, &settings->terminalShellIntegration);
     }
     if (key == "kanadeai.compact.thresholdRatio") {
         if (!parseDoubleValue(value, &ratio)) return false;

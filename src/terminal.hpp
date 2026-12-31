@@ -100,6 +100,18 @@ public:
     bool titleChanged() const { return titleChanged_; }
     void clearTitleChanged() { titleChanged_ = false; }
 
+    // ---- shell integration (OSC 633 / 133 / 7 / 1337) --------------------
+    // The PowerShell profile script emits VS Code's OSC 633 sequences. Terminals
+    // using FinalTerm (OSC 133) or OSC 7 are accepted too, so a user's own
+    // integration scripts work without NightCode-specific changes.
+    bool shellIntegrationActive() const { return shellIntegration_; }
+    const std::wstring &currentDirectory() const { return currentDirectory_; }
+    bool richCommandDetection() const { return richCommandDetection_; }
+    bool commandRunning() const { return commandRunning_; }
+    const std::wstring &lastCommand() const { return lastCommand_; }
+    int lastExitCode() const { return lastExitCode_; }
+    bool hasLastExitCode() const { return hasLastExitCode_; }
+
     // Set by BEL; the panel can use it for a bell indicator.
     bool bell() const { return bell_; }
     void clearBell() { bell_ = false; }
@@ -138,6 +150,7 @@ private:
     void resetAttributes();
     void pushHistoryLine(const TermCell *line);
     void finishOsc();
+    void handleShellSequence(const std::string &code, const std::string &payload);
     void beginCookedErase(int row, int column);
     void completeCookedErase();
     void cancelCookedErase();
@@ -181,6 +194,13 @@ private:
     std::wstring title_;
     bool titleChanged_ = false;
     bool bell_ = false;
+    bool shellIntegration_ = false;
+    bool richCommandDetection_ = false;
+    bool commandRunning_ = false;
+    bool hasLastExitCode_ = false;
+    int lastExitCode_ = 0;
+    std::wstring currentDirectory_;
+    std::wstring lastCommand_;
     enum class State { Ground, Escape, Csi, Osc };
     State state_ = State::Ground;
 };

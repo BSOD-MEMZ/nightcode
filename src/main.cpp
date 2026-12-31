@@ -19792,6 +19792,35 @@ void openEditorLink(const std::string &target) {
     openFile(path);
 }
 
+// Ctrl+Click in the terminal. Web/mailto targets go to the shell; an existing
+// local path opens in the editor (a directory opens in Explorer). File URLs and
+// missing-path diagnostics reuse the editor link path, which already decodes
+// file:// and reports a failed open.
+void openTerminalLink(const std::wstring &target) {
+    if (target.empty()) return;
+    std::wstring lower = target;
+    CharLowerBuffW(lower.data(), static_cast<DWORD>(lower.size()));
+    if (lower.rfind(L"http://", 0) == 0 || lower.rfind(L"https://", 0) == 0 ||
+        lower.rfind(L"mailto:", 0) == 0) {
+        ShellExecuteW(g_main, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (lower.rfind(L"file://", 0) == 0) {
+        openEditorLink(narrow(L"file://" + target.substr(7)));
+        return;
+    }
+    const DWORD attributes = GetFileAttributesW(target.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+            ShellExecuteW(g_main, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            openFile(target);
+        }
+        return;
+    }
+    openEditorLink(narrow(target));
+}
+
 // ---------------------------------------------------- occurrence highlighting
 //
 // VS Code's editor.selectionHighlight (default true) tints every other occurrence
@@ -21118,9 +21147,12 @@ bool ensureTerminalPanel() {
     if (!g_terminal.create(g_main)) return false;
     g_terminal.setTheme(g_theme);
     g_terminal.setWorkingDirectory(g_rootDir);
+    g_terminal.setDefaultProfile(widen(g_settings.terminalDefaultProfile));
+    g_terminal.setShellIntegrationEnabled(g_settings.terminalShellIntegration);
     g_terminal.setProblemCount(g_diagnosticErrors, g_diagnosticWarnings);
     // The panel owns its own chrome, so the few actions that belong to the
     // shell (hide, maximize) travel back through this callback.
+    g_terminal.setLinkHandler([](const std::wstring &target) { openTerminalLink(target); });
     g_terminal.setActionHandler([](nc::PanelAction action) {
         switch (action) {
             case nc::PanelAction::Close:
@@ -26842,6 +26874,8 @@ void applySettingsToEditors() {
     }
     // The minimap caches its rendered strip, and the shell reads the rest live.
     g_minimap.invalidate();
+    g_terminal.setDefaultProfile(widen(g_settings.terminalDefaultProfile));
+    g_terminal.setShellIntegrationEnabled(g_settings.terminalShellIntegration);
     rebuildTextFormats();
     layoutChildren();
     InvalidateRect(g_main, nullptr, TRUE);

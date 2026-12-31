@@ -106,6 +106,7 @@ constexpr TocGroupDef kTocGroups[] = {
     {"Workbench", "Appearance", Str::TocAppearance, 2},
     {"Features", "", Str::TocFeatures, 1},
     {"Features", "Chat", Str::TocChat, 2},
+    {"Terminal", "", Str::Terminal, 1},
 };
 
 const TocGroupDef *tocGroupFor(const std::string &category, const std::string &subcategory) {

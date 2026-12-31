@@ -181,6 +181,37 @@ int main() {
         check(rendererInWorkbench,
               "DirectWrite mode is a boolean under Workbench / Appearance");
 
+        // Terminal profile + shell integration: automatic default (auto choice),
+        // shell integration on, both in the Terminal TOC group.
+        nc::Settings terminalSettings;
+        std::string terminalValue;
+        check(nc::settingGet(terminalSettings, "terminal.integrated.defaultProfile.windows",
+                             &terminalValue) &&
+                  terminalValue.empty(),
+              "the default terminal profile starts as Automatic");
+        check(nc::settingGet(terminalSettings, "terminal.integrated.shellIntegration.enabled",
+                             &terminalValue) &&
+                  terminalValue == "true",
+              "shell integration starts enabled");
+        check(nc::settingSet(&terminalSettings, "terminal.integrated.defaultProfile.windows",
+                             "PowerShell 7") &&
+                  nc::settingGet(terminalSettings,
+                                 "terminal.integrated.defaultProfile.windows", &terminalValue) &&
+                  terminalValue == "PowerShell 7",
+              "the default terminal profile accepts a profile key");
+        check(nc::settingSet(&terminalSettings, "terminal.integrated.shellIntegration.enabled",
+                             "false") &&
+                  !terminalSettings.terminalShellIntegration,
+              "shell integration can be disabled");
+        bool terminalDescriptor = false;
+        for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
+            if (descriptor.key == "terminal.integrated.defaultProfile.windows") {
+                terminalDescriptor = descriptor.category == "Terminal" &&
+                                     descriptor.type == nc::SettingEnum;
+            }
+        }
+        check(terminalDescriptor, "the terminal profile row is in the Terminal group");
+
         // The colour-theme row is an enum. A legacy file-base value still loads
         // and is normalised to the label VS Code shows in the dropdown.
         nc::Settings themeSettings;

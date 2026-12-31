@@ -139,10 +139,13 @@ src/touch.*           Touch gesture model: VS Code's Gesture thresholds (tap / h
 src/touchwin.*        Win32 WM_TOUCH decoder and per-window TouchWindow for the child
                       panels (touch registration, inertia timer, synthetic dispatch)
 src/palette.*         Command palette model: fuzzy scoring + filtering (unit tested)
-src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles) + ConPTY process
+src/terminal.*        VT interpreter (VtScreen: scrollback, OSC titles/shell integration)
+                      + ConPTY process
 src/terminalpanel.*   Bottom panel window: 35 px title bar (Problems / Output / Debug
                       Console / Terminal / Ports), session list, GDI terminal grid,
-                      terminal find widget, mouse selection
+                      terminal find widget, mouse selection, Ctrl+Click links
+src/shellintegration.* Generated PowerShell shell-integration script (OSC 633; data under
+                      %LOCALAPPDATA%, no in-process helper)
 src/lsp.*             LSP client: JSON-RPC framing, child process, diagnostics/completion/
                       definition/formatting (server command chosen by languages.cpp)
 src/extensions.*      Extension registry: index.json + manifest parsing, install into
@@ -964,6 +967,26 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   must be forwarded as its ASCII control byte (Ctrl+R history, Ctrl+U/K/W/A/E readline
   editing, Ctrl+[ as Escape); Ctrl+Space is NUL. PSReadLine's completion and history bindings
   are on that side. `Tab`/`Shift+Tab` are `\t` and `CSI Z`.
+- **Cursor movement is a repaint.** `moveCursor`, `newline`, `carriageReturn`, `backspace` and
+  `tab` set `dirty_`. Without that a shell's Left/Right echo changed the shell cursor while the
+  panel kept painting the old block until a mouse click invalidated the window (the "arrows do
+  nothing until I click the terminal" report). `tests/terminal_test.cpp` checks `dirty()` after
+  CSI D, C0 backspace and tab.
+- **Default profile and shell integration are real settings.** `terminal.integrated.defaultProfile.windows`
+  empty = automatic (PowerShell 7, Windows PowerShell, Command Prompt, Git Bash); an explicit
+  key wins if installed. `terminal.integrated.shellIntegration.enabled` (default true)
+  injects a PowerShell script for both PowerShell profiles: it is written to
+  `%LOCALAPPDATA%\NightCode\shell\NightCodeShellIntegration.ps1`, and the profile command
+  uses `-ExecutionPolicy Bypass -NoExit -Command . $env:NIGHTCODE_SHELL_INTEGRATION`.
+  `VtScreen` parses OSC 633/133/7/1337 for cwd, command running, command line and exit code.
+  Do not poll the filesystem for cwd; these sequences are the only source. cmd and Git Bash do
+  not receive an injected script yet (upstream VS Code does not support cmd either).
+- **Terminal links are Ctrl+Click.** `linkAtCell` converts a row to one byte per column
+  (non-ASCII cells become spaces), so the existing LinkComputer byte offsets are cell columns;
+  absolute and cwd-relative Windows paths are resolved against `screen.currentDirectory()` and
+  existence-checked. Hover shows an underline plus a hand cursor, and the click callback goes
+  through `openTerminalLink` (URLs to the shell, existing files to an editor tab, directories
+  to Explorer). Do not use wstring offsets as terminal columns.
 
 **Touch (WM_TOUCH)**
 - **`RegisterTouchWindow` switches mouse promotion off for that window.** Windows stops
@@ -1212,12 +1235,14 @@ so the cheap path stays an opt-in env var rather than a silent flip.
 - Split sash **is** draggable now (`g_splitRatio`, 120 px minimum per group, double-click
   resets to 50 %); there are still only two groups.
 - Terminal: **no split panes** (`Split Terminal` is not implemented; `+` creates a new
-  session instead), **no shell integration** (no OSC 633 cwd/command decorations; the tab
-  title comes from the shell's OSC 0/2 title), **no sixel/alt-screen mouse reporting**, and
-  **no session restore**. Scrollback is 1000 lines per session and is not reflowed when the
-  panel narrows (history is truncated to the new column count). A session that has already
-  received input keeps its cwd when the workspace folder changes; new terminals use the new
-  folder.
+  session instead). PowerShell 5.1/7 get the injected shell integration (cwd + command
+  markers parsed), but there are **no command decorations, command navigation or sticky
+  scroll**, and cmd/Git Bash receive no injected script. **No sixel/alt-screen mouse
+  reporting**, **no session restore**. Scrollback is 1000 lines per session and is not
+  reflowed when the panel narrows (history is truncated to the new column count). A session
+  that has already received input keeps its cwd when the workspace folder changes; new
+  terminals use the new folder. The default profile is automatic (PowerShell 7 first); the
+  setting can pin another detected profile.
 - Panel: **Output / Debug Console / Ports are empty placeholders** (Problems is real, backed by
   the active language server's diagnostics). The *terminal* find widget searches with
   `std::wregex` ECMAScript and has no preserve-case/history; the *editor* find widget

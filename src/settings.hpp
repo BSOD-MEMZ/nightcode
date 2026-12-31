@@ -69,6 +69,12 @@ struct Settings {
     // nightcode.useDirectWrite. NightCode-specific: use DirectWrite/Direct2D
     // for the shell and editor text instead of the lower-memory GDI pipeline.
     bool useDirectWrite = false;
+    // terminal.integrated.defaultProfile.windows. Empty means automatic:
+    // PowerShell 7, then Windows PowerShell, then Command Prompt, then Git Bash.
+    std::string terminalDefaultProfile;
+    // terminal.integrated.shellIntegration.enabled. PowerShell scripts emit
+    // OSC 633 markers for cwd/command tracking.
+    bool terminalShellIntegration = true;
     // workbench.tree.indent / workbench.list.scrollbarSize / workbench.editor.tabSizing.
     int treeIndent = 8;
     int listScrollbarSize = 10;
