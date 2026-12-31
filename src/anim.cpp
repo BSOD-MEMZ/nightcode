@@ -264,7 +264,7 @@ void startPopupFade(HWND hwnd, int durationMs, int slideDyPx, int targetAlpha) {
         delete state;
         return;
     }
-    SetTimer(hwnd, kFadeTimerId, 16, nullptr);
+    SetTimer(hwnd, kFadeTimerId, kAnimationFrameMs, nullptr);
 #endif
 }
 

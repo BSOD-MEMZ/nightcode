@@ -15,6 +15,12 @@
 
 namespace nc {
 
+// USER timers are quantised to the ~15.6 ms system clock tick. Asking
+// SetTimer for 16 ms is just over one tick and Windows rounds it up to two
+// (31.25 ms -> ~32 fps), which is what made the activity-bar indicator, the
+// popup fade and touch inertia visibly drop frames. 15 ms stays on one tick.
+inline constexpr int kAnimationFrameMs = 15;
+
 // Global switch (default true; disabled by --no-anim or NIGHTCODE_NO_ANIM=1).
 bool animationsEnabled();
 void setAnimationsEnabled(bool enabled);

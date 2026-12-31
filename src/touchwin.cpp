@@ -8,6 +8,8 @@
 
 #include "touchwin.hpp"
 
+#include "anim.hpp"
+
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -226,7 +228,7 @@ void TouchWindow::apply(const std::vector<TouchEvent> &events, long long nowMs) 
                 if (inertiaEnabled_ && (event.vx != 0.0 || event.vy != 0.0)) {
                     inertia_.start(event.vx, event.vy, nowMs, gesture_.config().scrollFriction);
                     if (inertia_.running() && hwnd_ && IsWindow(hwnd_)) {
-                        SetTimer(hwnd_, kTouchInertiaTimerId, 16, nullptr);
+                        SetTimer(hwnd_, kTouchInertiaTimerId, kAnimationFrameMs, nullptr);
                     }
                 }
                 break;

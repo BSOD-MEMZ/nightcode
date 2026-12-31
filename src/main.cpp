@@ -41,9 +41,11 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <numeric>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <map>
 #include <thread>
 #include <utility>
@@ -245,6 +247,12 @@ bool g_settingsUiHold = false;
 // and applyRendererSetting path the Settings editor uses, proves the shell and
 // Scintilla technology changed immediately, then restores the original value.
 bool g_rendererCheck = false;
+// --anim-check: times one activity-bar repaint (the left-border indicator
+// strip, not the whole window) and a full chrome repaint through the current
+// renderer, so the GDI and Direct2D animation paths can be compared instead of
+// argued about. The strip is what the 16 ms timer invalidates while the
+// indicator slides, so its cost is the entire frame budget for that animation.
+bool g_animCheck = false;
 // --tab-check: pins/unpins, closes others and copies a relative path through the
 // real code paths, then writes build\tab-check.txt.
 bool g_tabCheck = false;
@@ -393,6 +401,15 @@ constexpr UINT_PTR kScrollbarFadeDelayTimer = 75;
 bool g_uiAnimTimerActive = false;
 nc::Tween g_animActivitySlot;
 int g_animLastActivity = -1;
+// --anim-check samples: one entry per activity-bar paint while the probe is
+// recording, so the real timer cadence of the indicator slide can be reported
+// instead of inferred from the paint cost alone.
+struct AnimPaintSample {
+    uint64_t qpc = 0;
+    float value = 0.0f;
+};
+std::vector<AnimPaintSample> g_animPaintSamples;
+bool g_animPaintRecording = false;
 int g_animHoverActivityIdx = -1;
 int g_animPrevHoverActivityIdx = -1;
 nc::Tween g_animActivityHover;
@@ -419,7 +436,7 @@ HWND g_smoothScrollEditor = nullptr;
 inline void ensureUiAnimTimer() {
     if (!g_main || g_uiAnimTimerActive) return;
     if (!nc::animationsEnabled()) return;
-    SetTimer(g_main, kUiAnimTimer, 16, nullptr);
+    SetTimer(g_main, kUiAnimTimer, nc::kAnimationFrameMs, nullptr);
     g_uiAnimTimerActive = true;
 }
 
@@ -3928,6 +3945,12 @@ void paintActivityBar(const Layout &l) {
                           l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
                           topPx + iconSize - S(g_theme.activityBarIndicatorInset)};
         fillRect(indicator, g_theme.activityBarActiveBorder);
+    }
+    if (g_animPaintRecording) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        g_animPaintSamples.push_back(
+            AnimPaintSample{static_cast<uint64_t>(now.QuadPart), g_animActivitySlot.value});
     }
 }
 
@@ -17217,6 +17240,111 @@ void rendererCheckProbe() {
     PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+// --anim-check: measures the two surfaces the activity-bar indicator animation
+// touches. `strip` is exactly what kUiAnimTimer invalidates every 16 ms, so its
+// average/max is the animation frame cost; `full` is the first paint of a view
+// switch (one full-window invalidate). Runs through paint() and the real
+// renderer, and reports the backend so GDI and Direct2D can be compared.
+void animCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring path = std::wstring(module) + L"\\anim-check.txt";
+
+    g_sidebarVisible = true;
+    g_showingResults = false;
+    g_activityIndex = 0;
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+    UpdateWindow(g_main);
+
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    auto measure = [&](const RECT *invalid, int frames) {
+        std::vector<double> samples;
+        samples.reserve(static_cast<size_t>(frames));
+        for (int i = 0; i < frames; ++i) {
+            LARGE_INTEGER start{}, end{};
+            QueryPerformanceCounter(&start);
+            InvalidateRect(g_main, invalid, FALSE);
+            UpdateWindow(g_main);
+            QueryPerformanceCounter(&end);
+            samples.push_back(static_cast<double>(end.QuadPart - start.QuadPart) * 1000.0 /
+                              static_cast<double>(frequency.QuadPart));
+        }
+        std::sort(samples.begin(), samples.end());
+        const double avg =
+            std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
+        return std::tuple<double, double, double>{avg, samples[samples.size() / 2],
+                                                  samples.back()};
+    };
+
+    // Slide the indicator to a mid-animation value so every frame paints the
+    // moving 2 px bar plus all seven icon masks, as the real animation does.
+    g_animActivitySlot.snap(0.0f);
+    g_animActivitySlot.value = 0.5f;
+    const Layout l = computeLayout(g_main);
+    const auto [stripAvg, stripMedian, stripMax] = measure(&l.activityBar, 80);
+    const auto [fullAvg, fullMedian, fullMax] = measure(nullptr, 30);
+
+    // Real timer cadence: trigger the same switch a click does full-window
+    // invalidation first, then let kUiAnimTimer drive the 140 ms slide. Every
+    // paintActivityBar records its timestamp and interpolated slot value.
+    g_activityIndex = 0;
+    g_animLastActivity = 0;
+    g_animActivitySlot.snap(0.0f);
+    InvalidateRect(g_main, &l.activityBar, FALSE);
+    UpdateWindow(g_main);
+    g_animPaintSamples.clear();
+    g_animPaintRecording = true;
+    g_activityIndex = 1;
+    InvalidateRect(g_main, nullptr, FALSE);
+    const uint64_t until = GetTickCount64() + 350;
+    while (GetTickCount64() < until) {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        Sleep(0);
+    }
+    g_animPaintRecording = false;
+    int frames = static_cast<int>(g_animPaintSamples.size());
+    int unique = 0;
+    int maxGap = 0;
+    float previousValue = -1.0f;
+    for (size_t i = 0; i < g_animPaintSamples.size(); ++i) {
+        if (i > 0) {
+            const double gapMs =
+                static_cast<double>(g_animPaintSamples[i].qpc - g_animPaintSamples[i - 1].qpc) *
+                1000.0 / static_cast<double>(frequency.QuadPart);
+            maxGap = std::max(maxGap, static_cast<int>(std::lround(gapMs)));
+        }
+        if (std::fabs(g_animPaintSamples[i].value - previousValue) > 1e-4f) {
+            ++unique;
+            previousValue = g_animPaintSamples[i].value;
+        }
+    }
+
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+        std::fprintf(file,
+                     "renderer=%s strip_avg_ms=%.3f strip_median_ms=%.3f strip_max_ms=%.3f "
+                     "full_avg_ms=%.3f full_median_ms=%.3f full_max_ms=%.3f "
+                     "anim_frames=%d anim_unique=%d anim_max_gap_ms=%d final=%.3f\n",
+                     g_render.isDirect2D() ? "directwrite" : "gdi", stripAvg, stripMedian,
+                     stripMax, fullAvg, fullMedian, fullMax, frames, unique, maxGap,
+                     g_animActivitySlot.value);
+        for (size_t i = 0; i < g_animPaintSamples.size(); ++i) {
+            std::fprintf(file, "sample[%zu]=%llu,%.4f\n", i,
+                         static_cast<unsigned long long>(g_animPaintSamples[i].qpc),
+                         g_animPaintSamples[i].value);
+        }
+        std::fclose(file);
+    }
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
@@ -18505,7 +18633,7 @@ void applyTouchEvents(HWND hwnd, TouchTargetState &state,
                     state.inertia.start(event.vx, event.vy, nowMs,
                                         state.gesture.config().scrollFriction);
                     if (state.inertia.running()) {
-                        SetTimer(g_main, kTouchInertiaTimer, 16, nullptr);
+                        SetTimer(g_main, kTouchInertiaTimer, nc::kAnimationFrameMs, nullptr);
                     }
                 }
                 break;
@@ -26999,6 +27127,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_settingsUiHold = true;
                 } else if (arg == L"--renderer-check") {
                     g_rendererCheck = true;
+                } else if (arg == L"--anim-check") {
+                    g_animCheck = true;
                 } else if (arg == L"--session-check") {
                     g_sessionCheck = true;
                 } else if (arg == L"--explorer-check") {
@@ -28536,6 +28666,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         writeExtensionCheck(progressAlive);
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
+
+    if (g_animCheck) animCheckProbe();
 
     int result = runMessageLoop();
 
