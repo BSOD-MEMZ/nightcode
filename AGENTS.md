@@ -286,14 +286,29 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   a row no longer highlights from its y coordinate alone), plus the finger-sized target
   height. The popup is a captured topmost window, so this is the only reliable signal: a
   desktop capture of it comes back blank or identical between runs.
-  `--gear-check` writes `build\gear-check.txt`: `activityActionAt` for each of the seven
-  activity-bar icons (the gear is `manage`, not a view), the gear anchor rect and the
+  `--gear-check` writes `build\gear-check.txt`: `activityActionAt` for each of the six
+  top activity-bar icons (the gear is `manage`, not a view, and is now pinned at the
+  bottom of the bar like GlobalCompositeBar; the probe tests the bottom row separately
+  and the gap between the groups), the gear anchor rect and the
   Manage menu's computed `layout2d` position, the managed rows (Command Palette,
   Settings, Extensions, Keyboard Shortcuts, Snippets, Tasks, Themes > Color Theme /
   File Icon Theme / Product Icon Theme) and `aboutInGear=0` — the proof the gear no
   longer runs About. The popup's submenu is not exercised by the probe; drive the real
   popup with posted WM_MOUSEMOVE / WM_LBUTTONDOWN to check hover opens the child and a
   child click executes the command.
+  `--panes-check` writes `build\panes-check.txt` and drives the split-view interactions
+  with real mouse messages: clicking the Outline pane header collapses and restores it,
+  the Outline symbol twisty hides/shows the child, both Explorer sashes drag (tree |
+  Outline and Outline | Timeline), clicking the active activity-bar icon hides the side
+  bar while the bar stays, a second icon click shows it, the Source Control Changes
+  header collapses and its Changes | Graph sash drags, and the gear hit test is the
+  bottom action. Every result is a state assertion, not a pixel check.
+  `--anim-check` writes `build\anim-check.txt`: average/median/max paint cost for the
+  activity-bar strip the UI animation timer invalidates, for a full chrome repaint, and
+  the real timer cadence (`anim_frames`, `anim_unique`, `anim_max_gap_ms`) for the
+  140 ms indicator slide, with the backend name. This is the proof that Direct2D is
+  actually used (strip 1.4 ms vs 0.1 ms GDI) and that the animation timer runs at 60 Hz
+  (15 ms request, not the old 16 ms that the 15.625 ms tick rounded up to 32 Hz).
   `--pair-check` types `print(` through the real WM_CHAR path and writes
   `build\pair-check.txt` (five probes: pair, overtype, backspace, before-a-word, wrap).
   `--hover-check` waits for the language server, requests hover on the first identifier that

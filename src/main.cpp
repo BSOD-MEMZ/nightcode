@@ -250,9 +250,15 @@ bool g_rendererCheck = false;
 // --anim-check: times one activity-bar repaint (the left-border indicator
 // strip, not the whole window) and a full chrome repaint through the current
 // renderer, so the GDI and Direct2D animation paths can be compared instead of
-// argued about. The strip is what the 16 ms timer invalidates while the
-// indicator slides, so its cost is the entire frame budget for that animation.
+// argued about. The strip is what the animation timer invalidates every frame
+// while the indicator slides, so its cost is the entire frame budget for that
+// animation.
 bool g_animCheck = false;
+// --panes-check: drives the activity-bar toggle, the Outline pane header and
+// its symbol twisties plus the two Explorer pane sashes with real mouse
+// messages and reports the resulting state, because those hit tests only work
+// against rects filled by a real paint.
+bool g_panesCheck = false;
 // --tab-check: pins/unpins, closes others and copies a relative path through the
 // real code paths, then writes build\tab-check.txt.
 bool g_tabCheck = false;
@@ -566,6 +572,15 @@ void drainAsyncUiQueue() {
 }
 bool g_hoverSidebar = false;
 bool g_graphCollapsed = false;
+// Source Control "Changes" pane: the header collapses just this view (VS Code
+// paneview), leaving the Graph reachable. Its body height can be dragged by the
+// sash between Changes and Graph; 0 = the content-derived height.
+bool g_scmPaneCollapsed = false;
+int g_scmPaneUserHeight = 0;
+bool g_scmSashHover = false;
+bool g_scmSashDrag = false;
+int g_scmSashDragStartY = 0;
+int g_scmSashDragStartHeight = 0;
 // One-shot: the next WM_SETFOCUS belongs to a sidebar click and must not be
 // forwarded to Scintilla, so the graph list can own the arrow keys.
 bool g_keepShellFocus = false;
@@ -647,6 +662,21 @@ RECT g_outlineExpandRect{};
 std::vector<RECT> g_outlineRowRects;
 std::vector<RECT> g_outlineTwistyRects;
 bool g_outlineVisible = true;
+// The Outline pane's header collapses the whole view (paneview.ts setExpanded),
+// independently of the per-symbol folds in g_outlineCollapsed.
+bool g_outlinePaneCollapsed = false;
+// User-dragged body heights for the Explorer's Outline / Timeline views. 0 means
+// the themed initial share (outlineHeight / timelineHeight in tokens.json).
+int g_outlineHeight = 0;
+int g_timelineHeight = 0;
+// Hover/drag state for the two horizontal Explorer sashes.
+bool g_outlineSashHover = false;
+bool g_timelineSashHover = false;
+int g_explorerSashDrag = 0;  // 0 none, 1 tree|Outline, 2 Outline|Timeline
+int g_explorerSashDragStartY = 0;
+int g_explorerSashDragStartOutline = 0;
+int g_explorerSashDragStartTimeline = 0;
+int g_explorerSashDragFlex = 0;
 // Timeline view (Explorer container, below Outline): the active file's git
 // history, newest first (gitTimelineProvider.ts / timelinePane.ts ItemHeight 22).
 struct TimelineRow {
@@ -2247,10 +2277,10 @@ Layout computeLayout(HWND hwnd) {
     l.menuBar = {0, 0, rc.right, menuHeight};
     const int bodyTop = menuHeight;
     const int statusTop = rc.bottom - S(g_theme.statusBarHeight);
-    // `workbench.action.toggleSidebarVisibility` really hides the primary side bar
-    // and the activity bar with it; VS Code gives the space to the editor instead
-    // of drawing an empty strip.
-    l.activityBar = {0, bodyTop, g_sidebarVisible ? S(g_theme.activityBarWidth) : 0,
+    // `workbench.action.toggleSidebarVisibility` hides only the side bar part:
+    // the activity bar (48 px) stays visible with its icons, exactly like VS
+    // Code, so a click can bring the sidebar back. The editor starts after it.
+    l.activityBar = {0, bodyTop, S(g_theme.activityBarWidth),
                      rc.bottom - S(g_theme.statusBarHeight)};
     const int sashWidth = S(g_theme.splitSashWidth);
     const int sideWidth =
@@ -2283,9 +2313,17 @@ Layout computeLayout(HWND hwnd) {
             showOutline = false;
         }
         if (showOutline || showTimeline) {
-            int outlineBody = showOutline ? S(g_theme.outlineHeight) : 0;
+            int outlineBody =
+                showOutline ? (g_outlinePaneCollapsed ? 0
+                                                      : (g_outlineHeight > 0 ? g_outlineHeight
+                                                                            : S(g_theme.outlineHeight)))
+                            : 0;
             int timelineBody =
-                showTimeline ? (g_timelineCollapsed ? 0 : S(g_theme.timelineHeight)) : 0;
+                showTimeline ? (g_timelineCollapsed
+                                    ? 0
+                                    : (g_timelineHeight > 0 ? g_timelineHeight
+                                                           : S(g_theme.timelineHeight)))
+                             : 0;
             const int flex = available - chrome(showOutline, showTimeline) - minTree;
             const int desired = outlineBody + timelineBody;
             if (desired > flex && desired > 0) {
@@ -2445,9 +2483,10 @@ Layout computeLayout(HWND hwnd) {
 // The graph occupies the pane body below the 22 px "GRAPH" header, like VS Code's
 // view pane. Scroll offsets are in device pixels, matching the explorer list.
 int scmSectionEnd(const Layout &l);
+int scmGraphTop(const Layout &l);
 
 int graphBodyHeight(const Layout &l) {
-    const int top = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+    const int top = scmGraphTop(l) + S(g_theme.paneHeaderHeight);
     return std::max<int>(0, l.sidebar.bottom - top);
 }
 
@@ -3891,13 +3930,26 @@ void selectAllOccurrences() {
 // globals (declared much later) into the activity-bar loop.
 void paintActivityProgressBadge(const RECT &box);
 
+// Activity-bar action ids. They are the historical indices this shell used for
+// hover/slide state (0..4 = view containers, 5 = Manage, 6 = Chat), but the
+// Manage gear is *positioned* at the bottom of the bar like VS Code's
+// GlobalCompositeBar; Chat stays in the top group. Keeping the ids stable means
+// the animation state and g_activityIndex need no renumbering.
+constexpr int kActivityManageId = 5;
+constexpr int kActivityChatId = 6;
+constexpr int kActivityTopCount = 6;
+constexpr int kActivityTopIds[kActivityTopCount] = {0, 1, 2, 3, 4, kActivityChatId};
+
+int activityIdAtTopPosition(int position) {
+    if (position < 0 || position >= kActivityTopCount) return -1;
+    return kActivityTopIds[position];
+}
+
 void paintActivityBar(const Layout &l) {
-    if (!g_sidebarVisible) return;
     fillRect(l.activityBar, g_theme.activityBarBackground);
 
     static const char *kIcons[] = {"files",   "search", "scm",        "run",
                                    "extensions", "settings", "chat-sparkle"};
-    const int iconCount = static_cast<int>(std::size(kIcons));
     const int iconSize = S(g_theme.activityBarActionSize);
 
     // Track primary sidebar slot for smooth indicator slide (Group 1).
@@ -3912,33 +3964,56 @@ void paintActivityBar(const Layout &l) {
         }
     }
 
-    for (int k = 0; k < iconCount; ++k) {
-        RECT box = {l.activityBar.left, l.activityBar.top + k * iconSize, l.activityBar.right,
-                    l.activityBar.top + (k + 1) * iconSize};
-        const bool active = (k == 6) ? g_chatVisible : (k == g_activityIndex);
-        float hoverT = (k == g_hoverActivity) ? 1.0f : 0.0f;
-        if (k == g_animHoverActivityIdx) hoverT = g_animActivityHover.value;
-        else if (k == g_animPrevHoverActivityIdx && g_animActivityPrevHover.active) {
+    for (int position = 0; position < kActivityTopCount; ++position) {
+        const int id = kActivityTopIds[position];
+        RECT box = {l.activityBar.left, l.activityBar.top + position * iconSize,
+                    l.activityBar.right, l.activityBar.top + (position + 1) * iconSize};
+        // paneCompositeBar.onDidChangeViewContainerVisibility deactivates the
+        // container action when the sidebar is hidden, so the left indicator
+        // disappears while the icons stay (and clicking one reopens the part).
+        const bool active =
+            (id == kActivityChatId) ? g_chatVisible : (g_sidebarVisible && id == g_activityIndex);
+        float hoverT = (id == g_hoverActivity) ? 1.0f : 0.0f;
+        if (id == g_animHoverActivityIdx) hoverT = g_animActivityHover.value;
+        else if (id == g_animPrevHoverActivityIdx && g_animActivityPrevHover.active) {
             hoverT = g_animActivityPrevHover.value;
         }
         const nc::Rgba iconTint = active
                                       ? g_theme.activityBarForeground
                                       : nc::lerpColor(g_theme.activityBarInactiveForeground,
                                                       g_theme.activityBarForeground, hoverT);
-        drawIconTinted(kIcons[k], box, iconTint, g_theme.activityBarIconSize);
+        drawIconTinted(kIcons[id], box, iconTint, g_theme.activityBarIconSize);
         // ProgressLocation.Extensions shows a compact progress badge on the
         // activity-bar icon after 300 ms (progressService.ts:468-491,
         // paneCompositePart.css:238-265). The sidebar's 2 px bar is easy to miss,
         // so the badge is the persistent "loading extensions" signal.
-        if (k == 4) paintActivityProgressBadge(box);
-        if (k == 6 && g_chatVisible) {
+        if (id == 4) paintActivityProgressBadge(box);
+        if (id == kActivityChatId && g_chatVisible) {
             RECT indicator = {l.activityBar.left, box.top + S(g_theme.activityBarIndicatorInset),
                               l.activityBar.left + S(g_theme.activityBarIndicatorWidth),
                               box.bottom - S(g_theme.activityBarIndicatorInset)};
             fillRect(indicator, g_theme.activityBarActiveBorder);
         }
     }
-    if (g_animLastActivity >= 0 && g_animLastActivity < 6) {
+
+    // GlobalCompositeBar: Manage (the gear) lives at the bottom, separated from
+    // the view-container group by the flexible middle. It is never "active".
+    {
+        const int id = kActivityManageId;
+        RECT box = {l.activityBar.left, l.activityBar.bottom - iconSize, l.activityBar.right,
+                    l.activityBar.bottom};
+        float hoverT = (id == g_hoverActivity) ? 1.0f : 0.0f;
+        if (id == g_animHoverActivityIdx) hoverT = g_animActivityHover.value;
+        else if (id == g_animPrevHoverActivityIdx && g_animActivityPrevHover.active) {
+            hoverT = g_animActivityPrevHover.value;
+        }
+        drawIconTinted(kIcons[id], box,
+                       nc::lerpColor(g_theme.activityBarInactiveForeground,
+                                     g_theme.activityBarForeground, hoverT),
+                       g_theme.activityBarIconSize);
+    }
+
+    if (g_sidebarVisible && g_animLastActivity >= 0 && g_animLastActivity < 6) {
         const int topPx = l.activityBar.top +
                           static_cast<int>(std::lround(g_animActivitySlot.value * iconSize));
         RECT indicator = {l.activityBar.left, topPx + S(g_theme.activityBarIndicatorInset),
@@ -3954,12 +4029,12 @@ void paintActivityBar(const Layout &l) {
     }
 }
 
-// Activity-bar click routing. The icons are laid out top to bottom by
-// paintActivityBar (files, search, scm, run, extensions, gear, chat-sparkle);
-// the gear is not a view container — VS Code binds it to the `GlobalActivity`
-// action, which opens the Manage menu (globalCompositeBar.ts). Keeping the
-// routing in one function is what lets --gear-check prove the gear opens the
-// Manage menu instead of the About dialog it used to open.
+// Activity-bar click routing. Top positions are the view containers
+// (files, search, scm, run, extensions, chat); the gear is pinned to the
+// bottom of the bar in VS Code's GlobalCompositeBar. The gear is not a view
+// container — VS Code binds it to the `GlobalActivity` action, which opens the
+// Manage menu (globalCompositeBar.ts). Keeping the routing in one function is
+// what lets --gear-check prove the gear opens the Manage menu instead of About.
 enum class ActivityAction { None, View, SourceControl, Chat, Manage };
 
 struct ActivityHit {
@@ -3969,21 +4044,24 @@ struct ActivityHit {
 
 ActivityHit activityActionAt(const Layout &l, POINT pt) {
     if (!PtInRect(&l.activityBar, pt)) return {};
-    const int index = (pt.y - l.activityBar.top) / S(g_theme.activityBarActionSize);
+    const int action = S(g_theme.activityBarActionSize);
+    // The gear occupies the last action-sized row; test it before the top
+    // positions so a short bar can never map it to a view container.
+    if (pt.y >= l.activityBar.bottom - action) return {ActivityAction::Manage, kActivityManageId};
+    const int position = (pt.y - l.activityBar.top) / action;
+    const int index = activityIdAtTopPosition(position);
     if (index < 0) return {};
-    if (index == 6) return {ActivityAction::Chat, index};
-    if (index == 5) return {ActivityAction::Manage, index};
+    if (index == kActivityChatId) return {ActivityAction::Chat, index};
     if (index == 2) return {ActivityAction::SourceControl, index};
-    if (index < 5) return {ActivityAction::View, index};
-    return {};
+    return {ActivityAction::View, index};
 }
 
 // Screen rectangle of the gear button: the Manage menu's anchor for VS Code's
 // layout2d() math (see showManageMenu).
 RECT manageMenuAnchorRect(const Layout &l) {
     const int action = S(g_theme.activityBarActionSize);
-    RECT rect{l.activityBar.left, l.activityBar.top + 5 * action, l.activityBar.right,
-              l.activityBar.top + 6 * action};
+    RECT rect{l.activityBar.left, l.activityBar.bottom - action, l.activityBar.right,
+              l.activityBar.bottom};
     POINT topLeft{rect.left, rect.top};
     POINT bottomRight{rect.right, rect.bottom};
     ClientToScreen(g_main, &topLeft);
@@ -4998,7 +5076,7 @@ void searchReplaceAll(const SearchRow *only, bool confirmedByProbe) {
 // First y of the scrollable rows in the sidebar: below the 35 px part title, and
 // for the Source Control container below the SCM block and the 22 px GRAPH header.
 int sidebarRowsTop(const Layout &l) {
-    if (g_activityIndex == 2) return scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+    if (g_activityIndex == 2) return scmGraphTop(l) + S(g_theme.paneHeaderHeight);
     if (g_showingResults && g_activityIndex == 1) return g_searchFrame.rowsTop;
     return l.sidebar.top + S(g_theme.titleBarHeight);
 }
@@ -5845,16 +5923,23 @@ void writeGearCheck() {
                                             L"manage"};
     fwprintf(file, L"activityBar=%ld,%ld,%ld,%ld actionSize=%d\n", l.activityBar.left,
              l.activityBar.top, l.activityBar.right, l.activityBar.bottom, action);
-    for (int k = 0; k < 7; ++k) {
+    for (int k = 0; k < 6; ++k) {
         const POINT p{centerX, l.activityBar.top + k * action + action / 2};
         const ActivityHit hit = activityActionAt(l, p);
         fwprintf(file, L"icon[%d] action=%ls index=%d\n", k, kNames[static_cast<int>(hit.action)],
                  hit.index);
     }
-    // A point below the last icon must do nothing, not wrap into a view.
+    // The gear is the GlobalCompositeBar action at the bottom of the bar.
+    {
+        const POINT p{centerX, l.activityBar.bottom - action / 2};
+        const ActivityHit hit = activityActionAt(l, p);
+        fwprintf(file, L"icon[bottom] action=%ls index=%d\n",
+                 kNames[static_cast<int>(hit.action)], hit.index);
+    }
+    // A point between the view group and the bottom gear must do nothing.
     const ActivityHit outside = activityActionAt(
-        l, POINT{centerX, l.activityBar.top + 7 * action + action / 2});
-    fwprintf(file, L"belowIcons action=%ls\n", kNames[static_cast<int>(outside.action)]);
+        l, POINT{centerX, l.activityBar.top + 6 * action + action / 2});
+    fwprintf(file, L"gap action=%ls\n", kNames[static_cast<int>(outside.action)]);
 
     const RECT gear = manageMenuAnchorRect(l);
     fwprintf(file, L"gear=%ld,%ld,%ld,%ld\n", gear.left, gear.top, gear.right, gear.bottom);
@@ -6589,7 +6674,7 @@ bool showGraphHoverForRow(HWND hwnd, int row) {
     const Layout l = computeLayout(hwnd);
     if (l.sidebar.right <= l.sidebar.left || l.sidebar.bottom <= l.sidebar.top) return false;
     const int rowHeight = graphRowHeight();
-    const int graphTop = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+    const int graphTop = scmGraphTop(l) + S(g_theme.paneHeaderHeight);
     const int screenY = graphTop + row * rowHeight - g_graphScroll;
     if (screenY + rowHeight <= graphTop || screenY >= l.sidebar.bottom) return false;
 
@@ -6675,6 +6760,7 @@ int scmContentTop(const Layout &l) {
 }
 
 int scmPaneHeight(const Layout &l) {
+    if (g_scmPaneCollapsed) return 0;
     const int available =
         std::max(0, static_cast<int>(l.sidebar.bottom - scmContentTop(l)));
     // The commit box and its button must always be reachable: they are the reason
@@ -6692,11 +6778,26 @@ int scmPaneHeight(const Layout &l) {
     int cap = available - graphMin;
     if (cap < listMin) cap = available - S(g_theme.paneHeaderHeight);
     if (cap < listMin) cap = std::max(fixed, available / 2);
-    return std::clamp(content, std::max(fixed, listMin), std::max(fixed, cap));
+    const int minHeight = std::max(fixed, listMin);
+    const int maxHeight = std::max(fixed, cap);
+    if (g_scmPaneUserHeight > 0) {
+        return std::clamp(g_scmPaneUserHeight, minHeight, maxHeight);
+    }
+    return std::clamp(content, minHeight, maxHeight);
 }
 
 // Bottom of the Source Control pane, i.e. where the Graph view's header begins.
 int scmSectionEnd(const Layout &l) { return scmContentTop(l) + scmPaneHeight(l); }
+
+// The 4 px sash between the Changes and Graph panes (SplitView horizontal
+// sash); the Graph header starts below it.
+int scmGraphTop(const Layout &l) { return scmSectionEnd(l) + S(g_theme.splitSashWidth); }
+
+RECT scmSashRect(const Layout &l) {
+    const int top = scmSectionEnd(l);
+    const int bottom = scmGraphTop(l);
+    return RECT{l.sidebar.left, top, l.sidebar.right, bottom};
+}
 
 // The change rows' viewport (scrollable when the list is longer than the pane).
 int scmRowsViewportHeight(const Layout &l) {
@@ -7188,11 +7289,25 @@ void paintViewPaneHeader(const RECT &header, const RECT &pane, const std::wstrin
         RECT action{left, header.top + (height - box) / 2, left + box,
                     header.top + (height - box) / 2 + box};
         actions->push_back(TitleAction{icon, action});
-        if (showActions && hovered) {
+        if (showActions && !collapsed && hovered) {
             paintIconAction(action, icon, rectContains(action, g_mousePoint));
         }
         left += box + gap;
     }
+}
+
+// The Explorer container's pane sashes. VS Code's SplitView gives each sash a
+// 4 px hit area with a 1 px separator line; hovering (or dragging) swaps the
+// line for the focusBorder colour so the handle is visible (sash.css /
+// splitview.ts). Painted over the pane's own background so the seam does not
+// show the editor colour.
+void paintSidebarPaneSash(const RECT &sash, bool active) {
+    if (sash.right <= sash.left || sash.bottom <= sash.top) return;
+    fillRect(sash, g_theme.sideBarBackground);
+    const int middleY = (sash.top + sash.bottom) / 2;
+    RECT line{sash.left, active ? middleY - S(1) : sash.bottom - 1, sash.right,
+              active ? middleY + S(1) : sash.bottom};
+    fillRect(line, active ? g_theme.focusBorder : g_theme.border);
 }
 
 // ---------------------------------------------------------------- Outline view
@@ -7254,19 +7369,20 @@ void paintOutlinePane(const Layout &l) {
     if (l.outlineHeader.bottom <= l.outlineHeader.top) return;
     fillRect(l.outlineHeader, g_theme.sideBarBackground);
     fillRect(l.outlineBody, g_theme.sideBarBackground);
-    fillRect(l.outlineSash, g_theme.sideBarBackground);
-    RECT sashLine{l.outlineSash.left, l.outlineSash.bottom - 1, l.outlineSash.right,
-                  l.outlineSash.bottom};
-    fillRect(sashLine, g_theme.border);
+    paintSidebarPaneSash(l.outlineSash, g_outlineSashHover || g_explorerSashDrag == 1);
     paintViewPaneHeader(l.outlineHeader, l.outlineBody, nc::T(nc::Str::Outline),
-                        {"collapse-all", "expand-all"}, &g_outlineActions, true);
+                        {"collapse-all", "expand-all"}, &g_outlineActions, true,
+                        g_outlinePaneCollapsed);
+    g_outlineRowRects.clear();
+    g_outlineTwistyRects.clear();
+    g_outlineHeaderRect = l.outlineHeader;
+    g_outlineBodyRect = l.outlineBody;
+    if (g_outlinePaneCollapsed) return;
 
     const int rowHeight = S(g_theme.listRowHeight);
     const int top = l.outlineBody.top;
     const int first = rowHeight > 0 ? g_outlineScroll / rowHeight : 0;
     const int offset = rowHeight > 0 ? g_outlineScroll % rowHeight : 0;
-    g_outlineRowRects.clear();
-    g_outlineTwistyRects.clear();
     int y = top - offset;
     const bool focused = GetFocus() == g_main;
     for (int row = first; row < static_cast<int>(g_outlineRows.size()); ++row) {
@@ -7389,10 +7505,7 @@ void paintTimelinePane(const Layout &l) {
     if (l.timelineHeader.bottom <= l.timelineHeader.top) return;
     fillRect(l.timelineHeader, g_theme.sideBarBackground);
     fillRect(l.timelineBody, g_theme.sideBarBackground);
-    fillRect(l.timelineSash, g_theme.sideBarBackground);
-    RECT sashLine{l.timelineSash.left, l.timelineSash.bottom - 1, l.timelineSash.right,
-                  l.timelineSash.bottom};
-    fillRect(sashLine, g_theme.border);
+    paintSidebarPaneSash(l.timelineSash, g_timelineSashHover || g_explorerSashDrag == 2);
     paintViewPaneHeader(l.timelineHeader, l.timelineBody, nc::T(nc::Str::Timeline),
                         {"refresh"}, &g_timelineActions, true, g_timelineCollapsed);
     g_timelineRowRects.clear();
@@ -7488,6 +7601,11 @@ void paintTimelinePane(const Layout &l) {
 // Paints the input row, the Commit button row and the change groups; returns the
 // bottom of the pane (where the Graph view's header starts).
 int paintScmBody(const Layout &l) {
+    if (g_scmPaneCollapsed) {
+        g_scmRowBoxes.clear();
+        if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
+        return scmSectionEnd(l);
+    }
     const int rowLeft = l.sidebar.left + S(g_theme.scmInputLeftPadding);
     const int rowRight = l.sidebar.right - S(g_theme.graphContentPaddingRight);
     const int inputHeight = scmInputRowHeight();
@@ -7769,16 +7887,19 @@ void paintSourceControlSidebar(const Layout &l) {
     const RECT changesBody{l.sidebar.left, changesHeader.top + headerHeight, l.sidebar.right,
                            l.sidebar.bottom};
     paintViewPaneHeader(changesHeader, changesBody, nc::T(nc::Str::Changes),
-                        {"list-flat", "collapse-all", "more"}, &g_scmPaneActions, true);
+                        {"list-flat", "collapse-all", "more"}, &g_scmPaneActions, true,
+                        g_scmPaneCollapsed);
 
     const int paneBottom = paintScmBody(l);
-    if (paneBottom + headerHeight >= l.sidebar.bottom) return;
+    if (paneBottom + S(g_theme.splitSashWidth) + headerHeight >= l.sidebar.bottom) {
+        if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
+        return;
+    }
 
-    // The Graph view starts where the Source Control pane ends; a 1 px separator
-    // marks the pane boundary (modern split-view, paneview.ts).
-    RECT separator{l.sidebar.left, paneBottom - 1, l.sidebar.right, paneBottom};
-    fillRect(separator, g_theme.border);
-    paintGraphPane(l, paneBottom, &g_graphPaneActions, &g_graphBodyRect);
+    // A 4 px split-view sash marks the boundary between Changes and Graph, the
+    // same handle the Explorer's panes use.
+    paintSidebarPaneSash(scmSashRect(l), g_scmSashHover || g_scmSashDrag);
+    paintGraphPane(l, scmGraphTop(l), &g_graphPaneActions, &g_graphBodyRect);
 }
 
 // ------------------------------------------------------- graph pane helpers
@@ -7841,39 +7962,44 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
         return true;
     }
 
-    // "Changes" pane header: collapse all groups.
-    for (const TitleAction &action : g_scmPaneActions) {
-        if (!rectContains(action.box, pt)) continue;
-        if (!rightClick && !std::strcmp(action.icon, "more")) {
-            gitUi::showMenu(action.box);
+    // "Changes" pane header: collapse all groups (actions are hidden while the
+    // pane itself is collapsed).
+    if (!g_scmPaneCollapsed) {
+        for (const TitleAction &action : g_scmPaneActions) {
+            if (!rectContains(action.box, pt)) continue;
+            if (!rightClick && !std::strcmp(action.icon, "more")) {
+                gitUi::showMenu(action.box);
+                return true;
+            }
+            if (!rightClick) {
+                const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
+                g_scm.setStagedCollapsed(collapse);
+                g_scm.setChangesCollapsed(collapse);
+                InvalidateRect(g_main, nullptr, FALSE);
+            }
             return true;
         }
-        if (!rightClick) {
-            const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
-            g_scm.setStagedCollapsed(collapse);
-            g_scm.setChangesCollapsed(collapse);
-            InvalidateRect(g_main, nullptr, FALSE);
-        }
-        return true;
     }
 
     // "Graph" pane header: go to current / refresh.
-    for (size_t i = 0; i < g_graphPaneActions.size(); ++i) {
-        if (!rectContains(g_graphPaneActions[i].box, pt)) continue;
-        if (!rightClick) {
-            if (i == 0) {
-                const int current = g_gitGraph.currentRow();
-                if (current >= 0) {
-                    g_gitGraph.select(current);
-                    revealGraphRow(current);
+    if (!g_graphCollapsed) {
+        for (size_t i = 0; i < g_graphPaneActions.size(); ++i) {
+            if (!rectContains(g_graphPaneActions[i].box, pt)) continue;
+            if (!rightClick) {
+                if (i == 0) {
+                    const int current = g_gitGraph.currentRow();
+                    if (current >= 0) {
+                        g_gitGraph.select(current);
+                        revealGraphRow(current);
+                    }
+                    InvalidateRect(g_main, nullptr, TRUE);
+                    focusShellForGraph();
+                } else {
+                    refreshSourceControlView();
                 }
-                InvalidateRect(g_main, nullptr, TRUE);
-                focusShellForGraph();
-            } else {
-                refreshSourceControlView();
             }
+            return true;
         }
-        return true;
     }
 
     // A click on the "Graph" header itself toggles the pane.
@@ -7888,10 +8014,11 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
     }
     if (rectContains(g_scmHeaderRect, pt)) {
         if (!rightClick) {
-            const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
-            g_scm.setStagedCollapsed(collapse);
-            g_scm.setChangesCollapsed(collapse);
+            // paneview.ts: the pane header toggles the view; the twisty in it
+            // shows the state. The commit box returns when it expands again.
+            g_scmPaneCollapsed = !g_scmPaneCollapsed;
             InvalidateRect(g_main, nullptr, FALSE);
+            layoutChildren();
         }
         return true;
     }
@@ -9587,7 +9714,7 @@ void paintSidebarScrollbar(const Layout &l) {
             thumbs.push_back(Thumb{scmTop, scmViewport, scmRowsContentHeight(), g_scmScroll});
         }
         if (!g_graphCollapsed) {
-            const int graphTop = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+            const int graphTop = scmGraphTop(l) + S(g_theme.paneHeaderHeight);
             const int graphViewport = std::max(0, static_cast<int>(l.sidebar.bottom - graphTop));
             if (graphContentHeight() > graphViewport && graphViewport > 0) {
                 thumbs.push_back(Thumb{graphTop, graphViewport, graphContentHeight(),
@@ -10453,6 +10580,16 @@ void paint() {
 
 void layoutChildren() {
     Layout l = computeLayout(g_main);
+
+    // With the side bar hidden there is no shell paint for its band (its rect
+    // is zero-width), so the child EDITs must be hidden here or they stay
+    // floating over the editor. This is what the activity-bar toggle relies on
+    // now that it only hides the side bar part.
+    if (!g_sidebarVisible) {
+        if (g_extensionSearchEdit) ShowWindow(g_extensionSearchEdit, SW_HIDE);
+        if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
+        searchHideEdits();
+    }
 
     // The Extensions view's search field is placed here, never from the paint path.
     // Moving a child EDIT while the shell paints makes it repaint itself over the
@@ -17345,6 +17482,215 @@ void animCheckProbe() {
     PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+// --panes-check: see the flag's comment. Every interaction is sent as a real
+// WM_LBUTTONDOWN/WM_MOUSEMOVE/WM_LBUTTONUP so the same hit tests a click uses
+// are exercised (sending them directly avoids needing a foreground window).
+void panesCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring path = std::wstring(module) + L"\\panes-check.txt";
+
+    auto click = [](int x, int y) {
+        SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+        SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    };
+    auto paintNow = [] {
+        InvalidateRect(g_main, nullptr, FALSE);
+        UpdateWindow(g_main);
+    };
+
+    g_sidebarVisible = true;
+    g_activityIndex = 0;
+    g_showingResults = false;
+    g_outlinePaneCollapsed = false;
+    g_outlineHeight = 0;
+    g_timelineHeight = 0;
+    g_timelineCollapsed = false;
+    g_outlineCollapsed.clear();
+    g_lspSymbols.clear();
+    {
+        nc::LspSymbol root;
+        root.name = "Root";
+        root.kind = 5;
+        root.depth = 0;
+        g_lspSymbols.push_back(root);
+        nc::LspSymbol child;
+        child.name = "Child";
+        child.kind = 6;
+        child.depth = 1;
+        child.line = 1;
+        g_lspSymbols.push_back(child);
+    }
+    rebuildOutlineRows();
+    layoutChildren();
+    paintNow();
+
+    Layout before = computeLayout(g_main);
+    const int outlineInitial = static_cast<int>(before.outlineBody.bottom - before.outlineBody.top);
+    const int timelineInitial = static_cast<int>(before.timelineBody.bottom - before.timelineBody.top);
+
+    // --- Outline header collapses the pane; a second click expands it --------
+    const int headerX = before.outlineHeader.left + S(120);
+    const int headerY = (before.outlineHeader.top + before.outlineHeader.bottom) / 2;
+    click(headerX, headerY);
+    Layout collapsed = computeLayout(g_main);
+    const bool headerStayed = collapsed.outlineHeader.bottom > collapsed.outlineHeader.top;
+    const bool bodyHidden = collapsed.outlineBody.bottom == collapsed.outlineBody.top;
+    click(headerX, (collapsed.outlineHeader.top + collapsed.outlineHeader.bottom) / 2);
+    Layout expanded = computeLayout(g_main);
+    const bool bodyBack = expanded.outlineBody.bottom > expanded.outlineBody.top;
+
+    // --- Outline symbol twisty folds the child out of the flattened rows ------
+    rebuildOutlineRows();
+    layoutChildren();
+    paintNow();
+    const size_t rowsBefore = g_outlineRows.size();
+    bool twistyFold = false;
+    bool twistyUnfold = false;
+    if (!g_outlineTwistyRects.empty()) {
+        const RECT twisty = g_outlineTwistyRects.front();
+        const POINT p{(twisty.left + twisty.right) / 2, (twisty.top + twisty.bottom) / 2};
+        click(p.x, p.y);
+        twistyFold = g_outlineRows.size() < rowsBefore;
+        paintNow();
+        if (!g_outlineTwistyRects.empty()) {
+            const RECT again = g_outlineTwistyRects.front();
+            click((again.left + again.right) / 2, (again.top + again.bottom) / 2);
+            twistyUnfold = g_outlineRows.size() == rowsBefore;
+        }
+    }
+
+    // --- Tree | Outline sash drags: the tree gives the Outline 40 px ----------
+    layoutChildren();
+    paintNow();
+    Layout l = computeLayout(g_main);
+    const int outlineStart = static_cast<int>(l.outlineBody.bottom - l.outlineBody.top);
+    const int x = l.outlineSash.left + S(1);
+    int y = (l.outlineSash.top + l.outlineSash.bottom) / 2;
+    SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    SendMessageW(g_main, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, y - S(40)));
+    SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(x, y - S(40)));
+    Layout dragged = computeLayout(g_main);
+    const int outlineDragged =
+        static_cast<int>(dragged.outlineBody.bottom - dragged.outlineBody.top);
+
+    // --- Outline | Timeline sash drags: Timeline grows into Outline ------------
+    layoutChildren();
+    paintNow();
+    l = computeLayout(g_main);
+    const int timelineStart = static_cast<int>(l.timelineBody.bottom - l.timelineBody.top);
+    const int outlineBeforeTimeline =
+        static_cast<int>(l.outlineBody.bottom - l.outlineBody.top);
+    const int x2 = l.timelineSash.left + S(1);
+    y = (l.timelineSash.top + l.timelineSash.bottom) / 2;
+    SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x2, y));
+    SendMessageW(g_main, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x2, y - S(30)));
+    SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(x2, y - S(30)));
+    Layout timelineDragged = computeLayout(g_main);
+    const int timelineAfter =
+        static_cast<int>(timelineDragged.timelineBody.bottom - timelineDragged.timelineBody.top);
+    const int outlineAfterTimeline =
+        static_cast<int>(timelineDragged.outlineBody.bottom - timelineDragged.outlineBody.top);
+
+    // --- Source Control: Changes header collapses the pane, sash resizes ------
+    g_activityIndex = 2;
+    g_sidebarVisible = true;
+    g_graphCollapsed = false;
+    g_scmPaneCollapsed = false;
+    g_scmPaneUserHeight = 0;
+    layoutChildren();
+    paintNow();
+    Layout scmLayout = computeLayout(g_main);
+    const int changesInitial = scmPaneHeight(scmLayout);
+    const int changesHeaderX = scmLayout.sidebar.left + S(120);
+    const int changesHeaderY =
+        (g_scmHeaderRect.top + g_scmHeaderRect.bottom) / 2;
+    click(changesHeaderX, changesHeaderY);
+    const bool changesCollapsed = g_scmPaneCollapsed && scmPaneHeight(scmLayout) == 0;
+    Layout scmCollapsedLayout = computeLayout(g_main);
+    const bool graphStillThere =
+        scmCollapsedLayout.sidebar.bottom > scmGraphTop(scmCollapsedLayout) + S(g_theme.paneHeaderHeight);
+    click(changesHeaderX, changesHeaderY);
+    const bool changesExpanded = !g_scmPaneCollapsed;
+    layoutChildren();
+    paintNow();
+    const RECT scmSash = scmSashRect(computeLayout(g_main));
+    const int sx = scmSash.left + S(1);
+    const int sy = (scmSash.top + scmSash.bottom) / 2;
+    SendMessageW(g_main, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(sx, sy));
+    SendMessageW(g_main, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(sx, sy - S(30)));
+    SendMessageW(g_main, WM_LBUTTONUP, 0, MAKELPARAM(sx, sy - S(30)));
+    const int changesAfterDrag = scmPaneHeight(computeLayout(g_main));
+
+    // --- Activity bar: active icon hides the side bar, any icon shows it ------
+    g_activityIndex = 0;
+    g_showingResults = false;
+    g_sidebarVisible = true;
+    layoutChildren();
+    paintNow();
+    Layout bar = computeLayout(g_main);
+    const int actionSize = S(g_theme.activityBarActionSize);
+    const int iconX = (bar.activityBar.left + bar.activityBar.right) / 2;
+    const int icon0Y = bar.activityBar.top + actionSize / 2;
+    click(iconX, icon0Y);
+    const bool hiddenOnActive = !g_sidebarVisible;
+    Layout hiddenLayout = computeLayout(g_main);
+    const bool barStays =
+        hiddenLayout.activityBar.right - hiddenLayout.activityBar.left ==
+        S(g_theme.activityBarWidth);
+    click(iconX, icon0Y + actionSize);
+    const bool shownOnClick = g_sidebarVisible;
+    const bool switchedView = g_activityIndex == 1 && g_showingResults;
+    click(iconX, icon0Y + actionSize);
+    const bool hiddenAgain = !g_sidebarVisible;
+
+    // --- Gear is at the bottom, not in the top view group ---------------------
+    g_sidebarVisible = true;
+    layoutChildren();
+    Layout gearLayout = computeLayout(g_main);
+    const ActivityHit gearHit = activityActionAt(
+        gearLayout, POINT{iconX, gearLayout.activityBar.bottom - actionSize / 2});
+    const ActivityHit topSix = activityActionAt(
+        gearLayout, POINT{iconX, gearLayout.activityBar.top + 5 * actionSize + actionSize / 2});
+
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+        std::fprintf(file,
+                     "outline_header_collapse=%d header_stayed=%d body_hidden=%d body_back=%d "
+                     "outline_h=%d\n",
+                     bodyHidden && bodyBack ? 1 : 0, headerStayed ? 1 : 0, bodyHidden ? 1 : 0,
+                     bodyBack ? 1 : 0, outlineInitial);
+        std::fprintf(file, "outline_twisty_fold=%d unfold=%d rows=%zu\n",
+                     twistyFold ? 1 : 0, twistyUnfold ? 1 : 0, rowsBefore);
+        std::fprintf(file,
+                     "outline_sash_drag=%d before=%d after=%d timeline_sash_drag=%d "
+                     "timeline_before=%d timeline_after=%d outline_before=%d outline_after=%d\n",
+                     outlineDragged == outlineStart + S(40) ? 1 : 0, outlineStart, outlineDragged,
+                     timelineAfter == timelineStart + S(30) ? 1 : 0, timelineStart, timelineAfter,
+                     outlineBeforeTimeline, outlineAfterTimeline);
+        std::fprintf(file,
+                     "activity_hide_active=%d bar_stays_visible=%d show_on_click=%d "
+                     "switch_view=%d hide_again=%d\n",
+                     hiddenOnActive ? 1 : 0, barStays ? 1 : 0, shownOnClick ? 1 : 0,
+                     switchedView ? 1 : 0, hiddenAgain ? 1 : 0);
+        std::fprintf(file,
+                     "scm_header_collapse=%d graph_still_there=%d scm_sash_drag=%d before=%d "
+                     "after=%d\n",
+                     changesCollapsed && changesExpanded ? 1 : 0, graphStillThere ? 1 : 0,
+                     changesAfterDrag == changesInitial + S(30) ? 1 : 0, changesInitial,
+                     changesAfterDrag);
+        std::fprintf(file, "gear_bottom_action=%d top_sixth_action=%d\n",
+                     static_cast<int>(gearHit.action) == static_cast<int>(ActivityAction::Manage)
+                         ? 1
+                         : 0,
+                     static_cast<int>(topSix.action) == static_cast<int>(ActivityAction::Chat) ? 1
+                                                                                              : 0);
+        std::fclose(file);
+    }
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // ---------------------------------------------------------------- accelerators
 
 int tabIndexForEditor(HWND editor) {
@@ -17435,7 +17781,7 @@ TouchTargetState &touchStateFor(HWND hwnd) {
 int shellTouchSurface(POINT pt, const Layout &layout) {
     if (g_showWelcome || !PtInRect(&layout.sidebar, pt)) return kTouchSurfaceNone;
     if (g_activityIndex == 2 && !g_graphCollapsed) {
-        const int graphTop = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
+        const int graphTop = scmGraphTop(layout) + S(g_theme.paneHeaderHeight);
         if (pt.y >= graphTop) return kTouchSurfaceGraph;
     }
     return kTouchSurfaceList;
@@ -22686,7 +23032,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     GetCursorPos(&cursor);
                     ScreenToClient(hwnd, &cursor);
                     const Layout l = computeLayout(hwnd);
-                    const int graphTop = scmSectionEnd(l) + S(g_theme.paneHeaderHeight);
+                    const int graphTop = scmGraphTop(l) + S(g_theme.paneHeaderHeight);
                     const int index =
                         (cursor.y - graphTop + g_graphScroll) / std::max(1, graphRowHeight());
                     if (PtInRect(&l.sidebar, cursor) && cursor.y >= graphTop &&
@@ -24069,6 +24415,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool sideSashChanged = g_sideBarSashHover;
             const bool chatSashChanged = g_chatSashHover;
             const bool splitSashChanged = g_splitSashHover;
+            const bool explorerSashChanged = g_outlineSashHover || g_timelineSashHover;
+            const bool scmSashChanged = g_scmSashHover;
 
             if (tabChanged) {
                 startTabHoverAnim(-1, false, g_hoverTab, g_hoverTabClose);
@@ -24122,11 +24470,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_sideBarSashHover = false;
             g_chatSashHover = false;
             g_splitSashHover = false;
+            g_outlineSashHover = false;
+            g_timelineSashHover = false;
+            g_scmSashHover = false;
             g_mousePoint = POINT{-1, -1};
 
             if (menuChanged || tabChanged || actChanged || statusChanged || breadChanged ||
                 edScrollChanged || sideScrollChanged || minimapChanged || sideChanged ||
-                panelSashChanged || sideSashChanged || chatSashChanged || splitSashChanged) {
+                panelSashChanged || sideSashChanged || chatSashChanged || splitSashChanged ||
+                explorerSashChanged || scmSashChanged) {
                 const Layout leaveLayout = computeLayout(hwnd);
                 if (menuChanged) InvalidateRect(hwnd, &leaveLayout.menuBar, FALSE);
                 if (tabChanged) {
@@ -24146,6 +24498,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (panelSashChanged) InvalidateRect(hwnd, &leaveLayout.panelSash, FALSE);
                 if (sideSashChanged) InvalidateRect(hwnd, &leaveLayout.sidebarSash, FALSE);
                 if (chatSashChanged) InvalidateRect(hwnd, &leaveLayout.chatSash, FALSE);
+                if (explorerSashChanged) {
+                    InvalidateRect(hwnd, &leaveLayout.outlineSash, FALSE);
+                    InvalidateRect(hwnd, &leaveLayout.timelineSash, FALSE);
+                }
+                if (scmSashChanged) InvalidateRect(hwnd, &leaveLayout.sidebar, FALSE);
                 if (splitSashChanged && g_split) InvalidateRect(hwnd, &leaveLayout.splitter, FALSE);
             }
             return 0;
@@ -24199,6 +24556,45 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  0);
                     InvalidateRect(hwnd, &dragged.minimap, FALSE);
                 }
+                return 0;
+            }
+            if (g_scmSashDrag) {
+                const int dy = pt.y - g_scmSashDragStartY;
+                const int wanted = g_scmSashDragStartHeight - dy;
+                g_scmPaneUserHeight = std::max(0, wanted);
+                if (wanted > 0) g_scmPaneCollapsed = false;
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (g_explorerSashDrag != 0) {
+                const int dy = pt.y - g_explorerSashDragStartY;
+                const int minTree = S(g_theme.listRowHeight) * 2;
+                if (g_explorerSashDrag == 1) {
+                    // Tree | Outline: the tree absorbs the change, Timeline stays.
+                    const int maxOutline =
+                        std::max(0, g_explorerSashDragFlex -
+                                        g_explorerSashDragStartTimeline - minTree);
+                    const int newOutline = std::clamp(
+                        g_explorerSashDragStartOutline - dy, 0, maxOutline);
+                    g_outlineHeight = newOutline;
+                    g_timelineHeight = g_explorerSashDragStartTimeline;
+                    if (newOutline > 0) g_outlinePaneCollapsed = false;
+                } else {
+                    // Outline | Timeline: the two swap height, the tree stays.
+                    int total = g_explorerSashDragStartOutline +
+                                g_explorerSashDragStartTimeline;
+                    if (total == 0) total = std::max(0, g_explorerSashDragFlex - minTree);
+                    const int newTimeline = std::clamp(
+                        g_explorerSashDragStartTimeline - dy, 0, total);
+                    const int newOutline = std::max(0, total - newTimeline);
+                    g_timelineHeight = newTimeline;
+                    g_outlineHeight = newOutline;
+                    if (newTimeline > 0) g_timelineCollapsed = false;
+                    if (newOutline > 0) g_outlinePaneCollapsed = false;
+                }
+                layoutChildren();
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             if (g_sashDrag != 0) {
@@ -24312,9 +24708,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             int activityHover = -1;
             if (PtInRect(&layout.activityBar, pt)) {
-                const int index = (pt.y - layout.activityBar.top) /
-                                  S(g_theme.activityBarActionSize);
-                if (index >= 0 && index < 6) activityHover = index;
+                const ActivityHit hit = activityActionAt(layout, pt);
+                if (hit.action != ActivityAction::None) activityHover = hit.index;
             }
             if (activityHover != g_hoverActivity) {
                 startActivityHoverAnim(activityHover, g_hoverActivity);
@@ -24408,6 +24803,33 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, &layout.panelSash, FALSE);
             }
             const bool overSideSash = PtInRect(&layout.sidebarSash, pt) != 0;
+            const bool explorerPanes = g_sidebarVisible && g_activityIndex == 0 && !g_showingResults;
+            const bool overOutlineSash = explorerPanes && PtInRect(&layout.outlineSash, pt) != 0;
+            const bool overTimelineSash = explorerPanes && PtInRect(&layout.timelineSash, pt) != 0;
+            if (overOutlineSash != g_outlineSashHover ||
+                overTimelineSash != g_timelineSashHover) {
+                g_outlineSashHover = overOutlineSash;
+                g_timelineSashHover = overTimelineSash;
+                InvalidateRect(hwnd, &layout.outlineSash, FALSE);
+                InvalidateRect(hwnd, &layout.timelineSash, FALSE);
+            }
+            // The Explorer's tree|Outline and Outline|Timeline dividers are
+            // horizontal handles (SplitView orientation VERTICAL).
+            if (overOutlineSash || overTimelineSash) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            }
+            const RECT scmSash = g_sidebarVisible && g_activityIndex == 2
+                                     ? scmSashRect(layout)
+                                     : RECT{};
+            const bool overScmSash =
+                scmSash.bottom > scmSash.top &&
+                layout.sidebar.bottom > scmSash.bottom + S(g_theme.paneHeaderHeight) &&
+                PtInRect(&scmSash, pt) != 0;
+            if (overScmSash != g_scmSashHover) {
+                g_scmSashHover = overScmSash;
+                InvalidateRect(hwnd, &scmSash, FALSE);
+            }
+            if (overScmSash) SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
             const bool overChatSash = g_chatVisible && PtInRect(&layout.chatSash, pt) != 0;
             const bool overSplitSash = g_split && PtInRect(&layout.splitter, pt) != 0;
             if (overSideSash != g_sideBarSashHover || overChatSash != g_chatSashHover) {
@@ -24503,7 +24925,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             InvalidateRect(hwnd, &layout.sidebar, FALSE);
                         }
                         // Graph rows start below the SCM block, not below the pane header.
-                        const int graphTop = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
+                        const int graphTop = scmGraphTop(layout) + S(g_theme.paneHeaderHeight);
                         if (!g_graphCollapsed && hoverGraphAction < 0 && scmRowHover < 0 &&
                             pt.y >= graphTop) {
                             const int index = (pt.y - graphTop + g_graphScroll) / graphRowHeight();
@@ -24672,6 +25094,39 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         extensionRefreshAll();
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+
+            // Explorer container sashes: tree | Outline and Outline | Timeline.
+            // Drag to resize the panes; the handle is the same 4 px band VS
+            // Code's SplitView uses.
+            if (g_sidebarVisible && g_activityIndex == 0 && !g_showingResults &&
+                (PtInRect(&layout.outlineSash, pt) || PtInRect(&layout.timelineSash, pt))) {
+                const bool outlineSplit = PtInRect(&layout.outlineSash, pt) != 0;
+                g_explorerSashDrag = outlineSplit ? 1 : 2;
+                g_explorerSashDragStartY = pt.y;
+                g_explorerSashDragStartOutline = layout.outlineBody.bottom - layout.outlineBody.top;
+                g_explorerSashDragStartTimeline =
+                    layout.timelineBody.bottom - layout.timelineBody.top;
+                const int treeHeight =
+                    std::max(0, static_cast<int>(layout.outlineSash.top -
+                                                 (layout.sidebar.top + S(g_theme.titleBarHeight))));
+                g_explorerSashDragFlex =
+                    treeHeight + g_explorerSashDragStartOutline + g_explorerSashDragStartTimeline;
+                SetCapture(hwnd);
+                return 0;
+            }
+            // Source Control Changes | Graph sash.
+            if (g_sidebarVisible && g_activityIndex == 2) {
+                const RECT scmSash = scmSashRect(layout);
+                if (scmSash.bottom > scmSash.top &&
+                    layout.sidebar.bottom > scmSash.bottom + S(g_theme.paneHeaderHeight) &&
+                    PtInRect(&scmSash, pt)) {
+                    g_scmSashDrag = true;
+                    g_scmSashDragStartY = pt.y;
+                    g_scmSashDragStartHeight = scmPaneHeight(layout);
+                    SetCapture(hwnd);
                     return 0;
                 }
             }
@@ -25042,11 +25497,29 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     case ActivityAction::SourceControl:
                         // Source Control: the sidebar hosts the Graph view, like VS
                         // Code's Source Control container (Ctrl+Shift+G).
-                        showSourceControlView(false);
-                        focusShellForGraph();
+                        if (g_sidebarVisible && g_activityIndex == 2) {
+                            // workbench.activityBar.iconClickBehavior defaults to
+                            // 'toggle': clicking the active container hides the
+                            // side bar part (paneCompositeBar.ts).
+                            g_sidebarVisible = false;
+                            layoutChildren();
+                            InvalidateRect(hwnd, nullptr, TRUE);
+                        } else {
+                            g_sidebarVisible = true;
+                            showSourceControlView(false);
+                            focusShellForGraph();
+                        }
                         break;
                     case ActivityAction::View: {
                         const int index = hit.index;
+                        if (g_sidebarVisible && g_activityIndex == index) {
+                            g_sidebarVisible = false;
+                            layoutChildren();
+                            InvalidateRect(hwnd, nullptr, TRUE);
+                            break;
+                        }
+                        // A hidden side bar comes back on any container click.
+                        g_sidebarVisible = true;
                         g_activityIndex = index;
                         if (index == 0) {
                             g_showingResults = false;
@@ -25059,7 +25532,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             if (!g_marketLoaded && !g_marketLoading) extensionRefreshMarket();
                         }
                         if (index < 2) SetFocus(g_editor);
-                        InvalidateRect(hwnd, nullptr, FALSE);
+                        layoutChildren();
+                        InvalidateRect(hwnd, nullptr, TRUE);
                         break;
                     }
                 }
@@ -25078,7 +25552,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (scmHandleClick(layout, pt, false)) return 0;
                 if (!g_graphCollapsed) {
                     const int rowHeight = graphRowHeight();
-                    const int top = scmSectionEnd(layout) + S(g_theme.paneHeaderHeight);
+                    const int top = scmGraphTop(layout) + S(g_theme.paneHeaderHeight);
                     if (pt.y >= top) {
                         const int index = (pt.y - top + g_graphScroll) / rowHeight;
                         if (index >= 0 && index < static_cast<int>(g_gitGraph.rows().size())) {
@@ -25104,7 +25578,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_activityIndex == 0 && !g_showingResults &&
                     layout.timelineHeader.bottom > layout.timelineHeader.top) {
                     if (PtInRect(&layout.timelineHeader, pt)) {
-                        if (!g_timelineActions.empty() &&
+                        if (!g_timelineCollapsed && !g_timelineActions.empty() &&
                             rectContains(g_timelineActions[0].box, pt)) {
                             refreshTimeline();
                         } else {
@@ -25139,7 +25613,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (g_activityIndex == 0 && !g_showingResults &&
                     layout.outlineHeader.bottom > layout.outlineHeader.top) {
                     if (PtInRect(&layout.outlineHeader, pt)) {
-                        if (g_outlineActions.size() >= 2) {
+                        // paneview.ts: clicking the header toggles the view;
+                        // the header actions only exist while it is expanded.
+                        bool ranAction = false;
+                        if (!g_outlinePaneCollapsed && g_outlineActions.size() >= 2) {
                             if (rectContains(g_outlineActions[0].box, pt)) {
                                 for (int i = 0; i < static_cast<int>(g_lspSymbols.size()); ++i) {
                                     if (outlineHasChildren(i)) {
@@ -25149,15 +25626,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 }
                                 rebuildOutlineRows();
                                 InvalidateRect(hwnd, &layout.outlineBody, FALSE);
+                                ranAction = true;
                             } else if (rectContains(g_outlineActions[1].box, pt)) {
                                 g_outlineCollapsed.clear();
                                 rebuildOutlineRows();
                                 InvalidateRect(hwnd, &layout.outlineBody, FALSE);
+                                ranAction = true;
                             }
+                        }
+                        if (!ranAction) {
+                            g_outlinePaneCollapsed = !g_outlinePaneCollapsed;
+                            rebuildOutlineRows();
+                            layoutChildren();
+                            InvalidateRect(g_main, nullptr, FALSE);
                         }
                         return 0;
                     }
-                    if (PtInRect(&layout.outlineSash, pt)) return 0;
                     if (PtInRect(&layout.outlineBody, pt)) {
                         const int rowHeight = S(g_theme.listRowHeight);
                         const int row = (pt.y - layout.outlineBody.top + g_outlineScroll) /
@@ -25314,6 +25798,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (g_scmSashDrag) {
+                g_scmSashDrag = false;
+                ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                const Layout after = computeLayout(hwnd);
+                InvalidateRect(hwnd, &after.sidebar, FALSE);
+                return 0;
+            }
+            if (g_explorerSashDrag != 0) {
+                g_explorerSashDrag = 0;
+                ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                const Layout after = computeLayout(hwnd);
+                InvalidateRect(hwnd, &after.outlineSash, FALSE);
+                InvalidateRect(hwnd, &after.timelineSash, FALSE);
+                return 0;
+            }
             if (g_sashDrag != 0) {
                 g_sashDrag = 0;
                 ReleaseCapture();
@@ -25417,13 +25918,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CAPTURECHANGED:
             g_terminalSashDrag = false;
             g_sashDrag = 0;
+            g_explorerSashDrag = 0;
+            g_scmSashDrag = false;
             if (g_tabDrag.index >= 0) {
                 g_tabDrag = TabDragState{};
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         case WM_SETCURSOR:
-            if (g_terminalSashHover && LOWORD(lParam) == HTCLIENT) {
+            if ((g_terminalSashHover || g_outlineSashHover || g_timelineSashHover ||
+                 g_scmSashHover) &&
+                LOWORD(lParam) == HTCLIENT) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
                 return TRUE;
             }
@@ -27129,6 +27634,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_rendererCheck = true;
                 } else if (arg == L"--anim-check") {
                     g_animCheck = true;
+                } else if (arg == L"--panes-check") {
+                    g_panesCheck = true;
                 } else if (arg == L"--session-check") {
                     g_sessionCheck = true;
                 } else if (arg == L"--explorer-check") {
@@ -28668,6 +29175,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     }
 
     if (g_animCheck) animCheckProbe();
+    if (g_panesCheck) panesCheckProbe();
 
     int result = runMessageLoop();
 
