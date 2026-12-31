@@ -14514,6 +14514,7 @@ void openRecentFolder() {
         if (!PathIsDirectoryW(folder.c_str())) continue;
         rows.push_back({folder, "folder", [folder] {
             g_rootDir = folder;
+            g_terminal.setWorkingDirectory(folder);
             if (!g_sessionDisabled) nc::rememberRecentFolder(folder);
             g_welcomeRecentsLoaded = false;
             if (g_welcomeTipShown) {
@@ -20646,6 +20647,7 @@ void openWorkspaceFolder(const std::wstring &path) {
     if (path.empty()) return;
 
     g_rootDir = path;
+    g_terminal.setWorkingDirectory(path);
     g_terminal.appendOutput(L"NightCode", L"Opened workspace: " + path);
     {
         nc::Settings fresh;
@@ -21115,6 +21117,7 @@ bool ensureTerminalPanel() {
     if (g_terminal.hwnd()) return true;
     if (!g_terminal.create(g_main)) return false;
     g_terminal.setTheme(g_theme);
+    g_terminal.setWorkingDirectory(g_rootDir);
     g_terminal.setProblemCount(g_diagnosticErrors, g_diagnosticWarnings);
     // The panel owns its own chrome, so the few actions that belong to the
     // shell (hide, maximize) travel back through this callback.

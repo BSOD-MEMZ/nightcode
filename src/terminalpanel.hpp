@@ -78,6 +78,13 @@ public:
     bool maximized() const { return maximized_; }
     HWND hwnd() const { return window_; }
 
+    // Sets the starting directory for every session started from now on. The
+    // shell panel is given the opened workspace folder by the shell; when the
+    // folder changes, sessions started afterwards use the new folder and an
+    // untouched session is respawned there (see restartIdleSessionsInWorkingDirectory).
+    void setWorkingDirectory(const std::wstring &path);
+    const std::wstring &workingDirectory() const { return workingDirectory_; }
+
     // Recomputes the grid size for the current client rect and forwards it to
     // every session (ConPTY receives a real resize).
     void ensureSize();
@@ -158,6 +165,10 @@ private:
         std::wstring title;
         const char *icon = "terminal";
         bool started = false;
+        // True after the session's first character/command was sent. Used to
+        // decide whether a workspace change may respawn it in the new folder.
+        bool receivedInput = false;
+        int profileIndex = 0;
         int viewOffset = 0;  // lines scrolled up from the live end
         // Selection in absolute line/column coordinates.
         bool hasSelection = false;
@@ -229,6 +240,10 @@ private:
     void ensureProfiles();
     void startSession(Session &session);
     void startSession(Session &session, const Profile &profile);
+    // Restarts sessions the user has not typed into yet, so a terminal opened
+    // before the workspace folder was chosen follows the folder instead of
+    // sitting in NightCode's own build directory.
+    void restartIdleSessionsInWorkingDirectory();
     void showNewTerminalMenu();
     void stopSession(Session &session);
     void setActiveSession(int index);
@@ -278,6 +293,7 @@ private:
     HWND edit_ = nullptr;
     Theme theme_;
     ActionHandler actionHandler_;
+    std::wstring workingDirectory_;
 
     bool visible_ = false;
     bool maximized_ = false;
@@ -335,6 +351,19 @@ private:
     HFONT countFont_ = nullptr;
     HFONT monoFont_ = nullptr;
     HFONT boldMonoFont_ = nullptr;
+    // Fallback faces for glyphs Consolas does not contain (CJK, box drawing,
+    // symbols, astral emoji). `ranges` is the face's BMP coverage; astral code
+    // points are assigned by block instead.
+    struct FontCoverage {
+        HFONT normal = nullptr;
+        HFONT bold = nullptr;
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        bool cjk = false;
+        bool emoji = false;
+    };
+    FontCoverage monoCoverage_;
+    std::vector<FontCoverage> fallbackFonts_;
+    HFONT fontForCodepoint(uint32_t codepoint, bool bold) const;
     HDC memDC_ = nullptr;
     HBITMAP memBitmap_ = nullptr;
     HGDIOBJ memOld_ = nullptr;

@@ -105,6 +105,56 @@ std::string wideToUtf8(const std::wstring &text) {
     return out;
 }
 
+void appendCodepoint(std::wstring &text, uint32_t cp) {
+    if (cp <= 0xFFFF) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+        text.push_back(static_cast<wchar_t>(cp));
+        return;
+    }
+    if (cp > 0x10FFFF) cp = 0xFFFD;
+    cp -= 0x10000;
+    text.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
+    text.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+}
+
+using FontRange = std::pair<uint32_t, uint32_t>;
+
+bool coverageContains(const std::vector<FontRange> &ranges, uint32_t cp) {
+    if (ranges.empty()) return false;
+    auto it = std::upper_bound(ranges.begin(), ranges.end(), cp,
+                               [](uint32_t value, const FontRange &range) {
+                                   return value < range.first;
+                               });
+    if (it == ranges.begin()) return false;
+    --it;
+    return cp >= it->first && cp <= it->second;
+}
+
+// GDI reports coverage for the face actually selected. Consolas answers
+// "missing" for CJK, so those cells get a real CJK face instead of relying on
+// font-linking, and astral code points are handled by block in the renderer.
+std::vector<FontRange> fontCoverage(HDC dc, HFONT font) {
+    std::vector<FontRange> result;
+    if (!dc || !font) return result;
+    HGDIOBJ previous = SelectObject(dc, font);
+    const DWORD bytes = GetFontUnicodeRanges(dc, nullptr);
+    if (bytes > 0) {
+        std::vector<unsigned char> storage(bytes);
+        GLYPHSET *set = reinterpret_cast<GLYPHSET *>(storage.data());
+        if (GetFontUnicodeRanges(dc, set) > 0) {
+            result.reserve(set->cRanges);
+            for (DWORD i = 0; i < set->cRanges; ++i) {
+                const uint32_t first = set->ranges[i].wcLow;
+                if (set->ranges[i].cGlyphs == 0) continue;
+                result.emplace_back(first, first + set->ranges[i].cGlyphs - 1);
+            }
+        }
+    }
+    SelectObject(dc, previous);
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
 std::wstring upperCase(std::wstring text) {
     if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
     return text;
@@ -129,6 +179,18 @@ std::wstring trimTitle(const std::wstring &title) {
 }
 
 // ---- shell profile discovery (VS Code's Windows defaults) ----------------
+std::wstring userHomeDirectory() {
+    wchar_t value[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"USERPROFILE", value, MAX_PATH) > 0) return value;
+    wchar_t drive[MAX_PATH]{};
+    wchar_t path[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"HOMEDRIVE", drive, MAX_PATH) > 0 &&
+        GetEnvironmentVariableW(L"HOMEPATH", path, MAX_PATH) > 0) {
+        return std::wstring(drive) + path;
+    }
+    return {};
+}
+
 bool fileExists(const std::wstring &path) {
     if (path.empty()) return false;
     const DWORD attributes = GetFileAttributesW(path.c_str());
@@ -369,6 +431,12 @@ void TerminalPanel::destroyFonts() {
             *font = nullptr;
         }
     }
+    for (FontCoverage &fallback : fallbackFonts_) {
+        if (fallback.normal) DeleteObject(fallback.normal);
+        if (fallback.bold) DeleteObject(fallback.bold);
+    }
+    fallbackFonts_.clear();
+    monoCoverage_ = FontCoverage{};
 }
 
 void TerminalPanel::ensureFonts() {
@@ -394,6 +462,31 @@ void TerminalPanel::ensureFonts() {
     // a grid; every drawing coordinate is an integer multiple of these.
     HDC dc = GetDC(window_);
     if (dc) {
+        monoCoverage_.normal = monoFont_;
+        monoCoverage_.bold = boldMonoFont_;
+        monoCoverage_.ranges = fontCoverage(dc, monoFont_);
+        auto addFallback = [&](const wchar_t *family, bool cjk, bool emoji) {
+            FontCoverage fallback;
+            fallback.normal = make(theme_.editorFontSizePx, FW_NORMAL, family,
+                                   DEFAULT_PITCH | FF_DONTCARE);
+            fallback.bold = make(theme_.editorFontSizePx, FW_BOLD, family,
+                                 DEFAULT_PITCH | FF_DONTCARE);
+            fallback.ranges = fontCoverage(dc, fallback.normal);
+            fallback.cjk = cjk;
+            fallback.emoji = emoji;
+            if (fallback.ranges.empty()) {
+                if (fallback.normal) DeleteObject(fallback.normal);
+                if (fallback.bold) DeleteObject(fallback.bold);
+                return;
+            }
+            fallbackFonts_.push_back(std::move(fallback));
+        };
+        addFallback(L"Microsoft YaHei UI", true, false);
+        addFallback(L"SimSun", true, false);
+        addFallback(L"Segoe UI Symbol", false, false);
+        addFallback(L"Segoe UI Emoji", false, true);
+        addFallback(L"Segoe UI", false, false);
+
         HGDIOBJ previous = SelectObject(dc, monoFont_);
         TEXTMETRICW metrics{};
         GetTextMetricsW(dc, &metrics);
@@ -404,6 +497,44 @@ void TerminalPanel::ensureFonts() {
         SelectObject(dc, previous);
         ReleaseDC(window_, dc);
     }
+}
+
+// Picks the face for one code point. ASCII stays on Consolas (the grid's
+// monospace face); other BMP glyphs use the first fallback whose reported
+// coverage contains them. Astral code points are not in GDI's BMP ranges, so
+// they are routed by block: CJK extension planes, emoji, then symbol faces.
+HFONT TerminalPanel::fontForCodepoint(uint32_t codepoint, bool bold) const {
+    if (codepoint >= 0x20 && codepoint < 0x7F) return bold ? boldMonoFont_ : monoFont_;
+    if (codepoint <= 0xFFFF) {
+        if (coverageContains(monoCoverage_.ranges, codepoint)) {
+            return bold ? boldMonoFont_ : monoFont_;
+        }
+        for (const FontCoverage &fallback : fallbackFonts_) {
+            if (!coverageContains(fallback.ranges, codepoint)) continue;
+            HFONT font = bold && fallback.bold ? fallback.bold : fallback.normal;
+            if (font) return font;
+        }
+        return bold ? boldMonoFont_ : monoFont_;
+    }
+    if (codepoint >= 0x20000 && codepoint <= 0x3FFFD) {
+        for (const FontCoverage &fallback : fallbackFonts_) {
+            if (fallback.cjk && fallback.normal) return fallback.normal;
+        }
+    }
+    if (codepoint >= 0x1F000 && codepoint <= 0x1FAFF) {
+        for (const FontCoverage &fallback : fallbackFonts_) {
+            if (fallback.emoji && fallback.normal) return fallback.normal;
+        }
+    }
+    // Other astral blocks (mathematical alphanumerics, symbols) live in the
+    // proportional symbol/UI faces rather than in the CJK first fallback.
+    for (const FontCoverage &fallback : fallbackFonts_) {
+        if (!fallback.emoji && !fallback.cjk && fallback.normal) return fallback.normal;
+    }
+    for (const FontCoverage &fallback : fallbackFonts_) {
+        if (!fallback.emoji && fallback.normal) return fallback.normal;
+    }
+    return bold ? boldMonoFont_ : monoFont_;
 }
 
 void TerminalPanel::setTheme(const Theme &theme) {
@@ -874,22 +1005,60 @@ void TerminalPanel::ensureProfiles() {
     defaultProfile_ = 0;
 }
 
+void TerminalPanel::setWorkingDirectory(const std::wstring &path) {
+    const std::wstring next = path.empty() ? userHomeDirectory() : path;
+    if (next == workingDirectory_) return;
+    workingDirectory_ = next;
+    restartIdleSessionsInWorkingDirectory();
+}
+
+// The terminal panel can be opened before the user opens a workspace folder
+// (and the shell window is not reloaded the way VS Code reloads a window), so
+// an untouched terminal would otherwise stay in NightCode's own directory.
+// A shell with no input yet is safe to respawn in the new folder; one the user
+// is already driving is left alone, because killing a running build/REPL would
+// be worse than a stale prompt.
+void TerminalPanel::restartIdleSessionsInWorkingDirectory() {
+    if (!window_ || sessions_.empty()) return;
+    ensureProfiles();
+    if (profiles_.empty()) return;
+    bool restarted = false;
+    for (auto &session : sessions_) {
+        if (!session || !session->terminal || session->receivedInput) continue;
+        const int profileIndex = std::clamp(
+            session->profileIndex, 0, static_cast<int>(profiles_.size()) - 1);
+        stopSession(*session);
+        startSession(*session, profiles_[static_cast<size_t>(profileIndex)]);
+        session->profileIndex = profileIndex;
+        restarted = true;
+    }
+    if (restarted) {
+        updateFindGeometry();
+        if (findOpen_) refreshFindMatches();
+        InvalidateRect(window_, nullptr, TRUE);
+    }
+}
+
 void TerminalPanel::startSession(Session &session) {
     ensureProfiles();
     if (!profiles_.empty()) startSession(session, profiles_[static_cast<size_t>(defaultProfile_)]);
+    session.profileIndex = defaultProfile_;
 }
 
 void TerminalPanel::startSession(Session &session, const Profile &profile) {
     session.terminal = std::make_unique<Terminal>();
     session.title = profile.name;
     session.icon = profile.icon;
+    session.receivedInput = false;
     if (!Terminal::available()) {
         session.started = false;
         return;
     }
     const int columns = std::max(20, gridColumns_);
     const int rows = std::max(5, gridRows_);
-    session.started = session.terminal->start(columns, rows, profile.command);
+    const std::wstring directory =
+        workingDirectory_.empty() ? userHomeDirectory() : workingDirectory_;
+    session.started = session.terminal->start(columns, rows, profile.command, directory);
     session.viewOffset = 0;
     session.bytesAtStart = 0;
     session.hasSelection = false;
@@ -934,6 +1103,7 @@ void TerminalPanel::newSessionWithProfile(int profileIndex) {
     ensureSize();
     startSession(*sessions_[static_cast<size_t>(activeSession_)],
                  profiles_[static_cast<size_t>(profileIndex)]);
+    sessions_[static_cast<size_t>(activeSession_)]->profileIndex = profileIndex;
     ensureSize();
     updateFindGeometry();
     if (findOpen_) refreshFindMatches();
@@ -1131,11 +1301,11 @@ unsigned long TerminalPanel::sessionReadError(int index) const {
 std::wstring TerminalPanel::sessionDetail(int index) const {
     if (index < 0 || index >= static_cast<int>(sessions_.size())) return {};
     const Session &session = *sessions_[static_cast<size_t>(index)];
-    if (!session.terminal) return L"start=0x0 resizes=0";
-    wchar_t buffer[96]{};
-    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, L"start=%dx%d resizes=%d",
+    if (!session.terminal) return L"start=0x0 resizes=0 cwd=";
+    wchar_t buffer[512]{};
+    _snwprintf_s(buffer, std::size(buffer), _TRUNCATE, L"start=%dx%d resizes=%d cwd=%ls",
                  session.terminal->startColumns(), session.terminal->startRows(),
-                 session.terminal->resizeCount());
+                 session.terminal->resizeCount(), session.terminal->workingDirectory().c_str());
     return buffer;
 }
 
@@ -1615,8 +1785,26 @@ void TerminalPanel::paintTerminal(HDC dc, const Bounds &bounds) {
         }
     }
 
-    // 4. Text: one pass, switching font and colour per run.
+    // 4. Text. ASCII stays on Consolas and is drawn a run at a time; wide
+    // glyphs, combining marks and astral code points are drawn cell by cell at
+    // their exact column with a fallback face, because their advance width is
+    // not the monospace cell width.
+    auto cellColour = [this](const TermCell &cell) {
+        if (cell.fgTrue) {
+            return RGB((cell.trueFg >> 16) & 0xFF, (cell.trueFg >> 8) & 0xFF, cell.trueFg & 0xFF);
+        }
+        if (cell.foreground == 16) return toColor(theme_.terminalForeground);
+        return color256(cell.foreground);
+    };
+    auto drawUnderline = [this, dc](int x, int width, int y, COLORREF colour) {
+        RECT lineRect{x, y + cellHeight_ - px(2), x + width,
+                      y + cellHeight_ - px(2) + std::max(1, px(1))};
+        HBRUSH brush = CreateSolidBrush(colour);
+        FillRect(dc, &lineRect, brush);
+        DeleteObject(brush);
+    };
     HGDIOBJ previous = SelectObject(dc, monoFont_);
+    std::wstring glyph;
     std::wstring run;
     for (int row = 0; row < rows; ++row) {
         const int line = top + row;
@@ -1625,67 +1813,87 @@ void TerminalPanel::paintTerminal(HDC dc, const Bounds &bounds) {
         int column = 0;
         while (column < columns) {
             const TermCell &cell = screen.lineCell(line, column);
-            const bool defaultColour = (cell.foreground == 16 && !cell.fgTrue);
-            const COLORREF colour =
-                cell.fgTrue ? RGB((cell.trueFg >> 16) & 0xFF, (cell.trueFg >> 8) & 0xFF,
-                                  cell.trueFg & 0xFF)
-                            : (defaultColour ? toColor(theme_.terminalForeground)
-                                             : color256(cell.foreground));
+            if (cell.width == 0) {  // right half of a wide glyph, already drawn
+                ++column;
+                continue;
+            }
+            const COLORREF colour = cellColour(cell);
             const bool bold = cell.bold;
             const bool underline = cell.underline;
-            const int start = column;
-            run.clear();
-            while (column < columns) {
-                const TermCell &next = screen.lineCell(line, column);
-                const bool nextDefault = (next.foreground == 16 && !next.fgTrue);
-                const COLORREF nextColour =
-                    next.fgTrue ? RGB((next.trueFg >> 16) & 0xFF, (next.trueFg >> 8) & 0xFF,
-                                      next.trueFg & 0xFF)
-                                : (nextDefault ? toColor(theme_.terminalForeground)
-                                               : color256(next.foreground));
-                if (nextColour != colour || next.bold != bold || next.underline != underline) {
-                    break;
+            const bool ascii = cell.width == 1 && cell.combining == 0 &&
+                               cell.codepoint >= 0x20 && cell.codepoint < 0x7F;
+            if (ascii) {
+                const int start = column;
+                run.clear();
+                while (column < columns) {
+                    const TermCell &next = screen.lineCell(line, column);
+                    if (next.width != 1 || next.combining != 0 || next.codepoint < 0x20 ||
+                        next.codepoint >= 0x7F || cellColour(next) != colour ||
+                        next.bold != bold || next.underline != underline) {
+                        break;
+                    }
+                    run.push_back(static_cast<wchar_t>(next.codepoint));
+                    ++column;
                 }
-                uint32_t codepoint = next.codepoint;
-                if (codepoint == 0 || codepoint > 0xFFFF) codepoint = L' ';
-                run.push_back(static_cast<wchar_t>(codepoint));
-                ++column;
+                const size_t last = run.find_last_not_of(L' ');
+                if (last == std::wstring::npos) continue;
+                const int x = left + start * cellWidth_;
+                SelectObject(dc, bold && boldMonoFont_ ? boldMonoFont_ : monoFont_);
+                SetTextColor(dc, colour);
+                TextOutW(dc, x, y, run.c_str(), static_cast<int>(run.size()));
+                if (underline) drawUnderline(x, static_cast<int>(run.size()) * cellWidth_, y, colour);
+                continue;
             }
-            if (run.empty()) continue;
-            const size_t last = run.find_last_not_of(L' ');
-            if (last == std::wstring::npos) continue;
-            const int x = left + start * cellWidth_;
-            SelectObject(dc, bold && boldMonoFont_ ? boldMonoFont_ : monoFont_);
-            SetTextColor(dc, colour);
-            TextOutW(dc, x, y, run.c_str(), static_cast<int>(run.size()));
-            if (underline) {
-                RECT lineRect{x, y + cellHeight_ - px(2),
-                              x + static_cast<int>(run.size()) * cellWidth_,
-                              y + cellHeight_ - px(2) + std::max(1, px(1))};
-                HBRUSH brush = CreateSolidBrush(colour);
-                FillRect(dc, &lineRect, brush);
-                DeleteObject(brush);
+
+            uint32_t codepoint = cell.codepoint == 0 ? static_cast<uint32_t>(L' ') : cell.codepoint;
+            const int cells = std::max(1, static_cast<int>(cell.width));
+            if (codepoint != L' ' || cell.combining != 0) {
+                glyph.clear();
+                appendCodepoint(glyph, codepoint);
+                if (cell.combining != 0) appendCodepoint(glyph, cell.combining);
+                const int x = left + column * cellWidth_;
+                const int width = cells * cellWidth_;
+                HFONT font = fontForCodepoint(cell.codepoint, bold);
+                SelectObject(dc, font ? font : monoFont_);
+                SetTextColor(dc, colour);
+                RECT clip{x, y, x + width, y + cellHeight_};
+                ExtTextOutW(dc, x, y, ETO_CLIPPED, &clip, glyph.c_str(),
+                            static_cast<UINT>(glyph.size()), nullptr);
+                if (underline) drawUnderline(x, width, y, colour);
             }
+            column += cells;
         }
     }
 
     // 5. Cursor. A filled block like xterm, hollow when the panel lost focus.
-    if (session->viewOffset == 0 && screen.cursorVisible() && top + screen.cursorRow() < total) {
+    if (session->viewOffset == 0 && screen.cursorVisible() && top + screen.cursorRow() < total &&
+        columns > 0) {
         const int row = screen.cursorRow();
-        const int column = screen.cursorColumn();
+        // A line that just filled the last column leaves the cursor at
+        // ``columns`` until the next glyph arrives (pending wrap); draw it on
+        // the last cell instead of outside the grid.
+        const int column = std::clamp(screen.cursorColumn(), 0, columns - 1);
+        const TermCell &cursorCell = screen.lineCell(top + row, column);
+        const int cursorCells =
+            (cursorCell.width == 2 && column + 1 < columns) ? 2 : 1;
         RECT caret{left + column * cellWidth_, topY + row * cellHeight_,
-                   left + (column + 1) * cellWidth_, topY + (row + 1) * cellHeight_};
+                   left + (column + cursorCells) * cellWidth_, topY + (row + 1) * cellHeight_};
         const bool focused = GetFocus() == window_;
         if (focused) {
             HBRUSH brush = CreateSolidBrush(toColor(theme_.terminalForeground));
             FillRect(dc, &caret, brush);
             DeleteObject(brush);
-            const TermCell &cell = screen.lineCell(top + row, column);
-            if (cell.codepoint > L' ' && cell.codepoint <= 0xFFFF) {
-                SelectObject(dc, monoFont_);
+            if (cursorCell.width != 0 &&
+                (cursorCell.codepoint > L' ' || cursorCell.combining != 0)) {
+                glyph.clear();
+                appendCodepoint(glyph, cursorCell.codepoint);
+                if (cursorCell.combining != 0) appendCodepoint(glyph, cursorCell.combining);
+                HFONT font = fontForCodepoint(cursorCell.codepoint, false);
+                SelectObject(dc, font ? font : monoFont_);
                 SetTextColor(dc, toColor(theme_.panelBackground));
-                wchar_t ch = static_cast<wchar_t>(cell.codepoint);
-                TextOutW(dc, caret.left, caret.top, &ch, 1);
+                RECT clip = caret;
+                ExtTextOutW(dc, caret.left, caret.top, ETO_CLIPPED, &clip, glyph.c_str(),
+                            static_cast<UINT>(glyph.size()), nullptr);
             }
         } else {
             HBRUSH brush = CreateSolidBrush(toColor(theme_.terminalForeground));
@@ -1942,21 +2150,28 @@ void TerminalPanel::refreshFindMatches() {
         }
         for (int line = 0; line < screen.totalLines() && static_cast<int>(matches_.size()) < limit;
              ++line) {
-            const std::wstring text = screen.lineText(line);
+            std::vector<int> columnStart, columnEnd;
+            const std::wstring text = screen.lineText(line, &columnStart, &columnEnd);
             if (text.empty()) continue;
+            auto cellRange = [&](int start, int end) {
+                // A match spans whole glyphs: take the leading column of its
+                // first code unit and the trailing column of its last one.
+                return Match{line, columnStart[static_cast<size_t>(start)],
+                             columnEnd[static_cast<size_t>(end - 1)]};
+            };
             if (regex_ && usableRegex) {
                 for (std::wsregex_iterator it(text.begin(), text.end(), expression), end;
                      it != end; ++it) {
-                    Match match{line, static_cast<int>(it->position()),
-                                static_cast<int>(it->position() + it->length())};
-                    if (match.end <= match.start) continue;
+                    const int start = static_cast<int>(it->position());
+                    const int finish = start + static_cast<int>(it->length());
+                    if (finish <= start) continue;
                     if (wholeWord_ &&
-                        ((match.start > 0 && isWordChar(text[match.start - 1])) ||
-                         (match.end < static_cast<int>(text.size()) &&
-                          isWordChar(text[match.end])))) {
+                        ((start > 0 && isWordChar(text[static_cast<size_t>(start - 1)])) ||
+                         (finish < static_cast<int>(text.size()) &&
+                          isWordChar(text[static_cast<size_t>(finish)])))) {
                         continue;
                     }
-                    matches_.push_back(match);
+                    matches_.push_back(cellRange(start, finish));
                     if (static_cast<int>(matches_.size()) >= limit) break;
                 }
             } else {
@@ -1969,13 +2184,14 @@ void TerminalPanel::refreshFindMatches() {
                 for (size_t position = haystack.find(needle); position != std::wstring::npos;
                      position = haystack.find(needle, position + 1)) {
                     const int start = static_cast<int>(position);
-                    const int end = start + static_cast<int>(needle.size());
+                    const int finish = start + static_cast<int>(needle.size());
                     if (wholeWord_ &&
-                        ((start > 0 && isWordChar(text[start - 1])) ||
-                         (end < static_cast<int>(text.size()) && isWordChar(text[end])))) {
+                        ((start > 0 && isWordChar(text[static_cast<size_t>(start - 1)])) ||
+                         (finish < static_cast<int>(text.size()) &&
+                          isWordChar(text[static_cast<size_t>(finish)])))) {
                         continue;
                     }
-                    matches_.push_back(Match{line, start, end});
+                    matches_.push_back(cellRange(start, finish));
                     if (static_cast<int>(matches_.size()) >= limit) break;
                     if (position + 1 >= haystack.size()) break;
                 }
@@ -2083,21 +2299,40 @@ void TerminalPanel::selectWordAt(int line, int column) {
     Session *session = active();
     if (!session || !session->terminal) return;
     const VtScreen &screen = session->terminal->screen();
-    const std::wstring text = screen.lineText(line);
-    if (text.empty()) return;
-    int start = std::clamp(column, 0, static_cast<int>(text.size()) - 1);
-    if (start > 0 && !isWordChar(text[static_cast<size_t>(start)])) {
+    const int columns = screen.columns();
+    if (columns <= 0) return;
+    auto wordAt = [&screen, line, columns](int c) {
+        const TermCell &cell = screen.lineCell(line, c);
+        if (cell.width == 0 || cell.codepoint == 0 || cell.codepoint > 0xFFFF) return false;
+        return isWordChar(static_cast<wchar_t>(cell.codepoint));
+    };
+    int start = std::clamp(column, 0, columns - 1);
+    if (screen.lineCell(line, start).width == 0 && start > 0) --start;  // click on the right half
+    if (!wordAt(start) && start > 0) {
         // Clicking just past a word should select that word.
         --start;
+        if (screen.lineCell(line, start).width == 0 && start > 0) --start;
     }
-    if (!isWordChar(text[static_cast<size_t>(start)])) {
+    if (!wordAt(start)) {
         session->hasSelection = false;
         return;
     }
     int from = start;
-    int to = start + 1;
-    while (from > 0 && isWordChar(text[static_cast<size_t>(from - 1)])) --from;
-    while (to < static_cast<int>(text.size()) && isWordChar(text[static_cast<size_t>(to)])) ++to;
+    while (from > 0) {
+        int previous = from - 1;
+        if (screen.lineCell(line, previous).width == 0 && previous > 0) --previous;
+        if (!wordAt(previous)) break;
+        from = previous;
+    }
+    int to = start + std::max(1, static_cast<int>(screen.lineCell(line, start).width));
+    while (to < columns) {
+        if (screen.lineCell(line, to).width == 0) {
+            ++to;
+            continue;
+        }
+        if (!wordAt(to)) break;
+        to += std::max(1, static_cast<int>(screen.lineCell(line, to).width));
+    }
     session->selAnchorLine = line;
     session->selAnchorColumn = from;
     session->selFocusLine = line;
@@ -2130,16 +2365,26 @@ std::wstring TerminalPanel::selectionText() const {
         endColumn = screen.columns();
     }
     std::wstring result;
+    const int columns = screen.columns();
     for (int line = startLine; line <= endLine; ++line) {
-        std::wstring text = screen.lineText(line);
-        const int from = std::clamp((line == startLine) ? startColumn : 0, 0,
-                                    static_cast<int>(text.size()));
-        const int to = std::clamp((line == endLine) ? endColumn : static_cast<int>(text.size()),
-                                  0, static_cast<int>(text.size()));
-        if (to > from) result.append(text, static_cast<size_t>(from),
-                                     static_cast<size_t>(to - from));
-        // VS Code copies a line selection as-is; trailing blanks are not part of
-        // it because lineText() already trimmed them.
+        const int from = std::clamp((line == startLine) ? startColumn : 0, 0, columns);
+        const int to = std::clamp((line == endLine) ? endColumn : columns, 0, columns);
+        std::wstring piece;
+        for (int column = 0; column < columns; ++column) {
+            const TermCell &cell = screen.lineCell(line, column);
+            if (cell.width == 0) continue;  // emitted with its left half
+            const int cellCells = std::max(1, static_cast<int>(cell.width));
+            // Include a double-width glyph when either half is selected, so a
+            // drag that starts/ends on its right half still copies the glyph.
+            if (column >= to || column + cellCells <= from) continue;
+            const uint32_t codepoint = cell.codepoint == 0 ? static_cast<uint32_t>(L' ')
+                                                           : cell.codepoint;
+            appendCodepoint(piece, codepoint);
+            if (cell.combining != 0) appendCodepoint(piece, cell.combining);
+        }
+        const size_t last = piece.find_last_not_of(L' ');
+        if (last != std::wstring::npos) piece.resize(last + 1);
+        result += piece;
         if (line != endLine) result.append(L"\r\n");
     }
     return result;
@@ -2198,6 +2443,7 @@ void TerminalPanel::paste() {
 void TerminalPanel::sendText(const std::string &utf8) {
     Session *session = active();
     if (!session || !session->terminal || utf8.empty()) return;
+    session->receivedInput = true;
     session->terminal->write(utf8);
     if (session->viewOffset != 0) {
         session->viewOffset = 0;
@@ -2354,16 +2600,13 @@ void TerminalPanel::keyDown(UINT key, bool ctrl, bool shift, bool alt) {
         }
         return;
     }
-    if (ctrl && !alt && !shift && key == 'V') {
+    if (ctrl && !alt && key == 'V') {
         paste();
         return;
     }
     if (ctrl && !alt && !shift && key == 'F') {
         openFind();
         return;
-    }
-    if (ctrl && !alt && !shift && key == 'A') {
-        return;  // select-all is not a terminal selection in VS Code on Windows
     }
     if (ctrl && !alt && key == VK_END) {
         scrollToBottom();
@@ -2410,6 +2653,36 @@ void TerminalPanel::keyDown(UINT key, bool ctrl, bool shift, bool alt) {
             closeFind();
             return;
         }
+    }
+    // Every other Ctrl+letter goes to the shell as its ASCII control byte.
+    // PSReadLine (Ctrl+R history, Ctrl+A/E line ends, Ctrl+K/U kill, Ctrl+W
+    // word delete, Ctrl+Z undo, ...) and readline-style programs bind these on
+    // the terminal side; swallowing them is why a PowerShell 7 session looked
+    // like it had no completion/history support.
+    if (ctrl && !alt && key >= 'A' && key <= 'Z') {
+        sendText(std::string(1, static_cast<char>(key - 'A' + 1)));
+        return;
+    }
+    if (ctrl && !alt && key == VK_SPACE) {
+        sendText(std::string(1, '\0'));  // Ctrl+Space: PSReadLine menu complete
+        return;
+    }
+    if (ctrl && !alt && key == VK_OEM_4) {
+        sendText("\x1b");  // Ctrl+[ is Escape in readline/PSReadLine
+        return;
+    }
+    if (shift && !ctrl && key == VK_TAB) {
+        sendText("\x1b[Z");  // back-tab
+        return;
+    }
+    // Modified cursor keys are xterm CSI 1;<modifier><direction>; Ctrl+Left/
+    // Right is word movement and Shift+Left/Right extends a PSReadLine
+    // selection. Sending the plain arrow made both look broken.
+    if (key >= VK_LEFT && key <= VK_DOWN && (ctrl || shift) && !alt) {
+        static const char *kArrows[] = {"D", "A", "C", "B"};  // left, up, right, down
+        const int modifier = 1 + (shift ? 1 : 0) + (ctrl ? 4 : 0);
+        sendText(std::string("\x1b[1;") + std::to_string(modifier) + kArrows[key - VK_LEFT]);
+        return;
     }
     switch (key) {
         case VK_RETURN: sendText("\r"); break;

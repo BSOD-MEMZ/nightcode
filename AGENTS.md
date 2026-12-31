@@ -917,12 +917,14 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   active tab first (`tabForNavLocation`) because a diff tab and its editor share the path.
 
 **Terminal (ConPTY)**
-- **ConPTY output needs `STARTF_USESTDHANDLES`; input must NOT be redirected.** With no std
-  handles the child writes to the parent console (`terminal_bytes=0`). With
-  `hStdInput = inputRead` the child and ConPTY race for the same pipe and **every keystroke
-  is lost** (`terminal_input` grew, nothing echoed: this is what made the terminal look
-  "completely unusable"). The working combination is `hStdInput = nullptr` plus stdout/stderr
-  piped.
+- **The pseudo console supplies the child's standard handles; do not hand it ours.** Set
+  `STARTF_USESTDHANDLES` with all three handles `INVALID_HANDLE_VALUE` and create the child
+  with `bInheritHandles = FALSE`. The old "working" combination (`hStdInput = nullptr`,
+  stdout/stderr = the pipe's ConPTY end) made the shell bypass ConPTY: stdout lost every SGR
+  sequence (no colour), and PowerShell saw `[Console]::IsOutputRedirected = True`, which
+  disables PSReadLine prediction/menu completion. It also masked the missing VT handling
+  behind the cooked-erase workaround. `tests/terminal_test.cpp` proves the child reports
+  `IsOutputRedirected = False`; do not switch back to piping the child's stdout.
 - **`chcp 65001` must be on the start command line, not sent as input.** Sending it after the
   banner makes ConPTY re-render the console buffer on the code page change; on Windows 10 that
   re-render is emitted with an empty buffer and the cursor at home, so a fresh terminal came up
@@ -944,6 +946,24 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
 - **The panel needs its own pump timer** (30 ms, timer id 7), armed when it is shown.
 - **`ConPTY` is resized only when the cell count changes**, never on every paint: each resize
   costs a shell redraw (and is suppressed, see above).
+- **Terminal cells have widths.** A wide CJK/fullwidth/emoji glyph is two cells: the lead has
+  `width = 2`, the trailing cell has `width = 0` and the same attributes. `VtScreen::lineText`
+  skips trailing cells, encodes astral code points as surrogate pairs, and (with its optional
+  out-params) maps every UTF-16 unit back to cell columns for find; selection iterates cells,
+  not string indices. Always erase through `clearCell()` and re-`sanitizeRow()` after a row
+  cut/move so no half glyph survives. Incoming UTF-8 is decoded once to a 32-bit code point;
+  `charWidth` is a range table plus `GetStringTypeW` for combining marks.
+- **ConPTY's cooked line editor uses ECH (`CSI n X`) to blank the rest of the prompt row.**
+  Ignoring `X` leaves the old tail of a command visible after Backspace; `CSI P`/`@` are the
+  related delete/insert-cell operations and are implemented too.
+- **The working directory is a parameter of `Terminal::start`.** The panel gets the opened
+  workspace folder from the shell; new sessions start there, and an untouched session is
+  respawned when the folder changes. A session the user has already typed into keeps its
+  cwd (use New Terminal), so opening a folder never kills a running build.
+- **A terminal is a byte input device, not a shortcut surface.** Every unclaimed Ctrl+letter
+  must be forwarded as its ASCII control byte (Ctrl+R history, Ctrl+U/K/W/A/E readline
+  editing, Ctrl+[ as Escape); Ctrl+Space is NUL. PSReadLine's completion and history bindings
+  are on that side. `Tab`/`Shift+Tab` are `\t` and `CSI Z`.
 
 **Touch (WM_TOUCH)**
 - **`RegisterTouchWindow` switches mouse promotion off for that window.** Windows stops
@@ -1192,9 +1212,12 @@ so the cheap path stays an opt-in env var rather than a silent flip.
 - Split sash **is** draggable now (`g_splitRatio`, 120 px minimum per group, double-click
   resets to 50 %); there are still only two groups.
 - Terminal: **no split panes** (`Split Terminal` is not implemented; `+` creates a new
-  session instead), **no shell integration** (title is always `cmd`), **no sixel/alt-screen
-  mouse reporting**, and **no session restore**. Scrollback is 1000 lines per session and is
-  not reflowed when the panel narrows (history is truncated to the new column count).
+  session instead), **no shell integration** (no OSC 633 cwd/command decorations; the tab
+  title comes from the shell's OSC 0/2 title), **no sixel/alt-screen mouse reporting**, and
+  **no session restore**. Scrollback is 1000 lines per session and is not reflowed when the
+  panel narrows (history is truncated to the new column count). A session that has already
+  received input keeps its cwd when the workspace folder changes; new terminals use the new
+  folder.
 - Panel: **Output / Debug Console / Ports are empty placeholders** (Problems is real, backed by
   the active language server's diagnostics). The *terminal* find widget searches with
   `std::wregex` ECMAScript and has no preserve-case/history; the *editor* find widget

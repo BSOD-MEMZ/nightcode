@@ -93,6 +93,86 @@ TermCell blankCell() {
     return cell;
 }
 
+struct CodepointRange {
+    uint32_t first;
+    uint32_t last;
+};
+
+// East Asian Wide / Fullwidth and emoji code points. Combining marks are asked
+// of Windows itself (CT_CTYPE3) below; this table covers the ranges whose
+// display width is two columns. It follows Unicode's EastAsianWidth data for
+// the blocks terminal tools actually emit (CJK, Hangul, fullwidth forms, emoji
+// and the CJK extension planes).
+constexpr CodepointRange kWideRanges[] = {
+    {0x1100, 0x115F},   {0x231A, 0x231B},   {0x2329, 0x232A},   {0x23E9, 0x23EC},
+    {0x23F0, 0x23F0},   {0x23F3, 0x23F3},   {0x25FD, 0x25FE},   {0x2614, 0x2615},
+    {0x2648, 0x2653},   {0x267F, 0x267F},   {0x2693, 0x2693},   {0x26A1, 0x26A1},
+    {0x26AA, 0x26AB},   {0x26BD, 0x26BE},   {0x26C4, 0x26C5},   {0x26CE, 0x26CE},
+    {0x26D4, 0x26D4},   {0x26EA, 0x26EA},   {0x26F2, 0x26F3},   {0x26F5, 0x26F5},
+    {0x26FA, 0x26FA},   {0x26FD, 0x26FD},   {0x2705, 0x2705},   {0x270A, 0x270B},
+    {0x2728, 0x2728},   {0x274C, 0x274C},   {0x274E, 0x274E},   {0x2753, 0x2755},
+    {0x2757, 0x2757},   {0x2795, 0x2797},   {0x27B0, 0x27B0},   {0x27BF, 0x27BF},
+    {0x2B1B, 0x2B1C},   {0x2B50, 0x2B50},   {0x2B55, 0x2B55},   {0x2E80, 0x2E99},
+    {0x2E9B, 0x2EF3},   {0x2F00, 0x2FD5},   {0x2FF0, 0x2FFB},   {0x3000, 0x303E},
+    {0x3041, 0x3096},   {0x3099, 0x30FF},   {0x3105, 0x312F},   {0x3131, 0x318E},
+    {0x3190, 0x31E3},   {0x31F0, 0x321E},   {0x3220, 0x3247},   {0x3250, 0x4DBF},
+    {0x4E00, 0xA48C},   {0xA490, 0xA4C6},   {0xA960, 0xA97C},   {0xAC00, 0xD7A3},
+    {0xD7B0, 0xD7C6},   {0xF900, 0xFAFF},   {0xFE10, 0xFE19},   {0xFE30, 0xFE52},
+    {0xFE54, 0xFE66},   {0xFE68, 0xFE6B},   {0xFF01, 0xFF60},   {0xFFE0, 0xFFE6},
+    {0x16FE0, 0x16FE4}, {0x17000, 0x187F7}, {0x18800, 0x18CD5}, {0x1B000, 0x1B152},
+    {0x1B164, 0x1B167}, {0x1B170, 0x1B2FB}, {0x1F000, 0x1FAFF}, {0x20000, 0x3FFFD},
+};
+
+bool isZeroWidth(uint32_t cp) {
+    if (cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0x2060 || cp == 0xFEFF) return true;
+    if (cp >= 0xFE00 && cp <= 0xFE0F) return true;          // variation selectors
+    if (cp >= 0xE0100 && cp <= 0xE01EF) return true;       // variation selectors supplement
+    return false;
+}
+
+// Approximate wcwidth: returns 0 (combining/zero-width), 1 or 2 columns.
+int codepointWidth(uint32_t cp) {
+    if (cp == 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;
+    if (isZeroWidth(cp)) return 0;
+    for (const CodepointRange &range : kWideRanges) {
+        if (cp >= range.first && cp <= range.last) return 2;
+    }
+    if (cp <= 0xFFFF) {
+        const wchar_t ch = static_cast<wchar_t>(cp);
+        WORD type = 0;
+        if (GetStringTypeW(CT_CTYPE3, &ch, 1, &type) &&
+            (type & (C3_NONSPACING | C3_DIACRITIC | C3_VOWELMARK))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void appendUtf16(std::wstring &text, uint32_t cp) {
+    if (cp <= 0xFFFF) {
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+        text.push_back(static_cast<wchar_t>(cp));
+        return;
+    }
+    if (cp > 0x10FFFF) cp = 0xFFFD;
+    cp -= 0x10000;
+    text.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
+    text.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+}
+
+// After a row is cut, scrolled, or has cells moved inside it, a wide glyph can
+// lose one half. Turn such orphans into blanks so the renderer never draws a
+// trailing cell as text or a cursor over a missing half.
+void sanitizeRow(TermCell *row, int columns) {
+    for (int c = 0; c < columns; ++c) {
+        if (row[c].width == 0) {
+            if (c == 0 || row[c - 1].width != 2) row[c] = blankCell();
+        } else if (row[c].width == 2) {
+            if (c + 1 >= columns || row[c + 1].width != 0) row[c] = blankCell();
+        }
+    }
+}
+
 // OSC payloads are UTF-8; the window title is drawn as UTF-16.
 std::wstring utf8ToWide(const std::string &text) {
     if (text.empty()) return {};
@@ -123,6 +203,7 @@ void VtScreen::resize(int columns, int rows) {
     // a panel at 100 columns and would risk reordering the user's output).
     for (auto &line : history_) {
         line.resize(static_cast<size_t>(nextColumns), blankCell());
+        sanitizeRow(line.data(), nextColumns);
     }
 
     std::vector<TermCell> next(static_cast<size_t>(nextColumns) * nextRows, blankCell());
@@ -133,6 +214,7 @@ void VtScreen::resize(int columns, int rows) {
             next[static_cast<size_t>(r) * nextColumns + c] =
                 cells_[static_cast<size_t>(r) * columns_ + c];
         }
+        sanitizeRow(next.data() + static_cast<size_t>(r) * nextColumns, nextColumns);
     }
     cells_.swap(next);
     columns_ = nextColumns;
@@ -161,21 +243,56 @@ const TermCell &VtScreen::lineCell(int line, int column) const {
     return cells_[static_cast<size_t>(row) * columns_ + column];
 }
 
-std::wstring VtScreen::lineText(int line) const {
-    std::wstring text(static_cast<size_t>(columns_), L' ');
+std::wstring VtScreen::lineText(int line, std::vector<int> *columnStart,
+                                std::vector<int> *columnEnd) const {
+    std::wstring text;
+    text.reserve(static_cast<size_t>(columns_));
+    if (columnStart) columnStart->clear();
+    if (columnEnd) columnEnd->clear();
+    std::vector<int> starts, ends;
     for (int column = 0; column < columns_; ++column) {
-        uint32_t codepoint = lineCell(line, column).codepoint;
+        const TermCell &cell = lineCell(line, column);
+        if (cell.width == 0) continue;  // right half of a wide glyph
+        uint32_t codepoint = cell.codepoint;
         if (codepoint == 0) codepoint = L' ';
-        text[static_cast<size_t>(column)] = static_cast<wchar_t>(codepoint);
+        const size_t before = text.size();
+        appendUtf16(text, codepoint);
+        if (cell.combining != 0) appendUtf16(text, cell.combining);
+        for (size_t i = before; i < text.size(); ++i) {
+            starts.push_back(column);
+            ends.push_back(column + std::max<int>(1, cell.width));
+        }
     }
     const size_t last = text.find_last_not_of(L' ');
-    if (last != std::wstring::npos) text.resize(last + 1);
+    if (last == std::wstring::npos) {
+        text.clear();
+        starts.clear();
+        ends.clear();
+    } else if (last + 1 < text.size()) {
+        text.resize(last + 1);
+        starts.resize(last + 1);
+        ends.resize(last + 1);
+    }
+    if (columnStart) *columnStart = std::move(starts);
+    if (columnEnd) *columnEnd = std::move(ends);
     return text;
 }
 
 void VtScreen::setScrollbackLimit(int lines) {
     scrollbackLimit_ = std::max(0, lines);
     while (static_cast<int>(history_.size()) > scrollbackLimit_) history_.pop_front();
+}
+
+void VtScreen::clearCell(int row, int column) {
+    if (row < 0 || row >= rows_ || column < 0 || column >= columns_) return;
+    const size_t index = static_cast<size_t>(row) * columns_ + column;
+    const uint8_t width = cells_[index].width;
+    if (width == 0 && column > 0) {
+        cells_[static_cast<size_t>(row) * columns_ + column - 1] = blankCell();
+    } else if (width == 2 && column + 1 < columns_) {
+        cells_[static_cast<size_t>(row) * columns_ + column + 1] = blankCell();
+    }
+    cells_[index] = blankCell();
 }
 
 void VtScreen::pushHistoryLine(const TermCell *line) {
@@ -214,6 +331,24 @@ void VtScreen::putCodepoint(uint32_t cp) {
     }
     if (cp < 0x20) return;  // other control characters are ignored
 
+    const int width = codepointWidth(cp);
+    if (width == 0) {
+        // Combining marks belong to the glyph just written; they do not take a
+        // cell and must not advance the cursor.
+        int base = cursorColumn_ - 1;
+        if (base >= 0 && cells_[static_cast<size_t>(cursorRow_) * columns_ + base].width == 0) {
+            --base;
+        }
+        if (base >= 0 && base < columns_) {
+            TermCell &cell = cells_[static_cast<size_t>(cursorRow_) * columns_ + base];
+            if (cell.width != 0 && cell.combining == 0) {
+                cell.combining = cp;
+                dirty_ = true;
+            }
+        }
+        return;
+    }
+
     // The conhost erase repaint paints a single space at the line origin.
     if (eraseArmed_ && erase_.active) {
         if (!erase_.wroteSpace && cp == L' ' && cursorRow_ == erase_.row &&
@@ -224,15 +359,29 @@ void VtScreen::putCodepoint(uint32_t cp) {
         }
     }
 
-    if (cursorColumn_ >= columns_) {
+    if (cursorColumn_ >= columns_ || cursorColumn_ + width > columns_) {
         cursorColumn_ = 0;
         newline();
     }
+    // Replace whole glyphs: overwriting either half of a wide glyph clears both
+    // cells first, and a new wide glyph also clears the cell it will land on.
+    clearCell(cursorRow_, cursorColumn_);
+    if (width == 2 && cursorColumn_ + 1 < columns_) clearCell(cursorRow_, cursorColumn_ + 1);
     dirty_ = true;
     TermCell cell = current_;
     cell.codepoint = cp;
-    cells_[static_cast<size_t>(cursorRow_) * columns_ + cursorColumn_] = cell;
-    ++cursorColumn_;
+    cell.combining = 0;
+    cell.width = static_cast<uint8_t>(width);
+    const size_t index = static_cast<size_t>(cursorRow_) * columns_ + cursorColumn_;
+    cells_[index] = cell;
+    if (width == 2) {
+        TermCell tail = cell;
+        tail.codepoint = 0;
+        tail.combining = 0;
+        tail.width = 0;
+        cells_[index + 1] = tail;
+    }
+    cursorColumn_ += width;
 }
 
 void VtScreen::newline() {
@@ -297,41 +446,65 @@ void VtScreen::finishOsc() {
 
 void VtScreen::eraseInDisplay(int mode) {
     dirty_ = true;
-    auto blankAt = [this](int r, int c) {
-        TermCell blank;
-        blank.foreground = 16;
-        blank.background = 16;
-        cells_[static_cast<size_t>(r) * columns_ + c] = blank;
-    };
     if (mode == 0) {  // cursor to end
-        for (int c = cursorColumn_; c < columns_; ++c) blankAt(cursorRow_, c);
+        for (int c = cursorColumn_; c < columns_; ++c) clearCell(cursorRow_, c);
         for (int r = cursorRow_ + 1; r < rows_; ++r)
-            for (int c = 0; c < columns_; ++c) blankAt(r, c);
+            for (int c = 0; c < columns_; ++c) clearCell(r, c);
     } else if (mode == 1) {  // start to cursor
         for (int r = 0; r < cursorRow_; ++r)
-            for (int c = 0; c < columns_; ++c) blankAt(r, c);
-        for (int c = 0; c <= cursorColumn_ && c < columns_; ++c) blankAt(cursorRow_, c);
+            for (int c = 0; c < columns_; ++c) clearCell(r, c);
+        for (int c = 0; c <= cursorColumn_ && c < columns_; ++c) clearCell(cursorRow_, c);
     } else {  // 2 or 3: everything
         for (int r = 0; r < rows_; ++r)
-            for (int c = 0; c < columns_; ++c) blankAt(r, c);
+            for (int c = 0; c < columns_; ++c) clearCell(r, c);
     }
 }
 
 void VtScreen::eraseInLine(int mode) {
     dirty_ = true;
-    auto blankAt = [this](int c) {
-        TermCell blank;
-        blank.foreground = 16;
-        blank.background = 16;
-        cells_[static_cast<size_t>(cursorRow_) * columns_ + c] = blank;
-    };
     if (mode == 0) {
-        for (int c = cursorColumn_; c < columns_; ++c) blankAt(c);
+        for (int c = cursorColumn_; c < columns_; ++c) clearCell(cursorRow_, c);
     } else if (mode == 1) {
-        for (int c = 0; c <= cursorColumn_ && c < columns_; ++c) blankAt(c);
+        for (int c = 0; c <= cursorColumn_ && c < columns_; ++c) clearCell(cursorRow_, c);
     } else {
-        for (int c = 0; c < columns_; ++c) blankAt(c);
+        for (int c = 0; c < columns_; ++c) clearCell(cursorRow_, c);
     }
+}
+
+// CSI X: blank `count` cells without moving the cursor. This is ECH, which
+// conhost uses instead of painting spaces when it clears the rest of a prompt
+// line (the echo of a cooked command), so ignoring it leaves stale text behind.
+void VtScreen::eraseCharacters(int count) {
+    dirty_ = true;
+    for (int i = 0; i < count && cursorColumn_ + i < columns_; ++i) {
+        clearCell(cursorRow_, cursorColumn_ + i);
+    }
+}
+
+// CSI P: delete cells at the cursor and pull the rest of the row left.
+void VtScreen::deleteCharacters(int count) {
+    count = std::clamp(count, 0, columns_ - cursorColumn_);
+    if (count <= 0) return;
+    dirty_ = true;
+    std::memmove(cells_.data() + static_cast<size_t>(cursorRow_) * columns_ + cursorColumn_,
+                 cells_.data() + static_cast<size_t>(cursorRow_) * columns_ + cursorColumn_ + count,
+                 sizeof(TermCell) * static_cast<size_t>(columns_ - cursorColumn_ - count));
+    for (int c = columns_ - count; c < columns_; ++c) clearCell(cursorRow_, c);
+    sanitizeRow(cells_.data() + static_cast<size_t>(cursorRow_) * columns_, columns_);
+}
+
+// CSI @: insert blank cells at the cursor and push the rest of the row right.
+void VtScreen::insertCharacters(int count) {
+    count = std::clamp(count, 0, columns_ - cursorColumn_);
+    if (count <= 0) return;
+    dirty_ = true;
+    std::memmove(cells_.data() + static_cast<size_t>(cursorRow_) * columns_ + cursorColumn_ + count,
+                 cells_.data() + static_cast<size_t>(cursorRow_) * columns_ + cursorColumn_,
+                 sizeof(TermCell) * static_cast<size_t>(columns_ - cursorColumn_ - count));
+    for (int c = cursorColumn_; c < cursorColumn_ + count; ++c) {
+        cells_[static_cast<size_t>(cursorRow_) * columns_ + c] = blankCell();
+    }
+    sanitizeRow(cells_.data() + static_cast<size_t>(cursorRow_) * columns_, columns_);
 }
 
 void VtScreen::moveCursor(int row, int column) {
@@ -376,10 +549,12 @@ void VtScreen::completeCookedErase() {
     cells_[static_cast<size_t>(erase_.row) * columns_ + erase_.column] = erase_.saved;
 
     const int row = erase_.saveRow;
-    const int column = std::max(0, erase_.saveColumn - 1);
-    if (erase_.saveColumn > 0) {
-        cells_[static_cast<size_t>(row) * columns_ + column] = blankCell();
+    int column = std::max(0, erase_.saveColumn - 1);
+    if (column > 0 &&
+        cells_[static_cast<size_t>(row) * columns_ + column].width == 0) {
+        --column;  // backspace over a double-width glyph lands on its left half
     }
+    if (erase_.saveColumn > 0) clearCell(row, column);
     cursorRow_ = row;
     cursorColumn_ = column;
     dirty_ = true;
@@ -486,6 +661,9 @@ void VtScreen::handleCsi(char final) {
         }
         case 'J': eraseInDisplay(first); break;
         case 'K': eraseInLine(first); break;
+        case 'X': eraseCharacters(std::max(1, first)); break;
+        case 'P': deleteCharacters(std::max(1, first)); break;
+        case '@': insertCharacters(std::max(1, first)); break;
         case 'm': sgr(params_); break;
         case 'h':
         case 'l':
@@ -600,7 +778,8 @@ bool Terminal::available() { return conpty().ok(); }
 
 Terminal::~Terminal() { stop(); }
 
-bool Terminal::start(int columns, int rows, const std::wstring &command) {
+bool Terminal::start(int columns, int rows, const std::wstring &command,
+                     const std::wstring &workingDirectory) {
     if (!available() || running_.load()) return false;
 
     SECURITY_ATTRIBUTES attributes{};
@@ -633,16 +812,17 @@ bool Terminal::start(int columns, int rows, const std::wstring &command) {
 
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
-    // Output must be redirected to the pipe or the child writes to the parent
-    // console (measured: 0 bytes received). Input must NOT be: ConPTY itself
-    // reads the input pipe and feeds the pseudo console, so pointing the child's
-    // stdin at the same pipe made cmd race ConPTY for the bytes and lose every
-    // keystroke (measured: terminal_input grew, output never echoed). Passing a
-    // null stdin is the combination that works.
+    // The pseudo console owns the child's standard handles. Explicitly mark
+    // all three as invalid so CreateProcess does not inherit NightCode's own
+    // handles (a GUI process launched from a shell still has them): otherwise
+    // stdout bypasses ConPTY entirely, which strips SGR colour and makes
+    // PowerShell's host treat its output as redirected, disabling PSReadLine
+    // prediction. INVALID_HANDLE_VALUE means "no standard handle"; the console
+    // handles ConPTY opens replace them.
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = nullptr;
-    startup.StartupInfo.hStdOutput = outputWrite;
-    startup.StartupInfo.hStdError = outputWrite;
+    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
 
     SIZE_T attributeSize = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
@@ -692,9 +872,20 @@ bool Terminal::start(int columns, int rows, const std::wstring &command) {
                                 sizeof(limits));
     }
 
+    // Pass the workspace folder as the shell's starting directory. A folder that
+    // disappeared between the workspace open and the session start would fail
+    // CreateProcess, so fall back to inheritance when it is no longer a
+    // directory.
+    const wchar_t *startDirectory = nullptr;
+    if (!workingDirectory.empty()) {
+        const DWORD attributes = GetFileAttributesW(workingDirectory.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            startDirectory = workingDirectory.c_str();
+        }
+    }
     PROCESS_INFORMATION process{};
-    const BOOL created = CreateProcessW(nullptr, writable.data(), nullptr, nullptr, TRUE,
-                                        EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+    const BOOL created = CreateProcessW(nullptr, writable.data(), nullptr, nullptr, FALSE,
+                                        EXTENDED_STARTUPINFO_PRESENT, nullptr, startDirectory,
                                         &startup.StartupInfo, &process);
     DeleteProcThreadAttributeList(startup.lpAttributeList);
     CloseHandle(inputRead);
@@ -722,6 +913,7 @@ bool Terminal::start(int columns, int rows, const std::wstring &command) {
     screen_.resize(columns, rows);
     startColumns_ = columns;
     startRows_ = rows;
+    workingDirectory_ = startDirectory ? workingDirectory : std::wstring();
     running_.store(true);
     reader_ = std::thread([this] { readerLoop(); });
     return true;

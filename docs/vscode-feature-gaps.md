@@ -167,6 +167,7 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
 | 集成终端、多会话、滚动、鼠标选择、find | 已有 | — | — |
+| 终端颜色 / PSReadLine 补全与历史 / 全角与 emoji / 工作区目录 | **已有**：真正的 ConPTY 控制台句柄、16/256/24-bit SGR、东亚宽字符双格、astral 符号字体回退、Ctrl+字母转发、新终端从工作区启动 | 没有 shell integration（OSC 633 的 cwd/命令装饰） | — |
 | 终端 split / shell integration / session restore / alt-screen | 没有 | 见 AGENTS 终端限制 | P2 |
 | 调试器（Run and Debug） | 没有；Run 菜单故意省略 | 需要 DAP 客户端、断点、变量、调用栈 | 超出当前范围 |
 | 任务（Tasks）/ 问题匹配器 | 没有 | 可以后做 | P2 |

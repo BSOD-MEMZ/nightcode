@@ -8,8 +8,10 @@
 //
 // The interpreter is deliberately a subset: cursor movement, erase, SGR colour
 // (16 + 256 + truecolour), carriage return / newline / backspace / tab, scroll,
-// and it swallows the rest instead of printing escape bytes on screen. It does
-// not implement alternate-screen buffers or mouse reporting yet.
+// East Asian wide cells (one glyph over two columns) and astral code points
+// (stored as UTF-16 surrogate pairs by the renderer). It swallows the rest
+// instead of printing escape bytes on screen. It does not implement
+// alternate-screen buffers or mouse reporting yet.
 #pragma once
 
 #include <windows.h>
@@ -27,8 +29,16 @@ namespace nc {
 
 struct TermCell {
     uint32_t codepoint = L' ';
+    // One combining mark attached to the base code point (0 = none). This is
+    // enough for the common composed Latin/CJK cases without making every cell
+    // carry a heap string; a second mark is dropped.
+    uint32_t combining = 0;
     uint8_t foreground = 7;   // 0-15 palette index, 16 = "use default"
     uint8_t background = 16;  // 16 = "use default" (panel background)
+    // 1 = normal cell, 2 = left half of a double-width glyph, 0 = its right
+    // half. The trailing cell carries the same attributes so backgrounds and
+    // selection rectangles cover the whole glyph.
+    uint8_t width = 1;
     bool bold = false;
     bool underline = false;
     bool fgTrue = false;      // foreground is a 24-bit value in `trueFg`
@@ -72,8 +82,15 @@ public:
     int scrollbackLines() const { return static_cast<int>(history_.size()); }
     int totalLines() const { return scrollbackLines() + rows_; }
     const TermCell &lineCell(int line, int column) const;
-    // Text of a line with trailing blanks removed; NUL cells read as spaces.
-    std::wstring lineText(int line) const;
+    // Text of a line with trailing blanks removed; NUL cells read as spaces,
+    // wide glyphs contribute one code point (not their trailing cell), and
+    // astral characters become surrogate pairs. When `columnStart`/`columnEnd`
+    // are non-null they receive, for every UTF-16 code unit, the first and
+    // past-the-end screen columns of the glyph it came from. The find view uses
+    // that to map a text match back to cell columns (which differ once a line
+    // contains wide glyphs or surrogate pairs).
+    std::wstring lineText(int line, std::vector<int> *columnStart = nullptr,
+                          std::vector<int> *columnEnd = nullptr) const;
     void setScrollbackLimit(int lines);
     int scrollbackLimit() const { return scrollbackLimit_; }
     void clearScrollback() { history_.clear(); }
@@ -107,6 +124,12 @@ private:
     void backspace();
     void tab();
     void scrollUp();
+    // Blanks one cell and, when that cell is half of a double-width glyph, its
+    // partner, so a wide glyph can never be left with a dangling half.
+    void clearCell(int row, int column);
+    void eraseCharacters(int count);
+    void deleteCharacters(int count);
+    void insertCharacters(int count);
     void eraseInDisplay(int mode);
     void eraseInLine(int mode);
     void moveCursor(int row, int column);
@@ -168,7 +191,10 @@ public:
     ~Terminal();
 
     // Spawns `command` (default: %COMSPEC% or cmd.exe) in a ConPTY of the size.
-    bool start(int columns, int rows, const std::wstring &command = std::wstring());
+    // `workingDirectory` is the shell's starting directory; empty inherits the
+    // host process's current directory.
+    bool start(int columns, int rows, const std::wstring &command = std::wstring(),
+               const std::wstring &workingDirectory = std::wstring());
     void stop();
     bool running() const { return running_.load(); }
     // Resizes both the pseudo console (the shell reflows) and the screen.
@@ -200,6 +226,7 @@ public:
     int resizeCount() const { return resizeCount_.load(); }
     int startColumns() const { return startColumns_; }
     int startRows() const { return startRows_; }
+    const std::wstring &workingDirectory() const { return workingDirectory_; }
 
 private:
     void readerLoop();
@@ -219,6 +246,7 @@ private:
     std::atomic<int> resizeCount_{0};
     int startColumns_ = 0;
     int startRows_ = 0;
+    std::wstring workingDirectory_;
     std::string sample_;
 
     std::mutex queueMutex_;

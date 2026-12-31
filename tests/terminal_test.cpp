@@ -126,7 +126,85 @@ int main() {
         check(screen.cell(0, 0).codepoint == L' ', "partial UTF-8 is buffered, not printed");
         screen.feed(text.data() + 2, text.size() - 2);
         check(screen.cell(0, 0).codepoint == 0x4F60, "first character decodes after the rest arrives");
-        check(screen.cell(0, 1).codepoint == 0x597D, "second character decodes");
+        check(screen.cell(0, 1).width == 0, "a CJK character occupies two columns");
+        check(screen.cell(0, 2).codepoint == 0x597D, "second character decodes in the next lead cell");
+        check(screen.cursorColumn() == 4, "two wide characters advance four columns");
+    }
+
+    // ---- East Asian width + terminal line editing ------------------------
+    {
+        nc::VtScreen screen(20, 3);
+        feed(screen, "a你b");
+        check(screen.cell(0, 0).codepoint == L'a', "ASCII before a wide glyph is one cell");
+        check(screen.cell(0, 1).codepoint == 0x4F60, "wide glyph starts at its lead column");
+        check(screen.cell(0, 1).width == 2, "wide glyph marks its lead cell");
+        check(screen.cell(0, 2).width == 0, "wide glyph marks its trailing cell");
+        check(screen.cell(0, 3).codepoint == L'b', "text after a wide glyph starts two columns later");
+        check(screen.cursorColumn() == 4, "cursor accounts for the wide glyph");
+        check(screen.lineText(0) == L"a你b", "lineText emits one code point per wide glyph");
+        // conhost rewrites cells with explicit positions (the path PSReadLine
+        // and cmd use when Backspace is pressed).
+        feed(screen, "\x1b[1;4H \x1b[1;4Hy");
+        check(screen.lineText(0) == L"a你y", "an explicit cell rewrite deletes only the ASCII cell");
+        check(screen.cursorColumn() == 4, "the rewritten glyph keeps the cursor after it");
+    }
+
+    {
+        nc::VtScreen screen(20, 3);
+        feed(screen, "a你b");
+        feed(screen, "\b \by");
+        check(screen.lineText(0) == L"a你y", "ordinary backspace+space echo deletes only the ASCII cell");
+    }
+
+    {
+        nc::VtScreen screen(20, 3);
+        feed(screen, "a你b");
+        feed(screen, "\x1b[1;3H ");  // overwrite the glyph's trailing half
+        check(screen.cell(0, 1).codepoint == L' ', "overwriting a trailing half clears its lead cell");
+        check(screen.cell(0, 3).codepoint == L'b', "the cell after the wide glyph is untouched");
+    }
+
+    {
+        nc::VtScreen screen(5, 2);
+        feed(screen, "abcd你");
+        check(screen.cursorRow() == 1 && screen.cursorColumn() == 2,
+              "a wide glyph that does not fit wraps to the next row");
+        check(screen.lineText(0) == L"abcd", "the wrapped line keeps its short content");
+        check(screen.lineText(1) == L"你", "the wide glyph starts the next line");
+    }
+
+    {
+        nc::VtScreen screen(20, 3);
+        feed(screen, "\xF0\x9F\x9A\x80");  // rocket U+1F680
+        check(screen.cell(0, 0).codepoint == 0x1F680, "astral code point is stored whole");
+        check(screen.cell(0, 0).width == 2, "astral emoji is two cells wide");
+        check(screen.cell(0, 1).width == 0, "astral emoji has a trailing cell");
+        check(screen.cursorColumn() == 2, "astral emoji advances two cells");
+        std::vector<int> starts, ends;
+        const std::wstring text = screen.lineText(0, &starts, &ends);
+        check(text.size() == 2 && text[0] == 0xD83D && text[1] == 0xDE80,
+              "lineText encodes an astral code point as a surrogate pair");
+        check(starts.size() == 2 && starts[0] == 0 && starts[1] == 0, "both code units map to column 0");
+        check(ends.size() == 2 && ends[0] == 2 && ends[1] == 2, "both code units map to column 2");
+    }
+
+    {
+        nc::VtScreen screen(20, 3);
+        feed(screen, "e\xCC\x81");  // e + combining acute
+        check(screen.cell(0, 0).codepoint == L'e', "base character keeps its cell");
+        check(screen.cell(0, 0).combining == 0x301, "combining mark is attached to the base cell");
+        check(screen.cursorColumn() == 1, "combining mark does not advance the cursor");
+        check(screen.lineText(0) == L"e\x0301", "lineText includes the combining mark");
+    }
+
+    {
+        nc::VtScreen screen(10, 3);
+        feed(screen, "abc你");
+        feed(screen, "\x1b[1;2H\x1b[2X");  // ECH two cells starting at column 1
+        check(screen.cell(0, 0).codepoint == L'a', "ECH keeps cells before the cursor");
+        check(screen.cell(0, 1).codepoint == L' ', "ECH blanks the first cell");
+        check(screen.cell(0, 2).codepoint == L' ', "ECH blanks the second cell");
+        check(screen.cell(0, 3).width == 2, "ECH stops before an unrelated wide glyph");
     }
 
     {
@@ -247,6 +325,72 @@ int main() {
         feed(screen, "\x1b]2;another\x1b\\");
         check(screen.title() == L"another", "OSC 2 with ST sets the title too");
         check(screen.titleChanged(), "the second title change is reported");
+    }
+
+    // ---- ConPTY: a real child gets the pseudo console, not NightCode's std handles.
+    {
+        wchar_t systemRoot[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"SystemRoot", systemRoot, MAX_PATH) > 0) {
+            const std::wstring powershell =
+                std::wstring(systemRoot) +
+                L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+            if (GetFileAttributesW(powershell.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                nc::Terminal terminal;
+                const std::wstring command =
+                    L"\"" + powershell +
+                    L"\" -NoLogo -NoProfile -Command \"[Console]::IsOutputRedirected; "
+                    L"Start-Sleep -Milliseconds 250\"";
+                if (terminal.start(80, 10, command, std::wstring())) {
+                    bool sawConsole = false;
+                    for (int attempt = 0; attempt < 100 && !sawConsole; ++attempt) {
+                        Sleep(50);
+                        terminal.pump();
+                        for (int row = 0; row < terminal.screen().rows(); ++row) {
+                            if (terminal.screen().lineText(row).find(L"False") !=
+                                std::wstring::npos) {
+                                sawConsole = true;
+                                break;
+                            }
+                        }
+                    }
+                    check(sawConsole,
+                          "ConPTY child inherits console handles (PowerShell sees no redirected output)");
+                    terminal.stop();
+                } else {
+                    std::printf("SKIP: ConPTY unavailable for the standard-handle check\n");
+                }
+            }
+        }
+    }
+
+    // ---- ConPTY: the shell starts in the directory handed to Terminal::start().
+    {
+        wchar_t temp[MAX_PATH]{};
+        if (GetTempPathW(MAX_PATH, temp) > 0) {
+            const std::wstring directory =
+                std::wstring(temp) + L"nightcode-terminal-test-" +
+                std::to_wstring(GetCurrentProcessId());
+            CreateDirectoryW(directory.c_str(), nullptr);
+            nc::Terminal terminal;
+            if (terminal.start(80, 10, L"cmd.exe /d /c cd", directory)) {
+                bool sawDirectory = false;
+                for (int attempt = 0; attempt < 100 && !sawDirectory; ++attempt) {
+                    Sleep(50);
+                    terminal.pump();
+                    for (int row = 0; row < terminal.screen().rows(); ++row) {
+                        if (terminal.screen().lineText(row).find(directory) != std::wstring::npos) {
+                            sawDirectory = true;
+                            break;
+                        }
+                    }
+                }
+                check(sawDirectory, "Terminal::start() passes its working directory to the shell");
+                terminal.stop();
+            } else {
+                std::printf("SKIP: ConPTY unavailable for the working-directory check\n");
+            }
+            RemoveDirectoryW(directory.c_str());
+        }
     }
 
     if (failures == 0) {

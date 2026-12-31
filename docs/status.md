@@ -121,6 +121,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 | **Terminal find** (Ctrl+F, 419 px widget, count `1 / 11`, prev/next, Aa/ab/.*, whole scrollback) | ✅ | `--demo-terminal-find`, screenshot |
 | **Panel maximise/restore and draggable 4 px sash** | ✅ | panel rect h 220 ↔ 474, drag to 300 |
 | UTF-8 terminal output and banner (nested cmd + `chcp 65001`) | ✅ | Chinese banner renders correctly |
+| Terminal colour, PSReadLine prediction/menu, CJK width and astral glyphs | ✅ | `tests/terminal_test.cpp` (ConPTY child sees no redirected stdout; wide/astral cell layout); manual colour/PSReadLine probe |
 | LSP client: per-language server discovery/start (clangd, pyright, typescript-language-server, gopls, rust-analyzer, jdtls, Lua/Ruby/PHP/CMake/TOML/HTML/CSS/JSON/YAML servers), diagnostics, Ctrl+Space completion, F12 definition, formatting; one server process at a time | ✅ servers optional | `tests/lsp_test.cpp`; `--lsp-check` with pyright → `language=python errors=2 completion=200` |
 | i18n (en / sc / tc / ja, follows Windows UI language, switchable live) | ✅ | static_assert on table size, `tests/i18n_test.cpp` |
 | Settings model (`%APPDATA%\NightCode\settings.json`): `editor.*` + `files.*` + `workbench.colorTheme`, `[language]` overrides, JSONC (comments, trailing commas) | ✅ | `tests/settings_test.cpp`, `--settings-check` |
@@ -522,10 +523,14 @@ Three independent bugs, each enough on its own:
 
 1. **Mouse**: the panel is a custom child window; `DefWindowProc` does not move focus on
    click, so typing kept going to the editor. `WM_LBUTTONDOWN` now calls `SetFocus`.
-2. **Input was swallowed by ConPTY**: `STARTF_USESTDHANDLES` pointed the child's stdin at the
-   same pipe that `CreatePseudoConsole` reads. The child and ConPTY raced for every byte and
-   the shell lost. Fix: `hStdInput = nullptr`, stdout/stderr still piped. Diagnostic:
-   `terminal_input` grew while `terminal_bytes` stayed frozen.
+2. **The child bypassed ConPTY**: the first fix pointed the child's stdin at the same pipe
+   that `CreatePseudoConsole` reads (the child and ConPTY raced, so every keystroke was lost),
+   then switched to `hStdInput = nullptr` with stdout/stderr still piped. That made input
+   arrive, but it also made stdout bypass ConPTY: no SGR colour, and PowerShell saw redirected
+   output, so PSReadLine prediction/menu completion stayed off. The working form hands all
+   three standard handles to the pseudo console (`STARTF_USESTDHANDLES` with
+   `INVALID_HANDLE_VALUE` ×3, `bInheritHandles = FALSE`), which is now pinned by
+   `tests/terminal_test.cpp`.
 3. **The shell was not UTF-8 and its first paint could be wiped**: `chcp 65001` sent as input
    made ConPTY re-render the buffer on the code page change, with the cursor at home. The
    shell now starts as `cmd /k "chcp 65001>nul & cmd"`; the inner cmd inherits code page
@@ -602,7 +607,7 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 | Auto save | `files.autoSave` cannot save untitled buffers (VS Code asks for a name first); `onWindowChange` behaves like `onFocusChange` because there is one window. |
 | External change | Detected with a 2 s `GetFileAttributesEx` poll (timestamp + size), not `ReadDirectoryChangesW`, so a change with an identical size and timestamp within the same 2 s window can be missed. |
 | No terminal split panes | `+` creates a new session (new tab), not a side-by-side split; VS Code's Ctrl+Shift+5 is not implemented |
-| No shell integration | Tab title is always `cmd`; no cwd/command decorations, no task detection |
+| No shell integration | No OSC 633 cwd/command decorations or task detection; the tab title comes from the shell's OSC 0/2 title. New terminals start in the opened workspace folder (a session started before the folder and not yet typed into is respawned there; one already in use keeps its cwd). |
 | Output / Debug Console / Ports | Empty placeholder bodies; only Problems and Terminal have content |
 | Scrollback reflow | 1000 lines per session; resizing truncates history to the new column count instead of reflowing |
 | Terminal context menu | Right-click is copyPaste (VS Code's Windows default); Shift+right-click does not open a menu |
@@ -645,8 +650,21 @@ in the hex viewer avoids it. VS Code has the same shape of problem for minified 
 - `VtScreen` (`src/terminal.cpp`) holds the visible grid plus a bounded `deque` of history
   lines and the OSC 0/2 title. `lineCell()`/`lineText()` address history then the visible
   grid; `scrolledLines()` lets a scrolled-up view stay on the same text while output arrives.
+  A cell has a width: CJK/fullwidth/emoji glyphs use a lead (`width=2`) and a trailing
+  (`width=0`) cell; `lineText()` skips the trailing cell and turns astral code points into
+  UTF-16 surrogate pairs. The optional column maps it returns are what terminal find uses to
+  highlight the right columns after a wide glyph.
 - `Terminal` owns the ConPTY, reader thread, and a 300–400 ms "suppress the post-resize
   re-render" window. `resize()` calls `ResizePseudoConsole` only when the cell count changes.
+  Its child gets **no inherited standard handles**: `STARTF_USESTDHANDLES` with all three
+  `INVALID_HANDLE_VALUE` and `bInheritHandles = FALSE`. Passing NightCode's pipe ends made
+  the child bypass ConPTY, which removed all SGR colour and made PowerShell treat stdout as
+  redirected (PSReadLine prediction/menu completion disabled). The start directory is passed
+  to `CreateProcessW` from `TerminalPanel`'s workspace folder.
+- The GDI renderer draws ASCII in runs with Consolas, and CJK/astral/combining cells one at a
+  time with fallback faces (Microsoft YaHei UI, SimSun, Segoe UI Symbol/Emoji). Windows'
+  conhost uses ECH (`CSI n X`) while rewriting a cooked prompt line; `VtScreen` implements
+  `X`, `P` and `@`, so Backspace no longer leaves the old command tail visible.
 - `TerminalPanel` is one GDI window: offscreen `BitBlt`, header, session list, terminal grid,
   scrollbar, find widget. It owns all mouse/keyboard handling, so the shell only docks it.
 - The find widget is a real `EDIT` child (IME/caret for free) with codicon toggles and count
