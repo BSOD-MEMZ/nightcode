@@ -297,6 +297,10 @@ constexpr Entry kStrings[] = {
      L"格式化文档",
      L"格式化文件",
      L"ドキュメントのフォーマット"}, // FormatDocument
+    {L"Format Selection",
+     L"格式化选定内容",
+     L"格式化選取範圍",
+     L"選択範囲のフォーマット"}, // FormatSelection
     {L"Formatting...",
      L"正在格式化...",
      L"正在格式化...",
@@ -2060,6 +2064,26 @@ constexpr Entry kStrings[] = {
      L"以开始。",
      L"以開始。",
      L"と開始できます。"}, // WelcomeRecentEmptySuffix
+    {L"More...",
+     L"更多...",
+     L"更多...",
+     L"もっと見る..."}, // WelcomeRecentMore
+    {L"Show All Recent Folders",
+     L"显示所有最近的文件夹",
+     L"顯示所有最近的資料夾",
+     L"最近開いたフォルダーをすべて表示"}, // WelcomeShowMoreRecents
+    {L"Remove from Recently Opened",
+     L"从最近打开中移除",
+     L"從最近開啟中移除",
+     L"最近開いた項目から削除"}, // WelcomeRemoveRecent
+    {L"Toggle Terminal",
+     L"切换终端",
+     L"切換終端機",
+     L"ターミナルの切り替え"}, // EmptyToggleTerminal
+    {L"Open Settings",
+     L"打开设置",
+     L"開啟設定",
+     L"設定を開く"}, // EmptyOpenSettings
     {L"%d occurrences",
      L"%d 个匹配项",
      L"%d 個相符項目",

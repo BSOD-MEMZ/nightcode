@@ -61,7 +61,7 @@ document and clips offscreen blocks (measured ≈63× faster scrolling, see the 
 |---|---|---|
 | Win32 shell, D2D chrome, DirectWrite UI text | ✅ | runs, `--diag` |
 | Frameless window: client covers the whole window, maximised client == work area, 16 px caption glyphs | ✅ | measured: normal client 944×648 == window rect; maximised client 1024×728 == work area |
-| Welcome page (VS Code 1.104 getting-started index): 1200 px grid, Start/Recent, footer checkbox | ✅ | `tests/welcomepage_test.cpp`; screenshot |
+| Welcome page (VS Code 1.104/1.148 getting-started index): 1200 px 15-unit grid, header aligned to the left column (no extra offset), Start column left (5 fixed rows, tooltip suffix keybindings incl. Open Folder Ctrl+K Ctrl+O) and Recent column right (limit 10, folder name + ellipsized parent path, hover delete button, More... / empty-list link), footer checkbox; width/height-constrained reflow | ✅ | `tests/welcomepage_test.cpp`, live DOM measurements from VS Code 1.151 (`build/vscode_measure.mjs`), hover tooltip screenshot |
 | Empty editor group when the last tab closes: NightCode `assets/svg/logo.svg` watermark (black at 30% opacity) + command/keybinding table | ✅ | `--demo-empty` (tabs=0, watermark rows); screenshot |
 | Scintilla editor, Lexilla highlighting for 30 languages + Plain Text (C/C++, C#, Java, JS/TS, Go, Python, JSON, Markdown, HTML/XML, CSS, YAML, Shell, PowerShell, SQL, Rust, PHP, Lua, Ruby, Perl, LaTeX, Dart, TOML, Ini, Diff, Makefile, CMake) | ✅ | `--diag` style dump; `--language python` proves the per-tab lexer switch; `tests/languages_test.cpp` |
 | VS Code theme JSON loading (colours + tokenColors) | ✅ | `tests/theme_test.cpp` |

@@ -53,10 +53,11 @@ struct WelcomeSection {
     bool showMore = false;  // VS Code's "More..." footer link
 };
 
-// The "Start" list. VS Code filters its 10 entries by a `when` clause; on a
-// Windows desktop with no git extension and no remote the visible set is
-// New File / Open File / Open Folder / Clone / Connect / Generate Workspace.
-// `hasWorkspace` is true once a folder is open (VS Code's WorkbenchState).
+// The "Start" list. VS Code filters its entries by platform/extension `when`
+// clauses, not by workspace state: on a Windows desktop the rows are always
+// New File / Open File / Open Folder / Clone Git Repository / Connect to...
+// ("Open Recent" lives in the Recent section). `hasWorkspace` is kept for the
+// shell's call sites and does not change the rows.
 std::vector<WelcomeEntry> welcomeStartEntries(bool hasWorkspace);
 
 // "You have no recent folders, open a folder to start." -- the exact wording of
@@ -74,8 +75,25 @@ std::vector<std::wstring> loadRecentFiles();
 void rememberRecentFile(const std::wstring &path);
 // Moves `path` to the front (de-duplicated, case-insensitive) and persists it.
 void rememberRecentFolder(const std::wstring &path);
+// Removes one entry (case-insensitive) and persists the shortened list.
+// recently-opened-delete-button in gettingStarted.ts calls
+// workspacesService.removeRecentlyOpened, which is this.
+void removeRecentFolder(const std::wstring &path);
 // Where the list is stored; exposed for the tests and for --diag.
 std::wstring recentFoldersPath();
+
+// VS Code's splitRecentLabel (base/common/labels.ts): a recent row is the last
+// path segment in textLink.foreground plus the parent directory in an indented
+// `.path.detail` span. "D:\Dev\nightcode" -> { "nightcode", "D:\Dev" }.
+struct RecentLabel {
+    std::wstring name;
+    std::wstring parentPath;
+};
+RecentLabel splitRecentLabel(const std::wstring &fullPath);
+
+// The Recent list's entries: loadRecentFolders() with the current workspace
+// filtered out (gettingStarted.ts filterRecentlyOpened).
+std::vector<std::wstring> welcomeRecentFolders(const std::wstring &currentWorkspace);
 
 // One row of the empty editor group: a command name and its keybinding. VS Code
 // renders these as a two-column table with the label right-aligned.
@@ -84,8 +102,11 @@ struct EmptyGroupRow {
     const wchar_t *keybinding = L"";
 };
 
-// The example says "max 5 rows"; `emptyWindow` selects the empty-window set
-// (editorGroupWatermark.ts:45-51) instead of the workspace set (:57-61).
-std::vector<EmptyGroupRow> emptyGroupRows(bool emptyWindow);
+// `emptyWindow` selects the empty-window set (editorGroupWatermark.ts:45-51)
+// instead of the workspace set (:57-61). Both are capped at 5 rows: the empty
+// window has 5 fixed rows, the workspace has 3 fixed rows plus 2 shuffled rows
+// from randomWorkspaceEntries; `randomPick` selects which pair (the shell
+// randomises once per launch, tests pass a fixed index).
+std::vector<EmptyGroupRow> emptyGroupRows(bool emptyWindow, int randomPick = 0);
 
 }  // namespace nc

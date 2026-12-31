@@ -399,6 +399,9 @@ int g_hoverGraphAction = -1;  // 0 = refresh, 1 = go to current
 // workbench.hover.delay). The tooltip is the shared HoverPanel, so keep track
 // of whether it currently belongs to the graph before hiding it.
 constexpr UINT_PTR kGraphHoverTimer = 57;
+// Welcome page `title` tooltip delay. VS Code's native title tooltips appear after
+// the workbench hover delay; the graph row hover above uses the same 500 ms.
+constexpr UINT_PTR kWelcomeHoverTimer = 66;
 constexpr UINT_PTR kDeferredLspTimer = 71;
 constexpr UINT_PTR kDeferredRevealTimer = 72;
 constexpr UINT_PTR kDeferredPostSwitchTimer = 73;
@@ -1951,6 +1954,29 @@ bool g_showWelcome = true;
 // workbench.startupEditor as "welcomePage"/"none"; the same two states are kept in
 // the settings file this build already owns.
 bool g_welcomeOnStartup = true;
+// What the welcome page's pointer is over (gettingStarted.ts renders Start rows,
+// Recent rows and the footer as buttons/links; each has its own hover colour,
+// cursor and tooltip). The target/index are recomputed by the shared layout and
+// hit test in the welcome section below.
+enum class WelcomeTarget {
+    None,
+    StartButton,
+    RecentName,
+    RecentPath,
+    RecentDelete,
+    RecentMore,
+    RecentEmptyLink,
+    Footer,
+};
+WelcomeTarget g_welcomeTarget = WelcomeTarget::None;
+int g_welcomeTargetIndex = -1;
+int g_welcomeRecentRow = -1;      // li under the pointer; shows its delete button
+std::wstring g_welcomeTipText;    // pending/shown title tooltip
+RECT g_welcomeTipAnchor{};        // screen rect the tooltip attaches to
+bool g_welcomeTipShown = false;   // g_hover currently shows that tooltip
+std::vector<std::wstring> g_welcomeRecents;  // cached Recent list for the page
+bool g_welcomeRecentsLoaded = false;
+int g_welcomeWatermarkPick = 0;   // once-per-launch randomWorkspaceEntries index
 bool g_sidebarVisible = true;
 // Breadcrumbs bar (breadcrumbs.enabled, default true in VS Code).
 bool g_breadcrumbsVisible = true;
@@ -4451,177 +4477,571 @@ void paintMenuBar(const Layout &l) {
 
 // ---------------------------------------------------------- welcome page
 //
-// VS Code 1.104.0, src/vs/workbench/contrib/welcomeGettingStarted/browser/media/
-// gettingStarted.css. The layout is a 1200 px-max grid with five columns
-// `1fr 6fr 1fr 6fr 1fr`, three rows `25% / auto / min-content`, and 12 px 24 px of
-// slide padding:
-//   :110  max-width: 1200px
-//   :111  margin: 0 auto
-//   :112  grid-template-rows: 25% minmax(min-content, auto) min-content
-//   :113  grid-template-columns: 1fr 6fr 1fr 6fr 1fr
+// VS Code 1.104.0 baseline + the 1.148.0 Recent-list rules, all from
+// src/vs/workbench/contrib/welcomeGettingStarted/browser/media/gettingStarted.css
+// and browser/gettingStarted.ts:
+//
 //   :91   .gettingStartedSlideCategories { padding: 12px 24px }
-// Typography, all against the 13 px container font (:35):
-//   :47   h1 { font-size: 2.7em }  -> 35.1 px, weight normal (:46)
-//   :935  .description { font-size: 1.4em } -> 18.2 px, line-height 1.4em (:934)
-//         (the .subtitle rule at :59 says 2em, but .description wins on specificity)
-//   :72   h2 { font-size: 1.5em } -> 19.5 px, weight 400
-//   :217  ul { line-height: 24px }
-//   :234  .icon-widget { font-size: 20px; padding-right: 8px; top: 3px }
-//   :157  .categories-column > div { margin-bottom: 32px }
-//   :867  .index-list.start-container { min-height: 156px }
+//   :107  .gettingStartedCategoriesContainer { display: grid; height: 100%;
+//         max-width: 1200px; margin: 0 auto;
+//         grid-template-rows: 25% minmax(min-content,auto) min-content;
+//         grid-template-columns: 1fr 6fr 1fr 6fr 1fr;
+//         grid-template-areas: ". header header header ."
+//                              ". left-column . right-column ."
+//                              ". footer footer footer ." }
+//   :168  .header { grid-area: header; align-self: end }
+//   :173  .footer { grid-area: footer; justify-self: center; text-align: center }
+//   :42   h1 { padding: 5px 0 0; margin: 0; font-weight: normal; font-size: 2.7em }
+//         (line-height is inherited 16px from the 13px container at :34-36)
+//   :57   .subtitle { margin-top: .6em; font-size: 2em; display: block }
+//   :932  .description { color: descriptionForeground; line-height: 1.4em;
+//         font-size: 1.4em }  -- wins over .subtitle's 2em on specificity; <p>
+//         keeps its default 1em bottom margin, which is part of the
+//         bottom-aligned header block
+//   :68   h2 { font-weight: 400; margin: 0 0 5px; font-size: 1.5em;
+//         line-height: initial }
+//   :214  ul { margin: 0; line-height: 24px; padding-left: 0 }
+//   :221  li { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+//   :228  .path { padding-left: 1em }
+//   :232  .icon-widget { font-size: 20px; padding-right: 8px; position: relative;
+//         top: 3px }
+//   :815  .button-link { padding: 0; margin: 2px; color: textLink.foreground }
+//   :1008 .start-container .button-link { line-height: 24px }
+//   :1021 button.button-link:hover { color: textLink.activeForeground }
+//   :866  .index-list.start-container { min-height: 156px; margin-bottom: 16px }
+//   :847  .getting-started-checkbox { height/width: 18px; margin-right: 9px }
+//   :838  .showOnStartup { gap: 8px; padding: 4px (1.148 spacing-size40) }
+//   1.148 :244-283 .recently-opened li { display: flex; align-items: center;
+//         padding-right: 24px } + delete button (codicon-close, 4px padding,
+//         visibility:hidden until li:hover) + .recently-opened margin-bottom 8px
+//
+// The container also carries `noWalkthroughs` in this build (there are no
+// walkthroughs), so gettingStarted.ts layoutRecentList() (:993-1002) puts the
+// Start list in the LEFT column and the Recent list (limit 10) in the RIGHT
+// column. With walkthroughs Recent would instead sit under Start with limit 5.
+// width-constrained (width <= 400) / height-constrained (height <= 600) hide the
+// header (:137-140) and reflow the columns (:120-135, gettingStarted.ts:1316-18).
 constexpr float kWelcomeRootFontSize = 13.0f;
 constexpr int kWelcomeMaxWidth = 1200;
 constexpr int kWelcomeSlidePaddingX = 24;
 constexpr int kWelcomeSlidePaddingY = 12;
+constexpr int kWelcomeH1LineHeight = 16;
+constexpr int kWelcomeH1PaddingTop = 5;
 constexpr int kWelcomeListLineHeight = 24;
 constexpr int kWelcomeIconSize = 20;
-constexpr int kWelcomeSectionGap = 32;
+constexpr int kWelcomeIconGap = 8;
+constexpr int kWelcomeIconTop = 3;
+constexpr int kWelcomeStartButtonMargin = 2;
+// Line box of a Start button: the 20px codicon (line-height 20, top 3px) and the
+// 24px-line-height 13px label share a baseline; VS Code's computed box is 27px
+// tall, + 2px margin top/bottom = a 31px row (verified against the live DOM).
+constexpr int kWelcomeStartButtonHeight = 27;
+constexpr int kWelcomeStartRowHeight = 31;
+constexpr int kWelcomeStartListMinHeight = 156;
+constexpr int kWelcomeStartListMarginBottom = 16;
+constexpr int kWelcomeRecentLimit = 10;  // noWalkthroughs
+constexpr int kWelcomeRecentPaddingRight = 24;
+constexpr int kWelcomeDeleteSize = 24;   // 16px codicon + 4px padding
+constexpr int kWelcomeRecentMoreHeight = 24;
+constexpr int kWelcomeFooterHeight = 26;  // p.showOnStartup: 4 + 18 + 4
+constexpr int kWelcomeFooterPadding = 4;
+constexpr int kWelcomeCheckboxSize = 18;
+constexpr int kWelcomeCheckboxMarginRight = 9;
+constexpr int kWelcomeFooterGap = 8;
+constexpr int kWelcomeFooterLineHeight = 16;
+constexpr int kWelcomeHoverDelayMs = 500;
+
+int welcomeH2LineHeight() {
+    // h2 { line-height: initial } = the font's normal line-height. Segoe UI's
+    // hhea metrics are (2210 + 514) / 2048 = 1.3301; VS Code's computed h2 box
+    // is 24px at 18px and 25.94px -> 26px at the 1.104 size of 19.5px.
+    return std::max(
+        1, static_cast<int>(std::lround(kWelcomeRootFontSize * 1.5f * 1.330078f * g_dpi / 96.0)));
+}
 
 struct WelcomeGeometry {
-    RECT header;
-    RECT leftColumn;
-    RECT rightColumn;
-    RECT footer;
-    int rowTop = 0;  // first list row, shared by the painter and the hit test
+    bool widthConstrained = false;
+    bool heightConstrained = false;
+    bool showHeader = true;
+    RECT header{};
+    RECT leftColumn{};
+    RECT rightColumn{};
+    RECT footer{};
+    int columnsTop = 0;
+    int footerHeight = 0;
 };
 
-// Mirrors the grid arithmetic so a click and a painted row can never disagree.
+// Mirrors the grid arithmetic so paint, hit test, hover and cursor agree.
 WelcomeGeometry computeWelcomeGeometry(const RECT &area) {
     WelcomeGeometry out;
+    const int areaW = std::max<int>(1, area.right - area.left);
+    const int areaH = std::max<int>(1, area.bottom - area.top);
+    out.widthConstrained = areaW <= S(400);
+    out.heightConstrained = areaH <= S(600);
+    out.showHeader = !(out.widthConstrained || out.heightConstrained);
+
     const int paddingX = S(kWelcomeSlidePaddingX);
     const int paddingY = S(kWelcomeSlidePaddingY);
-    const int available = std::max<int>(1, area.right - area.left - 2 * paddingX);
+    const int available = std::max<int>(1, areaW - 2 * paddingX);
     const int contentWidth = std::min<int>(S(kWelcomeMaxWidth), available);
     const int left = area.left + paddingX + (available - contentWidth) / 2;
-    const int height = std::max<int>(1, area.bottom - area.top - 2 * paddingY);
     const int top = area.top + paddingY;
-
-    // `1fr 6fr 1fr 6fr 1fr`: each column is 1/15 of the content band.
+    const int height = std::max<int>(1, areaH - 2 * paddingY);
     const int unit = std::max<int>(1, contentWidth / 15);
+    out.footerHeight = S(kWelcomeFooterHeight);
+    const int footerTop = top + height - out.footerHeight;
+
+    if (out.widthConstrained) {
+        // One column: header hidden, left-column then right-column then footer.
+        const int h2 = welcomeH2LineHeight();
+        const int entries = static_cast<int>(nc::welcomeStartEntries(!g_rootDir.empty()).size());
+        int startBlock = h2 + S(5) + entries * S(kWelcomeStartRowHeight);
+        startBlock = std::max(startBlock, S(kWelcomeStartListMinHeight));
+        startBlock += S(kWelcomeStartListMarginBottom);
+        out.header = RECT{left, top, left, top};
+        out.leftColumn = RECT{left, top, left + contentWidth, top + startBlock};
+        out.rightColumn = RECT{left, top + startBlock, left + contentWidth, footerTop};
+        out.footer = RECT{left, footerTop, left + contentWidth, top + height};
+        out.columnsTop = top;
+        return out;
+    }
+    if (out.heightConstrained) {
+        // Header hidden, columns side by side from the top, footer at the bottom.
+        out.header = RECT{left + unit, top, left + unit, top};
+        out.leftColumn = RECT{left + unit, top, left + 7 * unit, footerTop};
+        out.rightColumn = RECT{left + 8 * unit, top, left + 14 * unit, footerTop};
+        out.footer = RECT{left + unit, footerTop, left + 14 * unit, top + height};
+        out.columnsTop = top;
+        return out;
+    }
+
+    // `1fr 6fr 1fr 6fr 1fr`: 15 units across the content band. Header and footer
+    // span grid columns 2-4 (". header header header ."), i.e. left+1*unit to
+    // left+14*unit -- the same left edge as the left column (the old left+2*unit
+    // started one grid column too far right, which is what shifted the title).
     const int headerRow = height * 25 / 100;
-    out.header = RECT{left + 2 * unit, top, left + 13 * unit, top + headerRow};
+    out.header = RECT{left + unit, top, left + 14 * unit, top + headerRow};
     const int columnsTop = top + headerRow;
-    // The footer row is `min-content`: one 24 px line plus the checkbox row.
-    const int footerHeight = S(24);
-    const int columnsBottom = std::max<int>(columnsTop, top + height - footerHeight);
+    const int columnsBottom = std::max<int>(columnsTop, footerTop);
     out.leftColumn = RECT{left + unit, columnsTop, left + 7 * unit, columnsBottom};
     out.rightColumn = RECT{left + 8 * unit, columnsTop, left + 14 * unit, columnsBottom};
-    out.footer = RECT{left + 2 * unit, columnsBottom, left + 13 * unit, top + height};
-    out.rowTop = columnsTop;
+    out.footer = RECT{left + unit, footerTop, left + 14 * unit, top + height};
+    out.columnsTop = columnsTop;
     return out;
 }
 
-// The welcome page rows, in paint order. Shared with the hit test.
-void paintWelcome(const Layout &l) {
-    // welcomePage.background is registered but no shipped theme sets it, so the
-    // editor background shows through (gettingStarted.css:928 + :932).
-    fillRect(l.editor, g_theme.editorBackground);
+void ensureWelcomeRecents() {
+    if (!g_welcomeRecentsLoaded) {
+        g_welcomeRecents = nc::welcomeRecentFolders(g_rootDir);
+        g_welcomeRecentsLoaded = true;
+    }
+}
 
-    const WelcomeGeometry geometry = computeWelcomeGeometry(l.editor);
-    if (geometry.leftColumn.right <= geometry.leftColumn.left) return;
+// Hides only the welcome tooltip (the hover panel is shared with editor hover and
+// the SCM graph, so it is hidden only while it is ours) and cancels the pending
+// hover timer. The pointer target stays where it is.
+void clearWelcomeTooltip() {
+    if (g_main) KillTimer(g_main, kWelcomeHoverTimer);
+    g_welcomeTipText.clear();
+    if (g_welcomeTipShown) {
+        g_welcomeTipShown = false;
+        g_hover.hide();
+    }
+}
 
-    // Header: h1 "NightCode" at 2.7em/35.1 px, weight normal, then the subtitle at
-    // 1.4em/18.2 px in descriptionForeground. Both sit at the bottom of the 25% row
-    // (`align-self: end`), and the grid starts at the left column of the header area.
-    const float h1Dip = kWelcomeRootFontSize * 2.7f;
-    const float subtitleDip = kWelcomeRootFontSize * 1.4f;
-    const int h1Line = static_cast<int>(std::lround(h1Dip * 1.25f * g_dpi / 96.0f));
-    const int subtitleLine = static_cast<int>(std::lround(subtitleDip * 1.4f * g_dpi / 96.0f));
-    const int blockHeight = h1Line + subtitleLine;
-    const int headerBottom = geometry.header.bottom;
-    const int headerTop = std::max<int>(geometry.header.top, headerBottom - blockHeight);
+// Pointer left the welcome page (or the window): no hover colour, no delete
+// button, no pending tooltip.
+void leaveWelcomeHover() {
+    clearWelcomeTooltip();
+    g_welcomeTarget = WelcomeTarget::None;
+    g_welcomeTargetIndex = -1;
+    g_welcomeRecentRow = -1;
+}
 
-    g_render.drawTextSized(nc::T(nc::Str::AppName), h1Dip, g_theme.foreground,
-                           static_cast<float>(geometry.header.left), static_cast<float>(headerTop),
-                           static_cast<float>(geometry.header.right - geometry.header.left),
-                           static_cast<float>(h1Line));
-    g_render.drawTextSized(nc::T(nc::Str::EditingEvolved), subtitleDip,
-                           g_theme.descriptionForeground,
-                           static_cast<float>(geometry.header.left),
-                           static_cast<float>(headerTop + h1Line),
-                           static_cast<float>(geometry.header.right - geometry.header.left),
-                           static_cast<float>(subtitleLine));
+// Whether a welcome target is a link/button in VS Code (gets the hand cursor).
+// The Recent row's parent-path span carries only a title attribute, so it shows
+// the tooltip but keeps the default arrow cursor.
+bool welcomeTargetClickable(WelcomeTarget target) {
+    return target != WelcomeTarget::None && target != WelcomeTarget::RecentPath;
+}
 
-    // Section heading: h2 at 1.5em/19.5 px, weight 400, margin-bottom 5 px.
-    const float h2Dip = kWelcomeRootFontSize * 1.5f;
-    const int h2Line = static_cast<int>(std::lround(h2Dip * 1.35f * g_dpi / 96.0f));
-    int leftY = geometry.rowTop;
-    g_render.drawTextSized(nc::T(nc::Str::WelcomeStart), h2Dip, g_theme.foreground,
-                           static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
-                           static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
-                           static_cast<float>(h2Line));
-    leftY += h2Line + S(5);
+struct WelcomeLayout {
+    WelcomeGeometry geometry;
+    int startHeadingY = 0;
+    int startFirstRowY = 0;
+    int recentHeadingY = 0;
+    int recentFirstRowY = 0;
+    int recentShown = 0;
+    bool recentHasMore = false;
+    bool recentEmpty = false;
+    RECT emptyLink{};
+    RECT moreButton{};
+    RECT footerCheckbox{};
+    RECT footerLabel{};
+};
 
-    // Start rows: 24 px line height, 20 px codicon at textLink.foreground, label at
-    // textLink.foreground. The keybinding is only in the tooltip in VS Code, so it is
-    // not drawn here either.
-    const std::vector<nc::WelcomeEntry> entries =
-        nc::welcomeStartEntries(!g_rootDir.empty());
-    const int iconSize = S(kWelcomeIconSize);
-    const int rowHeight = S(kWelcomeListLineHeight);
-    for (const nc::WelcomeEntry &entry : entries) {
-        const int iconTop = leftY + (rowHeight - iconSize) / 2 + S(3) - S(3);
-        RECT icon{geometry.leftColumn.left, iconTop + S(3) - S(1),
-                  geometry.leftColumn.left + iconSize, iconTop + S(3) - S(1) + iconSize};
-        drawIconTinted(entry.icon ? entry.icon : "file", icon, g_theme.textLinkForeground,
-                       kWelcomeIconSize);
-        RECT row{geometry.leftColumn.left, leftY, geometry.leftColumn.right, leftY + rowHeight};
-        if (PtInRect(&row, g_mousePoint)) {
-            // button.button-link:hover -> textLink-activeForeground (css:1021).
-        }
-        const int labelLeft = geometry.leftColumn.left + iconSize + S(8);
-        drawText(entry.title, g_fmtUi, (g_theme.textLinkForeground),
-                 static_cast<float>(labelLeft), static_cast<float>(leftY),
-                 static_cast<float>(geometry.leftColumn.right - labelLeft),
-                 static_cast<float>(rowHeight));
-        leftY += rowHeight;
+WelcomeLayout computeWelcomeLayout(const RECT &area) {
+    ensureWelcomeRecents();
+    WelcomeLayout out;
+    out.geometry = computeWelcomeGeometry(area);
+    const int h2 = welcomeH2LineHeight();
+    out.startHeadingY = out.geometry.leftColumn.top;
+    out.startFirstRowY = out.startHeadingY + h2 + S(5);
+    out.recentHeadingY = out.geometry.rightColumn.top;
+    out.recentFirstRowY = out.recentHeadingY + h2 + S(5);
+
+    const int total = static_cast<int>(g_welcomeRecents.size());
+    out.recentEmpty = total == 0;
+    out.recentShown = std::min(total, kWelcomeRecentLimit);
+    out.recentHasMore = total > out.recentShown;
+    if (out.recentEmpty) {
+        const nc::WelcomeRecentEmpty text = nc::welcomeRecentEmptyText();
+        const float prefixW = measureText(g_fmtUi, text.prefix);
+        const float spaceW = measureText(g_fmtUi, L" ");
+        const float linkW = measureText(g_fmtUi, text.link);
+        const int x = out.geometry.rightColumn.left +
+                      static_cast<int>(std::lround(prefixW + spaceW));
+        out.emptyLink = RECT{x, out.recentFirstRowY, x + static_cast<int>(std::lround(linkW)),
+                             out.recentFirstRowY + S(kWelcomeListLineHeight)};
+    } else if (out.recentHasMore) {
+        const int moreW = static_cast<int>(
+            measureText(g_fmtUi, nc::T(nc::Str::WelcomeRecentMore)));
+        const int x = out.geometry.rightColumn.left + S(kWelcomeStartButtonMargin);
+        const int y = out.recentFirstRowY + out.recentShown * S(kWelcomeRecentMoreHeight);
+        out.moreButton = RECT{x, y, x + moreW, y + S(kWelcomeRecentMoreHeight)};
     }
 
-    // Recent: "Recent" heading and the empty sentence. The sentence is three runs
-    // ("You have no recent folders," + link + "to start."); the link is painted in
-    // textLink.foreground like every other anchor on the page.
-    leftY += S(kWelcomeSectionGap);
-    g_render.drawTextSized(nc::T(nc::Str::WelcomeRecent), h2Dip, g_theme.foreground,
-                           static_cast<float>(geometry.leftColumn.left), static_cast<float>(leftY),
-                           static_cast<float>(geometry.leftColumn.right - geometry.leftColumn.left),
-                           static_cast<float>(h2Line));
-    leftY += h2Line + S(5);
-    const nc::WelcomeRecentEmpty recent = nc::welcomeRecentEmptyText();
-    float cursorX = static_cast<float>(geometry.leftColumn.left);
-    auto drawRun = [&](const std::wstring &text, const nc::Rgba &color) {
-        const float width = measureText(g_fmtUi, text);
-        drawText(text, g_fmtUi, color, cursorX, static_cast<float>(leftY), width + 2.0f,
-                 static_cast<float>(rowHeight));
-        cursorX += width;
-    };
-    drawRun(recent.prefix, (g_theme.descriptionForeground));
-    drawRun(std::wstring(L" ") + recent.link + L" ", (g_theme.textLinkForeground));
-    drawRun(recent.suffix, (g_theme.descriptionForeground));
+    // Footer: p.showOnStartup is a centred flex row: padding 4px, checkbox 18px
+    // with margin-right 9px, gap 8px, then the 13px/16px label.
+    const wchar_t *footerText = nc::T(nc::Str::ShowWelcomeOnStartup);
+    const int labelW = static_cast<int>(std::lround(measureText(g_fmtUi, footerText)));
+    const int innerW = S(kWelcomeCheckboxSize) + S(kWelcomeCheckboxMarginRight) +
+                       S(kWelcomeFooterGap) + labelW;
+    const int pW = innerW + 2 * S(kWelcomeFooterPadding);
+    const int center = (out.geometry.footer.left + out.geometry.footer.right) / 2;
+    const int pLeft = center - pW / 2;
+    const int rowY = out.geometry.footer.top;
+    out.footerCheckbox = RECT{pLeft + S(kWelcomeFooterPadding),
+                              rowY + S(kWelcomeFooterPadding),
+                              pLeft + S(kWelcomeFooterPadding) + S(kWelcomeCheckboxSize),
+                              rowY + S(kWelcomeFooterPadding) + S(kWelcomeCheckboxSize)};
+    const int labelX = out.footerCheckbox.right + S(kWelcomeCheckboxMarginRight) +
+                       S(kWelcomeFooterGap);
+    const int labelY = rowY + S(kWelcomeFooterPadding) +
+                       (S(kWelcomeCheckboxSize) - S(kWelcomeFooterLineHeight)) / 2;
+    out.footerLabel = RECT{labelX, labelY, labelX + labelW,
+                           labelY + S(kWelcomeFooterLineHeight)};
+    return out;
+}
 
-    // Footer: the "Show welcome page on startup" checkbox, centred (css:173-177,
-    // :839-845). Shared checkbox geometry/colours (checkbox.*, widgets.hpp).
+std::wstring ellipsizeText(const std::wstring &text, nc::TextStyle style, float maxWidth) {
+    if (text.empty() || maxWidth <= 0.0f) return std::wstring();
+    if (measureText(style, text) <= maxWidth) return text;
+    const std::wstring dots = L"\x2026";
+    if (measureText(style, dots) > maxWidth) return std::wstring();
+    size_t lo = 0, hi = text.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi + 1) / 2;
+        if (measureText(style, text.substr(0, mid) + dots) <= maxWidth) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return text.substr(0, lo) + dots;
+}
+
+// The title attribute of a Start row: entry.description + ' ' + '(' + binding + ')'
+// (gettingStarted.ts renderStartEntry:1191 + getKeybindingLabel:1725). Rows with
+// no binding show only the description.
+std::wstring welcomeStartTooltip(const nc::WelcomeEntry &entry) {
+    std::wstring tip = entry.description ? entry.description : L"";
+    if (entry.keybinding && entry.keybinding[0]) {
+        tip += L" (";
+        tip += entry.keybinding;
+        tip += L")";
+    }
+    return tip;
+}
+
+struct WelcomeHit {
+    WelcomeTarget target = WelcomeTarget::None;
+    int index = -1;
+    int recentRow = -1;  // any part of a Recent li, for the delete button
+    RECT rect{};
+    std::wstring tip;
+};
+
+// Shared by paintWelcome's hover state, WM_MOUSEMOVE, WM_SETCURSOR and clicks.
+WelcomeHit hitWelcome(const WelcomeLayout &layout, const POINT &pt) {
+    WelcomeHit hit;
+    const WelcomeGeometry &g = layout.geometry;
+    if (!PtInRect(&g.leftColumn, pt) && !PtInRect(&g.rightColumn, pt) &&
+        !PtInRect(&g.footer, pt)) {
+        return hit;
+    }
+    if (PtInRect(&layout.footerCheckbox, pt) || PtInRect(&layout.footerLabel, pt)) {
+        hit.target = WelcomeTarget::Footer;
+        hit.rect = layout.footerCheckbox;
+        return hit;
+    }
+    if (PtInRect(&g.leftColumn, pt)) {
+        const std::vector<nc::WelcomeEntry> entries =
+            nc::welcomeStartEntries(!g_rootDir.empty());
+        const int rowH = S(kWelcomeStartRowHeight);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const int rowTop = layout.startFirstRowY + static_cast<int>(i) * rowH;
+            if (pt.y < rowTop + S(kWelcomeStartButtonMargin) ||
+                pt.y >= rowTop + S(kWelcomeStartButtonMargin) + S(kWelcomeStartButtonHeight)) {
+                continue;
+            }
+            const int x = g.leftColumn.left + S(kWelcomeStartButtonMargin);
+            const int textW =
+                static_cast<int>(std::lround(measureText(g_fmtUi, entries[i].title)));
+            RECT button{x, rowTop + S(kWelcomeStartButtonMargin),
+                        x + S(kWelcomeIconSize) + S(kWelcomeIconGap) + textW,
+                        rowTop + S(kWelcomeStartButtonMargin) + S(kWelcomeStartButtonHeight)};
+            if (PtInRect(&button, pt)) {
+                hit.target = WelcomeTarget::StartButton;
+                hit.index = static_cast<int>(i);
+                hit.rect = button;
+                hit.tip = welcomeStartTooltip(entries[i]);
+            }
+            return hit;
+        }
+        return hit;
+    }
+    if (PtInRect(&g.rightColumn, pt)) {
+        const int rowH = S(kWelcomeListLineHeight);
+        if (layout.recentEmpty) {
+            if (PtInRect(&layout.emptyLink, pt)) {
+                hit.target = WelcomeTarget::RecentEmptyLink;
+                hit.rect = layout.emptyLink;
+            }
+            return hit;
+        }
+        for (int i = 0; i < layout.recentShown; ++i) {
+            const int rowTop = layout.recentFirstRowY + i * rowH;
+            RECT row{g.rightColumn.left, rowTop, g.rightColumn.right, rowTop + rowH};
+            if (!PtInRect(&row, pt)) continue;
+            hit.recentRow = i;
+            const std::wstring &full = g_welcomeRecents[static_cast<size_t>(i)];
+            const nc::RecentLabel label = nc::splitRecentLabel(full);
+            const int nameX = g.rightColumn.left + S(kWelcomeStartButtonMargin);
+            const int nameW = static_cast<int>(std::lround(measureText(g_fmtUi, label.name)));
+            RECT nameRect{nameX, rowTop, nameX + nameW, rowTop + rowH};
+            RECT deleteRect{g.rightColumn.right - S(kWelcomeDeleteSize), rowTop,
+                            g.rightColumn.right, rowTop + rowH};
+            if (PtInRect(&deleteRect, pt)) {
+                hit.target = WelcomeTarget::RecentDelete;
+                hit.index = i;
+                hit.rect = deleteRect;
+                hit.tip = nc::T(nc::Str::WelcomeRemoveRecent);
+                return hit;
+            }
+            if (PtInRect(&nameRect, pt)) {
+                hit.target = WelcomeTarget::RecentName;
+                hit.index = i;
+                hit.rect = nameRect;
+                hit.tip = full;
+                return hit;
+            }
+            const int pathX = nameX + nameW + S(2) + S(13);  // button margin-right + 1em padding
+            if (pt.x >= pathX) {
+                hit.target = WelcomeTarget::RecentPath;
+                hit.index = i;
+                hit.rect = RECT{pathX, rowTop,
+                                g.rightColumn.right - S(kWelcomeRecentPaddingRight),
+                                rowTop + rowH};
+                hit.tip = full;
+            }
+            return hit;
+        }
+        if (layout.recentHasMore && PtInRect(&layout.moreButton, pt)) {
+            hit.target = WelcomeTarget::RecentMore;
+            hit.rect = layout.moreButton;
+            hit.tip = std::wstring(nc::T(nc::Str::WelcomeShowMoreRecents)) + L" (Ctrl+R)";
+        }
+        return hit;
+    }
+    return hit;
+}
+
+// The welcome page rows, in paint order. Hover/target state is the same one
+// hitWelcome() produces, so the colour a row is painted with is the row the
+// pointer is actually over.
+void paintWelcome(const Layout &l) {
+    // welcomePage.background is registered but no shipped theme sets it, so the
+    // editor background shows through (gettingStarted.css:927-930).
+    fillRect(l.editor, g_theme.editorBackground);
+
+    const WelcomeLayout layout = computeWelcomeLayout(l.editor);
+    const WelcomeGeometry &geometry = layout.geometry;
+    if (geometry.leftColumn.right <= geometry.leftColumn.left) return;
+    const nc::Rgba link = g_theme.textLinkForeground;
+    const nc::Rgba linkHover = g_theme.textLinkActiveForeground;
+
+    // Header: h1 at 2.7em/35.1px weight normal in a 16px line box with 5px
+    // padding-top, then p.subtitle.description (18.2px, line-height 1.4em,
+    // margin-top .6em, default 1em bottom margin). The whole block is bottom
+    // aligned to the 25% header row (`align-self: end`).
+    if (geometry.showHeader) {
+        const float h1Dip = kWelcomeRootFontSize * 2.7f;
+        const float subtitleDip = kWelcomeRootFontSize * 1.4f;
+        const int padTop = S(kWelcomeH1PaddingTop);
+        const int h1Line = S(kWelcomeH1LineHeight);
+        const int subtitleMarginTop =
+            static_cast<int>(std::lround(subtitleDip * 0.6f * g_dpi / 96.0));
+        const int subtitleLine =
+            static_cast<int>(std::lround(subtitleDip * 1.4f * g_dpi / 96.0));
+        const int subtitleMarginBottom =
+            static_cast<int>(std::lround(subtitleDip * g_dpi / 96.0));
+        const int blockHeight = padTop + h1Line + subtitleMarginTop + subtitleLine +
+                                subtitleMarginBottom;
+        const int headerTop = geometry.header.bottom - blockHeight;
+        g_render.drawTextSized(nc::T(nc::Str::AppName), h1Dip, g_theme.foreground,
+                               static_cast<float>(geometry.header.left),
+                               static_cast<float>(headerTop + padTop),
+                               static_cast<float>(geometry.header.right - geometry.header.left),
+                               static_cast<float>(h1Line));
+        g_render.drawTextSized(nc::T(nc::Str::EditingEvolved), subtitleDip,
+                               g_theme.descriptionForeground,
+                               static_cast<float>(geometry.header.left),
+                               static_cast<float>(headerTop + padTop + h1Line + subtitleMarginTop),
+                               static_cast<float>(geometry.header.right - geometry.header.left),
+                               static_cast<float>(subtitleLine));
+    }
+
+    const float h2Dip = kWelcomeRootFontSize * 1.5f;
+    const int h2Line = welcomeH2LineHeight();
+
+    // Start column (left): h2 then 31px rows (.button-link margin 2px around a
+    // 27px line box: 20px codicon + 8px padding-right at top 3px, 24px label).
+    {
+        const std::vector<nc::WelcomeEntry> entries =
+            nc::welcomeStartEntries(!g_rootDir.empty());
+        g_render.drawTextSized(nc::T(nc::Str::WelcomeStart), h2Dip, g_theme.foreground,
+                               static_cast<float>(geometry.leftColumn.left),
+                               static_cast<float>(layout.startHeadingY),
+                               static_cast<float>(geometry.leftColumn.right -
+                                                  geometry.leftColumn.left),
+                               static_cast<float>(h2Line));
+        const int rowH = S(kWelcomeStartRowHeight);
+        const int buttonH = S(kWelcomeStartButtonHeight);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const nc::WelcomeEntry &entry = entries[i];
+            const int rowTop = layout.startFirstRowY + static_cast<int>(i) * rowH;
+            const int buttonTop = rowTop + S(kWelcomeStartButtonMargin);
+            const int buttonLeft = geometry.leftColumn.left + S(kWelcomeStartButtonMargin);
+            const bool hovered = g_welcomeTarget == WelcomeTarget::StartButton &&
+                                 g_welcomeTargetIndex == static_cast<int>(i);
+            const nc::Rgba color = hovered ? linkHover : link;
+            RECT icon{buttonLeft, buttonTop + S(kWelcomeIconTop),
+                      buttonLeft + S(kWelcomeIconSize),
+                      buttonTop + S(kWelcomeIconTop) + S(kWelcomeIconSize)};
+            drawIconTinted(entry.icon ? entry.icon : "file", icon, color, kWelcomeIconSize);
+            const int labelLeft = buttonLeft + S(kWelcomeIconSize) + S(kWelcomeIconGap);
+            drawText(entry.title, g_fmtUi, color, static_cast<float>(labelLeft),
+                     static_cast<float>(buttonTop),
+                     static_cast<float>(geometry.leftColumn.right - labelLeft),
+                     static_cast<float>(buttonH));
+        }
+    }
+
+    // Recent column (right in the noWalkthroughs layout): h2 then 24px rows with
+    // the basename as a button-link and the parent directory as `.path` (1em
+    // padding-left, clipped with an ellipsis), plus a delete button visible while
+    // the row is hovered. "More..." replaces the rows beyond the 10-entry limit.
+    {
+        g_render.drawTextSized(nc::T(nc::Str::WelcomeRecent), h2Dip, g_theme.foreground,
+                               static_cast<float>(geometry.rightColumn.left),
+                               static_cast<float>(layout.recentHeadingY),
+                               static_cast<float>(geometry.rightColumn.right -
+                                                  geometry.rightColumn.left),
+                               static_cast<float>(h2Line));
+        const int rowH = S(kWelcomeListLineHeight);
+        if (layout.recentEmpty) {
+            const nc::WelcomeRecentEmpty text = nc::welcomeRecentEmptyText();
+            const int y = layout.recentFirstRowY;
+            float x = static_cast<float>(geometry.rightColumn.left);
+            auto drawRun = [&](const std::wstring &run, const nc::Rgba &color) {
+                const float width = measureText(g_fmtUi, run);
+                drawText(run, g_fmtUi, color, x, static_cast<float>(y), width + 2.0f,
+                         static_cast<float>(rowH));
+                x += width;
+            };
+            const bool linkHovered = g_welcomeTarget == WelcomeTarget::RecentEmptyLink;
+            drawRun(text.prefix, g_theme.foreground);
+            drawRun(L" ", g_theme.foreground);
+            drawRun(text.link, linkHovered ? linkHover : link);
+            drawRun(L" ", g_theme.foreground);
+            drawRun(text.suffix, g_theme.foreground);
+        } else {
+            for (int i = 0; i < layout.recentShown; ++i) {
+                const int rowTop = layout.recentFirstRowY + i * rowH;
+                const std::wstring &full = g_welcomeRecents[static_cast<size_t>(i)];
+                const nc::RecentLabel label = nc::splitRecentLabel(full);
+                const int nameX = geometry.rightColumn.left + S(kWelcomeStartButtonMargin);
+                const int nameW = static_cast<int>(std::lround(measureText(g_fmtUi, label.name)));
+                const bool nameHovered = g_welcomeTarget == WelcomeTarget::RecentName &&
+                                         g_welcomeTargetIndex == i;
+                drawText(label.name, g_fmtUi, nameHovered ? linkHover : link,
+                         static_cast<float>(nameX), static_cast<float>(rowTop),
+                         static_cast<float>(nameW + 2), static_cast<float>(rowH));
+                const int pathX = nameX + nameW + S(2) + S(13);
+                const int pathRight =
+                    geometry.rightColumn.right - S(kWelcomeRecentPaddingRight);
+                if (pathRight > pathX) {
+                    const std::wstring pathText = ellipsizeText(
+                        label.parentPath, g_fmtUi, static_cast<float>(pathRight - pathX));
+                    drawText(pathText, g_fmtUi, g_theme.foreground,
+                             static_cast<float>(pathX), static_cast<float>(rowTop),
+                             static_cast<float>(pathRight - pathX), static_cast<float>(rowH));
+                }
+                if (g_welcomeRecentRow == i) {
+                    const RECT del{geometry.rightColumn.right - S(kWelcomeDeleteSize), rowTop,
+                                   geometry.rightColumn.right, rowTop + rowH};
+                    if (g_welcomeTarget == WelcomeTarget::RecentDelete &&
+                        g_welcomeTargetIndex == i) {
+                        fillRound(del, g_theme.toolbarHoverBackground, static_cast<float>(S(4)));
+                    }
+                    const int glyph = S(16);
+                    RECT iconRect{del.left + (S(kWelcomeDeleteSize) - glyph) / 2,
+                                  del.top + (rowH - glyph) / 2,
+                                  del.left + (S(kWelcomeDeleteSize) + glyph) / 2,
+                                  del.top + (rowH + glyph) / 2};
+                    drawIconTinted("close", iconRect, g_theme.foreground, 16);
+                }
+            }
+            if (layout.recentHasMore) {
+                const bool hovered = g_welcomeTarget == WelcomeTarget::RecentMore;
+                drawText(nc::T(nc::Str::WelcomeRecentMore), g_fmtUi, hovered ? linkHover : link,
+                         static_cast<float>(layout.moreButton.left),
+                         static_cast<float>(layout.moreButton.top),
+                         static_cast<float>(layout.moreButton.right -
+                                            layout.moreButton.left) + 2.0f,
+                         static_cast<float>(layout.moreButton.bottom -
+                                            layout.moreButton.top));
+            }
+        }
+    }
+
+    // Footer: the "Show welcome page on startup" checkbox, centred in the footer
+    // area. Shared checkbox geometry/colours (checkbox.*, widgets.hpp).
     const nc::widget::CheckboxPaint checkboxPaint = nc::widget::checkboxPaint(g_theme, g_dpi);
-    const int checkbox = checkboxPaint.size;
-    const int footerY = geometry.footer.top;
-    int footerContentWidth =
-        checkbox + S(9) +
-        static_cast<int>(measureText(g_fmtUi, nc::T(nc::Str::ShowWelcomeOnStartup)));
-    int footerX = geometry.footer.left + (geometry.footer.right - geometry.footer.left -
-                                          footerContentWidth) / 2;
-    RECT box{footerX, footerY + (S(24) - checkbox) / 2, footerX + checkbox,
-             footerY + (S(24) - checkbox) / 2 + checkbox};
+    const RECT box = layout.footerCheckbox;
     fillRound(box, checkboxPaint.background, static_cast<float>(checkboxPaint.radius));
     if (checkboxPaint.border.a > 0) {
         drawRoundRect(box, checkboxPaint.border, static_cast<float>(checkboxPaint.radius), 1.0f);
     }
-    // A tick: VS Code uses the `check` codicon inside the box when checked.
     if (g_welcomeOnStartup) {
         drawIconTinted("check", box, checkboxPaint.foreground, 16);
     }
-    drawText(nc::T(nc::Str::ShowWelcomeOnStartup), g_fmtUi, (g_theme.foreground),
-             static_cast<float>(box.right + S(9)), static_cast<float>(footerY),
-             static_cast<float>(geometry.footer.right - box.right - S(9)),
-             static_cast<float>(S(24)));
+    drawText(nc::T(nc::Str::ShowWelcomeOnStartup), g_fmtUi, g_theme.foreground,
+             static_cast<float>(layout.footerLabel.left),
+             static_cast<float>(layout.footerLabel.top),
+             static_cast<float>(layout.footerLabel.right - layout.footerLabel.left),
+             static_cast<float>(layout.footerLabel.bottom - layout.footerLabel.top));
 }
 
 // The empty editor group: the NightCode logo watermark and, below it, a
@@ -4635,7 +5055,8 @@ void paintWelcome(const Layout &l) {
 // watermark tone; the SVG stays the only source.
 void paintEmptyEditorGroup(const Layout &l) {
     fillRect(l.editor, g_theme.editorBackground);
-    const std::vector<nc::EmptyGroupRow> rows = nc::emptyGroupRows(g_rootDir.empty());
+    const std::vector<nc::EmptyGroupRow> rows =
+        nc::emptyGroupRows(g_rootDir.empty(), g_welcomeWatermarkPick);
     if (rows.empty()) return;
 
     const int watermarkWidth = S(290);
@@ -13599,7 +14020,7 @@ void showEditorContextMenu(POINT screenPoint) {
         if (hasServer) {
             add(CmdFormat, nc::Str::FormatDocument, L"Shift+Alt+F");
             if (hasSelection) {
-                add(CmdFormatSelection, nc::Str::FormatDocument, L"Ctrl+K Ctrl+F");
+                add(CmdFormatSelection, nc::Str::FormatSelection, L"Ctrl+K Ctrl+F");
             }
         }
         separator();
@@ -14085,6 +14506,11 @@ void openRecentFolder() {
         rows.push_back({folder, "folder", [folder] {
             g_rootDir = folder;
             if (!g_sessionDisabled) nc::rememberRecentFolder(folder);
+            g_welcomeRecentsLoaded = false;
+            if (g_welcomeTipShown) {
+                g_welcomeTipShown = false;
+                g_hover.hide();
+            }
             g_expanded.clear();
             rebuildTree();
             scmReload();
@@ -19929,6 +20355,13 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             executeCommand(CmdInsertLineAfter);
             return 0;
         }
+        // editor.action.insertLineBefore: Ctrl+Shift+Enter. VS Code's default
+        // Windows keybinding; Scintilla has no command for it, so it only
+        // reaches CmdInsertLineBefore from here.
+        if (ctrl && shift && wParam == VK_RETURN) {
+            executeCommand(CmdInsertLineBefore);
+            return 0;
+        }
         if (ctrl && (GetKeyState(VK_MENU) & 0x8000) && (wParam == VK_UP || wParam == VK_DOWN)) {
             executeCommand(wParam == VK_UP ? CmdInsertCursorAbove : CmdInsertCursorBelow);
             return 0;
@@ -20219,6 +20652,11 @@ void openWorkspaceFolder(const std::wstring &path) {
         applyRendererSetting();
     }
     if (!g_sessionDisabled) nc::rememberRecentFolder(path);
+    g_welcomeRecentsLoaded = false;  // the Recent list gained this folder
+    if (g_welcomeTipShown) {
+        g_welcomeTipShown = false;
+        g_hover.hide();
+    }
     g_expanded.clear();
     rebuildTree();
     scmReloadAsync();
@@ -20613,6 +21051,42 @@ void buildPalette() {
         item.command = entry.command;
         item.label = entry.label;
         item.category = nc::Str::SourceControlGraph;
+        item.shortcut = entry.shortcut;
+        items.push_back(std::move(item));
+    }
+
+    // Editor text-manipulation commands (editorActions.ts / editorCommands.ts).
+    // They are not menu-bar entries, so before this block they could only be
+    // reached through a keybinding or the editor context menu. VS Code lists all
+    // of them in the command palette, with the shortcut shown on the right.
+    struct EditorPaletteEntry {
+        int command;
+        nc::Str label;
+        const wchar_t *shortcut;
+    };
+    const EditorPaletteEntry editorEntries[] = {
+        {CmdToggleLineComment, nc::Str::ToggleLineComment, L"Ctrl+/"},
+        {CmdToggleBlockComment, nc::Str::ToggleBlockComment, L"Shift+Alt+A"},
+        {CmdDeleteLines, nc::Str::DeleteLine, L"Ctrl+Shift+K"},
+        {CmdMoveLineUp, nc::Str::MoveLineUp, L"Alt+Up"},
+        {CmdMoveLineDown, nc::Str::MoveLineDown, L"Alt+Down"},
+        {CmdCopyLineUp, nc::Str::CopyLineUp, L"Shift+Alt+Up"},
+        {CmdCopyLineDown, nc::Str::CopyLineDown, L"Shift+Alt+Down"},
+        {CmdInsertLineAfter, nc::Str::InsertLineBelow, L"Ctrl+Enter"},
+        {CmdInsertLineBefore, nc::Str::InsertLineAbove, L"Ctrl+Shift+Enter"},
+        {CmdInsertCursorAbove, nc::Str::AddCursorAbove, L"Ctrl+Alt+Up"},
+        {CmdInsertCursorBelow, nc::Str::AddCursorBelow, L"Ctrl+Alt+Down"},
+        {CmdIndentLines, nc::Str::IndentLines, L"Ctrl+]"},
+        {CmdOutdentLines, nc::Str::OutdentLines, L"Ctrl+["},
+        {CmdJumpToBracket, nc::Str::JumpToBracket, L"Ctrl+Shift+\\"},
+        {CmdTrimTrailingWhitespace, nc::Str::TrimTrailingWhitespace, L"Ctrl+K Ctrl+X"},
+        {CmdTransformUpper, nc::Str::TransformToUppercase, L""},
+        {CmdTransformLower, nc::Str::TransformToLowercase, L""},
+    };
+    for (const EditorPaletteEntry &entry : editorEntries) {
+        nc::PaletteItem item;
+        item.command = entry.command;
+        item.label = entry.label;
         item.shortcut = entry.shortcut;
         items.push_back(std::move(item));
     }
@@ -23178,6 +23652,25 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             }
+            if (wParam == kWelcomeHoverTimer) {
+                // The welcome-page title attribute (title= on a Start button or a
+                // Recent row) shows after the browser-like dwell delay; confirm the
+                // pointer is still on the same target before showing it.
+                KillTimer(hwnd, kWelcomeHoverTimer);
+                if (g_showWelcome && g_welcomeTarget != WelcomeTarget::None &&
+                    !g_welcomeTipText.empty()) {
+                    POINT cursor{};
+                    GetCursorPos(&cursor);
+                    ScreenToClient(hwnd, &cursor);
+                    const Layout l = computeLayout(hwnd);
+                    const WelcomeHit h = hitWelcome(computeWelcomeLayout(l.editor), cursor);
+                    if (h.target == g_welcomeTarget && h.index == g_welcomeTargetIndex &&
+                        !h.tip.empty()) {
+                        g_hover.show(g_welcomeTipAnchor, g_welcomeTipText);
+                        g_welcomeTipShown = g_hover.visible();
+                    }
+                }
+            }
             if (wParam == kTouchInertiaTimer) {
                 // The flick after a touch drag, ~60 Hz; it kills itself.
                 if (!touchInertiaStep(static_cast<long long>(GetTickCount64()))) {
@@ -24533,6 +25026,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_MOUSELEAVE: {
             hideGraphHover();
+            if (g_welcomeTarget != WelcomeTarget::None || g_welcomeRecentRow != -1 ||
+                g_welcomeTipShown || !g_welcomeTipText.empty()) {
+                leaveWelcomeHover();
+                if (g_showWelcome) {
+                    const Layout leaveWelcome = computeLayout(hwnd);
+                    InvalidateRect(hwnd, &leaveWelcome.editor, FALSE);
+                }
+            }
             const bool menuChanged = g_hoverMenu != -1 || g_hoverCommandCenter ||
                                      g_hoverWindowControl != -1 || g_hoverTitleBarAction != -1 ||
                                      g_hoverNavAction != -1;
@@ -24770,9 +25271,33 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_showWelcome) {
                 const POINT previous = g_mousePoint;
                 g_mousePoint = pt;
-                if (previous.x != pt.x || previous.y != pt.y) {
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                const Layout welcomeShell = computeLayout(hwnd);
+                const WelcomeLayout welcomeLayout = computeWelcomeLayout(welcomeShell.editor);
+                const WelcomeHit hit = hitWelcome(welcomeLayout, pt);
+                const bool targetChanged = hit.target != g_welcomeTarget ||
+                                           hit.index != g_welcomeTargetIndex ||
+                                           hit.recentRow != g_welcomeRecentRow;
+                g_welcomeTarget = hit.target;
+                g_welcomeTargetIndex = hit.index;
+                g_welcomeRecentRow = hit.recentRow;
+                if (targetChanged || previous.x != pt.x || previous.y != pt.y) {
+                    InvalidateRect(hwnd, &welcomeShell.editor, FALSE);
                 }
+                if (targetChanged) {
+                    clearWelcomeTooltip();
+                    if (hit.target != WelcomeTarget::None && !hit.tip.empty()) {
+                        POINT origin{hit.rect.left, hit.rect.top};
+                        POINT farPoint{hit.rect.right, hit.rect.bottom};
+                        ClientToScreen(hwnd, &origin);
+                        ClientToScreen(hwnd, &farPoint);
+                        g_welcomeTipAnchor = RECT{origin.x, origin.y, farPoint.x, farPoint.y};
+                        g_welcomeTipText = hit.tip;
+                        SetTimer(hwnd, kWelcomeHoverTimer, kWelcomeHoverDelayMs, nullptr);
+                    }
+                }
+            } else if (g_welcomeTipShown || !g_welcomeTipText.empty() ||
+                       g_welcomeTarget != WelcomeTarget::None || g_welcomeRecentRow != -1) {
+                leaveWelcomeHover();
             }
 
             // Row hover in the explorer / results list, like VS Code's list.
@@ -25465,66 +25990,82 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            // Welcome page: the Start list rows and the footer checkbox. Both use the
-            // same geometry the painter does, so a click can never land on a row that
-            // is not where it was drawn.
+            // Welcome page: the Start list rows, the Recent list (folder links,
+            // delete button, "More...", empty-list link) and the footer checkbox.
+            // Everything goes through the same layout and hit test the painter uses,
+            // so a click can never land on a row that is not where it was drawn.
             if (g_showWelcome && PtInRect(&layout.editor, pt)) {
-                const WelcomeGeometry geometry = computeWelcomeGeometry(layout.editor);
-                const std::vector<nc::WelcomeEntry> entries =
-                    nc::welcomeStartEntries(!g_rootDir.empty());
-                // Row tops mirror paintWelcome(): header, "Start" heading, then 24 px
-                // rows starting after it.
-                const int h2Size =
-                    static_cast<int>(std::lround(kWelcomeRootFontSize * 1.5f * g_dpi / 96.0f));
-                const int h2Line = static_cast<int>(std::lround(h2Size * 1.35f));
-                int firstRow = geometry.rowTop + h2Line + S(5);
-                const int rowHeight = S(kWelcomeListLineHeight);
-                for (size_t index = 0; index < entries.size(); ++index) {
-                    RECT row{geometry.leftColumn.left, firstRow,
-                             geometry.leftColumn.right, firstRow + rowHeight};
-                    if (PtInRect(&row, pt)) {
-                        switch (entries[index].action) {
-                            case nc::WelcomeAction::NewFile: executeCommand(CmdNew); break;
-                            case nc::WelcomeAction::OpenFile: executeCommand(CmdOpenFile); break;
-                            case nc::WelcomeAction::OpenFolder: executeCommand(CmdOpenFolder); break;
-                            case nc::WelcomeAction::OpenRecent: openRecentFolder(); break;
-                            case nc::WelcomeAction::SearchInFiles:
-                                executeCommand(CmdFindInFiles);
-                                break;
-                            case nc::WelcomeAction::CloneRepository: executeCommand(gitUi::Clone); break;
-                            case nc::WelcomeAction::ConnectTo:
-                            case nc::WelcomeAction::GenerateWorkspace:
-                                // These need the git/remote/chat-workspace features this
-                                // build does not have; say so instead of doing nothing.
-                                g_statusMessage = nc::T(nc::Str::FeatureNotImplemented);
-                                InvalidateRect(g_main, nullptr, FALSE);
-                                break;
-                            default: break;
+                const WelcomeLayout welcomeLayout = computeWelcomeLayout(layout.editor);
+                const WelcomeHit hit = hitWelcome(welcomeLayout, pt);
+                switch (hit.target) {
+                    case WelcomeTarget::StartButton: {
+                        const std::vector<nc::WelcomeEntry> entries =
+                            nc::welcomeStartEntries(!g_rootDir.empty());
+                        const int index = hit.index;
+                        leaveWelcomeHover();
+                        if (index >= 0 && index < static_cast<int>(entries.size())) {
+                            switch (entries[static_cast<size_t>(index)].action) {
+                                case nc::WelcomeAction::NewFile: executeCommand(CmdNew); break;
+                                case nc::WelcomeAction::OpenFile: executeCommand(CmdOpenFile); break;
+                                case nc::WelcomeAction::OpenFolder:
+                                    executeCommand(CmdOpenFolder);
+                                    break;
+                                case nc::WelcomeAction::OpenRecent: openRecentFolder(); break;
+                                case nc::WelcomeAction::SearchInFiles:
+                                    executeCommand(CmdFindInFiles);
+                                    break;
+                                case nc::WelcomeAction::CloneRepository:
+                                    executeCommand(gitUi::Clone);
+                                    break;
+                                case nc::WelcomeAction::ConnectTo:
+                                case nc::WelcomeAction::GenerateWorkspace:
+                                    // These need the git/remote/chat-workspace features
+                                    // this build does not have; say so instead of doing
+                                    // nothing.
+                                    g_statusMessage = nc::T(nc::Str::FeatureNotImplemented);
+                                    InvalidateRect(g_main, nullptr, FALSE);
+                                    break;
+                                default: break;
+                            }
                         }
                         return 0;
                     }
-                    firstRow += rowHeight;
+                    case WelcomeTarget::RecentName: {
+                        const int index = hit.index;
+                        const std::wstring folder =
+                            index >= 0 && index < static_cast<int>(g_welcomeRecents.size())
+                                ? g_welcomeRecents[static_cast<size_t>(index)]
+                                : std::wstring();
+                        leaveWelcomeHover();
+                        openWorkspaceFolder(folder);
+                        return 0;
+                    }
+                    case WelcomeTarget::RecentDelete: {
+                        const int index = hit.index;
+                        if (index >= 0 && index < static_cast<int>(g_welcomeRecents.size())) {
+                            const std::wstring folder = g_welcomeRecents[static_cast<size_t>(index)];
+                            if (!g_sessionDisabled) nc::removeRecentFolder(folder);
+                            g_welcomeRecentsLoaded = false;  // re-read on the next layout
+                            leaveWelcomeHover();
+                            InvalidateRect(hwnd, &layout.editor, FALSE);
+                        }
+                        return 0;
+                    }
+                    case WelcomeTarget::RecentMore:
+                        leaveWelcomeHover();
+                        openRecentFolder();
+                        return 0;
+                    case WelcomeTarget::RecentEmptyLink:
+                        leaveWelcomeHover();
+                        executeCommand(CmdOpenFolder);
+                        return 0;
+                    case WelcomeTarget::Footer:
+                        g_welcomeOnStartup = !g_welcomeOnStartup;
+                        InvalidateRect(hwnd, &welcomeLayout.geometry.footer, FALSE);
+                        return 0;
+                    default:
+                        return 0;
                 }
-                // Footer: the "Show welcome page on startup" checkbox. Its geometry is
-                // mirrored from paintWelcome() so the hit box matches the drawn box.
-                const int checkbox = S(18);
-                const int footerY = geometry.footer.top;
-                const int labelWidth = static_cast<int>(
-                    measureText(g_fmtUi, nc::T(nc::Str::ShowWelcomeOnStartup)));
-                const int footerContentWidth = checkbox + S(9) + labelWidth;
-                const int footerX = geometry.footer.left +
-                                    (geometry.footer.right - geometry.footer.left -
-                                     footerContentWidth) / 2;
-                RECT checkboxRect{footerX, footerY + (S(24) - checkbox) / 2,
-                                  footerX + checkbox,
-                                  footerY + (S(24) - checkbox) / 2 + checkbox};
-                RECT labelRect{checkboxRect.right + S(9), footerY,
-                               checkboxRect.right + S(9) + labelWidth, footerY + S(24)};
-                if (PtInRect(&checkboxRect, pt) || PtInRect(&labelRect, pt)) {
-                    g_welcomeOnStartup = !g_welcomeOnStartup;
-                    InvalidateRect(g_main, nullptr, TRUE);
-                }
-                return 0;
             }
 
             // Minimap: grab the viewport slider and drag it (or click the strip to
@@ -26071,6 +26612,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if ((g_sideBarSashHover || g_chatSashHover) && LOWORD(lParam) == HTCLIENT) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+            if (g_showWelcome && LOWORD(lParam) == HTCLIENT &&
+                welcomeTargetClickable(g_welcomeTarget)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
             if (LOWORD(lParam) == HTCLIENT && g_activityIndex == 2) {
@@ -26888,6 +27434,10 @@ bool handleShortcut(WPARAM key) {
                 case 'U': toggleLineComment(); return true;
                 // workbench.action.closeAllEditors: Ctrl+K Ctrl+W.
                 case 'W': executeCommand(CmdCloseAllTabs); return true;
+                // workbench.action.files.openFolder: Ctrl+K Ctrl+O, the shortcut
+                // the welcome page tooltip and the empty-window watermark both
+                // advertise for "Open Folder...".
+                case 'O': executeCommand(CmdOpenFolder); return true;
                 // workbench.action.files.saveAll: Ctrl+K S; the same chord with
                 // Ctrl still held is workbench.action.openGlobalKeybindings
                 // (Ctrl+K Ctrl+S). The two bindings differ only in the second
@@ -27013,6 +27563,9 @@ bool handleShortcut(WPARAM key) {
                 case 'S': executeCommand(CmdSaveAs); return true;
                 case 'V': executeCommand(CmdReopenMarkdownPreview); return true;
                 case 'L': executeCommand(CmdSelectAllOccurrences); return true;
+                // workbench.view.extensions: Ctrl+Shift+X, listed beside the
+                // Extensions command in the Manage menu and the shortcut picker.
+                case 'X': executeCommand(CmdShowExtensions); return true;
                 case 'T': executeCommand(CmdReopenClosedTab); return true;
                 case VK_TAB: executeCommand(CmdPreviousTab); return true;
                 case VK_OEM_3: executeCommand(CmdNewTerminal); return true;
@@ -27903,6 +28456,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     // Single rule, like VS Code: the welcome page owns the editor area until a
     // document is open. Opening a folder alone keeps it visible.
     g_showWelcome = g_filePath.empty();
+    // editorGroupWatermark.ts picks its random workspace rows once per render
+    // (shuffle + slice); one pick per launch keeps the empty group stable on redraw.
+    g_welcomeWatermarkPick = static_cast<int>(GetTickCount64() % 3);
 
     buildPalette();
     if (!g_demoChat && !g_demoChatWelcome && !g_demoInline && !g_demoGhost && !g_aiCheck &&
