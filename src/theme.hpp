@@ -117,6 +117,23 @@ struct Theme {
     Rgba descriptionForeground{156, 156, 156, 255};  // VS Code: descriptionForeground
     Rgba editorErrorForeground{241, 76, 76, 255};      // VS Code: editorError.foreground
     Rgba editorWarningForeground{204, 167, 0, 255};    // VS Code: editorWarning.foreground
+    // Peek view (VS Code 1.104.0 peekView.ts color defaults). Light themes get
+    // the light set in Theme::loadFromVsCodeTheme.
+    Rgba peekViewTitleBackground{37, 37, 38, 255};          // #252526
+    Rgba peekViewTitleForeground{255, 255, 255, 255};
+    Rgba peekViewTitleInfoForeground{204, 204, 204, 179};   // #CCCCCCB3
+    Rgba peekViewBorder{55, 148, 255, 255};                 // editorInfo.foreground
+    Rgba peekViewResultsBackground{37, 37, 38, 255};        // #252526
+    Rgba peekViewResultsLineForeground{187, 187, 187, 255}; // #BBBBBB
+    Rgba peekViewResultsFileForeground{255, 255, 255, 255};
+    Rgba peekViewResultsSelectionBackground{51, 153, 255, 51}; // #3399FF33
+    Rgba peekViewResultsSelectionForeground{255, 255, 255, 255};
+    Rgba peekViewEditorBackground{0, 31, 51, 255};          // #001F33
+    Rgba peekViewEditorGutterBackground{0, 31, 51, 255};
+    Rgba peekViewResultsMatchHighlight{234, 92, 0, 77};     // #EA5C004D
+    Rgba peekViewEditorMatchHighlight{255, 143, 0, 153};    // #FF8F0099
+    Rgba peekViewEditorMatchHighlightBorder{0, 0, 0, 0};    // dark default: none
+    bool light = false;                                      // theme type "light"
     // Diff editor. The line colours are the defaults from
     // src/vs/platform/theme/common/colors/editorColors.ts (defaultInsertColor
     // RGBA(155,185,85,.2) and defaultRemoveColor RGBA(255,0,0,.2)); the text

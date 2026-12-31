@@ -32,6 +32,7 @@ enum LspNavigationKind {
     kLspTypeDefinition = 2,
     kLspReferences = 3,
     kLspDeclaration = 4,
+    kLspPeekDefinition = 5,
 };
 
 struct LspDiagnostic {
@@ -149,6 +150,8 @@ struct LspLocation {
     std::wstring path;
     int line = 0;
     int character = 0;
+    int endLine = 0;
+    int endCharacter = 0;
 };
 
 // One TextEdit inside a rename. Same units as LspTextEdit.

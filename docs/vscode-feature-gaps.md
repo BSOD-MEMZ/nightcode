@@ -131,7 +131,7 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 | Folding Ranges | 没有 | P1 |
 | Semantic Tokens / Inlay Hints | 没有 | P2 |
 | Call Hierarchy / Type Hierarchy | 没有 | P2 |
-| Peek Definition / Peek References | 右键里的 Peek 目前等同 Go to Definition | P2 |
+| Peek Definition / Peek References | **Peek Definition 已有**：Alt+F12 / 右键打开内联 Peek（标题栏、文件路径、Definitions (N)、预览编辑器高亮、结果树、Esc / Enter / F4 / 点击标题与关闭按钮）；Peek References 尚未接入 | Peek References 仍为 P2 |
 | Snippets / Emmet | Emmet 已实现 HTML 子集（`src/emmet.*`，Tab 展开）；LSP snippet 支持 tabstop/default/choice/mirror/variable 与 Tab/Shift+Tab | 不支持 `${var/regex/format}` 等 transformation；不支持用户 snippet 文件 | P2 |
 | 多服务器并行 / 按文件缓存 diagnostics | 只保持一个语言服务器，切标签会重启 | P2 |
 | 补全文档预览、kind 图标、snippet 展开 | **已有**：kind 图标、标签高亮、detail 列、`completionItem/resolve` 文档面板、snippet 展开；文档面板在条目有文档时即显示（没有 Show More 开关） | 仍只有一个语言服务器 | — |

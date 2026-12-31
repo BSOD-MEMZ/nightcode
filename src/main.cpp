@@ -88,6 +88,7 @@
 #include "welcomepage.hpp"
 #include "hexviewer.hpp"
 #include "hoverpanel.hpp"
+#include "peekview.hpp"
 #include "imageviewer.hpp"
 #include "gitgraphview.hpp"
 #include "languages.hpp"
@@ -586,6 +587,7 @@ int g_scmSashDragStartHeight = 0;
 bool g_keepShellFocus = false;
 nc::GhostText g_ghost;
 nc::HoverPanel g_hover;
+nc::PeekView g_peek;
 // Completion documentation panel (completionItem/resolve + docs). Separate from
 // the hover so showing one never hides the other.
 nc::HoverPanel g_suggestDocs;
@@ -2647,6 +2649,23 @@ void setStyleFontSize(int style, int pixelSize) {
                  static_cast<LPARAM>(hundredths));
 }
 
+// VS Code's `editorUnnecessaryCode.opacity` is #000a on dark themes and #0007 on
+// light ones; the inline decoration applies that opacity to the token's own
+// colour over editor.background. Blend the supplied token foreground instead of
+// assuming editorForeground: a preprocessor line is #9B9B9B and editorForeground
+// is #D4D4D4, and fading the latter over a dark background gave #979797 — almost
+// identical to the unfaded preprocessor line.
+nc::Rgba fadedDiagnosticColour(const nc::Rgba &foreground) {
+    const nc::Rgba &bg = g_theme.editorBackground;
+    const int luminance = (bg.r * 299 + bg.g * 587 + bg.b * 114) / 1000;
+    const int alpha = luminance > 128 ? 0x77 : 0xAA;
+    auto blend = [&](int top, int base) {
+        return static_cast<uint8_t>((top * alpha + base * (255 - alpha) + 127) / 255);
+    };
+    return nc::Rgba{blend(foreground.r, bg.r), blend(foreground.g, bg.g),
+                    blend(foreground.b, bg.b), 255};
+}
+
 void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     if (!editor) return;
 
@@ -2716,24 +2735,13 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     SendMessageW(editor, SCI_INDICSETSTYLE, 17, INDIC_DOTS);
     SendMessageW(editor, SCI_INDICSETFORE, 17, g_theme.editorInfoForeground.colorref());
 
-    // DiagnosticTag.Unnecessary (14) is VS Code's faded text, not a squiggle:
-    // `editorUnnecessaryCode.opacity` is #000a on dark themes and #0007 on light
-    // ones, applied as opacity on the token colour over editor.background.
-    // Scintilla's INDIC_TEXTFORE replaces the glyph colour for a range, so blend
-    // the theme foreground against the editor background at that alpha.
-    {
-        const nc::Rgba bg = g_theme.editorBackground;
-        const int luminance = (bg.r * 299 + bg.g * 587 + bg.b * 114) / 1000;
-        const int alpha = luminance > 128 ? 0x77 : 0xAA;
-        auto blend = [&](int top, int base) {
-            return static_cast<uint8_t>((top * alpha + base * (255 - alpha) + 127) / 255);
-        };
-        const nc::Rgba faded{blend(g_theme.editorForeground.r, bg.r),
-                             blend(g_theme.editorForeground.g, bg.g),
-                             blend(g_theme.editorForeground.b, bg.b), 255};
-        SendMessageW(editor, SCI_INDICSETSTYLE, 14, INDIC_TEXTFORE);
-        SendMessageW(editor, SCI_INDICSETFORE, 14, faded.colorref());
-    }
+    // DiagnosticTag.Unnecessary (14) is VS Code's faded text, not a squiggle.
+    // The colour is set per style run with SC_INDICFLAG_VALUEFORE, so each token
+    // fades from its own syntax colour. The fallback colour is editorForeground.
+    SendMessageW(editor, SCI_INDICSETSTYLE, 14, INDIC_TEXTFORE);
+    SendMessageW(editor, SCI_INDICSETFLAGS, 14, SC_INDICFLAG_VALUEFORE);
+    SendMessageW(editor, SCI_INDICSETFORE, 14,
+                 fadedDiagnosticColour(g_theme.editorForeground).colorref());
     // DiagnosticTag.Deprecated (15): VS Code renders a line-through.
     SendMessageW(editor, SCI_INDICSETSTYLE, 15, INDIC_STRIKE);
     SendMessageW(editor, SCI_INDICSETFORE, 15, g_theme.editorForeground.colorref());
@@ -11044,6 +11052,7 @@ void outlineActiveFileChanged(const std::wstring &path) {
 
 void activateTab(int index) {
     if (index < 0 || index >= static_cast<int>(g_tabs.size())) return;
+    if (g_peek.visible()) g_peek.close();
     if (g_snippet.active) g_snippet = ActiveSnippet{};
     signatureHelpHide();
     if (g_suggestDocs.visible()) g_suggestDocs.hide();
@@ -12041,7 +12050,31 @@ void renderDiagnosticsForActiveEditor() {
             if (diagnostic.hasTag(2)) {
                 indicator = 15;  // Deprecated: strikethrough, even if severity is warning
             } else if (diagnostic.hasTag(1)) {
-                indicator = 14;  // Unnecessary: VS Code fades the range without a squiggle
+                // Unnecessary: fade each syntax run from its own token colour.
+                const auto language = activeLanguage();
+                Sci_Position runStart = start;
+                while (runStart < end) {
+                    const int style = static_cast<int>(
+                        SendMessageW(g_editor, SCI_GETSTYLEAT,
+                                     static_cast<WPARAM>(runStart), 0));
+                    Sci_Position runEnd = runStart + 1;
+                    while (runEnd < end &&
+                           static_cast<int>(SendMessageW(
+                               g_editor, SCI_GETSTYLEAT,
+                               static_cast<WPARAM>(runEnd), 0)) == style) {
+                        ++runEnd;
+                    }
+                    const nc::Rgba faded = fadedDiagnosticColour(
+                        g_theme.token(nc::roleForStyle(language, style)).foreground);
+                    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, 14, 0);
+                    SendMessageW(g_editor, SCI_SETINDICATORVALUE,
+                                 static_cast<WPARAM>(faded.colorref() | SC_INDICVALUEBIT), 0);
+                    SendMessageW(g_editor, SCI_INDICATORFILLRANGE,
+                                 static_cast<WPARAM>(runStart),
+                                 static_cast<LPARAM>(runEnd - runStart));
+                    runStart = runEnd;
+                }
+                continue;
             } else if (diagnostic.severity == 2) {
                 indicator = 9;
             } else if (diagnostic.severity == 3) {
@@ -12405,8 +12438,26 @@ void lspPump() {
     // Implementation / TypeDefinition / References replies. A plain Definition also
     // arrives here, but applySymbolNavigation() would open the file a second time, so
     // it is skipped when the old single-result path already ran.
-    if (events.navigationAnswered && events.navigationKind != nc::kLspDefinition) {
-        applySymbolNavigation(events);
+    if (events.navigationAnswered) {
+        if (events.navigationKind == nc::kLspPeekDefinition) {
+            if (g_peek.visible()) {
+                if (events.locations.empty()) {
+                    g_peek.close();
+                    g_statusMessage = nc::T(nc::Str::NoDefinitionFound);
+                    InvalidateRect(g_main, nullptr, FALSE);
+                } else {
+                    std::vector<nc::PeekLocation> locations;
+                    locations.reserve(events.locations.size());
+                    for (const nc::LspLocation &location : events.locations) {
+                        locations.push_back({location.path, location.line, location.character,
+                                             location.endLine, location.endCharacter});
+                    }
+                    g_peek.setLocations(std::move(locations));
+                }
+            }
+        } else if (events.navigationKind != nc::kLspDefinition) {
+            applySymbolNavigation(events);
+        }
     }
     if (events.renameAnswered) {
         if (!events.renameError.empty()) {
@@ -13293,6 +13344,37 @@ void requestDefinition() {
     const std::string lineText = lineUtf8(static_cast<int>(line));
     g_lsp.requestDefinition(g_filePath, static_cast<int>(line),
                             byteToUtf16(lineText, static_cast<int>(position - lineStart)));
+}
+
+// Alt+F12 / editor.action.peekDefinition. VS Code opens the ReferenceWidget as a
+// zone anchored under the current line; the server reply lands in
+// LspEvents::locations with navigationKind == kLspPeekDefinition and is handed to
+// PeekView instead of jumping away.
+void startPeekDefinition() {
+    if (!g_editor || g_filePath.empty()) return;
+    const nc::LanguageDef &def = nc::language(activeLanguage());
+    if (!def.lspCommand) return;
+    ensureLspFor(activeLanguage());
+    if (!g_lsp.running() || !g_lspReady) {
+        g_statusMessage = nc::T(nc::Str::LanguageServerUnavailable);
+        const Layout layout = computeLayout(g_main);
+        InvalidateRect(g_main, &layout.statusBar, FALSE);
+        return;
+    }
+    const Sci_Position position = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+    const Sci_Position line = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (line < 0 || lineStart < 0) return;
+    const std::string lineText = lineUtf8(static_cast<int>(line));
+    const int column =
+        byteToUtf16(lineText, static_cast<int>(position - lineStart));
+    if (g_peek.visible()) g_peek.close();
+    g_peek.showLoading(g_editor, static_cast<int>(line), column, g_filePath);
+    g_lsp.requestNavigation(nc::kLspPeekDefinition, g_filePath, static_cast<int>(line),
+                            column);
 }
 
 // ------------------------------------------------------- modal text prompt
@@ -19645,6 +19727,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         signatureHelpHide();
         if (g_suggestDocs.visible()) g_suggestDocs.hide();
     }
+    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && g_peek.visible()) {
+        g_peek.close();
+        return 0;
+    }
     if (msg == WM_LBUTTONDOWN && g_signatureVisible) signatureHelpHide();
     if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && ctrlHeld()) {
         POINT point{};
@@ -19781,7 +19867,7 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (!ctrl && !shift && (GetKeyState(VK_MENU) & 0x8000) && wParam == VK_F12) {
-            requestDefinition();
+            startPeekDefinition();
             return 0;
         }
         if (!ctrl && !shift && wParam == VK_F2) {
@@ -20807,6 +20893,7 @@ void applyDisplayLanguage(nc::Language language) {
     g_palette.setTheme(g_theme);
     g_modelDialog.setTheme(g_theme);
     g_hover.setTheme(g_theme);
+    g_peek.setTheme(g_theme);
     g_suggestDocs.setTheme(g_theme);
     g_signaturePanel.setTheme(g_theme);
     g_markdownPreview.setTheme(g_theme);
@@ -21640,9 +21727,7 @@ void executeCommand(int command) {
             requestSymbolNavigation(nc::kLspDeclaration);
             break;
         case CmdPeekDefinition:
-            // Until a peek widget exists, Peek behaves like Go to Definition: opening
-            // the definition is strictly more useful than doing nothing.
-            requestDefinition();
+            startPeekDefinition();
             break;
         case CmdRenameSymbol: requestRename(); break;
         case CmdChangeAllOccurrences: changeAllOccurrences(); break;
@@ -22565,12 +22650,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             clampTimelineScroll();
             // The toast is anchored to the bottom-right of the client area.
             if (g_infobar.visible()) g_infobar.reposition();
+            if (g_peek.visible()) g_peek.reposition();
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_MOVE:
             // The toast is a popup in screen space, so it has to follow the window.
             if (g_infobar.visible()) g_infobar.reposition();
+            if (g_peek.visible()) g_peek.reposition();
             break;
         case WM_DPICHANGED: {
             g_dpi = HIWORD(wParam);
@@ -22591,6 +22678,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageViewer.setDpi(g_dpi);
             g_ghost.setDpi(g_dpi);
             g_hover.setDpi(g_dpi);
+            g_peek.setDpi(g_dpi);
             g_suggestDocs.setDpi(g_dpi);
             g_signaturePanel.setDpi(g_dpi);
             g_dialog.setDpi(g_dpi);
@@ -22814,6 +22902,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         if (hScrollOrContent) {
                             InvalidateRect(g_main, &scrollLayout.hScroll, FALSE);
                         }
+                        if (g_peek.visible()) g_peek.reposition();
                     }
                     syncPreviewFromEditor();
                     if (ctrlHeld()) updateEditorLinks();
@@ -26149,6 +26238,7 @@ void applyThemeEverywhere() {
     g_settingsEditor.setTheme(g_theme);
     g_diffViewer.setTheme(g_theme);
     g_hover.setTheme(g_theme);
+    g_peek.setTheme(g_theme);
     g_suggestDocs.setTheme(g_theme);
     g_signaturePanel.setTheme(g_theme);
     g_modelDialog.setTheme(g_theme);
@@ -26214,6 +26304,7 @@ void applyRendererSetting() {
         InvalidateRect(g_groupViews[g], nullptr, TRUE);
     }
     if (g_diffViewer.hwnd()) g_diffViewer.setUseDirectWrite(g_useDirectWrite);
+    if (g_peek.hwnd()) g_peek.setUseDirectWrite(g_useDirectWrite);
     g_minimap.invalidate();
     InvalidateRect(g_main, nullptr, TRUE);
 }
@@ -27524,6 +27615,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         g_hover.setTheme(g_theme);
         g_hover.setDpi(g_dpi);
     }
+    if (g_peek.create(g_main, g_assetDir)) {
+        g_peek.setTheme(g_theme);
+        g_peek.setDpi(g_dpi);
+        g_peek.setUseDirectWrite(g_useDirectWrite);
+        g_peek.setTextLoader([](const std::wstring &path) -> std::string {
+            if (!g_filePath.empty() && lowerPathKey(path) == lowerPathKey(g_filePath)) {
+                return documentText();
+            }
+            for (const Tab &tab : g_tabs) {
+                if (tab.mode != EditorText || tab.path.empty()) continue;
+                if (lowerPathKey(tab.path) != lowerPathKey(path)) continue;
+                ScopedTabEditor editor(tab);
+                if (editor.view) return editorText(editor.view);
+            }
+            return readTextFileUtf8(path);
+        });
+        g_peek.setOpenHandler([](const nc::PeekLocation &location) {
+            jumpToLocation(location.path, location.line, location.character);
+        });
+    }
     if (g_suggestDocs.create(g_main)) {
         g_suggestDocs.setTheme(g_theme);
         g_suggestDocs.setDpi(g_dpi);
@@ -27721,11 +27832,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_diag = true;
                     demoMode = true;
                 } else if (PathFileExistsW(arg.c_str())) {
-                    if (PathIsDirectoryW(arg.c_str())) {
-                        g_rootDir = arg;
+                    // Resolve relative CLI paths against the process cwd before
+                    // anything stores them: tabs, workspace root, and LSP URIs must
+                    // agree on one absolute path or go-to-definition points at a
+                    // different file than the open document.
+                    wchar_t fullPath[MAX_PATH]{};
+                    const DWORD fullLength =
+                        GetFullPathNameW(arg.c_str(), MAX_PATH, fullPath, nullptr);
+                    const std::wstring resolved =
+                        (fullLength > 0 && fullLength < MAX_PATH) ? std::wstring(fullPath, fullLength)
+                                                                  : arg;
+                    if (PathIsDirectoryW(resolved.c_str())) {
+                        g_rootDir = resolved;
                     } else {
-                        filesToOpen.push_back(arg);
-                        fileToOpen = arg;
+                        filesToOpen.push_back(resolved);
+                        fileToOpen = resolved;
                     }
                 }
             }

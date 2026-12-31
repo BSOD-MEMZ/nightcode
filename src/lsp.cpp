@@ -673,6 +673,14 @@ bool readLocation(const Json &item, LspLocation *out) {
         out->line = static_cast<int>(line->numberValue);
     if (const Json *character = start->find("character"))
         out->character = static_cast<int>(character->numberValue);
+    out->endLine = out->line;
+    out->endCharacter = out->character;
+    if (const Json *end = range->find("end")) {
+        if (const Json *line = end->find("line"))
+            out->endLine = static_cast<int>(line->numberValue);
+        if (const Json *character = end->find("character"))
+            out->endCharacter = static_cast<int>(character->numberValue);
+    }
     return !out->path.empty();
 }
 
@@ -932,6 +940,7 @@ void LspClient::requestNavigation(LspNavigationKind kind, const std::wstring &pa
         case kLspImplementation: method = "textDocument/implementation"; break;
         case kLspTypeDefinition: method = "textDocument/typeDefinition"; break;
         case kLspReferences: method = "textDocument/references"; break;
+        case kLspPeekDefinition:
         case kLspDefinition:
         default: method = "textDocument/definition"; break;
     }

@@ -708,7 +708,8 @@ The latest audit lives in `docs/vscode-feature-gaps.md`. The remaining high-valu
    "ignore whitespace"/per-file controls in the multi-file diff page.
 4. Settings: Workspace scope and watching `settings.json` for external changes.
 5. Language features beyond Signature Help: semantic tokens, inlay hints, call/type hierarchy,
-   real Peek Definition/References and completion-item documentation toggled behind Show More.
+   real Peek References and completion-item documentation toggled behind Show More. (Peek
+   Definition now uses a real inline peek widget: header, preview highlight and result tree.)
 6. Terminal split panes and shell integration; Sticky Scroll; snippet transformations
    (`${var/regex/format}`); full KaTeX and remote images in the Markdown preview.
 

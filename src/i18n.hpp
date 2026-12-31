@@ -719,6 +719,9 @@ enum class Str {
     SnippetFileNamePrompt,
     // Touch selection floating toolbar (Android-style text field actions).
     Delete,
+    // Peek view (VS Code referencesWidget.ts / goToCommands.ts).
+    PeekDefinitions,
+    PeekLoading,
     Count
 };
 

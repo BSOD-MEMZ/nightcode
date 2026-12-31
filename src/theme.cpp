@@ -182,20 +182,66 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
     // files) or `uiTheme` (the key VS Code's theme extensions use: "hc-black" /
     // "hc-light"). Everything that doubles a border reads this flag.
     highContrast = false;
+    light = false;
     for (const char *key : {"type", "uiTheme"}) {
         if (const Json *t = root.find(key); t && t->isString()) {
             if (t->stringValue == "hc" || t->stringValue == "hc-black" ||
                 t->stringValue == "hc-light" || t->stringValue == "highContrast") {
                 highContrast = true;
             }
+            if (t->stringValue == "light" || t->stringValue == "vs" ||
+                t->stringValue == "hc-light") {
+                light = true;
+            }
         }
     }
+
+    // Peek view defaults from VS Code 1.104.0 peekView.ts registerColor(). The
+    // colors block below overrides any explicitly themed value (dark_modern sets
+    // peekViewEditor.background / peekViewResult.background).
+    peekViewTitleBackground = light ? Rgba{243, 243, 243, 255} : Rgba{37, 37, 38, 255};
+    peekViewTitleForeground = light ? Rgba{0, 0, 0, 255} : Rgba{255, 255, 255, 255};
+    peekViewTitleInfoForeground = light ? Rgba{97, 97, 97, 255} : Rgba{204, 204, 204, 179};
+    peekViewBorder = editorInfoForeground;
+    peekViewResultsBackground = light ? Rgba{243, 243, 243, 255} : Rgba{37, 37, 38, 255};
+    peekViewResultsLineForeground = light ? Rgba{100, 100, 101, 255} : Rgba{187, 187, 187, 255};
+    peekViewResultsFileForeground = light ? Rgba{30, 30, 30, 255} : Rgba{255, 255, 255, 255};
+    peekViewResultsSelectionBackground = Rgba{51, 153, 255, 51};
+    peekViewResultsSelectionForeground = light ? Rgba{108, 108, 108, 255} : Rgba{255, 255, 255, 255};
+    peekViewEditorBackground = light ? Rgba{242, 248, 252, 255} : Rgba{0, 31, 51, 255};
+    peekViewEditorGutterBackground = peekViewEditorBackground;
+    peekViewResultsMatchHighlight = Rgba{234, 92, 0, 77};
+    peekViewEditorMatchHighlight = light ? Rgba{245, 216, 2, 222} : Rgba{255, 143, 0, 153};
+    peekViewEditorMatchHighlightBorder = Rgba{0, 0, 0, 0};
 
     if (const Json *colors = root.find("colors"); colors && colors->isObject()) {
         applyColor(*colors, "descriptionForeground", &descriptionForeground);
         applyColor(*colors, "editorError.foreground", &editorErrorForeground);
         applyColor(*colors, "editorWarning.foreground", &editorWarningForeground);
         applyColor(*colors, "editorInfo.foreground", &editorInfoForeground);
+        peekViewBorder = editorInfoForeground;
+        applyColor(*colors, "peekView.border", &peekViewBorder);
+        applyColor(*colors, "peekViewTitle.background", &peekViewTitleBackground);
+        applyColor(*colors, "peekViewTitleLabel.foreground", &peekViewTitleForeground);
+        applyColor(*colors, "peekViewTitleDescription.foreground", &peekViewTitleInfoForeground);
+        applyColor(*colors, "peekViewResult.background", &peekViewResultsBackground);
+        applyColor(*colors, "peekViewResult.lineForeground", &peekViewResultsLineForeground);
+        applyColor(*colors, "peekViewResult.fileForeground", &peekViewResultsFileForeground);
+        applyColor(*colors, "peekViewResult.selectionBackground",
+                   &peekViewResultsSelectionBackground);
+        applyColor(*colors, "peekViewResult.selectionForeground",
+                   &peekViewResultsSelectionForeground);
+        applyColor(*colors, "peekViewEditor.background", &peekViewEditorBackground);
+        if (!applyColor(*colors, "peekViewEditorGutter.background",
+                        &peekViewEditorGutterBackground)) {
+            peekViewEditorGutterBackground = peekViewEditorBackground;
+        }
+        applyColor(*colors, "peekViewResult.matchHighlightBackground",
+                   &peekViewResultsMatchHighlight);
+        applyColor(*colors, "peekViewEditor.matchHighlightBackground",
+                   &peekViewEditorMatchHighlight);
+        applyColor(*colors, "peekViewEditor.matchHighlightBorder",
+                   &peekViewEditorMatchHighlightBorder);
         // Diff editor line/text backgrounds (VS Code registers them with alpha, so
         // the theme file's 8-digit form is what carries the transparency).
         applyColor(*colors, "diffEditor.insertedLineBackground", &diffInsertedLineBackground);
