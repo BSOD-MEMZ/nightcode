@@ -160,12 +160,12 @@ void SmoothScrollState::reset() {
     active = false;
 }
 
-void SmoothScrollState::addDelta(double deltaLines, int currentFirstLine, int maxFirstLine,
+void SmoothScrollState::addDelta(double deltaLines, double currentLinesAbs, int maxFirstLine,
                                  uint64_t nowMs) {
     maxFirstLine = std::max(0, maxFirstLine);
     if (!active) {
-        currentLines = static_cast<double>(currentFirstLine);
-        targetLines = static_cast<double>(currentFirstLine);
+        currentLines = currentLinesAbs;
+        targetLines = currentLinesAbs;
         lastMs = nowMs;
         active = true;
     }
@@ -176,15 +176,14 @@ void SmoothScrollState::addDelta(double deltaLines, int currentFirstLine, int ma
     }
 }
 
-int SmoothScrollState::step(uint64_t nowMs, int currentFirstLine, int maxFirstLine) {
-    if (!active) return 0;
+double SmoothScrollState::stepFractional(uint64_t nowMs, double currentLinesAbs, int maxFirstLine) {
+    if (!active) return 0.0;
     maxFirstLine = std::max(0, maxFirstLine);
     targetLines = std::clamp(targetLines, 0.0, static_cast<double>(maxFirstLine));
     const double dt = std::clamp(
         nowMs >= lastMs ? static_cast<double>(nowMs - lastMs) : 16.0, 1.0, 64.0);
     lastMs = nowMs;
 
-    const double prev = currentLines;
     // Fast, crisp exponential decay (~95% settled in ~135 ms).
     const double factor = 1.0 - std::exp(-dt / 45.0);
     currentLines += (targetLines - currentLines) * factor;
@@ -192,11 +191,16 @@ int SmoothScrollState::step(uint64_t nowMs, int currentFirstLine, int maxFirstLi
         currentLines = targetLines;
         active = false;
     }
+    return currentLines - currentLinesAbs;
+}
 
-    const int desiredLine = std::clamp(static_cast<int>(std::lround(currentLines)), 0, maxFirstLine);
-    const int prevLine = static_cast<int>(std::lround(prev));
-    if (!active) return desiredLine - currentFirstLine;
-    return desiredLine - prevLine;
+int SmoothScrollState::step(uint64_t nowMs, int currentFirstLine, int maxFirstLine) {
+    if (!active) return 0;
+    const double currentAbs = static_cast<double>(currentFirstLine);
+    const double delta = stepFractional(nowMs, currentAbs, maxFirstLine);
+    const double desired = std::clamp(currentAbs + delta, 0.0,
+                                      static_cast<double>(std::max(0, maxFirstLine)));
+    return static_cast<int>(std::lround(desired)) - currentFirstLine;
 }
 
 void preparePopupFade(HWND hwnd, int startAlpha) {

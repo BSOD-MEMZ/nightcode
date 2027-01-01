@@ -50,8 +50,17 @@ struct SmoothScrollState {
     bool active = false;
 
     void reset();
-    void addDelta(double deltaLines, int currentFirstLine, int maxFirstLine, uint64_t nowMs);
-    // Advances the scroll state and returns the integer line delta to apply this frame.
+    // `currentLinesAbs` is the fractional scroll position in lines (first
+    // visible line + pixel offset / lineHeight), so a wheel event starting on
+    // top of a settled fractional position does not jump.
+    void addDelta(double deltaLines, double currentLinesAbs, int maxFirstLine,
+                  uint64_t nowMs);
+    // Advances the scroll state and returns the fractional line delta to apply
+    // this frame relative to `currentLinesAbs`. The shell applies the integer
+    // part as lines and the fraction as a pixel offset (D2D only).
+    double stepFractional(uint64_t nowMs, double currentLinesAbs, int maxFirstLine);
+    // Integer-only convenience used when pixel scrolling is unavailable
+    // (GDI renderer, --no-anim): rounds the fractional position per frame.
     int step(uint64_t nowMs, int currentFirstLine, int maxFirstLine);
 };
 

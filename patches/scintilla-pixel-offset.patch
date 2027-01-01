@@ -1,0 +1,200 @@
+diff --git a/include/Scintilla.h b/include/Scintilla.h
+--- a/include/Scintilla.h
++++ b/include/Scintilla.h
+@@ -340,6 +340,8 @@ typedef sptr_t (*SciFnDirectStatus)(sptr_t ptr, unsigned int iMessage, uptr_t wP
+ #define SCI_SETCARETLINELAYER 2765
+ #define SCI_GETCARETLINEHIGHLIGHTSUBLINE 2773
+ #define SCI_SETCARETLINEHIGHLIGHTSUBLINE 2774
++#define SCI_GETVERTICALPIXELOFFSET 2805
++#define SCI_SETVERTICALPIXELOFFSET 2806
+ #define SCI_SETCARETFORE 2069
+ #define SCI_ASSIGNCMDKEY 2070
+ #define SCI_CLEARCMDKEY 2071
+diff --git a/include/ScintillaMessages.h b/include/ScintillaMessages.h
+--- a/include/ScintillaMessages.h
++++ b/include/ScintillaMessages.h
+@@ -159,6 +159,12 @@ enum class Message {
+ 	SetCaretLineLayer = 2765,
+ 	GetCaretLineHighlightSubLine = 2773,
+ 	SetCaretLineHighlightSubLine = 2774,
++	// NightCode local additions (free numbers verified against upstream 5.6.9):
++	// fractional vertical scrolling between line boundaries. The offset is the
++	// number of pixels (0..lineHeight-1) the content is shifted *up*, so the
++	// first visible line is partially cut at the top of the view.
++	GetVerticalPixelOffset = 2805,
++	SetVerticalPixelOffset = 2806,
+ 	SetCaretFore = 2069,
+ 	AssignCmdKey = 2070,
+ 	ClearCmdKey = 2071,
+diff --git a/src/EditModel.h b/src/EditModel.h
+--- a/src/EditModel.h
++++ b/src/EditModel.h
+@@ -100,6 +100,10 @@ public:
+ 	virtual Sci::Line TopLineOfMain() const noexcept = 0;
+ 	virtual Point GetVisibleOriginInMain() const = 0;
+ 	virtual Sci::Line LinesOnScreen() const = 0;
++	// NightCode: pixels (0..lineHeight-1) the view content is shifted up within
++	// the current topLine, for fractional vertical scrolling. Default 0 keeps
++	// exact upstream behaviour.
++	virtual Sci::Position PixelOffsetY() const noexcept { return 0; }
+ 	bool BidirectionalEnabled() const noexcept;
+ 	bool BidirectionalR2L() const noexcept;
+ 	SurfaceMode CurrentSurfaceMode() const noexcept;
+diff --git a/src/EditView.cxx b/src/EditView.cxx
+--- a/src/EditView.cxx
++++ b/src/EditView.cxx
+@@ -2521,7 +2521,14 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
+ 
+ 		const Point ptOrigin = model.GetVisibleOriginInMain();
+ 
+-		const int screenLinePaintFirst = static_cast<int>(rcArea.top) / vsDraw.lineHeight;
++		// NightCode: fractional vertical scrolling. The content is shifted up by
++		// pixelOffset (0..lineHeight-1) within the current topLine, so painting
++		// starts one alignment step earlier/higher and the loop's
++		// "yposScreen < rcArea.bottom" condition naturally includes the extra
++		// partially-visible line at the bottom edge.
++		const int pixelOffset = static_cast<int>(model.PixelOffsetY());
++		const int screenLinePaintFirst =
++			(static_cast<int>(rcArea.top) + pixelOffset) / vsDraw.lineHeight;
+ 		const int xOrigin = vsDraw.textStart - model.xOffset + static_cast<int>(ptOrigin.x);
+ 
+ 		const SelectionPosition posCaret = model.posDrag.IsValid() ? model.posDrag : model.sel.RangeMain().caret;
+@@ -2562,7 +2569,7 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
+ 			phase = DrawPhase::back;
+ 		}
+ 		for (;;) {
+-			int yposScreen = screenLinePaintFirst * vsDraw.lineHeight;
++			int yposScreen = screenLinePaintFirst * vsDraw.lineHeight - pixelOffset;
+ 			int ypos = bufferedDraw ? 0 : yposScreen;
+ 			Sci::Line lineVisible = model.TopLineOfMain() + screenLinePaintFirst;
+ 			while (lineVisible < model.pcs->LinesDisplayed() && yposScreen < rcArea.bottom) {
+diff --git a/src/Editor.cxx b/src/Editor.cxx
+--- a/src/Editor.cxx
++++ b/src/Editor.cxx
+@@ -283,7 +283,9 @@ PointDocument Editor::DocumentPointFromView(Point ptView) const {
+ 		ptDocument.y += ptOrigin.y;
+ 	} else {
+ 		ptDocument.x += xOffset;
+-		ptDocument.y += static_cast<double>(topLine * vs.lineHeight);
++		// NightCode: include the fractional pixel offset so a view point maps to
++		// the document content actually displayed there.
++		ptDocument.y += static_cast<double>(topLine * vs.lineHeight + pixelOffsetY);
+ 	}
+ 	return ptDocument;
+ }
+@@ -294,6 +296,11 @@ Sci::Line Editor::TopLineOfMain() const noexcept {
+ 	return topLine;
+ }
+ 
++// NightCode: fractional vertical scrolling support.
++Sci::Position Editor::PixelOffsetY() const noexcept {
++	return pixelOffsetY;
++}
++
+ Point Editor::ClientSize() const {
+ 	const PRectangle rcClient = GetClientRectangle();
+ 	return Point(rcClient.Width(), rcClient.Height());
+@@ -360,7 +367,11 @@ Point Editor::LocationFromPosition(SelectionPosition pos, PointEnd pe) {
+ 	const PRectangle rcClient = GetTextRectangle();
+ 	RefreshStyleData();
+ 	AutoSurface surface(this);
+-	return view.LocationFromPosition(surface, *this, pos, topLine, vs, pe, rcClient);
++	// NightCode: the view returns the position relative to the topLine
++	// boundary; subtract the fractional pixel offset for true window coords.
++	Point pt = view.LocationFromPosition(surface, *this, pos, topLine, vs, pe, rcClient);
++	pt.y -= static_cast<XYPOSITION>(pixelOffsetY);
++	return pt;
+ }
+ 
+ Point Editor::LocationFromPosition(Sci::Position pos, PointEnd pe) {
+@@ -417,7 +428,9 @@ Sci::Position Editor::PositionFromLineX(Sci::Line lineDoc, int x) {
+ }
+ 
+ Sci::Line Editor::LineFromLocation(Point pt) const noexcept {
+-	return pcs->DocFromDisplay(static_cast<int>(pt.y) / vs.lineHeight + topLine);
++	// NightCode: include the fractional pixel offset for true window mapping.
++	return pcs->DocFromDisplay(
++		(static_cast<int>(pt.y) + static_cast<int>(pixelOffsetY)) / vs.lineHeight + topLine);
+ }
+ 
+ void Editor::SetTopLine(Sci::Line topLineNew) {
+@@ -428,6 +441,20 @@ void Editor::SetTopLine(Sci::Line topLineNew) {
+ 	posTopLine = pdoc->LineStart(pcs->DocFromDisplay(topLine));
+ }
+ 
++// NightCode: fractional vertical scrolling. The offset is clamped to
++// [0, lineHeight-1] so the mapping between topLine and window pixels stays
++// bijective. An integer-line scroll (ScrollTo) moves the content by exactly
++// lineHeight pixels and therefore stays consistent with any offset.
++void Editor::SetVerticalPixelOffset(Sci::Position offset) {
++	const Sci::Position lineHeight = std::max<Sci::Position>(1, vs.lineHeight);
++	offset = std::clamp<Sci::Position>(offset, 0, lineHeight - 1);
++	if (pixelOffsetY == offset)
++		return;
++	pixelOffsetY = offset;
++	ContainerNeedsUpdate(Update::VScroll);
++	RedrawRect(GetClientRectangle());
++}
++
+ /**
+  * If painting then abandon the painting because a wider redraw is needed.
+  * @return true if calling code should stop drawing.
+@@ -6400,6 +6427,14 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
+ 		ScrollTo(LineFromUPtr(wParam));
+ 		break;
+ 
++	// NightCode: fractional vertical scrolling between line boundaries.
++	case Message::GetVerticalPixelOffset:
++		return pixelOffsetY;
++
++	case Message::SetVerticalPixelOffset:
++		SetVerticalPixelOffset(static_cast<Sci::Position>(wParam));
++		break;
++
+ 	case Message::GetLine: {	// Risk of overwriting the end of the buffer
+ 			const Sci::Position lineStart =
+ 				pdoc->LineStart(LineFromUPtr(wParam));
+diff --git a/src/Editor.h b/src/Editor.h
+--- a/src/Editor.h
++++ b/src/Editor.h
+@@ -258,6 +258,10 @@ protected:	// ScintillaBase subclass needs access to much of Editor
+ 	SelectionSegment targetRange;
+ 	Scintilla::FindOption searchFlags;
+ 	Sci::Line topLine;
++	// NightCode: fractional vertical scrolling. Pixels (0..vs.lineHeight-1) the
++	// content is shifted up from the topLine boundary; 0 restores exact
++	// upstream behaviour. See SCI_SETVERTICALPIXELOFFSET.
++	Sci::Position pixelOffsetY = 0;
+ 	Sci::Position posTopLine;
+ 	Sci::Position lengthForEncode;
+ 
+@@ -340,6 +344,9 @@ protected:	// ScintillaBase subclass needs access to much of Editor
+ 	Sci::Position PositionFromLineX(Sci::Line lineDoc, int x);
+ 	Sci::Line LineFromLocation(Point pt) const noexcept;
+ 	void SetTopLine(Sci::Line topLineNew);
++	// NightCode: fractional vertical scrolling (SCI_SETVERTICALPIXELOFFSET).
++	Sci::Position PixelOffsetY() const noexcept override;
++	void SetVerticalPixelOffset(Sci::Position offset);
+ 
+ 	virtual bool AbandonPaint();
+ 	virtual void RedrawRect(PRectangle rc);
+diff --git a/src/MarginView.cxx b/src/MarginView.cxx
+--- a/src/MarginView.cxx
++++ b/src/MarginView.cxx
+@@ -276,9 +276,14 @@ constexpr LineMarker::FoldPart PartForBar(bool markBefore, bool markAfter) {
+ void MarginView::PaintOneMargin(Surface *surface, PRectangle rc, PRectangle rcOneMargin, const MarginStyle &marginStyle,
+ 	const EditModel &model, const ViewStyle &vs) const {
+ 	const Point ptOrigin = model.GetVisibleOriginInMain();
+-	const Sci::Line lineStartPaint = static_cast<Sci::Line>(rcOneMargin.top + ptOrigin.y) / vs.lineHeight;
++	// NightCode: track the fractional pixel offset applied to the text view so
++	// line numbers, fold markers and the selection margin move with the text.
++	const int pixelOffset = static_cast<int>(model.PixelOffsetY());
++	const Sci::Line lineStartPaint =
++		(static_cast<Sci::Line>(rcOneMargin.top) + static_cast<Sci::Line>(ptOrigin.y) + pixelOffset) / vs.lineHeight;
+ 	Sci::Line visibleLine = model.TopLineOfMain() + lineStartPaint;
+-	XYPOSITION yposScreen = static_cast<XYPOSITION>(lineStartPaint * vs.lineHeight) - ptOrigin.y;
++	XYPOSITION yposScreen = static_cast<XYPOSITION>(lineStartPaint * vs.lineHeight)
++		- static_cast<XYPOSITION>(ptOrigin.y) - static_cast<XYPOSITION>(pixelOffset);
+ 	// Work out whether the top line is whitespace located after a
+ 	// lessening of fold level which implies a 'fold tail' but which should not
+ 	// be displayed until the last of a sequence of whitespace.

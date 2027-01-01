@@ -56,6 +56,11 @@ struct EditorSettings {
     bool guidesIndentation = true;      // editor.guides.indentation
     bool bracketPairColorization = true;  // editor.bracketPairColorization.enabled
     bool showFoldingControlsOnHover = true;  // editor.showFoldingControls == "mouseover"
+    // editor.smoothScrolling. Animates wheel/touch scrolling; with the D2D
+    // renderer the animation moves in whole pixels, with GDI it stays
+    // line-quantised (Scintilla's GDI pipeline cannot shift text by a
+    // fraction of a line).
+    bool smoothScrolling = false;
 };
 
 struct Settings {

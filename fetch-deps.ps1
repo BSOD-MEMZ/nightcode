@@ -52,5 +52,45 @@ foreach ($pkg in $packages) {
     Expand-Archive -Path $zip -DestinationPath $tp -Force
 }
 
+# Apply NightCode's local patches (patches/*.patch, unified diffs against the
+# pristine zips above) so a re-fetch cannot silently wipe vendored changes.
+# Currently: scintilla-pixel-offset.patch (SCI_SETVERTICALPIXELOFFSET).
+# All patches are relative to third_party/scintilla and applied there.
+# NOTE: the patch file is piped through stdin on purpose — this machine's
+# Git for Windows patch.exe silently no-ops when given a file argument.
+$patchesDir = Join-Path $root 'patches'
+$patchFiles = @(Get-ChildItem -Path $patchesDir -Filter '*.patch' -ErrorAction SilentlyContinue)
+$patchTarget = Join-Path $tp 'scintilla'
+if ($patchFiles.Count -gt 0) {
+    $patchExe = Get-Command patch.exe -ErrorAction SilentlyContinue
+    if (-not $patchExe) {
+        # Derive the location from git.exe on PATH (Git for Windows keeps
+        # patch.exe in <git-root>\usr\bin), then fall back to the usual
+        # install roots.
+        $candidates = @()
+        $gitExe = Get-Command git.exe -ErrorAction SilentlyContinue
+        if ($gitExe) {
+            $candidates += Join-Path (Split-Path (Split-Path $gitExe.Source)) 'usr\bin\patch.exe'
+        }
+        $candidates += @("$env:ProgramFiles\Git\usr\bin\patch.exe",
+                         "${env:ProgramFiles(x86)}\Git\usr\bin\patch.exe")
+        foreach ($candidate in $candidates) {
+            if ($candidate -and (Test-Path $candidate)) { $patchExe = $candidate; break }
+        }
+    }
+    if (-not $patchExe) {
+        throw "patch.exe not found (Git for Windows provides it); cannot apply vendored patches"
+    }
+    $patchExePath = if ($patchExe -is [System.Management.Automation.CommandInfo]) { $patchExe.Source } else { [string]$patchExe }
+    foreach ($patchFile in $patchFiles) {
+        Write-Host "applying $($patchFile.Name)"
+        Get-Content $patchFile.FullName -Raw |
+            & $patchExePath --forward -p1 -d $patchTarget --no-backup-if-mismatch
+        if ($LASTEXITCODE -ne 0) { throw "patch $($patchFile.Name) failed with exit $LASTEXITCODE" }
+        $rej = Get-ChildItem -Path $tp -Recurse -Filter '*.rej'
+        if ($rej) { throw "patch $($patchFile.Name) left .rej files: $($rej.FullName -join ', ')" }
+    }
+}
+
 Write-Host "third_party ready:"
 Get-ChildItem $tp -Directory | ForEach-Object { "  $($_.Name)" }

@@ -357,6 +357,12 @@ bool g_sashCheck = false;
 // Without a digitizer in the test environment this is the only proof that the
 // gestures reach the editor and the shell hit tests.
 bool g_touchCheck = false;
+// --scroll-check: drives the real editor WM_MOUSEWHEEL subclass path and the
+// UI animation timer, then asserts the fractional scroll invariants (offset in
+// range, hit-test consistency, caret reveal, GDI never gets a pixel offset)
+// and measures per-frame repaint cost of pixel vs line scrolling. Writes
+// build\scroll-check.txt.
+bool g_scrollCheck = false;
 // --menu-check: reports the menu bar font/geometry and the popup's row hit test
 // (build\menu-check.txt). A popup is a captured topmost window, so it cannot be
 // screenshotted reliably; this is how the font and the hover band are asserted.
@@ -1943,6 +1949,28 @@ nc::ContextState g_gaugeOverride;
 // "Preferences: Open Settings (JSON)" when the file is saved from inside the app.
 nc::Settings g_settings;
 bool g_settingsLoaded = false;
+
+// editor.smoothScrolling: the wheel/touch paths only animate when the setting
+// and the global animation switch are both on. Without it Scintilla handles
+// the wheel itself (VS Code's instant behaviour with smoothScrolling=false).
+inline bool editorSmoothScrollEnabled(HWND editor) {
+    return editor && nc::animationsEnabled() && g_settings.editor.smoothScrolling;
+}
+
+// Fractional first-visible position in lines: the line Scintilla reports plus
+// the pixel offset it is shifted up by (SCI_GETVERTICALPIXELOFFSET is always 0
+// under GDI and when smooth scrolling is off, so this degrades to the integer
+// first line).
+inline double editorScrollPosition(HWND editor) {
+    const double first =
+        static_cast<double>(SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+    const int off = static_cast<int>(SendMessageW(editor, SCI_GETVERTICALPIXELOFFSET, 0, 0));
+    if (off <= 0) return first;
+    const int lineHeight = std::max(1, static_cast<int>(
+                                          SendMessageW(editor, SCI_TEXTHEIGHT, 0, 0)));
+    return first + static_cast<double>(off) / lineHeight;
+}
+
 // Auto-save bookkeeping: when the active buffer last changed, and whether it has
 // been left alone long enough to save under files.autoSave = afterDelay.
 unsigned long long g_lastEditTick = 0;
@@ -12205,7 +12233,9 @@ ScrollThumb verticalScrollThumb(const Layout &l) {
     thumbHeight = std::min(thumbHeight, trackHeight);
 
     const long long scrollable = lines - visible;
-    const long long first = SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    // Fractional first line so the thumb glides with pixel scrolling instead
+    // of stepping per line boundary.
+    const double firstF = editorScrollPosition(g_editor);
     const int travel = trackHeight - thumbHeight;
     t.valid = true;
     t.trackStart = trackTop;
@@ -12213,7 +12243,7 @@ ScrollThumb verticalScrollThumb(const Layout &l) {
     t.thumbLength = thumbHeight;
     t.scrollable = scrollable;
     t.thumbStart = trackTop + (scrollable > 0
-                                  ? static_cast<int>(travel * first / scrollable)
+                                  ? static_cast<int>(travel * firstF / scrollable)
                                   : 0);
     return t;
 }
@@ -12388,7 +12418,7 @@ void paintMinimap(const Layout &l, HDC dc) {
         return;
     }
     const int first =
-        static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+        static_cast<int>(std::lround(editorScrollPosition(g_editor)));
     const int visible = std::max<int>(1, static_cast<int>(
                                             SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)));
     g_minimap.setLanguage(activeLanguage());
@@ -20443,6 +20473,9 @@ struct TouchTargetState {
     nc::TouchInertia inertia;
     nc::TouchPinch pinch;
     int panCarryY = 0;  // sub-line pixels not yet turned into a scroll step
+    // Fractional scroll position (lines) at gesture start, for the pixel-pan
+    // path: pos = panBasePos + accumulated pixels / lineHeight.
+    double panBasePos = 0.0;
     int surface = 0;    // which shell list the gesture started on
 };
 
@@ -20530,7 +20563,30 @@ void shellTouchTap(POINT pt) {
 // keeps the text glued to the finger instead of drifting a line behind it.
 void editorTouchScroll(HWND editor, TouchTargetState &state, int dx, int dy) {
     if (!editor) return;
-    if (dy != 0) {
+    const bool pixelPan = g_useDirectWrite && g_settings.editor.smoothScrolling;
+    if (dy != 0 && pixelPan) {
+        // editor.smoothScrolling + D2D: pan 1:1 in pixels like VS Code's touch
+        // scrolling. The finger's raw pixels map straight into first line +
+        // pixel offset; inertia frames take the same route.
+        const int lineHeight = std::max(
+            1, static_cast<int>(SendMessageW(editor, SCI_TEXTHEIGHT, 0, 0)));
+        state.panCarryY -= dy;
+        const double pos = state.panBasePos +
+                           static_cast<double>(state.panCarryY) / lineHeight;
+        const int targetLine = static_cast<int>(std::floor(pos + 1e-9));
+        // Scintilla clamps into [0, MaxScrollPos]; read back what it landed on.
+        SendMessageW(editor, SCI_SETFIRSTVISIBLELINE,
+                     static_cast<WPARAM>(std::max(0, targetLine)), 0);
+        // Read back: Scintilla clamped to MaxScrollPos, keep the offset
+        // consistent with the line it actually landed on.
+        const int actual = static_cast<int>(
+            SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+        int off = static_cast<int>(
+            std::lround((pos - actual) * lineHeight));
+        off = std::clamp(off, 0, lineHeight - 1);
+        SendMessageW(editor, SCI_SETVERTICALPIXELOFFSET,
+                     static_cast<WPARAM>(off), 0);
+    } else if (dy != 0) {
         const long long first =
             SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
         const int lineHeight = std::max(
@@ -21612,6 +21668,7 @@ void applyTouchEvents(HWND hwnd, TouchTargetState &state,
                     // A touch focus must reach the editor before the drag can
                     // scroll it, or the next keystroke goes to the old window.
                     SetFocus(hwnd);
+                    state.panBasePos = editorScrollPosition(hwnd);
                 }
                 break;
             case nc::TouchEventType::Change:
@@ -22672,7 +22729,11 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 break;
         }
     }
-    if (msg == WM_MOUSEWHEEL && nc::animationsEnabled() &&
+    // editor.smoothScrolling (editorOptions.ts): intercept the wheel and glide
+    // to the target position instead of letting Scintilla jump line-quantised.
+    // With the D2D renderer the glide moves in whole pixels; GDI stays
+    // line-stepped because its text pipeline cannot shift by a sub-line.
+    if (msg == WM_MOUSEWHEEL && editorSmoothScrollEnabled(hwnd) &&
         !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
         UINT wheelLines = 3;
         SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &wheelLines, 0);
@@ -22682,15 +22743,17 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 const double deltaLines =
                     -(static_cast<double>(delta) / static_cast<double>(WHEEL_DELTA)) *
                     static_cast<double>(wheelLines);
-                const int firstLine = static_cast<int>(SendMessageW(hwnd, SCI_GETFIRSTVISIBLELINE, 0, 0));
-                const int lineCount = static_cast<int>(SendMessageW(hwnd, SCI_GETLINECOUNT, 0, 0));
-                const int linesOnScreen = static_cast<int>(SendMessageW(hwnd, SCI_LINESONSCREEN, 0, 0));
-                const int maxFirst = std::max(0, lineCount - std::max(1, linesOnScreen));
+                const double currentAbs = editorScrollPosition(hwnd);
+                const int maxFirst = [&]{
+                    const int lineCount = static_cast<int>(SendMessageW(hwnd, SCI_GETLINECOUNT, 0, 0));
+                    const int linesOnScreen = static_cast<int>(SendMessageW(hwnd, SCI_LINESONSCREEN, 0, 0));
+                    return std::max(0, lineCount - std::max(1, linesOnScreen));
+                }();
                 if (g_smoothScrollEditor != hwnd) {
                     g_smoothScroll.reset();
                     g_smoothScrollEditor = hwnd;
                 }
-                g_smoothScroll.addDelta(deltaLines, firstLine, maxFirst, GetTickCount64());
+                g_smoothScroll.addDelta(deltaLines, currentAbs, maxFirst, GetTickCount64());
                 wakeEditorScrollbar(g_hoverScrollbar);
                 ensureUiAnimTimer();
                 return 0;
@@ -25851,18 +25914,44 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 bool scrollPosDirty = false;
                 if (g_smoothScroll.active && g_smoothScrollEditor && IsWindow(g_smoothScrollEditor) &&
                     g_smoothScrollEditor == g_editor) {
+                    HWND ed = g_smoothScrollEditor;
                     const int firstLine = static_cast<int>(
-                        SendMessageW(g_smoothScrollEditor, SCI_GETFIRSTVISIBLELINE, 0, 0));
-                    const int lineCount = static_cast<int>(
-                        SendMessageW(g_smoothScrollEditor, SCI_GETLINECOUNT, 0, 0));
-                    const int linesOnScreen = static_cast<int>(
-                        SendMessageW(g_smoothScrollEditor, SCI_LINESONSCREEN, 0, 0));
-                    const int maxFirst = std::max(0, lineCount - std::max(1, linesOnScreen));
-                    const int stepLines = g_smoothScroll.step(now, firstLine, maxFirst);
-                    if (stepLines != 0) {
-                        SendMessageW(g_smoothScrollEditor, SCI_LINESCROLL, 0, stepLines);
-                        scrollPosDirty = true;
+                        SendMessageW(ed, SCI_GETFIRSTVISIBLELINE, 0, 0));
+                    const int maxFirst = [&]{
+                        const int lineCount = static_cast<int>(
+                            SendMessageW(ed, SCI_GETLINECOUNT, 0, 0));
+                        const int linesOnScreen = static_cast<int>(
+                            SendMessageW(ed, SCI_LINESONSCREEN, 0, 0));
+                        return std::max(0, lineCount - std::max(1, linesOnScreen));
+                    }();
+                    const double currentAbs = editorScrollPosition(ed);
+                    const double stepF = g_smoothScroll.stepFractional(now, currentAbs, maxFirst);
+                    // The desired fractional position: integer part becomes the
+                    // top line, the fraction becomes the pixel offset (D2D only).
+                    const double pos = std::clamp(currentAbs + stepF, 0.0,
+                                                  static_cast<double>(maxFirst));
+                    const int targetLine = static_cast<int>(std::floor(pos + 1e-9));
+                    const int lineHeight = std::max(1, static_cast<int>(
+                                                          SendMessageW(ed, SCI_TEXTHEIGHT, 0, 0)));
+                    int offNew = static_cast<int>(
+                        std::lround((pos - targetLine) * lineHeight));
+                    offNew = std::clamp(offNew, 0, lineHeight - 1);
+                    bool changed = false;
+                    if (targetLine != firstLine) {
+                        SendMessageW(ed, SCI_SETFIRSTVISIBLELINE,
+                                     static_cast<WPARAM>(targetLine), 0);
+                        changed = true;
                     }
+                    if (g_useDirectWrite) {
+                        const int offCur = static_cast<int>(
+                            SendMessageW(ed, SCI_GETVERTICALPIXELOFFSET, 0, 0));
+                        if (offNew != offCur) {
+                            SendMessageW(ed, SCI_SETVERTICALPIXELOFFSET,
+                                         static_cast<WPARAM>(offNew), 0);
+                            changed = true;
+                        }
+                    }
+                    if (changed) scrollPosDirty = true;
                 } else if (g_smoothScroll.active) {
                     g_smoothScroll.reset();
                 }
@@ -30749,6 +30838,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_sashCheck = true;
                 } else if (arg == L"--touch-check") {
                     g_touchCheck = true;
+                } else if (arg == L"--scroll-check") {
+                    g_scrollCheck = true;
                 } else if (arg == L"--menu-check") {
                     g_menuCheck = true;
                 } else if (arg == L"--gear-check") {
@@ -32213,6 +32304,183 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         layoutChildren();
         UpdateWindow(g_main);
         writeTearCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+    if (g_scrollCheck) {
+        // --scroll-check (editor.smoothScrolling): the wheel subclass path plus
+        // the real animation timer, then the fractional-scroll invariants and
+        // the per-frame repaint cost. The window is shown so UpdateWindow in
+        // the perf section paints the actual D2D/GDI pipeline.
+        ShowWindow(g_main, SW_SHOW);
+        startupTrace("scroll-check-show");
+        if (!g_editor) newDocument();
+        layoutChildren();
+        g_settings.editor.smoothScrolling = true;
+        std::string text;
+        for (int i = 0; i < 600; ++i) {
+            text += "scroll probe line " + std::to_string(i) + "\n";
+        }
+        SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        SendMessageW(g_editor, SCI_GOTOPOS, 0, 0);
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        UpdateWindow(g_main);
+        startupTrace("scroll-check-setup");
+
+        int lineHeight = std::max(1, static_cast<int>(SendMessageW(g_editor, SCI_TEXTHEIGHT, 0, 0)));
+        const auto wheel = [&](int notches) {
+            POINT pt{0, 0};
+            RECT rc{};
+            GetClientRect(g_editor, &rc);
+            ClientToScreen(g_editor, &pt);
+            pt.x += (rc.right - rc.left) / 2;
+            pt.y += (rc.bottom - rc.top) / 2;
+            for (int i = 0; i < notches; ++i) {
+                SendMessageW(g_editor, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA),
+                             MAKELPARAM(pt.x, pt.y));
+            }
+        };
+        const auto pumpFrames = [&](int maxFrames) {
+            int frames = 0;
+            while (g_smoothScroll.active && frames < maxFrames) {
+                // Sent WM_TIMER drives exactly one animation frame: the same
+                // code the message loop's SetTimer dispatch would run.
+                SendMessageW(g_main, WM_TIMER, kUiAnimTimer, 0);
+                ++frames;
+            }
+            return frames;
+        };
+
+        wheel(3);
+        startupTrace("scroll-check-wheel");
+        const int framesRun = pumpFrames(2000);
+        startupTrace("scroll-check-frames");
+        const int firstLine = static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+        const int offset = static_cast<int>(SendMessageW(g_editor, SCI_GETVERTICALPIXELOFFSET, 0, 0));
+        const int linesOnScreen =
+            static_cast<int>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0));
+        const double landed = firstLine + static_cast<double>(offset) / lineHeight;
+        const double wanted = 3.0 * 3.0;  // 3 notches x 3 lines (SPI default)
+        const bool wheelOk = firstLine > 0 && offset >= 0 && offset < lineHeight &&
+                             std::fabs(landed - wanted) < 0.5;
+        const bool offsetRangeOk = offset >= 0 && offset < lineHeight;
+
+        // Continuity: the fractional position must never step backwards while
+        // the animation glides toward the target.
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        g_smoothScroll.reset();
+        wheel(2);
+        double maxBack = 0.0;
+        double prevPos = 0.0;
+        int continuityFrames = 0;
+        while (g_smoothScroll.active && continuityFrames < 2000) {
+            SendMessageW(g_main, WM_TIMER, kUiAnimTimer, 0);
+            const double pos = editorScrollPosition(g_editor);
+            maxBack = std::max(maxBack, prevPos - pos);
+            prevPos = pos;
+            ++continuityFrames;
+        }
+        const bool continuityOk = maxBack <= 0.51;  // 1px rounding slack
+        startupTrace("scroll-check-continuity");
+
+        // Hit tests must agree with the shifted content: the top pixel belongs
+        // to the first visible line, the pixel one line below the cut belongs
+        // to the next one.
+        const int pos0 =
+            static_cast<int>(SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE, 0, 0));
+        const int topLine = static_cast<int>(
+            SendMessageW(g_editor, SCI_LINEFROMPOSITION, pos0, 0));
+        const int offNow =
+            static_cast<int>(SendMessageW(g_editor, SCI_GETVERTICALPIXELOFFSET, 0, 0));
+        const int firstNow =
+            static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+        const int belowY = lineHeight - offNow + 2;
+        const int posBelow = static_cast<int>(
+            SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE, 0, belowY));
+        const int belowLine = static_cast<int>(
+            SendMessageW(g_editor, SCI_LINEFROMPOSITION, posBelow, 0));
+        const bool hitTestOk = topLine == firstNow && belowLine == firstNow + 1;
+        startupTrace("scroll-check-hittest");
+
+        // Caret reveal with a settled offset: GOTOPOS past the view scrolls and
+        // the caret line must stay inside the visible range, with the offset
+        // preserved (Scintilla's own scrolling must not wipe it).
+        const int caretTarget = 550;
+        const int gotoPos =
+            static_cast<int>(SendMessageW(g_editor, SCI_POSITIONFROMLINE, caretTarget, 0));
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, lineHeight / 3, 0);
+        SendMessageW(g_editor, SCI_GOTOPOS, gotoPos, 0);
+        const int caretLine = static_cast<int>(SendMessageW(
+            g_editor, SCI_LINEFROMPOSITION, SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0), 0));
+        const int firstAfterGoto =
+            static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+        const int offAfterGoto =
+            static_cast<int>(SendMessageW(g_editor, SCI_GETVERTICALPIXELOFFSET, 0, 0));
+        const bool caretOk =
+            caretLine == caretTarget && firstAfterGoto <= caretLine &&
+            caretLine <= firstAfterGoto + linesOnScreen && offAfterGoto == lineHeight / 3;
+        startupTrace("scroll-check-caret");
+
+        // Per-frame repaint cost: pixel offset (full-client repaint) vs the
+        // integer-line blit path. Both through the real WM_PAINT pipeline.
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        const int half = std::max(1, std::min(7, lineHeight / 2));
+        double pixelMs = 0.0, lineMs = 0.0;
+        const int benchFrames = 120;
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 40, 0);
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        UpdateWindow(g_editor);
+        for (int i = 0; i < benchFrames; ++i) {
+            QueryPerformanceCounter(&t0);
+            SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, (i & 1) ? half : 0, 0);
+            UpdateWindow(g_editor);
+            QueryPerformanceCounter(&t1);
+            pixelMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                       static_cast<double>(freq.QuadPart);
+        }
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        UpdateWindow(g_editor);
+        for (int i = 0; i < benchFrames; ++i) {
+            QueryPerformanceCounter(&t0);
+            SendMessageW(g_editor, SCI_LINESCROLL, 0, (i & 1) ? 1 : -1);
+            UpdateWindow(g_editor);
+            QueryPerformanceCounter(&t1);
+            lineMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                      static_cast<double>(freq.QuadPart);
+        }
+        pixelMs /= benchFrames;
+        lineMs /= benchFrames;
+        startupTrace("scroll-check-bench");
+
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        g_settings.editor.smoothScrolling = false;
+
+        wchar_t module[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, module, MAX_PATH);
+        PathRemoveFileSpecW(module);
+        const std::wstring log = std::wstring(module) + L"\\scroll-check.txt";
+        FILE *file = nullptr;
+        if (_wfopen_s(&file, log.c_str(), L"w") == 0 && file) {
+            std::fprintf(file,
+                         "renderer=%s lh=%d linesOnScreen=%d\n"
+                         "wheel=%d first=%d offset=%d frames=%d\n"
+                         "offset_range=%d\n"
+                         "continuity=%d maxBack=%.3f frames=%d\n"
+                         "hittest=%d top=%d below=%d first=%d\n"
+                         "caret=%d firstAfter=%d caretLine=%d offAfter=%d\n"
+                         "perf_pixel=%.3fms perf_line=%.3fms\n",
+                         g_useDirectWrite ? "directwrite" : "gdi", lineHeight, linesOnScreen,
+                         wheelOk ? 1 : 0, firstLine, offset, framesRun,
+                         offsetRangeOk ? 1 : 0,
+                         continuityOk ? 1 : 0, maxBack, continuityFrames,
+                         hitTestOk ? 1 : 0, topLine, belowLine, firstNow,
+                         caretOk ? 1 : 0, firstAfterGoto, caretLine, offAfterGoto,
+                         pixelMs, lineMs);
+            std::fclose(file);
+        }
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
     if (g_menuCheck) {

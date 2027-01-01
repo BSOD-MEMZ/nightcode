@@ -249,6 +249,7 @@ void applyEditorSection(const Json &section, EditorSettings *out) {
     if (const Json *suggest = section.find("suggest"); suggest && suggest->isObject()) {
         out->suggestPreview = boolOr(suggest->find("preview"), out->suggestPreview);
     }
+    out->smoothScrolling = boolOr(section.find("smoothScrolling"), out->smoothScrolling);
 }
 
 // Flattens a nested editor section into dotted keys for the raw map.
@@ -647,6 +648,8 @@ std::vector<SettingDescriptor> buildDescriptors() {
     // Text Editor / Suggestions
     add("editor.suggest.preview", SettingBoolean, Str::SettingSuggestPreviewLabel,
         Str::SettingSuggestPreviewDescription, kEditor, "Suggestions");
+    add("editor.smoothScrolling", SettingBoolean, Str::SettingSmoothScrollingLabel,
+        Str::SettingSmoothScrollingDescription, kEditor, "");
     // Text Editor (VS Code has no Folding TOC group; its folding settings live
     // directly under Text Editor, as do the trim/newline and indentation rows).
     add("editor.folding", SettingBoolean, Str::SettingFoldingLabel,
@@ -783,6 +786,7 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     if (key == "editor.insertFinalNewline") { *value = boolString(e.insertFinalNewline); return true; }
     if (key == "editor.trimFinalNewlines") { *value = boolString(e.trimFinalNewlines); return true; }
     if (key == "editor.suggest.preview") { *value = boolString(e.suggestPreview); return true; }
+    if (key == "editor.smoothScrolling") { *value = boolString(e.smoothScrolling); return true; }
     if (key == "editor.folding") { *value = boolString(e.folding); return true; }
     if (key == "editor.guides.indentation") { *value = boolString(e.guidesIndentation); return true; }
     if (key == "workbench.colorTheme") { *value = settings.colorTheme; return true; }
@@ -877,6 +881,11 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
     if (key == "editor.suggest.preview") {
         if (!parseBoolValue(value, &flag)) return false;
         e.suggestPreview = flag;
+        return true;
+    }
+    if (key == "editor.smoothScrolling") {
+        if (!parseBoolValue(value, &flag)) return false;
+        e.smoothScrolling = flag;
         return true;
     }
     if (key == "editor.folding") {

@@ -2893,6 +2893,15 @@ constexpr Entry kStrings[] = {
      L"签出到...",
      L"簽出至...",
      L"チェックアウト..."}, // ScmCheckoutTo
+    // editor.smoothScrolling (editorOptions.ts:1595 / zh-cn / zh-tw / ja rows).
+    {L"Smooth Scrolling",
+     L"平滑滚动",
+     L"平滑捲動",
+     L"スムーズ スクロール"}, // SettingSmoothScrollingLabel
+    {L"Controls whether the editor will scroll using an animation.",
+     L"控制编辑器是否使用动画进行滚动。",
+     L"控制編輯器是否使用動畫進行捲動。",
+     L"エディターがアニメーションを使用してスクロールするかどうかを制御します。"}, // SettingSmoothScrollingDescription
 };
 
 Language g_language = Language::English;

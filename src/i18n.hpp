@@ -773,6 +773,9 @@ enum class Str {
     GraphRefsPickerTitle,
     ScmFetch,
     ScmCheckoutTo,
+    // editor.smoothScrolling (VS Code's settings row; appended, do not insert).
+    SettingSmoothScrollingLabel,
+    SettingSmoothScrollingDescription,
     Count
 };
 
