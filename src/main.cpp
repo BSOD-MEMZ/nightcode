@@ -30437,6 +30437,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     if (g_dpi <= 0) g_dpi = 96;
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    startupTrace("com-init");
     InitCommonControls();
 
     {
@@ -30461,8 +30462,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
     // Icon fonts must be registered before the DirectWrite factory is created,
     // so the system collection already contains them.
+    startupTrace("pre-fonts");
     loadPrivateFont(g_assetDir + L"\\fonts\\codicon.ttf");
+    startupTrace("font-codicon");
     loadPrivateFont(g_assetDir + L"\\fonts\\seti.ttf");
+    startupTrace("font-seti");
     loadSetiTheme(g_assetDir + L"\\fonts\\vs-seti-icon-theme.json");
     startupTrace("fonts");
 
@@ -32386,9 +32390,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
         // Hit tests must agree with the shifted content: the top pixel belongs
         // to the first visible line, the pixel one line below the cut belongs
-        // to the next one.
+        // to the next one. x=100 keeps the query inside the text area (x over
+        // the line-number margin would return an invalid position).
         const int pos0 =
-            static_cast<int>(SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE, 0, 0));
+            static_cast<int>(SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE, 100, 0));
         const int topLine = static_cast<int>(
             SendMessageW(g_editor, SCI_LINEFROMPOSITION, pos0, 0));
         const int offNow =
@@ -32397,7 +32402,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
         const int belowY = lineHeight - offNow + 2;
         const int posBelow = static_cast<int>(
-            SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE, 0, belowY));
+            SendMessageW(g_editor, SCI_POSITIONFROMPOINTCLOSE, 100, belowY));
         const int belowLine = static_cast<int>(
             SendMessageW(g_editor, SCI_LINEFROMPOSITION, posBelow, 0));
         const bool hitTestOk = topLine == firstNow && belowLine == firstNow + 1;
@@ -32456,6 +32461,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
         SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
         SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        // The probe filled the buffer, which marks the document dirty; a dirty
+        // document makes WM_CLOSE wait on the (headless) save prompt forever.
+        SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
         g_settings.editor.smoothScrolling = false;
 
         wchar_t module[MAX_PATH]{};
