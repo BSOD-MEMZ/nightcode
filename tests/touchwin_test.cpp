@@ -1,7 +1,7 @@
 // TouchWindow glue: WM_TOUCH's decode path needs a digitizer, but the
 // per-window recogniser callbacks and inertia stepping are pure enough to drive
 // with synthetic nc::TouchPoint samples, the same way the panels' probes do.
-// deps: touch.cpp
+// deps: touch.cpp wincompat.cpp
 #include "../src/touchwin.hpp"
 
 #include <cstdio>

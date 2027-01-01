@@ -45,6 +45,93 @@ ConPtyApi &conpty() {
     return api;
 }
 
+// ---- WinPTY (Windows 7/8 fallback), loaded dynamically ---------------------
+// Early VS Code used WinPTY on Windows before ConPTY existed. The DLL is never
+// a static import: the exe must load on Windows 7, and on Windows 10+ this
+// whole block stays untouched (ConPTY wins first).
+using WinPtyConfigNewFn = void *(*)(unsigned long long, void **);
+using WinPtyConfigSetInitialSizeFn = void (*)(void *, int, int);
+using WinPtyConfigFreeFn = void (*)(void *);
+using WinPtyOpenFn = void *(*)(const void *, void **);
+using WinPtyConinNameFn = const wchar_t *(*)(void *);
+using WinPtyConoutNameFn = const wchar_t *(*)(void *);
+using WinPtySpawnConfigNewFn = void *(*)(unsigned long long, const wchar_t *,
+                                         const wchar_t *, const wchar_t *,
+                                         const wchar_t *, void **);
+using WinPtySpawnConfigFreeFn = void (*)(void *);
+using WinPtySpawnFn = BOOL (*)(void *, const void *, HANDLE *, HANDLE *, DWORD *, void **);
+using WinPtySetSizeFn = BOOL (*)(void *, int, int, void **);
+using WinPtyFreeFn = void (*)(void *);
+using WinPtyErrorFreeFn = void (*)(void *);
+
+constexpr unsigned long long kWinPtyFlagColorEscapes = 0x4ull;
+constexpr unsigned long long kWinPtySpawnAutoShutdown = 1ull;
+
+std::wstring executableDirectory() {
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH) return {};
+    std::wstring result(path, length);
+    const size_t slash = result.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) result.resize(slash);
+    return result;
+}
+
+struct WinPtyApi {
+    HMODULE dll = nullptr;
+    WinPtyConfigNewFn configNew = nullptr;
+    WinPtyConfigSetInitialSizeFn configSetInitialSize = nullptr;
+    WinPtyConfigFreeFn configFree = nullptr;
+    WinPtyOpenFn open = nullptr;
+    WinPtyConinNameFn coninName = nullptr;
+    WinPtyConoutNameFn conoutName = nullptr;
+    WinPtySpawnConfigNewFn spawnConfigNew = nullptr;
+    WinPtySpawnConfigFreeFn spawnConfigFree = nullptr;
+    WinPtySpawnFn spawn = nullptr;
+    WinPtySetSizeFn setSize = nullptr;
+    WinPtyFreeFn free = nullptr;
+    WinPtyErrorFreeFn errorFree = nullptr;
+
+    WinPtyApi() {
+        const std::wstring dir = executableDirectory();
+        if (dir.empty()) return;
+        // winpty.dll launches winpty-agent.exe from the same directory.
+        const std::wstring agent = dir + L"\\winpty-agent.exe";
+        if (GetFileAttributesW(agent.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        dll = LoadLibraryW((dir + L"\\winpty.dll").c_str());
+        if (!dll) return;
+        auto resolve = [this](const char *name) -> FARPROC {
+            return GetProcAddress(dll, name);
+        };
+        configNew = reinterpret_cast<WinPtyConfigNewFn>(resolve("winpty_config_new"));
+        configSetInitialSize = reinterpret_cast<WinPtyConfigSetInitialSizeFn>(
+            resolve("winpty_config_set_initial_size"));
+        configFree = reinterpret_cast<WinPtyConfigFreeFn>(resolve("winpty_config_free"));
+        open = reinterpret_cast<WinPtyOpenFn>(resolve("winpty_open"));
+        coninName = reinterpret_cast<WinPtyConinNameFn>(resolve("winpty_conin_name"));
+        conoutName = reinterpret_cast<WinPtyConoutNameFn>(resolve("winpty_conout_name"));
+        spawnConfigNew = reinterpret_cast<WinPtySpawnConfigNewFn>(
+            resolve("winpty_spawn_config_new"));
+        spawnConfigFree = reinterpret_cast<WinPtySpawnConfigFreeFn>(
+            resolve("winpty_spawn_config_free"));
+        spawn = reinterpret_cast<WinPtySpawnFn>(resolve("winpty_spawn"));
+        setSize = reinterpret_cast<WinPtySetSizeFn>(resolve("winpty_set_size"));
+        free = reinterpret_cast<WinPtyFreeFn>(resolve("winpty_free"));
+        errorFree = reinterpret_cast<WinPtyErrorFreeFn>(resolve("winpty_error_free"));
+    }
+
+    bool available() const {
+        return configNew && configSetInitialSize && configFree && open && coninName &&
+               conoutName && spawnConfigNew && spawnConfigFree && spawn && setSize &&
+               free && errorFree;
+    }
+};
+
+WinPtyApi &winpty() {
+    static WinPtyApi api;
+    return api;
+}
+
 // ---- UTF-8 -----------------------------------------------------------------
 
 // Decodes one code point from `data`. Returns 0 when the sequence is incomplete
@@ -925,13 +1012,45 @@ void VtScreen::feed(const char *data, size_t length) {
 
 // ---- Terminal --------------------------------------------------------------
 
-bool Terminal::available() { return conpty().ok(); }
+// The shell command line shared by both backends. ConPTY needs the chcp in the
+// start-up line (see the comment at its old location below); WinPTY gives the
+// child a real console, where the same line also keeps its output in UTF-8.
+std::wstring terminalCommandLine(const std::wstring &command) {
+    if (!command.empty()) return command;
+    wchar_t comspec[MAX_PATH]{};
+    const DWORD length = GetEnvironmentVariableW(L"COMSPEC", comspec, MAX_PATH);
+    const std::wstring shell = (length > 0) ? std::wstring(comspec) : std::wstring(L"cmd.exe");
+    return shell + L" /k \"chcp 65001>nul & " + shell + L"\"";
+}
+
+const wchar_t *terminalStartDirectory(const std::wstring &workingDirectory) {
+    if (workingDirectory.empty()) return nullptr;
+    const DWORD attributes = GetFileAttributesW(workingDirectory.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return workingDirectory.c_str();
+    }
+    return nullptr;
+}
+
+bool Terminal::conPtyAvailable() { return conpty().ok(); }
+
+bool Terminal::available() {
+    if (conpty().ok()) return true;
+    return winpty().available();
+}
+
+const char *Terminal::backendName() {
+    if (conpty().ok()) return "conpty";
+    if (winpty().available()) return "winpty";
+    return "none";
+}
 
 Terminal::~Terminal() { stop(); }
 
 bool Terminal::start(int columns, int rows, const std::wstring &command,
                      const std::wstring &workingDirectory) {
     if (!available() || running_.load()) return false;
+    if (!conpty().ok()) return startWinPty(columns, rows, command, workingDirectory);
 
     SECURITY_ATTRIBUTES attributes{};
     attributes.nLength = sizeof(attributes);
@@ -996,19 +1115,11 @@ bool Terminal::start(int columns, int rows, const std::wstring &command,
                               PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pseudo,
                               sizeof(pseudo), nullptr, nullptr);
 
-    std::wstring commandLine = command;
-    if (commandLine.empty()) {
-        // The Windows default shell, like VS Code's "Command Prompt" profile.
-        // chcp runs as part of the start-up command line: sending it as input
-        // *after* the banner made ConPTY re-render (and wipe) the buffer on the
-        // code page change, which left brand-new terminals blank. The nested
-        // cmd is the one that ends up interactive: it inherits console code
-        // page 65001, so its banner and the shell's output are UTF-8.
-        wchar_t comspec[MAX_PATH]{};
-        const DWORD length = GetEnvironmentVariableW(L"COMSPEC", comspec, MAX_PATH);
-        const std::wstring shell = (length > 0) ? std::wstring(comspec) : std::wstring(L"cmd.exe");
-        commandLine = shell + L" /k \"chcp 65001>nul & " + shell + L"\"";
-    }
+    // The Windows default shell, like VS Code's "Command Prompt" profile.
+    // chcp runs as part of the start-up command line: sending it as input
+    // *after* the banner made ConPTY re-render (and wipe) the buffer on the
+    // code page change, which left brand-new terminals blank.
+    std::wstring commandLine = terminalCommandLine(command);
     std::vector<wchar_t> writable(commandLine.begin(), commandLine.end());
     writable.push_back(L'\0');
 
@@ -1027,13 +1138,7 @@ bool Terminal::start(int columns, int rows, const std::wstring &command,
     // disappeared between the workspace open and the session start would fail
     // CreateProcess, so fall back to inheritance when it is no longer a
     // directory.
-    const wchar_t *startDirectory = nullptr;
-    if (!workingDirectory.empty()) {
-        const DWORD attributes = GetFileAttributesW(workingDirectory.c_str());
-        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            startDirectory = workingDirectory.c_str();
-        }
-    }
+    const wchar_t *startDirectory = terminalStartDirectory(workingDirectory);
     PROCESS_INFORMATION process{};
     const BOOL created = CreateProcessW(nullptr, writable.data(), nullptr, nullptr, FALSE,
                                         EXTENDED_STARTUPINFO_PRESENT, nullptr, startDirectory,
@@ -1059,6 +1164,94 @@ bool Terminal::start(int columns, int rows, const std::wstring &command,
 
     process_ = process;
     pseudoConsole_ = pseudo;
+    conpty_ = true;
+    inputWrite_ = inputWrite;
+    outputRead_ = outputRead;
+    screen_.resize(columns, rows);
+    startColumns_ = columns;
+    startRows_ = rows;
+    workingDirectory_ = startDirectory ? workingDirectory : std::wstring();
+    running_.store(true);
+    reader_ = std::thread([this] { readerLoop(); });
+    return true;
+}
+
+// Windows 7/8 fallback: WinPTY gives the child a hidden console and exposes its
+// screen/input as a byte stream. The reader loop and VtScreen are the same as
+// the ConPTY path; only the handles and the process creation differ.
+bool Terminal::startWinPty(int columns, int rows, const std::wstring &command,
+                           const std::wstring &workingDirectory) {
+    WinPtyApi &api = winpty();
+    if (!api.available()) return false;
+
+    void *config = api.configNew(kWinPtyFlagColorEscapes, nullptr);
+    if (!config) return false;
+    api.configSetInitialSize(config, columns, rows);
+    void *wp = api.open(config, nullptr);
+    api.configFree(config);
+    if (!wp) return false;
+
+    const std::wstring commandLine = terminalCommandLine(command);
+    const wchar_t *startDirectory = terminalStartDirectory(workingDirectory);
+    void *spawnConfig =
+        api.spawnConfigNew(kWinPtySpawnAutoShutdown, nullptr, commandLine.c_str(),
+                           startDirectory, nullptr, nullptr);
+    if (!spawnConfig) {
+        api.free(wp);
+        return false;
+    }
+
+    HANDLE processHandle = nullptr;
+    HANDLE threadHandle = nullptr;
+    DWORD createError = 0;
+    const BOOL spawned =
+        api.spawn(wp, spawnConfig, &processHandle, &threadHandle, &createError, nullptr);
+    api.spawnConfigFree(spawnConfig);
+    if (!spawned) {
+        api.free(wp);
+        return false;
+    }
+
+    // The agent creates the I/O pipes when the session opens. Spawning before
+    // connecting is supported (the agent buffers output); connect as soon as
+    // the child exists so the reader thread sees the first repaint.
+    const wchar_t *outName = api.conoutName(wp);
+    const wchar_t *inName = api.coninName(wp);
+    HANDLE outputRead = INVALID_HANDLE_VALUE;
+    HANDLE inputWrite = INVALID_HANDLE_VALUE;
+    if (outName) {
+        outputRead = CreateFileW(outName, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    }
+    if (inName) {
+        inputWrite = CreateFileW(inName, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    }
+    if (outputRead == INVALID_HANDLE_VALUE || inputWrite == INVALID_HANDLE_VALUE) {
+        if (outputRead != INVALID_HANDLE_VALUE) CloseHandle(outputRead);
+        if (inputWrite != INVALID_HANDLE_VALUE) CloseHandle(inputWrite);
+        if (processHandle) {
+            TerminateProcess(processHandle, 0);
+            CloseHandle(processHandle);
+        }
+        if (threadHandle) CloseHandle(threadHandle);
+        api.free(wp);
+        return false;
+    }
+    SetHandleInformation(inputWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outputRead, HANDLE_FLAG_INHERIT, 0);
+
+    job_ = CreateJobObjectW(nullptr, nullptr);
+    if (job_) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits,
+                                sizeof(limits));
+        if (processHandle) AssignProcessToJobObject(job_, processHandle);
+    }
+
+    process_.hProcess = processHandle;
+    process_.hThread = threadHandle;
+    winpty_ = wp;
+    conpty_ = false;
     inputWrite_ = inputWrite;
     outputRead_ = outputRead;
     screen_.resize(columns, rows);
@@ -1072,6 +1265,12 @@ bool Terminal::start(int columns, int rows, const std::wstring &command,
 
 void Terminal::stop() {
     running_.store(false);
+    if (winpty_) {
+        // Break the agent connection first: the agent closes the output pipe and
+        // the reader thread's ReadFile returns instead of waiting on a dead pipe.
+        winpty().free(winpty_);
+        winpty_ = nullptr;
+    }
     if (job_) {
         TerminateJobObject(job_, 0);
         CloseHandle(job_);
@@ -1104,6 +1303,7 @@ void Terminal::stop() {
         conpty().close(static_cast<HPCON>(pseudoConsole_));
         pseudoConsole_ = nullptr;
     }
+    conpty_ = false;
 }
 
 void Terminal::resize(int columns, int rows) {
@@ -1116,6 +1316,8 @@ void Terminal::resize(int columns, int rows) {
         suppressUntil_ = GetTickCount64() + 400;
         const COORD size{static_cast<SHORT>(columns), static_cast<SHORT>(rows)};
         conpty().resize(pseudoConsole_, size);
+    } else if (winpty_ && running_.load()) {
+        winpty().setSize(winpty_, columns, rows, nullptr);
     }
 }
 
@@ -1125,7 +1327,7 @@ void Terminal::write(const std::string &text) {
     // the origin-erase repaint this interpreter rewrites, so only arm the
     // workaround for an actual backspace byte. The window is short: the echo
     // comes back on the next 30 ms pump.
-    if (text.size() == 1 && (text[0] == '\x7f' || text[0] == '\x08')) {
+    if (conpty_ && text.size() == 1 && (text[0] == '\x7f' || text[0] == '\x08')) {
         screen_.armCookedErase();
         cookedEraseDeadline_ = GetTickCount64() + 1000;
     }

@@ -57,7 +57,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $objRoot 'scintilla'),
 
 $defs = @(
     '-std=c++20', '-O2', '-DNDEBUG',
-    '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00',
+    '-D_WIN32_WINNT=0x0601', '-DWINVER=0x0601',
     '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-DUNICODE', '-D_UNICODE',
     "-march=$Arch"
 )

@@ -10,6 +10,7 @@
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "widgets.hpp"
+#include "wincompat.hpp"
 
 namespace nc {
 namespace {
@@ -85,7 +86,7 @@ bool InlineChat::create(HWND owner, HWND editor, const std::wstring &assetDir) {
     owner_ = owner;
     editor_ = editor;
     assetDir_ = assetDir;
-    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    dpi_ = owner ? static_cast<int>(wincompat::dpiForWindow(owner)) : 96;
     if (dpi_ <= 0) dpi_ = 96;
 
     static bool registered = false;

@@ -19,6 +19,23 @@
 
 #include "touch.hpp"
 
+// WM_POINTERDOWN and friends are Windows 8 messages, so the Windows 7-targeted
+// headers do not define them. The numbers are stable and the handlers only run
+// when the OS actually delivers such a message (Windows 8+); defining them
+// keeps the pointer path compiled without a static import.
+#ifndef WM_POINTERDOWN
+#define WM_POINTERDOWN 0x0246
+#endif
+#ifndef WM_POINTERUPDATE
+#define WM_POINTERUPDATE 0x0245
+#endif
+#ifndef WM_POINTERUP
+#define WM_POINTERUP 0x0247
+#endif
+#ifndef WM_POINTERCAPTURECHANGED
+#define WM_POINTERCAPTURECHANGED 0x024c
+#endif
+
 namespace nc {
 
 // Timer id for release inertia on the target window. The owner forwards

@@ -9,6 +9,7 @@
 #include "anim.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
+#include "wincompat.hpp"
 
 namespace nc {
 namespace {
@@ -777,8 +778,8 @@ MenuMetrics measureMenuPopup(HWND owner, const MenuItem *items, int count,
     MenuMetrics metrics;
     if (!items || count <= 0) return metrics;
     HDC screen = GetDC(nullptr);
-    const int dpi = owner ? static_cast<int>(GetDpiForWindow(owner))
-                          : GetDeviceCaps(screen, LOGPIXELSY);
+    const int dpi = owner ? static_cast<int>(wincompat::dpiForWindow(owner))
+                          : static_cast<int>(wincompat::systemDpi());
     State state;
     state.main.items = items;
     state.main.count = count;
@@ -812,8 +813,8 @@ int showMenuPopup(HWND owner, int x, int y, const MenuItem *items, int count,
     }
 
     HDC screen = GetDC(nullptr);
-    const int dpi = owner ? static_cast<int>(GetDpiForWindow(owner))
-                          : GetDeviceCaps(screen, LOGPIXELSY);
+    const int dpi = owner ? static_cast<int>(wincompat::dpiForWindow(owner))
+                          : static_cast<int>(wincompat::systemDpi());
     State state;
     state.main.items = items;
     state.main.count = count;

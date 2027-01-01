@@ -23,6 +23,7 @@
 #include "links.hpp"
 #include "menupopup.hpp"
 #include "shellintegration.hpp"
+#include "wincompat.hpp"
 #include "widgets.hpp"
 
 namespace nc {
@@ -352,7 +353,7 @@ int TerminalPanel::px(int logical) const { return MulDiv(logical, dpi_ > 0 ? dpi
 bool TerminalPanel::create(HWND owner) {
     if (window_) return true;
     owner_ = owner;
-    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    dpi_ = owner ? static_cast<int>(wincompat::dpiForWindow(owner)) : 96;
     if (dpi_ <= 0) dpi_ = 96;
 
     wchar_t exePath[MAX_PATH]{};
@@ -989,8 +990,12 @@ void TerminalPanel::ensureProfiles() {
     // These are VS Code's detected Windows profiles. The command is built here
     // (not at the call site) because the PowerShell profiles carry the shell
     // integration script, which is written lazily to %LOCALAPPDATA%.
+    // OSC 633 needs a console that understands VT sequences. ConPTY does;
+    // Windows 7's console does not, so the WinPTY fallback would print the
+    // integration escapes literally into the terminal grid.
+    const bool integrationUsable = shellIntegrationEnabled_ && Terminal::conPtyAvailable();
     const std::wstring integrationScript =
-        shellIntegrationEnabled_ ? ensurePowerShellIntegrationScript() : std::wstring();
+        integrationUsable ? ensurePowerShellIntegrationScript() : std::wstring();
     std::wstring powershellArgs;
     if (!integrationScript.empty()) {
         powershellArgs =

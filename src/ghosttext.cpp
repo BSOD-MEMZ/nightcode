@@ -5,6 +5,7 @@
 
 #include "ILexer.h"
 #include "Scintilla.h"
+#include "wincompat.hpp"
 
 namespace nc {
 namespace {
@@ -27,7 +28,7 @@ bool GhostText::create(HWND owner, HWND editor) {
     if (window_) return true;
     owner_ = owner;
     editor_ = editor;
-    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    dpi_ = owner ? static_cast<int>(wincompat::dpiForWindow(owner)) : 96;
     if (dpi_ <= 0) dpi_ = 96;
 
     static bool registered = false;

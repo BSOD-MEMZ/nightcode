@@ -14,7 +14,7 @@
 //   - process CPU time (user+kernel) and wall time over the stream
 //   - invariant: after the stream completes, the incremental layout spans must
 //     equal a fresh full rebuild (geometry identical, pixel for pixel)
-// deps: chatpanel.cpp chatmarkdown.cpp chatsessions.cpp mentionpopup.cpp touchwin.cpp ai.cpp context.cpp applypatch.cpp glob.cpp todolist.cpp terminal.cpp extensions.cpp settings.cpp editreview.cpp diff.cpp i18n.cpp
+// deps: chatpanel.cpp chatmarkdown.cpp chatsessions.cpp mentionpopup.cpp touchwin.cpp ai.cpp context.cpp applypatch.cpp glob.cpp todolist.cpp terminal.cpp extensions.cpp settings.cpp editreview.cpp diff.cpp i18n.cpp wincompat.cpp
 #include "../src/chatpanel.hpp"
 
 #include <windows.h>

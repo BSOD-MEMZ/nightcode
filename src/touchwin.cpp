@@ -1,12 +1,13 @@
 // NightCode - Win32 touch glue. See touchwin.hpp and touch.hpp.
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0A00
+#define _WIN32_WINNT 0x0601
 #endif
 #ifndef WINVER
-#define WINVER 0x0A00
+#define WINVER 0x0601
 #endif
 
 #include "touchwin.hpp"
+#include "wincompat.hpp"
 
 #include "anim.hpp"
 
@@ -127,9 +128,12 @@ bool TouchWindow::handlePointerMessage(UINT msg, WPARAM wParam, LPARAM) {
     }
 
     if (msg == WM_POINTERDOWN) {
-        POINTER_INFO info{};
-        if (!GetPointerInfo(id, &info)) return false;
-        if (info.pointerType != PT_TOUCH && info.pointerType != PT_PEN) return false;
+        wincompat::PointerInfo info{};
+        if (!wincompat::getPointerInfo(id, info)) return false;
+        if (info.pointerType != wincompat::PointerTypeTouch &&
+            info.pointerType != wincompat::PointerTypePen) {
+            return false;
+        }
         pointerSeen_ = true;
         POINT point = info.ptPixelLocation;
         ScreenToClient(hwnd_, &point);
@@ -144,8 +148,8 @@ bool TouchWindow::handlePointerMessage(UINT msg, WPARAM wParam, LPARAM) {
     if (msg == WM_POINTERUPDATE) {
         auto it = findPointer(id);
         if (it == activePointers_.end()) return false;
-        POINTER_INFO info{};
-        if (GetPointerInfo(id, &info)) {
+        wincompat::PointerInfo info{};
+        if (wincompat::getPointerInfo(id, info)) {
             POINT point = info.ptPixelLocation;
             ScreenToClient(hwnd_, &point);
             it->last = point;
@@ -161,8 +165,8 @@ bool TouchWindow::handlePointerMessage(UINT msg, WPARAM wParam, LPARAM) {
         auto it = findPointer(id);
         if (it == activePointers_.end()) return false;
         POINT point = it->last;
-        POINTER_INFO info{};
-        if (GetPointerInfo(id, &info)) {
+        wincompat::PointerInfo info{};
+        if (wincompat::getPointerInfo(id, info)) {
             point = info.ptPixelLocation;
             ScreenToClient(hwnd_, &point);
         }

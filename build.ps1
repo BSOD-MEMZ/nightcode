@@ -63,7 +63,7 @@ $sources = Get-ChildItem (Join-Path $root 'src') -Filter *.cpp | ForEach-Object 
 
 $common = @(
     '-std=c++20', '-municode', '-mwindows', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN',
-    '-DUNICODE', '-D_UNICODE', '-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00',
+    '-DUNICODE', '-D_UNICODE', '-D_WIN32_WINNT=0x0601', '-DWINVER=0x0601',
     "-march=$Arch",
     "-I$lexilla\include", "-I$lexilla\lexlib", "-I$scintilla\include", "-I$($root)\src"
 )
@@ -180,6 +180,12 @@ Write-Host "Linking $exe..."
     '-static' '-o' $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed ($LASTEXITCODE)" }
 
+# The target is Windows 7: a direct import of a Windows 8/10 API would make the
+# loader refuse to start the app there. This fails the build instead, pointing
+# at the exact import to replace with a wincompat.cpp / LoadLibrary wrapper.
+& (Join-Path $root 'tools\check-win7-imports.ps1') -Exe $exe -Objdump (Join-Path $binDir 'llvm-objdump.exe')
+if ($LASTEXITCODE -ne 0) { throw "Win7 import audit failed." }
+
 # Copy directory *contents* into an existing destination. The old
 # `Copy-Item source dest -Recurse` form nests source under dest when dest still
 # exists (e.g. Remove-Item could not delete a file locked by a running app),
@@ -195,6 +201,16 @@ function Copy-AppDirectory([string]$source, [string]$destination) {
 foreach ($folder in @('themes', 'prompts', 'assets')) {
     Copy-AppDirectory (Join-Path $root $folder) (Join-Path $outDir $folder)
 }
+
+# WinPTY is the Windows 7/8 terminal fallback. Windows 10 1809+ uses ConPTY and
+# never loads these files; keeping them beside the exe is what lets one build
+# run on both. The DLL and agent are copied together because the DLL launches
+# winpty-agent.exe from its own directory.
+$winptyBin = Join-Path $root 'vendor\winpty\bin\x64'
+foreach ($name in @('winpty.dll', 'winpty-agent.exe')) {
+    Copy-Item (Join-Path $winptyBin $name) (Join-Path $outDir $name) -Force
+}
+Copy-Item (Join-Path $root 'vendor\winpty\LICENSE') (Join-Path $outDir 'winpty-LICENSE.txt') -Force
 
 $info = Get-Item $exe
 Write-Host ("Built {0} ({1:N0} KB)" -f $info.Name, ($info.Length / 1KB))

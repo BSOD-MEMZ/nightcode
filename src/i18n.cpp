@@ -2100,10 +2100,10 @@ constexpr Entry kStrings[] = {
      L"Shell 正在启动...",
      L"Shell 正在啟動...",
      L"シェルを起動しています..."}, // ShellStarting
-    {L"ConPTY is unavailable (Windows 10 1809+ required).",
-     L"ConPTY 不可用（需要 Windows 10 1809 或更高版本）。",
-     L"ConPTY 無法使用 (需要 Windows 10 1809 或更新版本)。",
-     L"ConPTY は利用できません (Windows 10 1809 以降が必要です)。"}, // ConPtyUnavailable
+    {L"Terminal is unavailable (no ConPTY or WinPTY backend).",
+     L"终端不可用（未找到 ConPTY 或 WinPTY 后端）。",
+     L"終端無法使用（找不到 ConPTY 或 WinPTY 後端）。",
+     L"ターミナルを利用できません (ConPTY または WinPTY が見つかりません)。"}, // ConPtyUnavailable
     {L"Unable to read file",
      L"无法读取文件",
      L"無法讀取檔案",

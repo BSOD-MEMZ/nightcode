@@ -169,6 +169,19 @@ for the shell and editor. Changes apply immediately. `NIGHTCODE_DIRECTWRITE=1` /
 states for screenshots; `--language <id>` pins a language, `--tag-check` drives HTML
 tag/attribute/quote completion, `--lsp-check` asks the active server for completion.
 `--diag` dumps lexer, style, LSP, tab and terminal state to `build\nightcode-diag.txt`.
+`--compat-check` writes `build\compat-check.txt` (OS/API capability + terminal backend), and
+`--terminal-check` starts the real terminal backend and types an ASCII + CJK probe.
+
+### Windows 7
+
+The build targets Windows 7 SP1 (`_WIN32_WINNT=0x0601`); every Windows 8/10 API is resolved
+through `src/wincompat.*` / `LoadLibrary` and is used only when the running OS exports it, so
+Windows 10/11 keep the modern path. The terminal uses ConPTY on Windows 10 1809+ and WinPTY on
+older Windows; `winpty.dll` + `winpty-agent.exe` are copied beside the exe from `vendor\winpty`
+and are never loaded on Windows 10/11 (shell integration's OSC 633 is likewise ConPTY-only, since
+Windows 7's console would print it literally). Windows 7 SP1 also needs the Universal C Runtime
+(KB2999226); Windows 8+ includes it. `tools\check-win7-imports.ps1` runs on every build and fails
+if an API that is absent on Windows 7 becomes a static import.
 
 Language servers are optional and not bundled; NightCode looks on `PATH` and in the npm
 global folders. Examples:

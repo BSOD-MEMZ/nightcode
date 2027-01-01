@@ -114,6 +114,7 @@
 #include "shellrender.hpp"
 #include "theme.hpp"
 #include "touch.hpp"
+#include "wincompat.hpp"
 
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "comctl32.lib")
@@ -353,6 +354,14 @@ bool g_aiInlineApply = false;
 bool g_modelsDialog = false;
 bool g_modelsCheck = false;
 bool g_sashCheck = false;
+// --compat-check: writes build\compat-check.txt with the OS/API capability
+// report and the terminal backend, so Windows 10/11 can be proven to take the
+// modern path and Windows 7 the fallback without reading the source.
+bool g_compatCheck = false;
+// --terminal-check: starts a real Terminal, types a command into it and checks
+// the screen for the marker. Uses ConPTY on Windows 10 1809+ and WinPTY on
+// older Windows, so one probe covers both backends.
+bool g_terminalCheck = false;
 // --touch-check: replays synthetic finger sequences through the real WM_TOUCH
 // routing (tap / pan / pinch / hold / inertia) and writes build\touch-check.txt.
 // Without a digitizer in the test environment this is the only proof that the
@@ -18316,8 +18325,8 @@ void updateWindowIcon() {
     if (extension == currentExtension) return;
     currentExtension = extension;
 
-    const int bigSize = GetSystemMetricsForDpi(SM_CXICON, g_dpi);
-    const int smallSize = GetSystemMetricsForDpi(SM_CXSMICON, g_dpi);
+    const int bigSize = nc::wincompat::systemMetricsForDpi(SM_CXICON, g_dpi);
+    const int smallSize = nc::wincompat::systemMetricsForDpi(SM_CXSMICON, g_dpi);
     HICON big = nc::fileTypeIcon(g_assetDir, extension, bigSize);
     HICON small = nc::fileTypeIcon(g_assetDir, extension, smallSize);
     if (!big) big = LoadIconW(g_instance, MAKEINTRESOURCEW(1));
@@ -20552,6 +20561,94 @@ void rendererCheckProbe() {
     PostMessageW(g_main, WM_CLOSE, 0, 0);
 }
 
+// --compat-check: the runtime view of the Win7 compatibility layer. It records
+// which Windows 7-blocking APIs were resolved and which terminal backend would
+// be used, so a modern Windows can be shown to take the modern path and a real
+// Windows 7 the fallback. `modern_dpi` must be 1 on Windows 10/11.
+void compatCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring path = std::wstring(module) + L"\\compat-check.txt";
+    const nc::wincompat::Capabilities caps = nc::wincompat::capabilities();
+    OSVERSIONINFOW version{};
+    version.dwOSVersionInfoSize = sizeof(version);
+    GetVersionExW(&version);
+    const UINT windowDpi = g_main ? nc::wincompat::dpiForWindow(g_main) : 0;
+    const int icon96 = nc::wincompat::systemMetricsForDpi(SM_CXICON, 96);
+    const bool modernDpi = caps.getDpiForWindow && caps.getSystemMetricsForDpi &&
+                           caps.setProcessDpiAwarenessContext;
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+        std::fprintf(
+            file,
+            "os=%lu.%lu.%lu at_least_win7=%d at_least_win8=%d at_least_win10=%d\n"
+            "system_dpi=%u app_dpi=%d window_dpi=%u icon96=%d\n"
+            "get_dpi_for_window=%d get_system_metrics_for_dpi=%d "
+            "set_process_dpi_awareness_context=%d get_pointer_info=%d "
+            "fallback_get_dpi_for_monitor=%d fallback_set_process_dpi_awareness=%d\n"
+            "modern_dpi=%d modern_pointer=%d terminal=%s\n",
+            static_cast<unsigned long>(version.dwMajorVersion),
+            static_cast<unsigned long>(version.dwMinorVersion),
+            static_cast<unsigned long>(version.dwBuildNumber),
+            IsWindows7OrGreater() ? 1 : 0, IsWindows8OrGreater() ? 1 : 0,
+            IsWindows10OrGreater() ? 1 : 0, caps.systemDpi, g_dpi, windowDpi, icon96,
+            caps.getDpiForWindow ? 1 : 0, caps.getSystemMetricsForDpi ? 1 : 0,
+            caps.setProcessDpiAwarenessContext ? 1 : 0, caps.getPointerInfo ? 1 : 0,
+            caps.getDpiForMonitor ? 1 : 0, caps.setProcessDpiAwareness ? 1 : 0,
+            modernDpi ? 1 : 0, caps.getPointerInfo ? 1 : 0, nc::Terminal::backendName());
+        std::fclose(file);
+    }
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
+// --terminal-check: starts a real Terminal through the same backend selection
+// the panel uses, types two commands, and requires each output line to appear
+// on its own (the echoed input line contains the command text, so a substring
+// match would prove nothing). ASCII and CJK are both checked.
+void terminalCheckProbe() {
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring path = std::wstring(module) + L"\\terminal-check.txt";
+    nc::Terminal terminal;
+    const char *backend = nc::Terminal::backendName();
+    const bool started = terminal.start(80, 10, std::wstring(), std::wstring());
+    bool marker = false;
+    bool unicode = false;
+    if (started) {
+        // Both commands are queued at once; the shell reads stdin as it becomes
+        // ready, exactly as a pasted line would.
+        terminal.write("echo NIGHTCODE_TERMINAL_OK\r");
+        terminal.write("echo \xE7\xBB\x88\xE7\xAB\xAF\xE6\xAD\xA3\xE5\xB8\xB8\r");
+        const std::wstring unicodeMarker = L"\u7EC8\u7AEF\u6B63\u5E38";
+        const ULONGLONG deadline = GetTickCount64() + 8000;
+        while (GetTickCount64() < deadline && !(marker && unicode)) {
+            terminal.pump();
+            const nc::VtScreen &screen = terminal.screen();
+            const int total = screen.totalLines();
+            for (int line = 0; line < total && !(marker && unicode); ++line) {
+                const std::wstring text = screen.lineText(line);
+                if (text == L"NIGHTCODE_TERMINAL_OK") marker = true;
+                if (text == unicodeMarker) unicode = true;
+            }
+            if (!(marker && unicode)) Sleep(30);
+        }
+        terminal.write("exit\r");
+        Sleep(100);
+        terminal.pump();
+        terminal.stop();
+    }
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"w") == 0 && file) {
+        std::fprintf(file, "backend=%s started=%d marker=%d unicode=%d bytes=%zu\n", backend,
+                     started ? 1 : 0, marker ? 1 : 0, unicode ? 1 : 0,
+                     terminal.receivedBytes());
+        std::fclose(file);
+    }
+    PostMessageW(g_main, WM_CLOSE, 0, 0);
+}
+
 // --anim-check: measures the two surfaces the activity-bar indicator animation
 // touches. `strip` is exactly what kUiAnimTimer invalidates every 16 ms, so its
 // average/max is the animation frame cost; `full` is the first paint of a view
@@ -21230,10 +21327,11 @@ LRESULT CALLBACK touchHandleProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         case WM_POINTERDOWN: {
-            POINTER_INFO info{};
+            nc::wincompat::PointerInfo info{};
             const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
-            if (GetPointerInfo(id, &info) &&
-                (info.pointerType == PT_TOUCH || info.pointerType == PT_PEN)) {
+            if (nc::wincompat::getPointerInfo(id, info) &&
+                (info.pointerType == nc::wincompat::PointerTypeTouch ||
+                 info.pointerType == nc::wincompat::PointerTypePen)) {
                 g_touchHandlePointerSeen = true;
                 g_touchHandlePointerId = id;
                 touchHandleBeginDrag(role, info.ptPixelLocation);
@@ -21243,16 +21341,16 @@ LRESULT CALLBACK touchHandleProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         case WM_POINTERUPDATE: {
             const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
             if (g_touchHandleDragRole == role && g_touchHandlePointerId == id) {
-                POINTER_INFO info{};
-                if (GetPointerInfo(id, &info)) touchHandleDragToScreen(info.ptPixelLocation);
+                nc::wincompat::PointerInfo info{};
+                if (nc::wincompat::getPointerInfo(id, info)) touchHandleDragToScreen(info.ptPixelLocation);
             }
             return 0;
         }
         case WM_POINTERUP: {
             const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
             if (g_touchHandleDragRole == role && g_touchHandlePointerId == id) {
-                POINTER_INFO info{};
-                if (GetPointerInfo(id, &info)) touchHandleDragToScreen(info.ptPixelLocation);
+                nc::wincompat::PointerInfo info{};
+                if (nc::wincompat::getPointerInfo(id, info)) touchHandleDragToScreen(info.ptPixelLocation);
                 touchHandleEndDrag();
             }
             return 0;
@@ -21689,9 +21787,10 @@ LRESULT CALLBACK touchToolbarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
         case WM_POINTERDOWN: {
             const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
-            POINTER_INFO info{};
-            if (GetPointerInfo(id, &info) &&
-                (info.pointerType == PT_TOUCH || info.pointerType == PT_PEN)) {
+            nc::wincompat::PointerInfo info{};
+            if (nc::wincompat::getPointerInfo(id, info) &&
+                (info.pointerType == nc::wincompat::PointerTypeTouch ||
+                 info.pointerType == nc::wincompat::PointerTypePen)) {
                 POINT pt{info.ptPixelLocation.x, info.ptPixelLocation.y};
                 ScreenToClient(hwnd, &pt);
                 g_touchToolbarPointerSeen = true;
@@ -21705,8 +21804,8 @@ LRESULT CALLBACK touchToolbarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_POINTERUPDATE: {
             const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
             if (id == g_touchToolbarPointerId && g_toolbarPressed >= 0) {
-                POINTER_INFO info{};
-                if (GetPointerInfo(id, &info)) {
+                nc::wincompat::PointerInfo info{};
+                if (nc::wincompat::getPointerInfo(id, info)) {
                     POINT pt{info.ptPixelLocation.x, info.ptPixelLocation.y};
                     ScreenToClient(hwnd, &pt);
                     const int hit = selectionToolbarActionAt(pt);
@@ -21722,8 +21821,8 @@ LRESULT CALLBACK touchToolbarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             const UINT32 id = static_cast<UINT32>(LOWORD(wParam));
             if (id == g_touchToolbarPointerId) {
                 POINT pt{-1, -1};
-                POINTER_INFO info{};
-                if (GetPointerInfo(id, &info)) {
+                nc::wincompat::PointerInfo info{};
+                if (nc::wincompat::getPointerInfo(id, info)) {
                     pt.x = info.ptPixelLocation.x;
                     pt.y = info.ptPixelLocation.y;
                     ScreenToClient(hwnd, &pt);
@@ -26027,11 +26126,13 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             auto *info = reinterpret_cast<MINMAXINFO *>(lParam);
             MONITORINFO monitor{sizeof(monitor)};
             if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
-                const int frameX = GetSystemMetricsForDpi(SM_CXSIZEFRAME, static_cast<UINT>(g_dpi)) +
-                                   GetSystemMetricsForDpi(SM_CXPADDEDBORDER,
+                const int frameX =
+                    nc::wincompat::systemMetricsForDpi(SM_CXSIZEFRAME, static_cast<UINT>(g_dpi)) +
+                    nc::wincompat::systemMetricsForDpi(SM_CXPADDEDBORDER,
                                                           static_cast<UINT>(g_dpi));
-                const int frameY = GetSystemMetricsForDpi(SM_CYSIZEFRAME, static_cast<UINT>(g_dpi)) +
-                                   GetSystemMetricsForDpi(SM_CXPADDEDBORDER,
+                const int frameY =
+                    nc::wincompat::systemMetricsForDpi(SM_CYSIZEFRAME, static_cast<UINT>(g_dpi)) +
+                    nc::wincompat::systemMetricsForDpi(SM_CXPADDEDBORDER,
                                                           static_cast<UINT>(g_dpi));
                 info->ptMaxPosition.x = monitor.rcWork.left - frameX;
                 info->ptMaxPosition.y = monitor.rcWork.top - frameY;
@@ -30880,9 +30981,19 @@ void writeDiagnostics(const std::wstring &path) {
                      g_navBack.size(), g_navForward.size(), kTitleBarActionCount,
                      g_sidebarVisible ? 1 : 0, g_chatVisible ? 1 : 0, g_terminalVisible ? 1 : 0);
     }
-    std::fprintf(f, "terminal_bytes=%zu terminal_input=%zu panel=%d\n",
+    std::fprintf(f, "terminal_bytes=%zu terminal_input=%zu panel=%d backend=%s\n",
                  g_terminal.receivedBytes(), g_terminal.writtenBytes(),
-                 g_terminalVisible ? 1 : 0);
+                 g_terminalVisible ? 1 : 0, nc::Terminal::backendName());
+    {
+        const nc::wincompat::Capabilities caps = nc::wincompat::capabilities();
+        std::fprintf(f,
+                     "compat_get_dpi_for_window=%d compat_get_system_metrics_for_dpi=%d "
+                     "compat_set_process_dpi_awareness_context=%d compat_get_pointer_info=%d "
+                     "compat_system_dpi=%u\n",
+                     caps.getDpiForWindow ? 1 : 0, caps.getSystemMetricsForDpi ? 1 : 0,
+                     caps.setProcessDpiAwarenessContext ? 1 : 0, caps.getPointerInfo ? 1 : 0,
+                     caps.systemDpi);
+    }
     std::fprintf(f, "terminal_sessions=%d active=%d view=%s maximized=%d height=%d\n",
                  g_terminal.sessionCount(), g_terminal.activeSession(),
                  narrow(g_terminal.viewName()).c_str(), g_terminalMaximized ? 1 : 0,
@@ -31069,7 +31180,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         }
         g_startupBase = startupMs();
     }
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    nc::wincompat::setProcessDpiAwareness();
 
     HDC screen = GetDC(nullptr);
     g_dpi = GetDeviceCaps(screen, LOGPIXELSY);
@@ -31199,7 +31310,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
     SetWindowLongPtrW(g_main, GWL_STYLE, windowStyle);
     SetWindowPos(g_main, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-    const int windowDpi = static_cast<int>(GetDpiForWindow(g_main));
+    const int windowDpi = static_cast<int>(nc::wincompat::dpiForWindow(g_main));
     if (windowDpi > 0) g_dpi = windowDpi;
 
     // Dark title bar + rounded corners on Windows 11.
@@ -31453,6 +31564,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_rendererCheck = true;
                 } else if (arg == L"--anim-check") {
                     g_animCheck = true;
+                } else if (arg == L"--compat-check") {
+                    g_compatCheck = true;
+                } else if (arg == L"--terminal-check") {
+                    g_terminalCheck = true;
                 } else if (arg == L"--panes-check") {
                     g_panesCheck = true;
                 } else if (arg == L"--session-check") {
@@ -33400,6 +33515,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
 
+    if (g_compatCheck) compatCheckProbe();
+    if (g_terminalCheck) terminalCheckProbe();
     if (g_animCheck) animCheckProbe();
     if (g_panesCheck) panesCheckProbe();
 

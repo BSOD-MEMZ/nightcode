@@ -2085,7 +2085,7 @@ std::shared_ptr<AgentTerminal> findTerminal(const std::string &id) {
 
 std::string toolTerminalOpen(const Json &args, std::string &error) {
     if (!Terminal::available()) {
-        error = "persistent terminals need ConPTY (Windows 10 1809 or later)";
+        error = "persistent terminals need ConPTY (Windows 10 1809+) or WinPTY (Windows 7/8)";
         return {};
     }
     auto session = std::make_shared<AgentTerminal>();

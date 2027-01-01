@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "i18n.hpp"
+#include "wincompat.hpp"
 
 namespace nc {
 namespace {
@@ -35,7 +36,7 @@ bool MentionPopup::create(HWND owner, const Theme &theme) {
     if (window_) return true;
     owner_ = owner;
     theme_ = theme;
-    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    dpi_ = owner ? static_cast<int>(wincompat::dpiForWindow(owner)) : 96;
     if (dpi_ <= 0) dpi_ = 96;
 
     static bool registered = false;

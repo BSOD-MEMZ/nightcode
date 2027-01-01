@@ -10,6 +10,7 @@
 
 #include "i18n.hpp"
 #include "menupopup.hpp"
+#include "wincompat.hpp"
 
 namespace nc {
 namespace {
@@ -87,7 +88,7 @@ bool ModelDialog::create(HWND owner, const Theme &theme, const std::wstring &ass
     owner_ = owner;
     assetDir_ = assetDir;
     theme_ = theme;
-    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    dpi_ = owner ? static_cast<int>(wincompat::dpiForWindow(owner)) : 96;
     if (dpi_ <= 0) dpi_ = 96;
 
     static bool registered = false;

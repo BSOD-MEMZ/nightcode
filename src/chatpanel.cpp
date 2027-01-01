@@ -18,6 +18,7 @@
 #include "widgets.hpp"
 #include "json.hpp"
 #include "menupopup.hpp"
+#include "wincompat.hpp"
 
 namespace nc {
 namespace {
@@ -280,7 +281,7 @@ bool ChatPanel::create(HWND owner, const std::wstring &assetDir) {
     if (window_) return true;
     owner_ = owner;
     assetDir_ = assetDir;
-    dpi_ = owner ? static_cast<int>(GetDpiForWindow(owner)) : 96;
+    dpi_ = owner ? static_cast<int>(wincompat::dpiForWindow(owner)) : 96;
     if (dpi_ <= 0) dpi_ = 96;
 
     static bool registered = false;

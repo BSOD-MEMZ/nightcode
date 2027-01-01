@@ -3,8 +3,10 @@
 // Two pieces:
 //   * VtScreen  - a small VT/xterm interpreter that turns the byte stream a shell
 //                 writes into a grid of cells with colour and cursor state.
-//   * Terminal  - a ConPTY process (Windows 10 1809+), its reader thread and the
-//                 glue that feeds VtScreen.
+//   * Terminal  - a ConPTY process (Windows 10 1809+) or a WinPTY process
+//                 (Windows 7/8 fallback), its reader thread and the glue that
+//                 feeds VtScreen. The backend is chosen per process: ConPTY is
+//                 used whenever it exists, WinPTY only when it does not.
 //
 // The interpreter is deliberately a subset: cursor movement, erase, SGR colour
 // (16 + 256 + truecolour), carriage return / newline / backspace / tab, scroll,
@@ -231,8 +233,16 @@ public:
     // OSC 0/2 title reported by the shell, empty when it never set one.
     const std::wstring &title() const { return screen_.title(); }
 
-    // ConPTY is only available on Windows 10 1809 and later.
+    // ConPTY is available on Windows 10 1809+; older Windows uses WinPTY, which
+    // is already loaded from the exe directory. Never calls WinPTY into being on
+    // a system where ConPTY exists.
     static bool available();
+    // True when this Windows has CreatePseudoConsole. Used to keep features that
+    // require VT processing (shell integration's OSC 633) off the WinPTY path,
+    // where Windows 7's console would print those escapes literally.
+    static bool conPtyAvailable();
+    // "conpty", "winpty" or "none" — the backend this OS will use (diagnostics).
+    static const char *backendName();
 
     // First bytes received, for diagnostics.
     const std::string &sample() const { return sample_; }
@@ -253,6 +263,8 @@ public:
 
 private:
     void readerLoop();
+    bool startWinPty(int columns, int rows, const std::wstring &command,
+                     const std::wstring &workingDirectory);
 
     VtScreen screen_{80, 24};
 
@@ -260,6 +272,8 @@ private:
     HANDLE outputRead_ = nullptr;   // our end of the child's stdout
     HANDLE job_ = nullptr;          // kill-on-close job for the shell's tree
     HPCON pseudoConsole_ = nullptr;
+    void *winpty_ = nullptr;        // winpty_t on the Windows 7/8 fallback path
+    bool conpty_ = false;           // true: ConPTY session, false: WinPTY/none
     PROCESS_INFORMATION process_{};
     std::thread reader_;
     std::atomic<bool> running_{false};
