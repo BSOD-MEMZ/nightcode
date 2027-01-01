@@ -6988,6 +6988,36 @@ void writeGearCheck() {
 // building the same region paint() builds and testing each child's rectangle
 // against it. A child that is NOT excluded is exactly the tearing case: the shell
 // frame paints over it and the child repaints later.
+struct TearCheckReport {
+    FILE *file;
+    HRGN clip;
+    int visible;
+    int excluded;
+    int leaked;
+};
+
+// File-scope callback, not a captureless lambda: on 32-bit x86 WINAPI means
+// __stdcall, and a lambda's operator() has the default (__cdecl) convention,
+// which does not convert to WNDENUMPROC. The x64 build did not notice.
+static BOOL CALLBACK tearCheckChild(HWND child, LPARAM param) {
+    auto *report = reinterpret_cast<TearCheckReport *>(param);
+    if (!IsWindowVisible(child)) return TRUE;
+    RECT rc{};
+    if (!GetWindowRect(child, &rc)) return TRUE;
+    MapWindowPoints(HWND_DESKTOP, g_main, reinterpret_cast<POINT *>(&rc), 2);
+    ++report->visible;
+    // Does the clip still contain this rectangle's centre? If it does, the
+    // shell would paint over the child there.
+    const POINT centre{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+    const bool covered = PtInRegion(report->clip, centre.x, centre.y) != 0;
+    wchar_t name[64]{};
+    GetClassNameW(child, name, 64);
+    if (covered) ++report->leaked; else ++report->excluded;
+    fwprintf(report->file, L"child class=%ls rect=%ld,%ld,%ld,%ld excluded=%d\n", name,
+             rc.left, rc.top, rc.right, rc.bottom, covered ? 0 : 1);
+    return TRUE;
+}
+
 void writeTearCheck() {
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -7006,35 +7036,9 @@ void writeTearCheck() {
     const Layout layout = computeLayout(g_main);
     HRGN clip = shellClipRegion(g_main, layout, client);
 
-    struct Report {
-        FILE *file;
-        HRGN clip;
-        int visible;
-        int excluded;
-        int leaked;
-    } report{file, clip, 0, 0, 0};
+    TearCheckReport report{file, clip, 0, 0, 0};
 
-    EnumChildWindows(
-        g_main,
-        [](HWND child, LPARAM param) -> BOOL {
-            auto *report = reinterpret_cast<Report *>(param);
-            if (!IsWindowVisible(child)) return TRUE;
-            RECT rc{};
-            if (!GetWindowRect(child, &rc)) return TRUE;
-            MapWindowPoints(HWND_DESKTOP, g_main, reinterpret_cast<POINT *>(&rc), 2);
-            ++report->visible;
-            // Does the clip still contain this rectangle's centre? If it does, the
-            // shell would paint over the child there.
-            const POINT centre{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
-            const bool covered = PtInRegion(report->clip, centre.x, centre.y) != 0;
-            wchar_t name[64]{};
-            GetClassNameW(child, name, 64);
-            if (covered) ++report->leaked; else ++report->excluded;
-            fwprintf(report->file, L"child class=%ls rect=%ld,%ld,%ld,%ld excluded=%d\n", name,
-                     rc.left, rc.top, rc.right, rc.bottom, covered ? 0 : 1);
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&report));
+    EnumChildWindows(g_main, tearCheckChild, reinterpret_cast<LPARAM>(&report));
 
     DeleteObject(clip);
     fwprintf(file, L"summary visible=%d excluded=%d leaked=%d\n", report.visible,
@@ -17117,7 +17121,8 @@ void reopenClosedTab() {
         })) continue;
         openFileWithOptions(last.path, false, g_split ? last.group : 0, true);
         if (!g_editor || _wcsicmp(g_filePath.c_str(), last.path.c_str())) continue;
-        const auto length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+        // LRESULT is 32-bit long on x86 and 64-bit on x64/arm64; clamp in Sci_Position.
+        const Sci_Position length = static_cast<Sci_Position>(SendMessageW(g_editor, SCI_GETLENGTH, 0, 0));
         SendMessageW(g_editor, SCI_SETSEL, std::min(last.anchor, length), std::min(last.caret, length));
         SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
         return;
@@ -20342,9 +20347,10 @@ void tabsCheckProbe() {
         const auto removed = SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0);
         beginMultiDrag(g_editor, second, true, true);
         SendMessageW(g_editor, WM_LBUTTONUP, 0, 0);
-        std::fprintf(file, "altAdd=%lld altRemove=%lld rect=%lld rows=%lld\n", added, removed,
-                     SendMessageW(g_editor, SCI_SELECTIONISRECTANGLE, 0, 0),
-                     SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0));
+        std::fprintf(file, "altAdd=%lld altRemove=%lld rect=%lld rows=%lld\n",
+                     static_cast<long long>(added), static_cast<long long>(removed),
+                     static_cast<long long>(SendMessageW(g_editor, SCI_SELECTIONISRECTANGLE, 0, 0)),
+                     static_cast<long long>(SendMessageW(g_editor, SCI_GETSELECTIONS, 0, 0)));
 
         SendMessageW(g_editor, SCI_SETSEL, 5, 1);
         closeTab(g_activeTab);
@@ -27093,7 +27099,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         ScopedTabEditor ed(tab);
                         if (!ed.view) continue;
                         std::fprintf(file, "encoding=%s sciTabWidth=%lld updated=%d\n", nc::encodingSetting(tab.encoding),
-                                     SendMessageW(ed, SCI_GETTABWIDTH, 0, 0),
+                                     static_cast<long long>(SendMessageW(ed, SCI_GETTABWIDTH, 0, 0)),
                                      SendMessageW(ed, SCI_GETLENGTH, 0, 0) == 5 && editorText(ed) == "after");
                     }
                     std::fclose(file);
