@@ -77,6 +77,7 @@ private:
         // Geometry, filled by layout().
         int top = 0;
         int height = 0;
+        int labelHeight = 0;
         RECT control{};
         std::vector<RECT> choiceBoxes;
     };
@@ -97,11 +98,11 @@ private:
     void destroyFonts();
     int S(int value) const { return MulDiv(value, dpi_, 96); }
     void layout();
-    void paint(HDC dc);
+    void paint(HDC dc, const RECT &dirty);
     void paintHeader(HDC dc);
     void paintHeaderControls(HDC dc);
     void paintToc(HDC dc);
-    void paintRows(HDC dc);
+    void paintRows(HDC dc, const RECT &dirty);
     void paintRow(HDC dc, int index);
     void paintNoResults(HDC dc);
     COLORREF settingsBorderColor() const;

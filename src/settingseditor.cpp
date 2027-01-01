@@ -617,8 +617,8 @@ void SettingsEditor::clampScroll() { scroll_ = std::clamp(scroll_, 0, maxScroll(
 void SettingsEditor::scrollBy(int delta) {
     scroll_ += delta;
     clampScroll();
+    const RECT list = listRect();
     if (editingRow_ >= 0 && valueEdit_ && editingRow_ < static_cast<int>(rows_.size())) {
-        const RECT list = listRect();
         const RECT target = gdi::offsetRect(rows_[editingRow_].control, 0, list.top - scroll_);
         if (target.bottom <= list.top || target.top >= list.bottom) {
             endEdit(true);
@@ -628,7 +628,7 @@ void SettingsEditor::scrollBy(int delta) {
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
-    InvalidateRect(window_, nullptr, FALSE);
+    InvalidateRect(window_, &list, FALSE);
 }
 
 void SettingsEditor::touchPan(int, int dy) {
@@ -638,7 +638,7 @@ void SettingsEditor::touchPan(int, int dy) {
         const int totalToc = static_cast<int>(toc_.size()) * S(kTocRowHeight);
         const int maxToc = std::max(0, totalToc - static_cast<int>(toc.bottom - toc.top));
         tocScroll_ = std::clamp(tocScroll_ - dy, 0, maxToc);
-        InvalidateRect(window_, nullptr, FALSE);
+        InvalidateRect(window_, &toc, FALSE);
         return;
     }
     scrollBy(-dy);
@@ -766,6 +766,7 @@ void SettingsEditor::layout() {
         RECT measure{0, 0, textWidth, 0};
         DrawTextW(dc, row.title.c_str(), -1, &measure, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         const int labelHeight = measure.bottom;
+        row.labelHeight = labelHeight;
         SelectObject(dc, uiFont_);
         RECT descMeasure{0, 0, textWidth, 0};
         DrawTextW(dc, row.description.c_str(), -1, &descMeasure,
@@ -960,12 +961,16 @@ void SettingsEditor::endEdit(bool commitValue) {
 
 // ---------------------------------------------------------------- paint
 
-void SettingsEditor::paint(HDC dc) {
+void SettingsEditor::paint(HDC dc, const RECT &invalid) {
     RECT client{};
     GetClientRect(window_, &client);
     const int width = client.right;
     const int height = client.bottom;
     if (width <= 0 || height <= 0) return;
+
+    RECT dirty{};
+    if (!IntersectRect(&dirty, &invalid, &client)) return;
+    if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) return;
 
     HDC target = dc;
     if (!memDC_ || memWidth_ != width || memHeight_ != height) {
@@ -1000,16 +1005,24 @@ void SettingsEditor::paint(HDC dc) {
         target = memDC_;
     }
 
-    gdi::fillSolid(target, client, toColor(theme_.editorBackground));
-    paintHeader(target);
+    auto overlaps = [&dirty](const RECT &r) {
+        return dirty.left < r.right && dirty.right > r.left && dirty.top < r.bottom &&
+               dirty.bottom > r.top;
+    };
+    gdi::fillSolid(target, dirty, toColor(theme_.editorBackground));
+    if (overlaps(header_)) paintHeader(target);
     if (noResults()) {
-        paintNoResults(target);
+        if (overlaps(listPanel_)) paintNoResults(target);
     } else {
-        paintToc(target);
-        paintRows(target);
+        if (overlaps(tocPanel_)) paintToc(target);
+        if (overlaps(listPanel_)) paintRows(target, dirty);
     }
 
-    if (target != dc) BitBlt(dc, 0, 0, width, height, target, 0, 0, SRCCOPY);
+    if (target != dc) {
+        const int dirtyW = dirty.right - dirty.left;
+        const int dirtyH = dirty.bottom - dirty.top;
+        BitBlt(dc, dirty.left, dirty.top, dirtyW, dirtyH, target, dirty.left, dirty.top, SRCCOPY);
+    }
 }
 
 COLORREF SettingsEditor::settingsBorderColor() const {
@@ -1144,7 +1157,7 @@ void SettingsEditor::paintToc(HDC dc) {
     SelectObject(dc, old);
 }
 
-void SettingsEditor::paintRows(HDC dc) {
+void SettingsEditor::paintRows(HDC dc, const RECT &dirty) {
     const RECT list = listRect();
     SaveDC(dc);
     IntersectClipRect(dc, list.left, list.top, list.right, list.bottom);
@@ -1152,6 +1165,8 @@ void SettingsEditor::paintRows(HDC dc) {
         const Row &row = rows_[i];
         const int top = list.top + row.top - scroll_;
         if (top + row.height < list.top || top > list.bottom) continue;
+        // Only the invalidated band is going to be blitted; skip the rest.
+        if (top + row.height <= dirty.top || top >= dirty.bottom) continue;
         paintRow(dc, static_cast<int>(i));
     }
     RestoreDC(dc, -1);
@@ -1216,11 +1231,9 @@ void SettingsEditor::paintRow(HDC dc, int index) {
     SetBkMode(dc, TRANSPARENT);
     const int textLeft = left + S(kRowPaddingX) + S(kModifiedBarBox);
     const int textRight = right - S(kRowPaddingX);
-    SelectObject(dc, boldFont_);
-    RECT labelMeasure{0, 0, std::max<int>(1, textRight - textLeft), 0};
-    DrawTextW(dc, row.title.c_str(), -1, &labelMeasure,
-              DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    const int labelHeight = labelMeasure.bottom;
+    // Label height is measured once in layout(); recomputing it here meant a
+    // DT_CALCRECT on every visible row of every scroll frame.
+    const int labelHeight = row.labelHeight;
     // settingsEditor2.css:184-187 / settingsTree.ts:966: label text is
     // settings.headerForeground, not the general workbench foreground.
     SetTextColor(dc, toColor(theme_.panelTitleActiveForeground));
@@ -1338,7 +1351,7 @@ LRESULT SettingsEditor::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(window_, &ps);
-            paint(dc);
+            paint(dc, ps.rcPaint);
             EndPaint(window_, &ps);
             return 0;
         }
@@ -1409,7 +1422,7 @@ LRESULT SettingsEditor::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const int totalToc = static_cast<int>(toc_.size()) * S(kTocRowHeight);
                 const int maxToc = std::max(0, totalToc - static_cast<int>(toc.bottom - toc.top));
                 tocScroll_ = std::clamp(tocScroll_ - lines * S(kTocRowHeight * 3), 0, maxToc);
-                InvalidateRect(window_, nullptr, FALSE);
+                InvalidateRect(window_, &toc, FALSE);
             } else {
                 scrollBy(-lines * S(kTocRowHeight * 3));
             }
