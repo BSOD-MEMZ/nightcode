@@ -20903,6 +20903,9 @@ void hideTouchSelectionHandles(bool clearActive);
 // lets the touch handler return first, so the menu popup gets its own touches.
 constexpr UINT kTouchTapMessage = WM_APP + 0x350;
 constexpr UINT kTouchContextMenuMessage = WM_APP + 0x351;
+// Fold-header markers are refreshed after the final smooth-scroll frame has
+// been painted, so the marker traffic cannot turn that frame into a full repaint.
+constexpr UINT kSmoothScrollDoneMessage = WM_APP + 0x361;
 
 struct TouchTargetState {
     HWND hwnd = nullptr;
@@ -25815,6 +25818,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageW(hwnd, WM_LBUTTONUP, 0, lParam);
             return 0;
         }
+        case kSmoothScrollDoneMessage:
+            if (g_editor) refreshFoldHighlight(g_editor);
+            return 0;
         case kTouchContextMenuMessage: {
             const POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             nc::TouchReplayGuard replay;
@@ -26186,7 +26192,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     syncPreviewFromEditor();
                     if (ctrlHeld()) updateEditorLinks();
-                    if (vScrollOrContent) refreshFoldHighlight(nm->hwndFrom);
+                    if (vScrollOrContent && !g_smoothScroll.active) refreshFoldHighlight(nm->hwndFrom);
                     if (contentOrSelection) {
                         updateStatusFromCaret();
                         g_findBar.onEditorUpdate();
@@ -26398,6 +26404,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == kUiAnimTimer) {
                 const uint64_t now = GetTickCount64();
+                const bool smoothAnimationWasActive = g_smoothScroll.active;
                 const bool actDirty = g_animActivitySlot.step(now) |
                                       g_animActivityHover.step(now) |
                                       g_animActivityPrevHover.step(now);
@@ -26455,6 +26462,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (changed) scrollPosDirty = true;
                 } else if (g_smoothScroll.active) {
                     g_smoothScroll.reset();
+                }
+                // Fold-header markers are rebuilt once the glide settles instead
+                // of on every animation frame: marker traffic invalidates the
+                // editor outside the scroll band and forces a full repaint. Post
+                // it so the final band frame is painted first.
+                if (smoothAnimationWasActive && !g_smoothScroll.active && g_editor &&
+                    g_smoothScrollEditor == g_editor) {
+                    PostMessageW(g_main, kSmoothScrollDoneMessage, 0, 0);
                 }
                 if (actDirty || tabDirty || menuDirty || scrollAnimDirty || scrollPosDirty) {
                     const Layout al = computeLayout(hwnd);
@@ -33063,6 +33078,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         const int half = std::max(1, std::min(7, lineHeight / 2));
         double pixelMs = 0.0, lineMs = 0.0;
         const int benchFrames = 120;
+        // Match the real animation: while the glide is active the shell skips
+        // fold-header marker traffic, so the paint benchmark should too.
+        g_smoothScrollEditor = g_editor;
+        g_smoothScroll.active = true;
         auto threadCpuMs = []() -> double {
             FILETIME created{}, exited{}, kernel{}, user{};
             if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0.0;

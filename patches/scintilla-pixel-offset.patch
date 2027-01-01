@@ -292,11 +292,11 @@
 +	const int scrollDy = pendingScrollPixels;
 +	pendingScrollPixels = 0;
  	if (technology == Technology::Default) {
-+		snapshotValid = false;
++		ReleaseScrollSnapshot();
  		AutoSurface surfaceWindow(hdc, this);
  		if (surfaceWindow) {
  			Paint(surfaceWindow, rcPaint);
-@@ -1307,22 +1329,72 @@
+@@ -1307,22 +1329,75 @@
  		RefreshStyleData();
  
  		EnsureRenderTarget(hdc);
@@ -325,12 +325,15 @@
 +				// Something else is dirty too, or the update region is the union of
 +				// two opposite shifts. The snapshot shift would leave those other
 +				// invalid regions showing the old view, so repaint from scratch.
-+				snapshotValid = false;
++				ReleaseScrollSnapshot();
 +				rcPaint = GetClientRectangle();
 +				paintingAllText = true;
 +			}
 +		} else {
-+			snapshotValid = false;
++			// A normal paint has no scroll frame to serve; drop the full-client
++			// snapshot so an optional smooth-scrolling session does not keep a
++			// client-sized bitmap resident while the editor sits idle.
++			ReleaseScrollSnapshot();
 +		}
  		if (ID2D1RenderTarget *pRenderTarget = targets.RenderTarget()) {
  			AutoSurface surfaceWindow(pRenderTarget, this);
@@ -342,7 +345,7 @@
  				surfaceWindow->Release();
  				const HRESULT hr = pRenderTarget->EndDraw();
  				if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-+					snapshotValid = false;
++					ReleaseScrollSnapshot();
  					DropRenderTarget();
  					return false;
  				}
@@ -359,7 +362,7 @@
 +					// Paint abandoned the band (styling changed). WndPaint is about
 +					// to redraw the whole client; the next frame must capture that
 +					// result instead of reusing this half-updated snapshot.
-+					snapshotValid = false;
++					ReleaseScrollSnapshot();
 +				}
  				if ((technology == Technology::DirectWrite1) && pDXGISwapChain) {
  					const DXGI_PRESENT_PARAMETERS parameters{};
@@ -369,7 +372,7 @@
  						DropRenderTarget();
  						return false;
  					}
-@@ -2658,6 +2730,123 @@
+@@ -2658,6 +2733,123 @@
  	UpdateSystemCaret();
  }
  
