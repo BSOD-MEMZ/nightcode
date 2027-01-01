@@ -223,6 +223,7 @@ enum class Str {
     StagedChanges,
     Commit,
     CommitMessage,
+    CommitMessageOnBranch,
     StageAll,
     UnstageAll,
     Stage,
@@ -770,6 +771,8 @@ enum class Str {
     GraphGoToCurrentItem,
     GraphRepositoryPicker,
     GraphRefsPickerTitle,
+    ScmFetch,
+    ScmCheckoutTo,
     Count
 };
 

@@ -400,6 +400,7 @@ bool g_syncingPreviewScroll = false;
 struct ScmBranchState {
     std::wstring branch;     // current branch name, empty when detached
     bool hasUpstream = false;
+    bool hasRemotes = false; // `git remote` lists at least one remote
     int ahead = 0;
     int behind = 0;
 };
@@ -454,6 +455,16 @@ struct ScmRepoSlot {
     std::vector<nc::GitRef> refs;
     std::vector<std::wstring> graphRevs;
     int changeCount = 0;
+    // Repository tree node (scmViewPane.ts isSCMTreeElementCollapsedByDefault:
+    // repositories start expanded) and its lazy-load state. Only repositories
+    // whose rows are on screen ask git for status/branch data; collapsed ones
+    // only get the lightweight summary (branch + count).
+    bool expanded = true;
+    bool summaryLoaded = false;
+    bool summaryLoading = false;
+    bool detailLoaded = false;
+    bool detailLoading = false;
+    uint64_t loadGen = 0;
 };
 // Slot 0 is a placeholder (empty root, welcome row) when there is no repository,
 // so the accessors below are always valid.
@@ -903,6 +914,19 @@ void showSourceControlView(bool reload);
 void refreshSourceControlView();
 void scmPublish();
 void scmSync();
+void scmPull();
+void scmPush();
+void scmCommit();
+void scmCommitThen(bool pushAfter, bool syncAfter);
+void graphReloadActive();
+void scmStartSlotLoad(int index, bool detail);
+void scmInvalidateSlot(int index, bool clearData = false);
+void scmRefreshRepo(int index);
+void scmShowRepoMoreMenu(int index);
+void scmRunAsync(const std::wstring &root, ScmOp op, std::wstring successMessage,
+                 std::function<nc::GitResult()> work,
+                 std::function<void(const nc::GitResult &)> done = {});
+void scmShowBranchMenu();
 void scmActivateRepo(int index);
 void showChoiceQuickPick(const std::wstring &placeholder, std::vector<ChoiceQuickPickRow> entries);
 // Runs one href from the Explorer EmptyView welcome content (`command:...` or a URL).
@@ -7331,23 +7355,37 @@ bool showGraphHoverForRow(HWND hwnd, int row) {
 // button row 36 px, then 22 px group and file rows.
 HWND g_scmMessageEdit = nullptr;
 WNDPROC g_scmMessageProc = nullptr;
-int g_scmHoverRow = -1;
+int g_scmHoverNode = -1;
 int g_scmScroll = 0;
-// Row boxes in client coordinates, refreshed on every paint so the hit test can
-// never disagree with what was drawn.
-struct ScmRowBox {
+
+// One painted node of the Source Control tree (scmViewPane.ts SCMTreeDataSource
+// getChildren + isSCMTreeElementCollapsedByDefault: repositories are expandable
+// tree nodes that start expanded, each with its own input, action button and
+// resource groups). Nodes are kept in client coordinates for the current paint
+// so hit testing can never disagree with what was drawn.
+enum class ScmNodeKind { RepoHeader, Input, ActionButton, GroupHeader, File, Welcome };
+enum class ScmHeaderActionKind {
+    Twisty = 1,
+    Checkout,       // CheckoutStatusBar.command ($(git-branch) <branch>)
+    SyncOrPublish,  // SyncStatusBar.command ($(sync) / $(cloud-upload))
+    Commit,         // git.commit (scm/title navigation)
+    Refresh,        // git.refresh (scm/title navigation)
+    More,           // ToolBar overflow for the rest of scm/title
+};
+struct ScmNode {
+    ScmNodeKind kind = ScmNodeKind::Welcome;
+    int slot = 0;
+    int row = -1;  // index into g_scmSlots[slot].view.rows() for group/file nodes
     RECT rect{};
-    int row = -1;
-    RECT actions[3]{};
-    const char *icons[3]{};
     int actionCount = 0;
+    RECT actions[4]{};
+    const char *actionIcons[4]{};
+    int headerActionCount = 0;
+    RECT headerActions[6]{};
+    int headerActionKinds[6]{};
+    bool headerActionEnabled[6]{};
 };
-std::vector<ScmRowBox> g_scmRowBoxes;
-struct ScmRepoRowBox {
-    RECT rect{};
-    int slot = -1;
-};
-std::vector<ScmRepoRowBox> g_scmRepoRowBoxes;
+std::vector<ScmNode> g_scmNodes;
 RECT g_scmInputRect{};
 RECT g_scmInputEditRect{};
 RECT g_scmCommitButtonRect{};
@@ -7355,11 +7393,6 @@ RECT g_scmCommitDropdownRect{};
 RECT g_scmListRect{};
 
 int scmRowHeight() { return S(g_theme.listRowHeight); }
-// Multi-repository mode adds one repository row per scanned repository above
-// the active repository's input (scmViewPane.ts SCMTreeDataSource.getChildren).
-int scmRepoListHeight() {
-    return g_scmRepoOrder.size() > 1 ? static_cast<int>(g_scmSlots.size()) * scmRowHeight() : 0;
-}
 // One line of the commit box is 20 px tall with 2 px padding top and bottom, and the
 // row adds 10 px (scmInput.ts:286, :343-345; scmViewPane.ts:378-380).
 int scmInputRowHeight() {
@@ -7367,33 +7400,114 @@ int scmInputRowHeight() {
 }
 int scmButtonRowHeight() { return S(g_theme.scmButtonRowHeight); }
 
-// The change rows start below the pane header, the input row and the button row.
-int scmListTop(const Layout &l) {
-    return l.sidebar.top + S(g_theme.titleBarHeight) + S(g_theme.paneHeaderHeight) +
-           scmRepoListHeight() + scmInputRowHeight() + scmButtonRowHeight();
+struct ScmTreeNode {
+    ScmNodeKind kind = ScmNodeKind::Welcome;
+    int slot = 0;
+    int row = -1;
+    int top = 0;     // content coordinates, before the scroll offset
+    int height = 0;
+};
+
+// The tree's flattened layout. Repository order and expansion follow
+// SCMTreeDataSource.getChildren:
+//   root -> repositories when visibleRepositories.length > 1 (or
+//           scm.alwaysShowRepositories); otherwise the single repository's
+//           input, action button and resource groups directly.
+//   repository -> input (when visible), action button (scm.showActionButton),
+//                 resource groups (only when the repository has changes, or
+//                 when it is the only repository and there is no action button)
+// A repository row is one 22 px row; input and action button use the same metrics
+// as the single-repository view.
+std::vector<ScmTreeNode> scmBuildTreeNodes() {
+    std::vector<ScmTreeNode> nodes;
+    int y = 0;
+    const int rowH = scmRowHeight();
+    const int inputH = scmInputRowHeight();
+    const int buttonH = scmButtonRowHeight();
+    auto add = [&](ScmNodeKind kind, int slot, int row, int height) {
+        ScmTreeNode node;
+        node.kind = kind;
+        node.slot = slot;
+        node.row = row;
+        node.top = y;
+        node.height = height;
+        nodes.push_back(node);
+        y += height;
+    };
+    if (g_scmRepoOrder.size() > 1) {
+        const size_t count = std::min(g_scmSlots.size(), g_scmRepoOrder.size());
+        for (size_t i = 0; i < count; ++i) {
+            const ScmRepoSlot &slot = g_scmSlots[i];
+            const int s = static_cast<int>(i);
+            // Repository node: expanded by default (isSCMTreeElementCollapsedByDefault).
+            add(ScmNodeKind::RepoHeader, s, -1, rowH);
+            if (!slot.expanded || slot.root.empty()) continue;
+            add(ScmNodeKind::Input, s, -1, inputH);
+            add(ScmNodeKind::ActionButton, s, -1, buttonH);
+            if (!slot.view.changes().empty()) {
+                const auto &rows = slot.view.rows();
+                for (size_t r = 0; r < rows.size(); ++r) {
+                    if (rows[r].kind == nc::ScmRow::Kind::Welcome) continue;
+                    const ScmNodeKind kind = rows[r].kind == nc::ScmRow::Kind::GroupHeader
+                                                 ? ScmNodeKind::GroupHeader
+                                                 : ScmNodeKind::File;
+                    add(kind, s, static_cast<int>(r), rowH);
+                }
+            }
+        }
+        if (nodes.empty()) add(ScmNodeKind::Welcome, 0, -1, rowH);
+        return nodes;
+    }
+    if (g_scmSlots.empty()) {
+        add(ScmNodeKind::Welcome, 0, -1, rowH);
+        return nodes;
+    }
+    add(ScmNodeKind::Input, 0, -1, inputH);
+    add(ScmNodeKind::ActionButton, 0, -1, buttonH);
+    const auto &rows = g_scmSlots[0].view.rows();
+    if (rows.empty()) {
+        add(ScmNodeKind::Welcome, 0, -1, rowH);
+    } else {
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const ScmNodeKind kind = rows[r].kind == nc::ScmRow::Kind::GroupHeader
+                                         ? ScmNodeKind::GroupHeader
+                                     : rows[r].kind == nc::ScmRow::Kind::File ? ScmNodeKind::File
+                                                                              : ScmNodeKind::Welcome;
+            add(kind, 0, static_cast<int>(r), rowH);
+        }
+    }
+    return nodes;
 }
+
+int scmTreeContentHeight() {
+    const std::vector<ScmTreeNode> nodes = scmBuildTreeNodes();
+    return nodes.empty() ? 0 : nodes.back().top + nodes.back().height;
+}
+
+// Top of the scrollable tree: right below the "CHANGES" pane header.
+int scmTreeTop(const Layout &l) {
+    return l.sidebar.top + S(g_theme.titleBarHeight) + S(g_theme.paneHeaderHeight);
+}
+// Kept for probes/scrollbar code: the list content starts here.
+int scmListTop(const Layout &l) { return scmTreeTop(l); }
+int scmContentTop(const Layout &l) { return scmTreeTop(l); }
 
 // Height of the Source Control pane. VS Code lays the two SCM views out as split
-// view panes, so the change list never pushes the graph out of the sidebar: it is
-// capped and scrolls instead (scmViewPaneContainer.ts registers both views).
-int scmContentTop(const Layout &l) {
-    return scmListTop(l) - scmRepoListHeight() - scmInputRowHeight() - scmButtonRowHeight();
-}
-
+// view panes, so the repository tree never pushes the graph out of the sidebar:
+// it is capped and scrolls instead (scmViewPaneContainer.ts registers both views).
 int scmPaneHeight(const Layout &l) {
     if (g_scmPaneCollapsed) return 0;
     const int available =
         std::max(0, static_cast<int>(l.sidebar.bottom - scmContentTop(l)));
     // The commit box and its button must always be reachable: they are the reason
-    // the view exists. Everything after that is split between the change list and
+    // the view exists. Everything after that is split between the change tree and
     // the graph, with the graph keeping at least its 22 px header plus three rows
-    // (VS Code's split view gives each pane a minimum size and scrolls the list
+    // (VS Code's split view gives each pane a minimum size and scrolls the tree
     // instead of letting one pane push the other out of the container).
-    const int fixed = scmRepoListHeight() + scmInputRowHeight() + scmButtonRowHeight();
+    const int fixed = scmInputRowHeight() + scmButtonRowHeight();
     const int listMin = fixed + 2 * scmRowHeight();
     const int graphMin = S(g_theme.paneHeaderHeight) + 3 * scmRowHeight();
-    const int content = listMin + static_cast<int>(g_scm.rows().size()) * scmRowHeight() +
-                        S(g_theme.spacingUnit);
+    const int content = scmTreeContentHeight() + S(g_theme.spacingUnit);
     // When the sidebar cannot hold both minimums, the graph keeps only its header
     // rather than collapsing the change list to nothing.
     int cap = available - graphMin;
@@ -7420,14 +7534,12 @@ RECT scmSashRect(const Layout &l) {
     return RECT{l.sidebar.left, top, l.sidebar.right, bottom};
 }
 
-// The change rows' viewport (scrollable when the list is longer than the pane).
+// The tree's viewport (scrollable when its content is taller than the pane).
 int scmRowsViewportHeight(const Layout &l) {
-    return std::max(0, scmSectionEnd(l) - S(g_theme.spacingUnit) - scmListTop(l));
+    return std::max(0, scmSectionEnd(l) - S(g_theme.spacingUnit) - scmTreeTop(l));
 }
 
-int scmRowsContentHeight() {
-    return static_cast<int>(g_scm.rows().size()) * scmRowHeight();
-}
+int scmRowsContentHeight() { return scmTreeContentHeight(); }
 
 void clampScmScroll() {
     const Layout l = computeLayout(g_main);
@@ -7435,12 +7547,39 @@ void clampScmScroll() {
     g_scmScroll = std::clamp(g_scmScroll, 0, maxScroll);
 }
 
-int scmRowAt(const Layout &l, POINT pt) {
-    (void)l;
-    for (size_t i = 0; i < g_scmRowBoxes.size(); ++i) {
-        if (rectContains(g_scmRowBoxes[i].rect, pt)) return g_scmRowBoxes[i].row;
+int scmNodeAt(POINT pt) {
+    for (size_t i = 0; i < g_scmNodes.size(); ++i) {
+        if (rectContains(g_scmNodes[i].rect, pt)) return static_cast<int>(i);
     }
     return -1;
+}
+
+// Client rect of the real EDIT that overlays the active repository's commit
+// input, or false when that input is scrolled out of the tree's viewport. The
+// shell paints the input box and its placeholder/message itself; the EDIT is
+// only shown while focused or non-empty (see layoutChildren), the same pattern
+// the Extensions search field uses.
+bool scmActiveInputEditRect(const Layout &l, RECT *editRect) {
+    if (!g_sidebarVisible || g_activityIndex != 2 || g_scmPaneCollapsed) return false;
+    if (g_scmSlots.empty()) return false;
+    const int treeTop = scmTreeTop(l);
+    const int treeBottom = scmSectionEnd(l) - S(g_theme.spacingUnit);
+    if (treeBottom <= treeTop) return false;
+    const std::vector<ScmTreeNode> nodes = scmBuildTreeNodes();
+    const int rowLeft = l.sidebar.left + S(g_theme.scmInputLeftPadding);
+    const int rowRight = l.sidebar.right - S(g_theme.graphContentPaddingRight);
+    for (const ScmTreeNode &tn : nodes) {
+        if (tn.kind != ScmNodeKind::Input || tn.slot != g_scmActive) continue;
+        const int screenTop = treeTop + tn.top - g_scmScroll;
+        const int boxTop = screenTop + 5;
+        const int boxBottom = screenTop + tn.height - 5;
+        if (boxBottom <= treeTop || boxTop >= treeBottom) return false;
+        *editRect = RECT{rowLeft + S(1) + S(3), boxTop + S(1) + S(g_theme.scmInputPaddingY),
+                         rowRight - S(1) - S(3),
+                         boxBottom - S(1) - S(g_theme.scmInputPaddingY)};
+        return true;
+    }
+    return false;
 }
 
 // Status letters and their colours (ext:git/src/repository.ts:62-155,
@@ -7483,9 +7622,15 @@ ScmRepoSlot &scmActiveSlot() { return g_scmSlots[static_cast<size_t>(g_scmActive
 // = Commit|PostCommitCommand|RebaseContinue, isSyncInProgress =
 // Sync|Push|Pull (publish runs a push, so it counts as sync in progress).
 
+std::wstring trimAsciiSpace(std::wstring text);
+
 ScmBranchState readScmBranchState(const std::wstring &root) {
     ScmBranchState state;
     if (root.empty()) return state;
+    // SyncStatusBar.command: with no remotes and no remote source publisher the
+    // sync action is absent; with remotes but no upstream it offers Publish.
+    const nc::GitResult remotes = nc::gitRun(root, {L"remote"}, 10000);
+    state.hasRemotes = remotes.ok && !trimAsciiSpace(widen(remotes.output)).empty();
     state.branch = nc::gitCurrentBranch(root);
     if (state.branch.empty()) return state;  // detached HEAD: no publish/sync
     // `git rev-parse --abbrev-ref @{upstream}` fails when the branch has none.
@@ -7535,13 +7680,15 @@ bool scmAnyOperationInProgress() {
     return false;
 }
 
-ScmButtonModel scmButtonModel() {
+ScmButtonModel scmButtonModelFor(const ScmRepoSlot &slot) {
     ScmButtonModel model;
-    const bool hasChanges = !g_scm.changes().empty();
-    const bool aheadOrBehind = g_scmBranch.ahead > 0 || g_scmBranch.behind > 0;
-    const bool checkout = scmIsCheckoutInProgress();
-    const bool committing = scmIsCommitInProgress();
-    const bool syncing = scmIsSyncInProgress();
+    const bool hasChanges = !slot.view.changes().empty();
+    const bool aheadOrBehind = slot.branch.ahead > 0 || slot.branch.behind > 0;
+    const ScmOp op = slot.op;
+    const bool checkout = op == ScmOp::Checkout;
+    const bool committing = op == ScmOp::Commit;
+    const bool syncing = op == ScmOp::Sync || op == ScmOp::Push || op == ScmOp::Pull ||
+                         op == ScmOp::Publish;
 
     // getCommitActionButton: enabled while there are changes to commit, disabled
     // while a commit is in progress (tooltip "Committing Changes...").
@@ -7555,16 +7702,16 @@ ScmButtonModel scmButtonModel() {
     }
     // getPublishBranchActionButton: no upstream yet. While the publish (a push)
     // runs the button stays visible, disabled, with $(sync~spin).
-    if (!g_scmBranch.branch.empty() && !g_scmBranch.hasUpstream && !committing) {
+    if (!slot.branch.branch.empty() && !slot.branch.hasUpstream && !committing) {
         model.kind = ScmButtonKind::Publish;
         model.icon = syncing ? "sync" : "cloud-upload";
         model.spinning = syncing;
         model.label = nc::T(nc::Str::PublishBranch);
         if (syncing) {
-            if (!g_scmBranch.branch.empty()) {
+            if (!slot.branch.branch.empty()) {
                 wchar_t text[256]{};
                 swprintf_s(text, nc::T(nc::Str::ScmPublishingBranch),
-                           g_scmBranch.branch.c_str());
+                           slot.branch.branch.c_str());
                 model.tooltip = text;
             } else {
                 model.tooltip = nc::T(nc::Str::ScmPublishingBranchNoName);
@@ -7576,16 +7723,16 @@ ScmButtonModel scmButtonModel() {
         return model;
     }
     // getSyncChangesActionButton: ahead or behind the upstream.
-    if (g_scmBranch.hasUpstream && aheadOrBehind && !committing) {
+    if (slot.branch.hasUpstream && aheadOrBehind && !committing) {
         model.kind = ScmButtonKind::Sync;
         model.icon = "sync";
         model.spinning = syncing;
         model.label = nc::T(nc::Str::SyncChanges);
-        if (g_scmBranch.behind > 0) {
-            model.label += L" " + std::to_wstring(g_scmBranch.behind) + L"\u2193";
+        if (slot.branch.behind > 0) {
+            model.label += L" " + std::to_wstring(slot.branch.behind) + L"\u2193";
         }
-        if (g_scmBranch.ahead > 0) {
-            model.label += L" " + std::to_wstring(g_scmBranch.ahead) + L"\u2191";
+        if (slot.branch.ahead > 0) {
+            model.label += L" " + std::to_wstring(slot.branch.ahead) + L"\u2191";
         }
         model.tooltip = nc::T(syncing ? nc::Str::ScmSynchronizingChanges
                                       : nc::Str::SyncChangesTooltip);
@@ -7600,6 +7747,28 @@ ScmButtonModel scmButtonModel() {
     model.tooltip = nc::T(committing ? nc::Str::ScmCommittingChanges : nc::Str::Commit);
     model.enabled = false;
     return model;
+}
+
+ScmButtonModel scmButtonModel() { return scmButtonModelFor(scmActiveSlot()); }
+
+// extensions/git/src/repository.ts updateInputBoxPlaceholder(): "Message ({0} to
+// commit on \"{1}\")" with the branch name, or "Message ({0} to commit)" when
+// HEAD is detached. {0} is scmInput.ts' Ctrl+Enter keybinding label.
+std::wstring scmCommitPlaceholder(const ScmBranchState &branch) {
+    // scmInput.ts getPlaceholderText(): format(input.placeholder, binding label).
+    const wchar_t *keyLabel = L"Ctrl+Enter";
+    if (!branch.branch.empty()) {
+        std::wstring text = nc::T(nc::Str::CommitMessageOnBranch);
+        const size_t key = text.find(L"{0}");
+        if (key != std::wstring::npos) text.replace(key, 3, keyLabel);
+        const size_t name = text.find(L"{1}");
+        if (name != std::wstring::npos) text.replace(name, 3, branch.branch);
+        return text;
+    }
+    std::wstring text = nc::T(nc::Str::CommitMessage);
+    const size_t key = text.find(L"{0}");
+    if (key != std::wstring::npos) text.replace(key, 3, keyLabel);
+    return text;
 }
 
 // The commit input is a real EDIT control: it gives IME, caret, selection and
@@ -7628,30 +7797,6 @@ void scmEnsureMessageEdit() {
                     return 0;
                 }
             }
-            if (msg == WM_PAINT) {
-                PAINTSTRUCT paint{};
-                HDC dc = BeginPaint(hwnd, &paint);
-                SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
-                if (GetWindowTextLengthW(hwnd) == 0) {
-                    RECT rc{};
-                    GetClientRect(hwnd, &rc);
-                    const HGDIOBJ old = SelectObject(dc, editFont());
-                    SetBkMode(dc, TRANSPARENT);
-                    const nc::Rgba colour = blendColor(g_theme.inputPlaceholderForeground,
-                                                       g_theme.inputBackground);
-                    SetTextColor(dc, RGB(colour.r, colour.g, colour.b));
-                    std::wstring hint = nc::T(nc::Str::CommitMessage);
-                    const size_t slot = hint.find(L"{0}");
-                    if (slot != std::wstring::npos) {
-                        hint.replace(slot, 3, nc::T(nc::Str::CommitHint));
-                    }
-                    DrawTextW(dc, hint.c_str(), -1, &rc,
-                              DT_SINGLELINE | DT_TOP | DT_LEFT | DT_NOPREFIX);
-                    SelectObject(dc, old);
-                }
-                EndPaint(hwnd, &paint);
-                return 0;
-            }
             if (msg == WM_KILLFOCUS) {
                 // Push the text back into the model so a commit from anywhere uses it.
                 wchar_t buffer[4096]{};
@@ -7659,6 +7804,9 @@ void scmEnsureMessageEdit() {
                     GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
                 g_scm.setMessage(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
                                             : std::wstring());
+                // The shell paints the placeholder itself; the EDIT is only overlaid
+                // while focused or non-empty (layoutChildren owns its placement).
+                layoutChildren();
                 InvalidateRect(g_main, nullptr, FALSE);
             }
             return CallWindowProcW(g_scmMessageProc ? g_scmMessageProc : DefWindowProcW, hwnd, msg,
@@ -7796,79 +7944,242 @@ std::wstring scmRepositoryRoot() {
     return nc::gitRepositoryRoot(g_rootDir);
 }
 
-// Reloads every repository and its change list, synchronously (probes, and the
-// blocking path used by commands that need the answer immediately).
+// ---- on-demand repository loading ------------------------------------------
+//
+// Opening a folder such as D:\Dev finds 30+ repositories. Loading every
+// repository's status, diff stats and change list up front made the working set
+// grow with the window size and froze the view while dozens of git processes
+// ran. Only repositories whose rows are actually painted ask for their data:
+//   summary -> branch state + change count (collapsed repository rows)
+//   detail  -> the full change list (expanded repositories; one git status plus
+//              diff stats)
+// Results from a previous load generation or for a repository that disappeared
+// are dropped. The graph is loaded only for the active repository.
+
+// Starts a background load for one repository. Returns immediately; the result
+// is applied on the UI thread when it arrives.
+void scmStartSlotLoad(int index, bool detail) {
+    if (index < 0 || static_cast<size_t>(index) >= g_scmSlots.size()) return;
+    ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(index)];
+    if (slot.root.empty()) return;
+    if (detail) {
+        if (slot.detailLoaded || slot.detailLoading) return;
+        slot.detailLoading = true;
+    } else {
+        if (slot.detailLoaded || slot.detailLoading || slot.summaryLoaded || slot.summaryLoading)
+            return;
+        slot.summaryLoading = true;
+    }
+    const std::wstring root = slot.root;
+    const uint64_t gen = slot.loadGen;
+    std::thread([root, gen, detail] {
+        ScmBranchState branch;
+        std::vector<nc::ScmChange> changes;
+        int count = 0;
+        if (detail) {
+            std::wstring error;
+            changes = nc::scmChanges(root, &error);
+            branch = readScmBranchState(root);
+            count = static_cast<int>(changes.size());
+        } else {
+            branch = readScmBranchState(root);
+            std::wstring error;
+            count = static_cast<int>(nc::gitStatus(root, &error).size());
+        }
+        postToUiThread([root, gen, detail, branch, changes = std::move(changes), count]() mutable {
+            const int idx = scmSlotIndexFor(root);
+            if (idx < 0) return;
+            ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(idx)];
+            if (slot.root != root || slot.loadGen != gen) return;
+            if (detail) {
+                slot.detailLoading = false;
+                slot.detailLoaded = true;
+                slot.summaryLoading = false;
+                slot.summaryLoaded = true;
+                slot.view.setChanges(std::move(changes));
+                slot.branch = std::move(branch);
+                slot.changeCount = count;
+                invalidateWorkingDiffCaches();
+                if (idx == g_scmActive) {
+                    refreshTimelineAsync();
+                    layoutChildren();
+                }
+            } else {
+                slot.summaryLoading = false;
+                if (slot.detailLoaded || slot.detailLoading) return;
+                slot.summaryLoaded = true;
+                slot.branch = std::move(branch);
+                slot.changeCount = count;
+                if (idx == g_scmActive) layoutChildren();
+            }
+            if (g_main) InvalidateRect(g_main, nullptr, FALSE);
+        });
+    }).detach();
+}
+
+// Drops the cached data of a repository that scrolled far off screen so a large
+// workspace cannot accumulate one change list per repository. The branch and
+// count (the summary) stay; only the expanded detail is released.
+void scmEvictSlotDetail(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= g_scmSlots.size()) return;
+    ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(index)];
+    if (index == g_scmActive || !slot.detailLoaded) return;
+    slot.detailLoaded = false;
+    slot.detailLoading = false;
+    slot.loadGen++;
+    slot.view.setChanges({});
+}
+
+// Synchronous detail load, used by probes and the blocking command paths.
+void scmLoadSlotSync(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= g_scmSlots.size()) return;
+    ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(index)];
+    if (slot.root.empty()) return;
+    if (slot.view.repository() != slot.root) slot.view.setRepository(slot.root);
+    std::wstring error;
+    slot.view.setChanges(nc::scmChanges(slot.root, &error));
+    slot.branch = readScmBranchState(slot.root);
+    slot.changeCount = static_cast<int>(slot.view.changes().size());
+    slot.loadGen++;
+    slot.detailLoaded = true;
+    slot.detailLoading = false;
+    slot.summaryLoaded = true;
+    slot.summaryLoading = false;
+}
+
+// Reloads the active repository synchronously (probes, and the blocking path used
+// by commands that need the answer immediately).
 void scmReload() {
     scmRefreshRepoList();
-    for (ScmRepoSlot &slot : g_scmSlots) {
+    for (size_t i = 0; i < g_scmSlots.size(); ++i) {
+        ScmRepoSlot &slot = g_scmSlots[i];
         if (slot.root.empty()) {
             slot.view.setRepository(L"");
             slot.branch = ScmBranchState{};
             slot.changeCount = 0;
+            slot.detailLoaded = slot.summaryLoaded = false;
+            slot.detailLoading = slot.summaryLoading = false;
             continue;
         }
-        if (slot.view.repository() != slot.root) slot.view.setRepository(slot.root);
-        slot.view.refresh();
-        slot.branch = readScmBranchState(slot.root);
-        slot.changeCount = static_cast<int>(slot.view.changes().size());
+        // Multi-repository probes / command paths only need the active one; the
+        // rest load lazily when their rows are painted.
+        if (static_cast<int>(i) == g_scmActive || g_scmRepoOrder.size() <= 1) {
+            scmLoadSlotSync(static_cast<int>(i));
+        } else {
+            slot.loadGen++;
+            slot.detailLoaded = slot.summaryLoaded = false;
+            slot.detailLoading = slot.summaryLoading = false;
+        }
     }
     scmSyncMessageEdit();
     refreshTimeline();
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
+// Invalidates every repository and kicks off the active one. Other repositories
+// are reloaded by scmStartSlotLoad() the next time their rows are painted, so a
+// workspace-wide watcher event never launches git for repositories nobody sees.
 void scmReloadAsync() {
     scmRefreshRepoList();
-    for (ScmRepoSlot &slot : g_scmSlots) {
-        if (slot.root.empty()) slot.view.setRepository(L"");
-    }
-    const uint64_t gen = ++g_scmReloadGen;
-    std::vector<std::wstring> roots = g_scmRepoOrder;
-    if (roots.empty()) {
-        for (ScmRepoSlot &slot : g_scmSlots) {
-            if (slot.root.empty()) {
-                slot.branch = ScmBranchState{};
-                slot.changeCount = 0;
-            }
+    for (size_t i = 0; i < g_scmSlots.size(); ++i) {
+        ScmRepoSlot &slot = g_scmSlots[i];
+        slot.loadGen++;  // drop in-flight answers for the previous state
+        slot.summaryLoaded = false;
+        slot.summaryLoading = false;
+        slot.detailLoaded = false;
+        slot.detailLoading = false;
+        if (slot.root.empty()) {
+            slot.view.setRepository(L"");
+            slot.branch = ScmBranchState{};
+            slot.changeCount = 0;
+        } else if (slot.view.repository() != slot.root) {
+            slot.view.setRepository(slot.root);
         }
-        scmSyncMessageEdit();
-        refreshTimelineAsync();
+    }
+    scmSyncMessageEdit();
+    refreshTimelineAsync();
+    if (g_scmRepoOrder.empty()) {
         InvalidateRect(g_main, nullptr, FALSE);
         return;
     }
-    std::thread([roots, gen] {
-        struct RepoReload {
-            std::wstring root;
-            std::vector<nc::ScmChange> changes;
-            ScmBranchState branch;
-        };
-        std::vector<RepoReload> results;
-        results.reserve(roots.size());
-        for (const std::wstring &root : roots) {
-            RepoReload reload;
-            reload.root = root;
-            std::wstring error;
-            reload.changes = nc::scmChanges(root, &error);
-            reload.branch = readScmBranchState(root);
-            results.push_back(std::move(reload));
+    const int active = scmSlotIndexFor(scmActiveSlot().root);
+    if (active >= 0) scmStartSlotLoad(active, true);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Marks a repository's cached status as stale and drops in-flight answers for it.
+// With clearData the change list is released as well (used when a repository is
+// scrolled far off screen, see scmEvictSlotDetail).
+void scmInvalidateSlot(int index, bool clearData) {
+    if (index < 0 || static_cast<size_t>(index) >= g_scmSlots.size()) return;
+    ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(index)];
+    slot.loadGen++;
+    slot.summaryLoaded = false;
+    slot.summaryLoading = false;
+    slot.detailLoaded = false;
+    slot.detailLoading = false;
+    if (clearData) {
+        slot.view.setChanges({});
+        slot.changeCount = 0;
+    }
+}
+
+// Explicit per-repository refresh (git.refresh on a repository row): invalidate
+// only that repository and reload its visible state.
+void scmRefreshRepo(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= g_scmSlots.size()) return;
+    ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(index)];
+    if (slot.root.empty()) return;
+    scmInvalidateSlot(index);
+    if (index == g_scmActive) graphReloadActive();
+    scmStartSlotLoad(index, slot.expanded);
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
+// Copies the live EDIT text back into the active repository's model. Called
+// before switching repositories so a message typed for repository A stays with A
+// (WM_KILLFOCUS does the same, but switching programmatically may not move focus).
+void scmPullMessageFromEdit() {
+    if (!g_scmMessageEdit) return;
+    wchar_t buffer[4096]{};
+    const int length = GetWindowTextW(g_scmMessageEdit, buffer, 4096);
+    g_scm.setMessage(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
+                                : std::wstring());
+}
+
+// The repository row's "..." overflow: the scm/title entries outside the
+// navigation group that NightCode implements (git pull / push / fetch /
+// checkout). The full VS Code menu also carries clone, remotes, stash, tags,
+// worktrees and submenus; those commands are exposed through the command palette
+// and the SCM "..." menu separately.
+void scmShowRepoMoreMenu(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= g_scmSlots.size()) return;
+    if (g_scmSlots[static_cast<size_t>(index)].root.empty()) return;
+    nc::MenuItem items[] = {
+        {1, nc::T(nc::Str::Pull), L""},
+        {2, nc::T(nc::Str::Push), L""},
+        {3, nc::T(nc::Str::ScmFetch), L""},
+        {0, L"", L""},
+        {4, nc::T(nc::Str::ScmCheckoutTo), L""},
+    };
+    POINT anchor = g_mousePoint;
+    ClientToScreen(g_main, &anchor);
+    const int chosen = nc::showMenuPopup(g_main, anchor.x, anchor.y, items, 5, g_theme);
+    if (chosen <= 0) return;
+    if (index != g_scmActive) scmActivateRepo(index);
+    ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(g_scmActive)];
+    switch (chosen) {
+        case 1: scmPull(); break;
+        case 2: scmPush(); break;
+        case 3: {
+            const std::wstring root = slot.root;
+            if (root.empty()) break;
+            scmRunAsync(root, ScmOp::Fetch, L"", [root] { return nc::gitFetch(root); });
+            break;
         }
-        postToUiThread([gen, results = std::move(results)]() mutable {
-            if (gen != g_scmReloadGen) return;
-            for (RepoReload &reload : results) {
-                const int index = scmSlotIndexFor(reload.root);
-                if (index < 0) continue;
-                ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(index)];
-                if (slot.view.repository() != slot.root) continue;
-                slot.view.setChanges(std::move(reload.changes));
-                slot.branch = std::move(reload.branch);
-                slot.changeCount = static_cast<int>(slot.view.changes().size());
-            }
-            invalidateWorkingDiffCaches();
-            scmSyncMessageEdit();
-            refreshTimelineAsync();
-            InvalidateRect(g_main, nullptr, FALSE);
-        });
-    }).detach();
+        case 4: scmShowBranchMenu(); break;
+        default: break;
+    }
 }
 
 // ---- Graph history item references -----------------------------------------
@@ -8139,7 +8450,7 @@ void graphReloadActive();
 
 void scmRunAsync(const std::wstring &root, ScmOp op, std::wstring successMessage,
                  std::function<nc::GitResult()> work,
-                 std::function<void(const nc::GitResult &)> done = {}) {
+                 std::function<void(const nc::GitResult &)> done) {
     const int index = scmSlotIndexFor(root);
     if (index < 0) return;
     ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(index)];
@@ -8160,14 +8471,15 @@ void scmRunAsync(const std::wstring &root, ScmOp op, std::wstring successMessage
             scmUpdateSpinTimer();
             scmReportResult(result, successMessage.empty() ? nullptr : successMessage.c_str());
             invalidateWorkingDiffCaches();
-            if (idx == g_scmActive) {
-                scmReloadAsync();
+            const bool wasActive = idx == g_scmActive;
+            const bool wasExpanded = repo.expanded;
+            const std::wstring repoRoot = repo.root;
+            scmInvalidateSlot(idx);
+            if (wasActive) {
                 graphReloadActive();
-            } else {
-                if (repo.view.repository() != repo.root) repo.view.setRepository(repo.root);
-                repo.view.refresh();
-                repo.branch = readScmBranchState(repo.root);
-                repo.changeCount = static_cast<int>(repo.view.changes().size());
+                if (!repoRoot.empty()) scmStartSlotLoad(idx, true);
+            } else if (!repoRoot.empty()) {
+                scmStartSlotLoad(idx, wasExpanded);
             }
             if (done) done(result);
             InvalidateRect(g_main, nullptr, FALSE);
@@ -8736,279 +9048,472 @@ void paintTimelinePane(const Layout &l) {
 // bottom of the pane (where the Graph view's header starts).
 int paintScmBody(const Layout &l) {
     if (g_scmPaneCollapsed) {
-        g_scmRowBoxes.clear();
-        g_scmRepoRowBoxes.clear();
+        g_scmNodes.clear();
         if (g_scmMessageEdit) ShowWindow(g_scmMessageEdit, SW_HIDE);
         return scmSectionEnd(l);
     }
+    g_scmNodes.clear();
+    const int treeTop = scmTreeTop(l);
+    const int treeBottom = scmSectionEnd(l) - S(g_theme.spacingUnit);
+    const int viewportHeight = std::max(0, treeBottom - treeTop);
     const int rowLeft = l.sidebar.left + S(g_theme.scmInputLeftPadding);
     const int rowRight = l.sidebar.right - S(g_theme.graphContentPaddingRight);
-    const int inputHeight = scmInputRowHeight();
-    const int editorHeight = inputHeight - S(10);
-    // The input box is the first thing in the view, directly under the "Changes"
-    // pane header (scmViewPane.ts renders the input + action bar before the
-    // tree). scmListTop() is where the change rows start, *after* the input and
-    // button; starting the input there left a 70 px empty band under the header.
-    int y = scmContentTop(l);
-    g_scmRowBoxes.clear();
-    g_scmRepoRowBoxes.clear();
+    const std::vector<ScmTreeNode> nodes = scmBuildTreeNodes();
+    const int rowH = scmRowHeight();
+    const int inputH = scmInputRowHeight();
+    const int buttonH = S(g_theme.scmButtonHeight);
 
-    // --- repository rows (multi-repository mode) ------------------------------
-    // SCMTreeDataSource.getChildren returns the visible repositories when there
-    // is more than one and scm.alwaysShowRepositories is off. Each row is the
-    // RepositoryRenderer template: repo-selected for the visible repository, a
-    // bold name and the total resource count badge (scmRepositoryRenderer.ts).
-    // The active repository is expanded; the others stay collapsed.
-    if (g_scmRepoOrder.size() > 1) {
-        const int rowHeight = scmRowHeight();
-        for (size_t i = 0; i < g_scmSlots.size() && i < g_scmRepoOrder.size(); ++i) {
-            const ScmRepoSlot &slot = g_scmSlots[i];
-            const RECT rowRect{l.sidebar.left, y, l.sidebar.right - S(1), y + rowHeight};
-            const bool active = static_cast<int>(i) == g_scmActive;
-            if (active) fillRect(rowRect, g_theme.listInactiveSelectionBackground);
+    std::vector<int> visibleSlots;
+    g_render.pushClip(RECT{l.sidebar.left, treeTop, l.sidebar.right, treeBottom});
+    for (const ScmTreeNode &tn : nodes) {
+        const int screenTop = treeTop + tn.top - g_scmScroll;
+        if (screenTop + tn.height <= treeTop) continue;
+        if (screenTop >= treeBottom) break;
+        if (tn.slot >= 0 && static_cast<size_t>(tn.slot) < g_scmSlots.size()) {
+            if (std::find(visibleSlots.begin(), visibleSlots.end(), tn.slot) == visibleSlots.end())
+                visibleSlots.push_back(tn.slot);
+        }
+        ScmNode out;
+        out.kind = tn.kind;
+        out.slot = tn.slot;
+        out.row = tn.row;
+        out.rect = RECT{l.sidebar.left, screenTop, l.sidebar.right, screenTop + tn.height};
+        const bool rowHovered =
+            g_mousePoint.y >= treeTop && g_mousePoint.y < treeBottom &&
+            rectContains(out.rect, g_mousePoint);
+
+        if (tn.kind == ScmNodeKind::RepoHeader) {
+            ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(tn.slot)];
+            const bool active = tn.slot == g_scmActive;
+            if (active) fillRect(out.rect, g_theme.listInactiveSelectionBackground);
+            else if (rowHovered) fillRect(out.rect, g_theme.listHoverBackground);
+
             const int twistyLeft = l.sidebar.left;
-            RECT twisty{twistyLeft + S(g_theme.listTwistyInset), y,
+            RECT twisty{twistyLeft + S(g_theme.listTwistyInset), screenTop,
                         twistyLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
-                        y + rowHeight};
-            drawIconVariant(active ? "chevron-down" : "chevron-right", twisty, "normal", 16);
+                        screenTop + rowH};
+            drawIconVariant(slot.expanded ? "chevron-down" : "chevron-right", twisty, "normal",
+                            16);
             const int contents =
                 twistyLeft + S(g_theme.listTwistySize) + S(g_theme.listTwistyPadRight);
-            RECT icon{contents, y, contents + S(g_theme.listIconSize), y + rowHeight};
+            RECT icon{contents, screenTop, contents + S(g_theme.listIconSize), screenTop + rowH};
             drawIconVariant(active ? "repo-selected" : "repo", icon, "normal", 16);
             const int labelLeft = contents + S(g_theme.listIconSize) + S(g_theme.listIconGap);
-            const int count =
-                active ? static_cast<int>(g_scm.changes().size()) : slot.changeCount;
-            int textRight = rowRight;
-            if (count > 0) {
+
+            // The repository row only needs its summary while collapsed; the
+            // expanded children (input, button, groups) need the change list.
+            scmStartSlotLoad(tn.slot, slot.expanded);
+
+            // .scm-view .monaco-tl-contents > div { padding-right: 12px }
+            const int rightEdge = l.sidebar.right - S(g_theme.graphContentPaddingRight);
+            int actionsRight = rightEdge;
+            if (slot.changeCount > 0) {
                 wchar_t text[16]{};
-                swprintf_s(text, L"%d", count);
-                RECT anchor{rowRight - S(3), y, rowRight - S(3), y + rowHeight};
+                swprintf_s(text, L"%d", slot.changeCount);
+                RECT anchor{rightEdge, screenTop, rightEdge, screenTop + rowH};
                 const RECT pill =
                     paintCountBadge(anchor, text, g_fmtUiTiny, nc::widget::BadgeKind::Count);
-                textRight = pill.left - S(4);
+                // .scm-view .count { margin-left: 6px }
+                actionsRight = pill.left - S(6);
             }
-            drawText(slot.name, g_fmtUiBold, g_theme.foreground,
-                     static_cast<float>(labelLeft), static_cast<float>(y),
-                     static_cast<float>(std::max(0, textRight - labelLeft)),
-                     static_cast<float>(rowHeight));
-            g_scmRepoRowBoxes.push_back(ScmRepoRowBox{rowRect, static_cast<int>(i)});
-            y += rowHeight;
-        }
-    }
 
-    // --- commit message box ---------------------------------------------------
-    // 1 px border, 4 px radius, inputBackground; text is 13 px on a 20 px line
-    // (scm.css:491-494, scmInput.ts:286-345).
-    const int editorTop = y + (inputHeight - editorHeight) / 2;
-    g_scmInputRect = RECT{rowLeft, editorTop, rowRight, editorTop + editorHeight};
-    const bool inputFocused = g_scmMessageEdit && GetFocus() == g_scmMessageEdit;
-    paintInputBox(g_scmInputRect, inputFocused);
-    g_scmInputEditRect = RECT{g_scmInputRect.left + S(1), g_scmInputRect.top + S(1),
-                              g_scmInputRect.right - S(1), g_scmInputRect.bottom - S(1)};
-    scmEnsureMessageEdit();
-    if (g_scmMessageEdit) {
-        const RECT editRect{g_scmInputEditRect.left + S(3),
-                            g_scmInputEditRect.top + S(g_theme.scmInputPaddingY),
-                            g_scmInputEditRect.right - S(3),
-                            g_scmInputEditRect.bottom - S(g_theme.scmInputPaddingY)};
-        placeChild(g_scmMessageEdit, editRect);
-    }
-    y += inputHeight;
+            struct HeaderAction {
+                ScmHeaderActionKind kind = ScmHeaderActionKind::Twisty;
+                const char *icon = nullptr;
+                std::wstring label;
+                bool enabled = true;
+                bool spinning = false;
+                int width = 0;
+            };
+            const ScmOp op = slot.op;
+            const bool busy = op != ScmOp::None;
+            const bool syncRunning = op == ScmOp::Sync || op == ScmOp::Push ||
+                                     op == ScmOp::Pull || op == ScmOp::Publish;
+            std::vector<HeaderAction> acts;
+            if (!slot.root.empty()) {
+                // CheckoutStatusBar.command: $(git-branch-variant) <branch>
+                HeaderAction checkout;
+                checkout.kind = ScmHeaderActionKind::Checkout;
+                checkout.icon = "git-branch";
+                if (!slot.view.changes().empty() &&
+                    slot.view.stagedCount() > 0) {
+                    checkout.icon = "git-branch-staged-changes";
+                } else if (!slot.view.changes().empty() &&
+                           slot.view.unstagedCount() > 0) {
+                    checkout.icon = "git-branch-changes";
+                } else if (slot.branch.branch.empty()) {
+                    checkout.icon = "git-commit";
+                }
+                checkout.label = slot.branch.branch;
+                checkout.enabled = !busy;
+                checkout.width = S(16);
+                if (!checkout.label.empty()) {
+                    const float w = measureText(g_fmtUiTiny, checkout.label);
+                    checkout.width += S(2) + static_cast<int>(std::ceil(w));
+                }
+                acts.push_back(std::move(checkout));
 
-    // --- action button --------------------------------------------------------
-    // 26 px tall (16 px line + 8 px padding + 2 px border), 4 px radius, a 24 px
-    // dropdown half on the right (button.css:6-20, :113-120). The label and the
-    // glyph come from scmButtonModel(), which reproduces actionButton.ts's
-    // Commit / Publish Branch / Sync Changes precedence.
-    const int buttonHeight = S(g_theme.scmButtonHeight);
-    const int buttonTop = y + (scmButtonRowHeight() - buttonHeight) / 2;
-    const int dropdown = S(g_theme.scmDropdownWidth);
-    g_scmCommitButtonRect =
-        RECT{rowLeft, buttonTop, rowRight - dropdown, buttonTop + buttonHeight};
-    g_scmCommitDropdownRect =
-        RECT{rowRight - dropdown, buttonTop, rowRight, buttonTop + buttonHeight};
-    const ScmButtonModel button = scmButtonModel();
-    const bool enabled = button.enabled;
-    const nc::Rgba buttonBackground =
-        enabled ? g_theme.buttonBackground : blendColor(g_theme.buttonBackground,
-                                                        g_theme.sideBarBackground);
-    fillRound(g_scmCommitButtonRect, buttonBackground,
-              static_cast<float>(S(g_theme.scmButtonRadius)));
-    fillRect(g_scmCommitDropdownRect, buttonBackground);
-    // The two halves are joined by a 1 px buttonBackground separator.
-    RECT separator{g_scmCommitDropdownRect.left, g_scmCommitDropdownRect.top + S(4),
-                   g_scmCommitDropdownRect.left + 1, g_scmCommitDropdownRect.bottom - S(4)};
-    fillRect(separator, blendColor(g_theme.buttonBackground, g_theme.sideBarBackground));
-    {
-        // "$(check) Commit" / "$(sync) Sync Changes 1↑": the glyph then the label,
-        // centred in the primary half.
-        const int check = S(g_theme.listIconSize);
-        const float labelWidth = measureText(g_fmtUiSmall, button.label);
-        const int contentWidth = check + S(4) + static_cast<int>(labelWidth);
-        const int centre =
-            g_scmCommitButtonRect.left + (g_scmCommitButtonRect.right -
-                                          g_scmCommitButtonRect.left - contentWidth) / 2;
-        RECT glyph{centre, buttonTop + (buttonHeight - check) / 2, centre + check,
-                   buttonTop + (buttonHeight + check) / 2};
-        if (button.spinning) {
-            drawIconTintedRotated(button.icon, glyph,
-                                  enabled ? g_theme.buttonForeground : g_theme.disabledForeground,
-                                  16, scmSpinAngleRad());
-        } else {
-            drawIconTinted(button.icon, glyph,
-                           enabled ? g_theme.buttonForeground : g_theme.disabledForeground, 16);
-        }
-        drawText(button.label, g_fmtUiSmall,
-                 enabled ? g_theme.buttonForeground : g_theme.disabledForeground,
-                 static_cast<float>(centre + check + S(4)), static_cast<float>(buttonTop),
-                 labelWidth + 2.0f, static_cast<float>(buttonHeight));
-    }
-    {
-        RECT glyph{g_scmCommitDropdownRect.left + (dropdown - S(16)) / 2,
-                   buttonTop + (buttonHeight - S(16)) / 2,
-                   g_scmCommitDropdownRect.left + (dropdown + S(16)) / 2,
-                   buttonTop + (buttonHeight + S(16)) / 2};
-        drawIconTinted("chevron-down", glyph, g_theme.buttonForeground, 16);
-    }
-    y += scmButtonRowHeight();
-
-    // --- change groups and files ---------------------------------------------
-    // Groups are depth 1 (twistie at 8, contents at 30), files depth 2 (twistie at
-    // 16, contents at 38); every row is 22 px with a 12 px right padding
-    // (scm.css:21-24, abstractTree.ts:451).
-    const int rowHeight = scmRowHeight();
-    const int listTop = y;
-    const int listBottom = scmSectionEnd(l) - S(g_theme.spacingUnit);
-    g_render.pushClip(RECT{l.sidebar.left, listTop, l.sidebar.right, listBottom});
-    const int rowOffset = rowHeight > 0 ? g_scmScroll % rowHeight : 0;
-    const size_t firstRow = rowHeight > 0 ? static_cast<size_t>(g_scmScroll / rowHeight) : 0;
-    y -= rowOffset;
-    for (size_t i = firstRow; i < g_scm.rows().size(); ++i) {
-        const nc::ScmRow &row = g_scm.rows()[i];
-        if (y + rowHeight > listBottom) break;
-        const RECT rowRect{l.sidebar.left, y, l.sidebar.right - S(1), y + rowHeight};
-        ScmRowBox box;
-        box.rect = rowRect;
-        box.row = static_cast<int>(i);
-        const bool hovered = static_cast<int>(i) == g_scmHoverRow;
-        if (hovered) fillRect(rowRect, g_theme.listHoverBackground);
-
-        if (row.kind == nc::ScmRow::Kind::GroupHeader) {
-            const bool collapsed =
-                row.stagedGroup ? g_scm.stagedCollapsed() : g_scm.changesCollapsed();
-            const int depth = 1;
-            const int twistieLeft = l.sidebar.left + depth * 0 + S(g_theme.treeIndent);
-            RECT twistie{twistieLeft + S(g_theme.listTwistyInset), y,
-                         twistieLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
-                         y + rowHeight};
-            drawIconVariant(collapsed ? "chevron-right" : "chevron-down", twistie, "normal", 16);
-            const int contents = twistieLeft + S(g_theme.listTwistySize) +
-                                 S(g_theme.listTwistyPadRight);
-            drawText(row.label, g_fmtUi, g_theme.foreground, static_cast<float>(contents),
-                     static_cast<float>(y),
-                     static_cast<float>(rowRight - contents), static_cast<float>(rowHeight));
-            // Group count: the ordinary CountBadge (countBadge.css:6-17), not a
-            // private 16 px / radius 4 pill. The 1.148 SCM override (scm.css:353-376)
-            // keeps the base rules and only shrinks the inline padding to
-            // (16px - 1ch)/2 with an aspect-ratio:1 ::before pill at height 100%,
-            // which still renders as the same 18 px / radius 11 pill.
-            const int groupCount = row.stagedGroup ? g_scm.stagedCount() : g_scm.unstagedCount();
-            if (groupCount > 0) {
-                wchar_t count[16]{};
-                swprintf_s(count, L"%d", groupCount);
-                // .count { margin-right: 3px } (scm.css:345-351)
-                RECT anchor{rowRight - S(3), y, rowRight - S(3), y + rowHeight};
-                paintCountBadge(anchor, count, g_fmtUiTiny, nc::widget::BadgeKind::Count);
-            }
-            // Group actions (visible on hover): view changes, discard all, stage /
-            // unstage all (ext:git/package.json:2268-2363).
-            if (hovered) {
-                const char *icons[] = {"diff-multiple",
-                                       row.stagedGroup ? "remove" : "discard",
-                                       row.stagedGroup ? nullptr : "add"};
-                int x = rowRight - S(g_theme.searchActionBarPadRight);
-                for (int a = 2; a >= 0; --a) {
-                    if (!icons[a]) continue;
-                    const int size = S(g_theme.partTitleActionSize);
-                    RECT action{x - size, y + (rowHeight - size) / 2, x,
-                                y + (rowHeight - size) / 2 + size};
-                    paintIconAction(action, icons[a], rectContains(action, g_mousePoint));
-                    if (box.actionCount < 3) {
-                        box.actions[box.actionCount] = action;
-                        box.icons[box.actionCount] = icons[a];
-                        ++box.actionCount;
+                // SyncStatusBar.command
+                if (slot.branch.hasRemotes && !slot.branch.branch.empty()) {
+                    HeaderAction sync;
+                    sync.kind = ScmHeaderActionKind::SyncOrPublish;
+                    sync.enabled = !busy;
+                    if (slot.branch.hasUpstream) {
+                        sync.icon = "sync";
+                        if (slot.branch.ahead > 0 || slot.branch.behind > 0) {
+                            wchar_t label[32]{};
+                            swprintf_s(label, L"%d\u2193 %d\u2191", slot.branch.behind,
+                                       slot.branch.ahead);
+                            sync.label = label;
+                        }
+                    } else {
+                        sync.icon = "cloud-upload";
                     }
-                    x -= size + S(3);
+                    sync.spinning = syncRunning;
+                    sync.width = S(16);
+                    if (!sync.label.empty()) {
+                        const float w = measureText(g_fmtUiTiny, sync.label);
+                        sync.width += S(2) + static_cast<int>(std::ceil(w));
+                    }
+                    acts.push_back(std::move(sync));
+                }
+
+                // scm/title navigation actions (git extension): git.commit, git.refresh.
+                {
+                    HeaderAction commit;
+                    commit.kind = ScmHeaderActionKind::Commit;
+                    commit.icon = "check";
+                    commit.enabled = !busy;
+                    commit.width = S(16);
+                    acts.push_back(std::move(commit));
+                }
+                {
+                    HeaderAction refresh;
+                    refresh.kind = ScmHeaderActionKind::Refresh;
+                    refresh.icon = "refresh";
+                    refresh.enabled = !busy;
+                    refresh.width = S(16);
+                    acts.push_back(std::move(refresh));
+                }
+
+                // ToolBar overflow trigger for the rest of scm/title. Its width
+                // is only reserved when the row can still show the repo name.
+                HeaderAction more;
+                more.kind = ScmHeaderActionKind::More;
+                more.icon = "more";
+                more.enabled = true;
+                more.width = S(16);
+                acts.push_back(std::move(more));
+            }
+
+            int actionGap = S(4);  // .action-item { padding-left: 4px }
+            int total = 0;
+            for (size_t i = 0; i < acts.size(); ++i) total += acts[i].width + (i ? actionGap : 0);
+            // Shrink the branch label first (ellipsis) so every icon stays visible.
+            while (total > 0 && labelLeft + S(20) + total > actionsRight) {
+                HeaderAction *branchLabel = nullptr;
+                for (HeaderAction &a : acts) {
+                    if (a.kind == ScmHeaderActionKind::Checkout && !a.label.empty()) {
+                        branchLabel = &a;
+                        break;
+                    }
+                }
+                if (!branchLabel) break;
+                branchLabel->label.clear();
+                branchLabel->width = S(16);
+                total = 0;
+                for (size_t i = 0; i < acts.size(); ++i) total += acts[i].width + (i ? actionGap : 0);
+            }
+
+            const int labelRight = std::max(labelLeft, actionsRight - total - S(8));
+            if (labelRight > labelLeft) {
+                const std::wstring name =
+                    elideText(slot.name, g_fmtUiBold, static_cast<float>(labelRight - labelLeft));
+                drawText(name, g_fmtUiBold, g_theme.foreground, static_cast<float>(labelLeft),
+                         static_cast<float>(screenTop), static_cast<float>(labelRight - labelLeft),
+                         static_cast<float>(rowH));
+            }
+
+            int x = actionsRight - total;
+            for (HeaderAction &a : acts) {
+                const int width = a.width;
+                RECT glyph{x, screenTop + (rowH - S(16)) / 2, x + S(16),
+                           screenTop + (rowH + S(16)) / 2};
+                const nc::Rgba colour =
+                    a.enabled ? g_theme.iconForeground : g_theme.disabledForeground;
+                if (a.spinning) {
+                    drawIconTintedRotated(a.icon, glyph, colour, 16, scmSpinAngleRad());
+                } else {
+                    drawIconTinted(a.icon, glyph, colour, 16);
+                }
+                if (!a.label.empty()) {
+                    const int textLeft = x + S(16) + S(2);
+                    const int textWidth = std::max(0, x + width - textLeft);
+                    if (textWidth > 0) {
+                        drawText(elideText(a.label, g_fmtUiTiny, static_cast<float>(textWidth)),
+                                 g_fmtUiTiny, colour, static_cast<float>(textLeft),
+                                 static_cast<float>(screenTop), static_cast<float>(textWidth),
+                                 static_cast<float>(rowH));
+                    }
+                }
+                RECT hit{x, screenTop, x + width, screenTop + rowH};
+                if (a.kind == ScmHeaderActionKind::Checkout && a.label.empty()) {
+                    // wide enough to keep the glyph clickable
+                    hit.right = x + S(16);
+                }
+                if (out.headerActionCount < 6) {
+                    out.headerActions[out.headerActionCount] = hit;
+                    out.headerActionKinds[out.headerActionCount] =
+                        static_cast<int>(a.kind);
+                    out.headerActionEnabled[out.headerActionCount] = a.enabled;
+                    ++out.headerActionCount;
+                }
+                x += width + actionGap;
+            }
+            if (out.headerActionCount < 6) {
+                out.headerActions[out.headerActionCount] = twisty;
+                out.headerActionKinds[out.headerActionCount] =
+                    static_cast<int>(ScmHeaderActionKind::Twisty);
+                out.headerActionEnabled[out.headerActionCount] = true;
+                ++out.headerActionCount;
+            }
+        } else if (tn.kind == ScmNodeKind::Input) {
+            ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(tn.slot)];
+            const int editorHeight = inputH - S(10);
+            const int editorTop = screenTop + (inputH - editorHeight) / 2;
+            const RECT box{rowLeft, editorTop, rowRight, editorTop + editorHeight};
+            out.rect = box;
+            const bool inputFocused =
+                tn.slot == g_scmActive && g_scmMessageEdit && GetFocus() == g_scmMessageEdit;
+            paintInputBox(box, inputFocused);
+            if (tn.slot == g_scmActive) {
+                g_scmInputRect = box;
+                g_scmInputEditRect = RECT{box.left + S(1), box.top + S(1), box.right - S(1),
+                                          box.bottom - S(1)};
+                scmEnsureMessageEdit();
+            }
+            const RECT textRect{box.left + S(4), box.top + S(g_theme.scmInputPaddingY),
+                                box.right - S(4), box.bottom - S(g_theme.scmInputPaddingY)};
+            const std::wstring &message = slot.view.message();
+            if (message.empty()) {
+                const std::wstring hint = scmCommitPlaceholder(slot.branch);
+                const nc::Rgba colour =
+                    blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground);
+                drawText(elideText(hint, g_fmtUiSmall,
+                                   static_cast<float>(textRect.right - textRect.left)),
+                         g_fmtUiSmall, colour, static_cast<float>(textRect.left),
+                         static_cast<float>(textRect.top),
+                         static_cast<float>(textRect.right - textRect.left),
+                         static_cast<float>(textRect.bottom - textRect.top));
+            } else {
+                drawText(elideText(message, g_fmtUiSmall,
+                                   static_cast<float>(textRect.right - textRect.left)),
+                         g_fmtUiSmall, g_theme.inputForeground,
+                         static_cast<float>(textRect.left),
+                         static_cast<float>(textRect.top),
+                         static_cast<float>(textRect.right - textRect.left),
+                         static_cast<float>(textRect.bottom - textRect.top));
+            }
+        } else if (tn.kind == ScmNodeKind::ActionButton) {
+            ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(tn.slot)];
+            const ScmButtonModel button = scmButtonModelFor(slot);
+            const int buttonTop = screenTop + (scmButtonRowHeight() - buttonH) / 2;
+            const int dropdown = S(g_theme.scmDropdownWidth);
+            const RECT mainRect{rowLeft, buttonTop, rowRight - dropdown, buttonTop + buttonH};
+            const RECT dropRect{rowRight - dropdown, buttonTop, rowRight, buttonTop + buttonH};
+            if (tn.slot == g_scmActive) {
+                g_scmCommitButtonRect = mainRect;
+                g_scmCommitDropdownRect = dropRect;
+            }
+            out.rect = RECT{rowLeft, buttonTop, rowRight, buttonTop + buttonH};
+            const bool enabled = button.enabled;
+            // button.css: .monaco-button.disabled { opacity: 0.4 } - the whole
+            // button (background and label) blends with what is behind it.
+            auto faded = [&](const nc::Rgba &colour) {
+                if (enabled) return colour;
+                nc::Rgba out = colour;
+                out.a = 102;
+                return blendColor(out, g_theme.sideBarBackground);
+            };
+            const nc::Rgba buttonBackground = faded(g_theme.buttonBackground);
+            fillRound(mainRect, buttonBackground,
+                      static_cast<float>(S(g_theme.scmButtonRadius)));
+            fillRect(dropRect, buttonBackground);
+            RECT separator{dropRect.left, dropRect.top + S(4), dropRect.left + 1,
+                           dropRect.bottom - S(4)};
+            fillRect(separator, blendColor(g_theme.buttonBackground, g_theme.sideBarBackground));
+            {
+                const int check = S(g_theme.listIconSize);
+                const float labelWidth = measureText(g_fmtUiSmall, button.label);
+                const int contentWidth = check + S(4) + static_cast<int>(labelWidth);
+                const int centre =
+                    mainRect.left + (mainRect.right - mainRect.left - contentWidth) / 2;
+                RECT glyph{centre, buttonTop + (buttonH - check) / 2, centre + check,
+                           buttonTop + (buttonH + check) / 2};
+                const nc::Rgba fg = faded(g_theme.buttonForeground);
+                if (button.spinning) {
+                    drawIconTintedRotated(button.icon, glyph, fg, 16, scmSpinAngleRad());
+                } else {
+                    drawIconTinted(button.icon, glyph, fg, 16);
+                }
+                drawText(button.label, g_fmtUiSmall, fg,
+                         static_cast<float>(centre + check + S(4)), static_cast<float>(buttonTop),
+                         labelWidth + 2.0f, static_cast<float>(buttonH));
+            }
+            {
+                RECT glyph{dropRect.left + (dropdown - S(16)) / 2,
+                           buttonTop + (buttonH - S(16)) / 2,
+                           dropRect.left + (dropdown + S(16)) / 2,
+                           buttonTop + (buttonH + S(16)) / 2};
+                drawIconTinted("chevron-down", glyph, faded(g_theme.buttonForeground), 16);
+            }
+        } else if (tn.kind == ScmNodeKind::GroupHeader || tn.kind == ScmNodeKind::File) {
+            ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(tn.slot)];
+            if (tn.row < 0 || static_cast<size_t>(tn.row) >= slot.view.rows().size()) {
+                continue;
+            }
+            const nc::ScmRow &row = slot.view.rows()[static_cast<size_t>(tn.row)];
+            const RECT rowRect{l.sidebar.left, screenTop, l.sidebar.right - S(1),
+                               screenTop + rowH};
+            out.rect = rowRect;
+            if (rowHovered) fillRect(rowRect, g_theme.listHoverBackground);
+            if (row.kind == nc::ScmRow::Kind::GroupHeader) {
+                const bool collapsed =
+                    row.stagedGroup ? slot.view.stagedCollapsed() : slot.view.changesCollapsed();
+                const int depth = 1;
+                const int twistieLeft = l.sidebar.left + depth * 0 + S(g_theme.treeIndent);
+                RECT twistie{twistieLeft + S(g_theme.listTwistyInset), screenTop,
+                             twistieLeft + S(g_theme.listTwistyInset) + S(g_theme.listTwistySize),
+                             screenTop + rowH};
+                drawIconVariant(collapsed ? "chevron-right" : "chevron-down", twistie, "normal",
+                                16);
+                const int contents = twistieLeft + S(g_theme.listTwistySize) +
+                                     S(g_theme.listTwistyPadRight);
+                drawText(row.label, g_fmtUi, g_theme.foreground, static_cast<float>(contents),
+                         static_cast<float>(screenTop),
+                         static_cast<float>(rowRight - contents), static_cast<float>(rowH));
+                const int groupCount =
+                    row.stagedGroup ? slot.view.stagedCount() : slot.view.unstagedCount();
+                if (groupCount > 0) {
+                    wchar_t count[16]{};
+                    swprintf_s(count, L"%d", groupCount);
+                    RECT anchor{rowRight - S(3), screenTop, rowRight - S(3), screenTop + rowH};
+                    paintCountBadge(anchor, count, g_fmtUiTiny, nc::widget::BadgeKind::Count);
+                }
+                if (rowHovered) {
+                    const char *icons[] = {"diff-multiple", row.stagedGroup ? "remove" : "discard",
+                                           row.stagedGroup ? nullptr : "add"};
+                    int x = rowRight - S(g_theme.searchActionBarPadRight);
+                    for (int a = 2; a >= 0; --a) {
+                        if (!icons[a]) continue;
+                        const int size = S(g_theme.partTitleActionSize);
+                        RECT action{x - size, screenTop + (rowH - size) / 2, x,
+                                    screenTop + (rowH - size) / 2 + size};
+                        paintIconAction(action, icons[a], rectContains(action, g_mousePoint));
+                        if (out.actionCount < 3) {
+                            out.actions[out.actionCount] = action;
+                            out.actionIcons[out.actionCount] = icons[a];
+                            ++out.actionCount;
+                        }
+                        x -= size + S(3);
+                    }
+                }
+            } else if (row.kind == nc::ScmRow::Kind::Welcome) {
+                drawText(nc::T(nc::Str::NoRepository), g_fmtUi,
+                         g_theme.descriptionForeground,
+                         static_cast<float>(l.sidebar.left + S(20)),
+                         static_cast<float>(screenTop),
+                         static_cast<float>(l.sidebar.right - l.sidebar.left - S(40)),
+                         static_cast<float>(rowH));
+            } else if (row.change >= 0 &&
+                       static_cast<size_t>(row.change) < slot.view.changes().size()) {
+                const nc::ScmChange &change =
+                    slot.view.changes()[static_cast<size_t>(row.change)];
+                const int depth = 2;
+                const int iconLeft = l.sidebar.left + depth * S(g_theme.treeIndent) +
+                                     S(g_theme.listTwistySize) + S(g_theme.listTwistyPadRight);
+                RECT icon{iconLeft, screenTop, iconLeft + S(g_theme.listIconSize),
+                          screenTop + rowH};
+                drawIconBitmap("seti-" + setiDefinitionFor(row.label), icon, rowHovered);
+                const int nameLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
+                const wchar_t decoration = nc::scmDecoration(change);
+                const int letterWidth = S(g_theme.scmStatusBadgeSize);
+                const int letterLeft = rowRight - S(3) - letterWidth;
+                int textRight = letterLeft - S(2);
+                const float nameWidth = measureText(g_fmtUi, row.label);
+                drawText(row.label, g_fmtUi, g_theme.foreground,
+                         static_cast<float>(nameLeft), static_cast<float>(screenTop),
+                         static_cast<float>(std::max(0, textRight - nameLeft)),
+                         static_cast<float>(rowH));
+                if (!row.description.empty()) {
+                    const int folderLeft = nameLeft + static_cast<int>(nameWidth) + S(6);
+                    if (folderLeft < textRight) {
+                        nc::Rgba folderColor = g_theme.foreground;
+                        folderColor.a = 179;
+                        drawText(elideText(row.description, g_fmtUiDescription,
+                                           static_cast<float>(textRight - folderLeft)),
+                                 g_fmtUiDescription, folderColor,
+                                 static_cast<float>(folderLeft), static_cast<float>(screenTop),
+                                 static_cast<float>(textRight - folderLeft),
+                                 static_cast<float>(rowH));
+                    }
+                }
+                RECT letter{letterLeft, screenTop + (rowH - letterWidth) / 2,
+                            letterLeft + letterWidth, screenTop + (rowH + letterWidth) / 2};
+                drawText(std::wstring(1, decoration), g_fmtUiTiny,
+                         scmStatusColour(decoration), static_cast<float>(letter.left),
+                         static_cast<float>(letter.top), static_cast<float>(letterWidth),
+                         static_cast<float>(letterWidth));
+                if (rowHovered) {
+                    const char *icons[] = {"go-to-file", row.stagedGroup ? "remove" : "add",
+                                           row.stagedGroup ? nullptr : "discard"};
+                    int x = letterLeft - S(2);
+                    for (int a = 2; a >= 0; --a) {
+                        if (!icons[a]) continue;
+                        const int size = S(g_theme.partTitleActionSize);
+                        RECT action{x - size, screenTop + (rowH - size) / 2, x,
+                                    screenTop + (rowH - size) / 2 + size};
+                        paintIconAction(action, icons[a], rectContains(action, g_mousePoint));
+                        if (out.actionCount < 3) {
+                            out.actions[out.actionCount] = action;
+                            out.actionIcons[out.actionCount] = icons[a];
+                            ++out.actionCount;
+                        }
+                        x -= size + S(3);
+                    }
                 }
             }
-        } else if (row.kind == nc::ScmRow::Kind::Welcome) {
+        } else if (tn.kind == ScmNodeKind::Welcome) {
             drawText(nc::T(nc::Str::NoRepository), g_fmtUi, g_theme.descriptionForeground,
-                     static_cast<float>(l.sidebar.left + S(20)), static_cast<float>(y),
+                     static_cast<float>(l.sidebar.left + S(20)), static_cast<float>(screenTop),
                      static_cast<float>(l.sidebar.right - l.sidebar.left - S(40)),
-                     static_cast<float>(rowHeight));
-        } else {
-            const nc::ScmChange &change = g_scm.changes()[static_cast<size_t>(row.change)];
-            // File icon + name + dimmed folder (iconlabel.css:14-88), then the status
-            // letter at the right edge (scm.css:378-392).
-            const int depth = 2;
-            const int iconLeft = l.sidebar.left + depth * S(g_theme.treeIndent) +
-                                 S(g_theme.listTwistySize) + S(g_theme.listTwistyPadRight);
-            RECT icon{iconLeft, y, iconLeft + S(g_theme.listIconSize), y + rowHeight};
-            drawIconBitmap("seti-" + setiDefinitionFor(row.label), icon, hovered);
-            const int nameLeft = iconLeft + S(g_theme.listIconSize) + S(g_theme.listIconGap);
-            const wchar_t decoration = nc::scmDecoration(change);
-            const int letterWidth = S(g_theme.scmStatusBadgeSize);
-            const int letterLeft = rowRight - S(3) - letterWidth;
-            int textRight = letterLeft - S(2);
-            const float nameWidth = measureText(g_fmtUi, row.label);
-            drawText(row.label, g_fmtUi, g_theme.foreground, static_cast<float>(nameLeft),
-                     static_cast<float>(y), static_cast<float>(std::max(0, textRight - nameLeft)),
-                     static_cast<float>(rowHeight));
-            if (!row.description.empty()) {
-                const int folderLeft = nameLeft + static_cast<int>(nameWidth) + S(6);
-                if (folderLeft < textRight) {
-                    nc::Rgba folderColor = g_theme.foreground;
-                    folderColor.a = 179;
-                    drawText(elideText(row.description, g_fmtUiDescription,
-                                       static_cast<float>(textRight - folderLeft)),
-                             g_fmtUiDescription, folderColor, static_cast<float>(folderLeft),
-                             static_cast<float>(y), static_cast<float>(textRight - folderLeft),
-                             static_cast<float>(rowHeight));
-                }
-            }
-            // The status letter: 16 px box, 11 px semibold, gitDecoration colour.
-            RECT letter{letterLeft, y + (rowHeight - letterWidth) / 2,
-                        letterLeft + letterWidth, y + (rowHeight + letterWidth) / 2};
-            drawText(std::wstring(1, decoration), g_fmtUiTiny, scmStatusColour(decoration),
-                     static_cast<float>(letter.left), static_cast<float>(letter.top),
-                     static_cast<float>(letterWidth), static_cast<float>(letterWidth));
-            // Row hover actions: open file, then stage/unstage and discard
-            // (ext:git/package.json:2499-2577).
-            if (hovered) {
-                const char *icons[] = {"go-to-file",
-                                       row.stagedGroup ? "remove" : "add",
-                                       row.stagedGroup ? nullptr : "discard"};
-                int x = letterLeft - S(2);
-                for (int a = 2; a >= 0; --a) {
-                    if (!icons[a]) continue;
-                    const int size = S(g_theme.partTitleActionSize);
-                    RECT action{x - size, y + (rowHeight - size) / 2, x,
-                                y + (rowHeight - size) / 2 + size};
-                    paintIconAction(action, icons[a], rectContains(action, g_mousePoint));
-                    if (box.actionCount < 3) {
-                        box.actions[box.actionCount] = action;
-                        box.icons[box.actionCount] = icons[a];
-                        ++box.actionCount;
-                    }
-                    x -= size + S(3);
-                }
-            }
+                     static_cast<float>(rowH));
         }
-        g_scmRowBoxes.push_back(box);
-        y += rowHeight;
+        g_scmNodes.push_back(out);
     }
     g_render.popClip();
-    g_scmListRect = RECT{l.sidebar.left, listTop, l.sidebar.right - S(1), listBottom};
+
+    // Bound the memory a huge multi-repository workspace can pin: only the
+    // repositories on screen (and the active one) keep their change list.
+    int loadedDetails = 0;
+    for (const ScmRepoSlot &slot : g_scmSlots) {
+        if (slot.detailLoaded) ++loadedDetails;
+    }
+    constexpr int kMaxLoadedDetails = 16;
+    if (loadedDetails > kMaxLoadedDetails) {
+        for (size_t i = 0; i < g_scmSlots.size() && loadedDetails > kMaxLoadedDetails; ++i) {
+            if (!g_scmSlots[i].detailLoaded) continue;
+            if (static_cast<int>(i) == g_scmActive) continue;
+            if (std::find(visibleSlots.begin(), visibleSlots.end(), static_cast<int>(i)) !=
+                visibleSlots.end()) {
+                continue;
+            }
+            scmEvictSlotDetail(static_cast<int>(i));
+            --loadedDetails;
+        }
+    }
+    g_scmListRect = RECT{l.sidebar.left, treeTop, l.sidebar.right - S(1), treeBottom};
+    (void)viewportHeight;
     return scmSectionEnd(l);
 }
 
@@ -9246,9 +9751,29 @@ void paintSourceControlSidebar(const Layout &l) {
     g_scmHeaderRect = changesHeader;
     const RECT changesBody{l.sidebar.left, changesHeader.top + headerHeight, l.sidebar.right,
                            l.sidebar.bottom};
-    paintViewPaneHeader(changesHeader, changesBody, nc::T(nc::Str::Changes),
-                        {"list-flat", "collapse-all", "more"}, &g_scmPaneActions, true,
-                        g_scmPaneCollapsed);
+    bool anyRepoExpanded = false;
+    for (const ScmRepoSlot &slot : g_scmSlots) {
+        if (slot.expanded) anyRepoExpanded = true;
+    }
+    // SCMTitle navigation: Collapse All Repositories / Expand All Repositories are
+    // the workbench actions in the "CHANGES" pane header (scmViewPane.ts:1384-1429).
+    // When only one repository is visible the old single-repository group actions
+    // stay in the header.
+    if (g_scmRepoOrder.size() > 1) {
+        if (anyRepoExpanded) {
+            paintViewPaneHeader(changesHeader, changesBody, nc::T(nc::Str::Changes),
+                                {"collapse-all", "more"}, &g_scmPaneActions, true,
+                                g_scmPaneCollapsed);
+        } else {
+            paintViewPaneHeader(changesHeader, changesBody, nc::T(nc::Str::Changes),
+                                {"expand-all", "more"}, &g_scmPaneActions, true,
+                                g_scmPaneCollapsed);
+        }
+    } else {
+        paintViewPaneHeader(changesHeader, changesBody, nc::T(nc::Str::Changes),
+                            {"list-flat", "collapse-all", "more"}, &g_scmPaneActions, true,
+                            g_scmPaneCollapsed);
+    }
 
     const int paneBottom = paintScmBody(l);
     if (paneBottom + S(g_theme.splitSashWidth) + headerHeight >= l.sidebar.bottom) {
@@ -9631,11 +10156,11 @@ void graphShowMoreMenu() {
 void scmActivateRepo(int index) {
     if (index < 0 || static_cast<size_t>(index) >= g_scmSlots.size()) return;
     if (index == g_scmActive) return;
+    scmPullMessageFromEdit();
     g_scmActive = index;
     g_hoverGraphRow = -1;
-    g_scmHoverRow = -1;
+    g_scmHoverNode = -1;
     hideGraphHover();
-    g_scmScroll = 0;
     g_graphScroll = 0;
     clampScmScroll();
     scmSyncMessageEdit();
@@ -9645,8 +10170,10 @@ void scmActivateRepo(int index) {
         g_statusMessage.clear();
     } else {
         graphReloadActive();
+        scmInvalidateSlot(index, false);
+        scmStartSlotLoad(index, true);
     }
-    scmReloadAsync();
+    layoutChildren();
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -9697,9 +10224,21 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
                 return true;
             }
             if (!rightClick) {
-                const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
-                g_scm.setStagedCollapsed(collapse);
-                g_scm.setChangesCollapsed(collapse);
+                if (!std::strcmp(action.icon, "collapse-all") && g_scmRepoOrder.size() > 1) {
+                    for (ScmRepoSlot &slot : g_scmSlots) slot.expanded = false;
+                    g_scmScroll = 0;
+                    clampScmScroll();
+                } else if (!std::strcmp(action.icon, "expand-all") &&
+                           g_scmRepoOrder.size() > 1) {
+                    for (ScmRepoSlot &slot : g_scmSlots) slot.expanded = true;
+                    clampScmScroll();
+                } else {
+                    const bool collapse = !(g_scm.stagedCollapsed() && g_scm.changesCollapsed());
+                    g_scm.setStagedCollapsed(collapse);
+                    g_scm.setChangesCollapsed(collapse);
+                    clampScmScroll();
+                }
+                layoutChildren();
                 InvalidateRect(g_main, nullptr, FALSE);
             }
             return true;
@@ -9744,114 +10283,200 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
         return true;
     }
 
-    // The commit message box is a real EDIT; clicks on it are its own.
-    if (g_scmMessageEdit && rectContains(g_scmInputRect, pt)) return false;
-    if (!rightClick && rectContains(g_scmCommitButtonRect, pt)) {
-        // The button runs whichever action it currently shows (actionButton.ts:
-        // Commit / Publish Branch / Sync Changes), not always a commit.
-        switch (scmButtonModel().kind) {
+    // Source Control tree nodes: repository headers, inputs, action buttons,
+    // groups and files. Fields are copied out of the node before any activation
+    // call because a modal menu (or a reload) can repaint and rebuild g_scmNodes.
+    const int hitNode = scmNodeAt(pt);
+    if (hitNode < 0) return false;
+    const ScmNode node = g_scmNodes[static_cast<size_t>(hitNode)];
+    if (node.kind == ScmNodeKind::RepoHeader) {
+        // Row actions first: twisty, branch, sync/publish, commit, refresh, ...
+        for (int a = 0; a < node.headerActionCount; ++a) {
+            if (!rectContains(node.headerActions[a], pt)) continue;
+            const ScmHeaderActionKind kind =
+                static_cast<ScmHeaderActionKind>(node.headerActionKinds[a]);
+            if (rightClick) return true;
+            if (kind == ScmHeaderActionKind::Twisty) {
+                ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(node.slot)];
+                slot.expanded = !slot.expanded;
+                clampScmScroll();
+                layoutChildren();
+                InvalidateRect(g_main, nullptr, FALSE);
+                return true;
+            }
+            if (!node.headerActionEnabled[a]) return true;
+            switch (kind) {
+                case ScmHeaderActionKind::Checkout:
+                    scmActivateRepo(node.slot);
+                    scmShowBranchMenu();
+                    break;
+                case ScmHeaderActionKind::SyncOrPublish:
+                    scmActivateRepo(node.slot);
+                    if (g_scmSlots[static_cast<size_t>(node.slot)].branch.hasUpstream) {
+                        scmSync();
+                    } else {
+                        scmPublish();
+                    }
+                    break;
+                case ScmHeaderActionKind::Commit:
+                    scmActivateRepo(node.slot);
+                    scmCommit();
+                    break;
+                case ScmHeaderActionKind::Refresh:
+                    scmActivateRepo(node.slot);
+                    scmRefreshRepo(node.slot);
+                    break;
+                case ScmHeaderActionKind::More:
+                    scmActivateRepo(node.slot);
+                    scmShowRepoMoreMenu(node.slot);
+                    break;
+                default:
+                    break;
+            }
+            return true;
+        }
+        if (rightClick) return true;
+        // Clicking the repository row selects it and expands/collapses it
+        // (tree rows expand on click; only resource rows expand on the twisty).
+        if (node.slot != g_scmActive) scmActivateRepo(node.slot);
+        ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(node.slot)];
+        slot.expanded = !slot.expanded;
+        clampScmScroll();
+        layoutChildren();
+        InvalidateRect(g_main, nullptr, FALSE);
+        return true;
+    }
+    if (node.kind == ScmNodeKind::Input) {
+        if (rightClick) return true;
+        if (node.slot != g_scmActive) scmActivateRepo(node.slot);
+        if (g_scmMessageEdit) {
+            RECT editRect{};
+            if (scmActiveInputEditRect(l, &editRect)) {
+                placeChild(g_scmMessageEdit, editRect);
+                ShowWindow(g_scmMessageEdit, SW_SHOWNA);
+            }
+            scmSyncMessageEdit();
+            SetFocus(g_scmMessageEdit);
+        }
+        InvalidateRect(g_main, nullptr, FALSE);
+        return true;
+    }
+    if (node.kind == ScmNodeKind::ActionButton) {
+        if (rightClick) return true;
+        if (node.slot != g_scmActive) scmActivateRepo(node.slot);
+        const int dropdown = S(g_theme.scmDropdownWidth);
+        const RECT dropRect{node.rect.right - dropdown, node.rect.top, node.rect.right,
+                            node.rect.bottom};
+        const RECT mainRect{node.rect.left, node.rect.top, node.rect.right - dropdown,
+                            node.rect.bottom};
+        if (rectContains(dropRect, pt)) {
+            scmShowCommitMenu();
+            return true;
+        }
+        if (!rectContains(mainRect, pt)) return true;
+        switch (scmButtonModelFor(g_scmSlots[static_cast<size_t>(node.slot)]).kind) {
             case ScmButtonKind::Commit: scmCommit(); break;
             case ScmButtonKind::Publish: scmPublish(); break;
             case ScmButtonKind::Sync: scmSync(); break;
         }
         return true;
     }
-    if (!rightClick && rectContains(g_scmCommitDropdownRect, pt)) {
-        scmShowCommitMenu();
+
+    // Group / file / welcome node of some repository.
+    if (node.slot < 0 || static_cast<size_t>(node.slot) >= g_scmSlots.size()) return true;
+    if (node.row < 0) return true;
+    if (static_cast<size_t>(node.row) >=
+        g_scmSlots[static_cast<size_t>(node.slot)].view.rows().size()) {
         return true;
     }
-
-    // Multi-repository rows: clicking a repository makes it the visible one.
-    for (const ScmRepoRowBox &box : g_scmRepoRowBoxes) {
-        if (!rectContains(box.rect, pt)) continue;
-        if (!rightClick && box.slot >= 0) scmActivateRepo(box.slot);
-        return true;
-    }
-
-    const int rowIndex = scmRowAt(l, pt);
-    if (rowIndex < 0) return false;
-    const nc::ScmRow &row = g_scm.rows()[static_cast<size_t>(rowIndex)];
+    const nc::ScmRow row =
+        g_scmSlots[static_cast<size_t>(node.slot)].view.rows()[static_cast<size_t>(node.row)];
 
     // Row hover actions first: stage / unstage / discard / open.
-    for (size_t b = 0; b < g_scmRowBoxes.size(); ++b) {
-        const ScmRowBox &box = g_scmRowBoxes[b];
-        if (box.row != rowIndex) continue;
-        for (int a = 0; a < box.actionCount; ++a) {
-            if (!rectContains(box.actions[a], pt)) continue;
-            const std::string icon = box.icons[a] ? box.icons[a] : "";
-            const std::wstring root = g_scm.repository();
-            if (root.empty()) return true;
-            if (row.kind == nc::ScmRow::Kind::GroupHeader) {
-                if (icon == "discard") {
-                    std::vector<std::wstring> paths;
-                    for (const nc::ScmChange &change : g_scm.changes()) {
-                        if (!change.staged()) paths.push_back(change.path);
-                    }
-                    wchar_t question[512]{};
-                    swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), L"*");
-                    if (confirmAction(question, nc::T(nc::Str::DiscardChanges),
-                                      nc::DialogIcon::Warning)) {
-                        scmPerform(ScmOp::Discard, nc::T(nc::Str::Discarded),
-                                   [root, paths] { return nc::gitDiscard(root, paths); });
-                    }
-                } else if (icon == "add") {
-                    scmStageAll();
-                } else if (icon == "remove") {
-                    scmUnstageAll();
+    for (int a = 0; a < node.actionCount; ++a) {
+        if (!rectContains(node.actions[a], pt)) continue;
+        const std::string icon = node.actionIcons[a] ? node.actionIcons[a] : "";
+        if (node.slot != g_scmActive) scmActivateRepo(node.slot);
+        const std::wstring root = g_scm.repository();
+        if (root.empty()) return true;
+        if (row.kind == nc::ScmRow::Kind::GroupHeader) {
+            if (icon == "discard") {
+                std::vector<std::wstring> paths;
+                for (const nc::ScmChange &change : g_scm.changes()) {
+                    if (!change.staged()) paths.push_back(change.path);
                 }
-                return true;
-            }
-            if (row.kind != nc::ScmRow::Kind::File) return true;
-            const nc::ScmChange &change = g_scm.changes()[static_cast<size_t>(row.change)];
-            if (icon == "go-to-file") {
-                const std::wstring path = root + L"\\" + change.path;
-                openFile(path);
-                return true;
-            }
-            const std::vector<std::wstring> paths{change.path};
-            if (icon == "add") {
-                scmPerform(ScmOp::Stage, nc::T(nc::Str::Staged),
-                           [root, paths] { return nc::gitStage(root, paths); });
-            } else if (icon == "remove") {
-                scmPerform(ScmOp::Unstage, nc::T(nc::Str::Unstaged),
-                           [root, paths] { return nc::gitUnstage(root, paths); });
-            } else if (icon == "discard") {
                 wchar_t question[512]{};
-                swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), change.path.c_str());
+                swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), L"*");
                 if (confirmAction(question, nc::T(nc::Str::DiscardChanges),
                                   nc::DialogIcon::Warning)) {
                     scmPerform(ScmOp::Discard, nc::T(nc::Str::Discarded),
                                [root, paths] { return nc::gitDiscard(root, paths); });
                 }
+            } else if (icon == "add") {
+                scmStageAll();
+            } else if (icon == "remove") {
+                scmUnstageAll();
             }
             return true;
         }
+        if (row.kind != nc::ScmRow::Kind::File) return true;
+        if (row.change < 0 || static_cast<size_t>(row.change) >= g_scm.changes().size()) {
+            return true;
+        }
+        const nc::ScmChange change = g_scm.changes()[static_cast<size_t>(row.change)];
+        if (icon == "go-to-file") {
+            openFile(root + L"\\" + change.path);
+            return true;
+        }
+        const std::vector<std::wstring> paths{change.path};
+        if (icon == "add") {
+            scmPerform(ScmOp::Stage, nc::T(nc::Str::Staged),
+                       [root, paths] { return nc::gitStage(root, paths); });
+        } else if (icon == "remove") {
+            scmPerform(ScmOp::Unstage, nc::T(nc::Str::Unstaged),
+                       [root, paths] { return nc::gitUnstage(root, paths); });
+        } else if (icon == "discard") {
+            wchar_t question[512]{};
+            swprintf_s(question, nc::T(nc::Str::ConfirmDiscard), change.path.c_str());
+            if (confirmAction(question, nc::T(nc::Str::DiscardChanges),
+                              nc::DialogIcon::Warning)) {
+                scmPerform(ScmOp::Discard, nc::T(nc::Str::Discarded),
+                           [root, paths] { return nc::gitDiscard(root, paths); });
+            }
+        }
+        return true;
     }
 
     if (row.kind == nc::ScmRow::Kind::GroupHeader) {
         if (rightClick) return false;
+        nc::ScmView &view = g_scmSlots[static_cast<size_t>(node.slot)].view;
         if (row.stagedGroup) {
-            g_scm.setStagedCollapsed(!g_scm.stagedCollapsed());
+            view.setStagedCollapsed(!view.stagedCollapsed());
         } else {
-            g_scm.setChangesCollapsed(!g_scm.changesCollapsed());
+            view.setChangesCollapsed(!view.changesCollapsed());
         }
+        clampScmScroll();
+        layoutChildren();
         InvalidateRect(g_main, nullptr, FALSE);
         return true;
     }
     if (row.kind != nc::ScmRow::Kind::File) return false;
     if (rightClick) {
+        if (node.slot != g_scmActive) scmActivateRepo(node.slot);
         POINT screen = pt;
         ClientToScreen(g_main, &screen);
         scmShowRowMenu(row, screen);
         return true;
     }
     // Left click opens the diff for that side, like clicking the file in VS Code.
-    const std::wstring root = g_scm.repository();
+    const ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(node.slot)];
+    const std::wstring root = slot.root;
     if (root.empty() || row.change < 0 ||
-        row.change >= static_cast<int>(g_scm.changes().size())) {
+        static_cast<size_t>(row.change) >= slot.view.changes().size()) {
         return true;
     }
-    openDiffTab(root, g_scm.changes()[static_cast<size_t>(row.change)].path, row.stagedGroup);
+    openDiffTab(root, slot.view.changes()[static_cast<size_t>(row.change)].path,
+                row.stagedGroup);
     return true;
 }
 
@@ -12580,6 +13205,20 @@ void layoutChildren() {
         } else {
             ShowWindow(g_extensionSearchEdit, SW_HIDE);
         }
+    }
+    // The SCM commit input follows the same rule as the Extensions search field:
+    // the shell paints the rounded box and placeholder/message; the EDIT is
+    // overlaid only while focused or holding text. Positioning it from this
+    // layout path (never from the paint path) keeps it from repainting over the
+    // pixels it just left.
+    if (g_scmMessageEdit) {
+        RECT editRect{};
+        const bool visible = scmActiveInputEditRect(l, &editRect);
+        const bool hasText = !g_scm.message().empty() ||
+                             GetWindowTextLengthW(g_scmMessageEdit) > 0;
+        const bool show = visible && (GetFocus() == g_scmMessageEdit || hasText);
+        if (show) placeChild(g_scmMessageEdit, editRect);
+        else ShowWindow(g_scmMessageEdit, SW_HIDE);
     }
     g_graphScroll =
         std::clamp(g_graphScroll, 0, std::max(0, graphContentHeight() - graphBodyHeight(l)));
@@ -25469,6 +26108,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 // One real paint, so the SCM row boxes and the input rect below
                 // are the ones the next hit test would use.
                 UpdateWindow(hwnd);
+                // The probe reads the active repository synchronously; the normal UI
+                // path loads it lazily on paint.
+                scmLoadSlotSync(g_scmActive);
                 wchar_t directory[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, directory, MAX_PATH);
                 PathRemoveFileSpecW(directory);
@@ -25485,6 +26127,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  g_gitGraph.rows().size(), g_graphCollapsed ? 1 : 0,
                                  g_scm.rows().size(), g_scm.changes().size(),
                                  narrow(g_gitGraph.repo()).c_str());
+                    std::fprintf(file, "edit_visible=%d input_rect=%ld,%ld,%ld,%ld\n",
+                                 g_scmMessageEdit && IsWindowVisible(g_scmMessageEdit) ? 1 : 0,
+                                 static_cast<long>(g_scmInputRect.left),
+                                 static_cast<long>(g_scmInputRect.top),
+                                 static_cast<long>(g_scmInputRect.right),
+                                 static_cast<long>(g_scmInputRect.bottom));
                     // The SCM action button state (actionButton.ts precedence):
                     // kind is commit / publish / sync, which is what the button
                     // shows once everything is committed.
@@ -25529,6 +26177,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                      i ? "," : "", graphActionName(g_graphOverflow[i].id));
                     }
                     std::fprintf(file, " repos=%zu active=%d", g_scmRepoOrder.size(), g_scmActive);
+                    size_t detailLoaded = 0;
+                    size_t summaryLoaded = 0;
+                    size_t expandedRepos = 0;
+                    for (const ScmRepoSlot &slot : g_scmSlots) {
+                        if (slot.detailLoaded) ++detailLoaded;
+                        if (slot.summaryLoaded) ++summaryLoaded;
+                        if (slot.expanded && !slot.root.empty()) ++expandedRepos;
+                    }
+                    std::fprintf(file,
+                                 " slots=%zu detail_loaded=%zu summary_loaded=%zu expanded=%zu "
+                                 "tree_nodes=%zu\n",
+                                 g_scmSlots.size(), detailLoaded, summaryLoaded, expandedRepos,
+                                 scmBuildTreeNodes().size());
                     const char *filterName = scmActiveSlot().filter.kind == GraphFilterKind::All
                                                  ? "all"
                                              : scmActiveSlot().filter.kind == GraphFilterKind::Refs
@@ -26694,7 +27355,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool sideChanged = g_hoverTreeRow != -1 || g_extensionHoverRow != -1 ||
                                      g_extensionHoverHeaderButton != -1 || g_hoverGraphRow != -1 ||
                                      g_hoverGraphAction != -1 || g_hoverSidebar ||
-                                     g_timelineHover != -1 || g_scmHoverRow != -1 ||
+                                     g_timelineHover != -1 || g_scmHoverNode != -1 ||
                                      g_hoverTitleAction != -1 || g_hoverSearchRowAction != -1;
             const bool panelSashChanged = g_terminalSashHover;
             const bool sideSashChanged = g_sideBarSashHover;
@@ -26747,7 +27408,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_hoverGraphAction = -1;
             g_hoverSidebar = false;
             g_timelineHover = -1;
-            g_scmHoverRow = -1;
+            g_scmHoverNode = -1;
             g_hoverTitleAction = -1;
             g_hoverSearchRowAction = -1;
             g_hoverSearchRowActionRow = -1;
@@ -27239,17 +27900,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                 }
                             }
                         }
-                        const int scmRowHover = scmRowAt(layout, pt);
-                        if (scmRowHover >= 0) {
-                            hoverRow = -1;
-                            g_scmHoverRow = scmRowHover;
-                        } else if (g_scmHoverRow != -1) {
-                            g_scmHoverRow = -1;
+                        const int scmHover = scmNodeAt(pt);
+                        if (scmHover != g_scmHoverNode) {
+                            g_scmHoverNode = scmHover;
                             InvalidateRect(hwnd, &layout.sidebar, FALSE);
                         }
                         // Graph rows start below the SCM block, not below the pane header.
                         const int graphTop = scmGraphTop(layout) + S(g_theme.paneHeaderHeight);
-                        if (!g_graphCollapsed && hoverGraphAction < 0 && scmRowHover < 0 &&
+                        if (!g_graphCollapsed && hoverGraphAction < 0 && scmHover < 0 &&
                             pt.y >= graphTop) {
                             const int index = (pt.y - graphTop + g_graphScroll) / graphRowHeight();
                             if (index >= 0 &&
@@ -27264,6 +27922,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         if (index >= 0) hoverRow = index;
                     }
                 }
+            }
+            if (!overSidebar && g_scmHoverNode != -1) {
+                g_scmHoverNode = -1;
+                InvalidateRect(hwnd, &layout.sidebar, FALSE);
             }
             if (!overSidebar && g_emptyViewHoverHit != -1) {
                 g_emptyViewHoverHit = -1;
@@ -27323,6 +27985,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         const int step = scmRowHeight() * 3 * (delta > 0 ? -1 : 1);
                         g_scmScroll = std::max(0, g_scmScroll + step);
                         clampScmScroll();
+                        layoutChildren();
                     } else if (!g_graphCollapsed) {
                         const int step = graphRowHeight() * 3 * (delta > 0 ? -1 : 1);
                         g_graphScroll += step;

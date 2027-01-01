@@ -41,10 +41,29 @@ bool runGit(const std::wstring &repo, const std::wstring &args, std::string *out
     std::vector<wchar_t> writable(commandLine.begin(), commandLine.end());
     writable.push_back(L'\0');
 
+    // extensions/git/src/git.ts getStatus(): every read-only git query runs with
+    // GIT_OPTIONAL_LOCKS=0. Without it `git status` refreshes and rewrites
+    // `.git/index`, the workspace watcher reports that as a change, and the SCM
+    // view reloads again in a loop (one extra git process per repository per
+    // round, with working set creeping up for the whole session).
+    std::vector<wchar_t> environment;
+    if (LPWCH block = GetEnvironmentStringsW()) {
+        for (const wchar_t *entry = block; *entry; entry += wcslen(entry) + 1) {
+            if (_wcsnicmp(entry, L"GIT_OPTIONAL_LOCKS=", 19) == 0) continue;
+            environment.insert(environment.end(), entry, entry + wcslen(entry) + 1);
+        }
+        FreeEnvironmentStringsW(block);
+    }
+    static const wchar_t kOptionalLocks[] = L"GIT_OPTIONAL_LOCKS=0";
+    environment.insert(environment.end(), kOptionalLocks,
+                       kOptionalLocks + (sizeof(kOptionalLocks) / sizeof(wchar_t)));
+    environment.push_back(L'\0');
+
     PROCESS_INFORMATION process{};
     const BOOL created =
-        CreateProcessW(nullptr, writable.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                       nullptr, repo.empty() ? nullptr : repo.c_str(), &startup, &process);
+        CreateProcessW(nullptr, writable.data(), nullptr, nullptr, TRUE,
+                       CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(),
+                       repo.empty() ? nullptr : repo.c_str(), &startup, &process);
     CloseHandle(writePipe);
     if (!created) {
         CloseHandle(readPipe);

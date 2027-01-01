@@ -156,8 +156,9 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
-| Source Control Graph | 已有（侧边栏只读），下面新增了 SCM 变更/提交区；点击提交打开多文件 diff 页（文件列表 + 逐文件 diff），悬停显示提交详情。标题栏已补齐 `SCMHistoryTitle` 工具条：仓库选择（多仓库时）、引用筛选（多选，All/Auto/分支/远程分支/标签，`git log … revs` 过滤）、转到当前项、Fetch From All Remotes、Pull/Push 当前引用、Publish Branch、刷新、溢出 `…`（尾部动作 + View as List/Tree） | 没有列表布局的实际绘制（仅记录模式）、Auto 过滤缺 base ref（merge base）、可展开的提交文件树、行 hover 操作、Outdated 徽章 | P2 |
-| 暂存 / 取消暂存 / 提交框 / 提交 | **已有**：侧边栏 SCM 视图的输入框 + Commit 按钮，逐文件与全部暂存/取消暂存，Ctrl+Enter 提交 | 输入框是普通 EDIT，没有引用补全 | — |
+| 多仓库 SCM 视图 | **已有**：每个仓库是默认展开的树节点（`RepositoryRenderer` 行：twisty、repo/repo-selected、粗体名称、分支/签出状态、同步/发布状态、commit、refresh、`…` 溢出、计数徽章），展开后拥有自己的输入框、Commit 按钮和分组；CHANGES 头部有 Collapse/Expand All Repositories；整棵树在 Changes 面板内滚动，Graph 保持分割。仓库状态按需加载（仅屏幕上可见的行触发 summary/detail，详情缓存上限 16 条并回收屏外仓库）。`runGit` 统一带 `GIT_OPTIONAL_LOCKS=0`，避免 `git status` 重写 `.git/index` 引起的监视器回环 | 仓库右键菜单（`scm/sourceControl`）与仓库行 `…` 只实现了 Pull/Push/Fetch/Checkout to…；没有仓库打开/关闭（`git.close`） | P2 |
+| Source Control Graph | 已有（侧边栏只读），下面新增了 SCM 变更/提交区；点击提交打开多文件 diff 页（文件列表 + 逐文件 diff），悬停显示提交详情。标题栏已补齐 `SCMHistoryTitle` 工具条：仓库选择（多仓库时）、引用筛选（多选，All/Auto/分支/远程分支/标签，`git log … revs` 过滤）、转到当前项、Fetch From All Remotes、Pull/Push 当前引用、Publish Branch、刷新、溢出 `…`（尾部动作 + View as List/Tree）。图仅对活动仓库加载 | 没有列表布局的实际绘制（仅记录模式）、Auto 过滤缺 base ref（merge base）、可展开的提交文件树、行 hover 操作、Outdated 徽章 | P2 |
+| 暂存 / 取消暂存 / 提交框 / 提交 | **已有**：每个展开仓库都有自己的输入框（占位符 `消息(Ctrl+Enter 在“main”提交)`，按分支名）+ Commit 按钮（禁用 0.4 透明度），逐文件与全部暂存/取消暂存，Ctrl+Enter 提交 | 输入框是普通 EDIT，没有引用补全、没有提交历史上下键 | — |
 | 更改列表与 diff 编辑器 | **已有**：Staged Changes / Changes 两组 + 并排只读 diff 编辑器（行背景、词级高亮、同步滚动） | 没有忽略空白、逐文件折叠/跳转 | — |
 | 分支操作、stash、同步、blame | **分支切换 / 推送 / 拉取已有**（凭据交给 Git Credential Manager） | 没有 stash、blame、冲突解决 UI | P2 |
 | 时间线（文件历史） | **已有**：当前文件的 `git log --follow` 历史、提交图标、相对时间、作者、点击对比上一提交、暂存项 | 没有 workspace 时间线、固定/筛选来源、Compare Selected、分页加载 | P2 |

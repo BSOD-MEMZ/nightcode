@@ -955,6 +955,10 @@ constexpr Entry kStrings[] = {
      L"消息（{0}）",
      L"訊息 ({0})",
      L"メッセージ ({0})"}, // CommitMessage
+    {L"Message ({0} to commit on \"{1}\")",
+     L"消息({0} 在“{1}”提交)",
+     L"訊息({0} 在「{1}」提交)",
+     L"メッセージ ({0} で \"{1}\" にコミット)"}, // CommitMessageOnBranch
     {L"Stage All Changes",
      L"暂存所有更改",
      L"暫存所有變更",
@@ -2773,10 +2777,10 @@ constexpr Entry kStrings[] = {
      L"可以在本地克隆仓库。\r\n[克隆仓库](command:git.clone '启用 Git 扩展后立即克隆仓库')",
      L"您可以在本機複製存放庫。\r\n[複製存放庫](command:git.clone '啟用 Git 擴充功能後立即複製存放庫')",
      L"リポジトリをローカルに複製できます。\n[リポジトリの複製](command:git.clone 'Git 拡張機能がアクティブになったらリポジトリを複製します')"}, // EmptyCloneRepositoryContent
-    {L"To learn more about how to use Git and source control in VS Code [read our docs](https://aka.ms/vscode-scm).",
-     L"若要详细了解如何在 VS Code 中使用 Git 和源代码管理[参阅我们的文档](https://aka.ms/vscode-scm)。",
-     L"若要深入了解如何在 VS Code 中使用 Git 和原始檔控制，[請參閱我們的文件](https://aka.ms/vscode-scm)。",
-     L"VS Code での Git とソース管理の使用方法の詳細については、[ドキュメント](https://aka.ms/vscode-scm)をご覧ください。"}, // EmptyLearnMoreContent
+    {L"To learn more about how to use Git and source control in NightCode [read our docs](https://github.com/BSOD-MEMZ/nightcode).",
+     L"若要详细了解如何在 NightCode 中使用 Git 和源代码管理[参阅我们的文档](https://github.com/BSOD-MEMZ/nightcode)。",
+     L"若要深入了解如何在 NightCode 中使用 Git 和原始檔控制，[請參閱我們的文件](https://github.com/BSOD-MEMZ/nightcode)。",
+     L"NightCode での Git とソース管理の使用方法の詳細については、[ドキュメント](https://github.com/BSOD-MEMZ/nightcode)をご覧ください。"}, // EmptyLearnMoreContent
     {L"You can [open a folder containing a .NET project or solution](command:vscode.openFolder), or create a new .NET project.\n[Create .NET Project](command:csdevkit.addNewProject)",
      L"可以[打开包含 .NET 项目或解决方案的文件夹](command:vscode.openFolder)，或创建新的 .NET 项目。\r\n[创建 .NET 项目](command:csdevkit.addNewProject)",
      L"您可以[開啟包含 .NET 專案或解決方案的資料夾](command:vscode.openFolder)，或建立新的 .NET 專案。\r\n[建立 .NET 專案](command:csdevkit.addNewProject)",
@@ -2881,6 +2885,14 @@ constexpr Entry kStrings[] = {
      L"历史记录项引用选择器",
      L"歷程記錄項目參考選擇器",
      L"履歴項目参照の選択"}, // GraphRefsPickerTitle
+    {L"Fetch",
+     L"提取",
+     L"擷取",
+     L"フェッチ"}, // ScmFetch
+    {L"Checkout to...",
+     L"签出到...",
+     L"簽出至...",
+     L"チェックアウト..."}, // ScmCheckoutTo
 };
 
 Language g_language = Language::English;
