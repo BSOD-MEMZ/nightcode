@@ -49,14 +49,11 @@ $libPath = Join-Path $libDir 'libnightcode_editor.a'
 New-Item -ItemType Directory -Force -Path (Join-Path $objRoot 'scintilla'),
     (Join-Path $objRoot 'lexilla'), $libDir | Out-Null
 
-if ($Force -or -not (Test-Path $libPath)) { } else {
-    $newestSource = Get-ChildItem $sci, $lex -Recurse -Include *.cxx, *.h |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($newestSource.LastWriteTime -lt (Get-Item $libPath).LastWriteTime) {
-        Write-Host "Editor core up to date: $libPath"
-        exit 0
-    }
-}
+# Do not trust the archive's timestamp to mean the objects are current: the
+# archive is re-linked from whatever .o files exist, so the per-object check
+# below is the only thing that decides whether a source or header change was
+# compiled. Skipping that check (the old early exit) is what kept a stale
+# ScintillaBase.o alive after Editor.h changed.
 
 $defs = @(
     '-std=c++20', '-O2', '-DNDEBUG',
@@ -106,6 +103,16 @@ foreach ($f in Get-ChildItem "$lex\src" -Filter *.cxx) {
     }
 }
 
+# The object cache used to compare each .o only with its own .cxx, so a header
+# edit (the NightCode Scintilla patches change Editor.h's vtable layout) left
+# objects compiled against the old class layout. Mixing those with freshly
+# compiled ones makes virtual calls land on the wrong slot — a right-click in
+# the editor crashed in CaseMapString because of exactly that. Any header newer
+# than an object invalidates it, and -Force now really recompiles everything.
+$newestHeader = Get-ChildItem $sci, $lex -Recurse -Include *.h, *.hpp |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$headerStamp = if ($newestHeader) { $newestHeader.LastWriteTime.Ticks } else { 0 }
+
 Write-Host "Compiling $($jobs.Count) editor sources..."
 
 if ($PSVersionTable.PSVersion.Major -ge 7) {
@@ -113,9 +120,14 @@ if ($PSVersionTable.PSVersion.Major -ge 7) {
         $cxx = $using:cxx
         $defs = $using:defs
         $job = $_
-        if ((Test-Path $job.Obj) -and
-            ((Get-Item $job.Obj).LastWriteTime -ge (Get-Item $job.Src).LastWriteTime)) {
-            return $null
+        $force = $using:Force
+        $headerStamp = $using:headerStamp
+        if (-not $force -and (Test-Path $job.Obj)) {
+            $objTime = (Get-Item $job.Obj).LastWriteTime.Ticks
+            if ($objTime -ge (Get-Item $job.Src).LastWriteTime.Ticks -and
+                $objTime -ge $headerStamp) {
+                return $null
+            }
         }
         $args = @('-c') + $defs + $job.Inc + @($job.Src, '-o', $job.Obj)
         & $cxx @args 2>&1 | Out-Null
@@ -126,10 +138,13 @@ if ($PSVersionTable.PSVersion.Major -ge 7) {
     $pool = [runspacefactory]::CreateRunspacePool(1, 12)
     $pool.Open()
     $worker = {
-        param($cxx, $defs, $job)
-        if ((Test-Path $job.Obj) -and
-            ((Get-Item $job.Obj).LastWriteTime -ge (Get-Item $job.Src).LastWriteTime)) {
-            return $null
+        param($cxx, $defs, $job, $force, $headerStamp)
+        if (-not $force -and (Test-Path $job.Obj)) {
+            $objTime = (Get-Item $job.Obj).LastWriteTime.Ticks
+            if ($objTime -ge (Get-Item $job.Src).LastWriteTime.Ticks -and
+                $objTime -ge $headerStamp) {
+                return $null
+            }
         }
         $compileArgs = @('-c') + $defs + $job.Inc + @($job.Src, '-o', $job.Obj)
         & $cxx @compileArgs 2>&1 | Out-Null
@@ -140,7 +155,7 @@ if ($PSVersionTable.PSVersion.Major -ge 7) {
     foreach ($job in $jobs) {
         $ps = [powershell]::Create()
         $ps.RunspacePool = $pool
-        [void]$ps.AddScript($worker).AddArgument($cxx).AddArgument($defs).AddArgument($job)
+        [void]$ps.AddScript($worker).AddArgument($cxx).AddArgument($defs).AddArgument($job).AddArgument([bool]$Force).AddArgument($headerStamp)
         $tasks += [pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() }
     }
     $results = @()
@@ -158,9 +173,21 @@ if ($failures) {
     throw "Editor core build failed."
 }
 
+# Only the editor core objects belong in the archive. Recursing all of
+# build\obj also swept in the app's own main.o (twice: debug and release), so
+# an app build could make the archive look stale and the archive carried
+# members it must never resolve.
+$objects = @(Get-ChildItem (Join-Path $objRoot 'scintilla'), (Join-Path $objRoot 'lexilla') -Recurse -Filter *.o)
+$libStamp = if (Test-Path $libPath) { (Get-Item $libPath).LastWriteTime.Ticks } else { 0 }
+$newerObject = $objects | Where-Object { $_.LastWriteTime.Ticks -gt $libStamp } | Select-Object -First 1
+if (-not $newerObject -and -not $Force) {
+    Write-Host "Editor core up to date: $libPath"
+    exit 0
+}
+
 if (Test-Path $libPath) { Remove-Item $libPath -Force }
-$objects = Get-ChildItem $objRoot -Recurse -Filter *.o | ForEach-Object { $_.FullName }
-& $ar rcs $libPath @objects
+$objectPaths = $objects | ForEach-Object { $_.FullName }
+& $ar rcs $libPath @objectPaths
 if ($LASTEXITCODE -ne 0) { throw "ar failed" }
 
 Write-Host ("Built {0} ({1:N0} KB, {2} objects)" -f (Split-Path $libPath -Leaf),

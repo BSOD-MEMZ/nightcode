@@ -50,11 +50,13 @@ if ($Clean) {
     Remove-Item (Join-Path $outDir 'prompts') -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-if (-not (Test-Path $scintillaLib)) {
-    Write-Host "Editor core missing, building it first..."
-    & (Join-Path $root 'build-editor.ps1') -Arch $Arch
-    if ($LASTEXITCODE -ne 0) { throw "Editor core build failed." }
-}
+# Always let the editor-core script decide whether anything needs rebuilding.
+# It now checks headers and object timestamps, so an edit under third_party that
+# changes a class layout (Editor.h) cannot leave a half-old library behind when
+# only build.ps1 is run. It exits immediately when every object is current.
+Write-Host "Checking editor core..."
+& (Join-Path $root 'build-editor.ps1') -Arch $Arch
+if ($LASTEXITCODE -ne 0) { throw "Editor core build failed." }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $sources = Get-ChildItem (Join-Path $root 'src') -Filter *.cpp | ForEach-Object { $_.FullName }
