@@ -262,6 +262,10 @@ unsigned chatCodicon(const char *name) {
 }
 
 constexpr int kToolLineGap = 6;
+// Streaming relayout cadence: 10 re-measures per second cap the per-chunk
+// layout cost while a reply streams (drainAi otherwise runs once per posted
+// SSE event, which can be hundreds of times per second).
+constexpr ULONGLONG kStreamRelayoutIntervalMs = 100;
 
 }  // namespace
 
@@ -366,6 +370,28 @@ std::wstring ChatPanel::mentionDiagnostics() const {
     swprintf_s(buffer, L"mention_visible=%d mention_items=%d mention_cache=%zu",
                mention_.visible() ? 1 : 0, mention_.itemCount(), mentionCache_.size());
     return buffer;
+}
+
+// Probe hooks for the streaming-relayout benchmark (chatpanel.hpp).
+void ChatPanel::aiEventsForTest(const std::vector<AiEvent> &events) {
+    const size_t countBefore = messages_.size();
+    for (const AiEvent &event : events) handleAiEvent(event);
+    finishDrain(countBefore);
+}
+
+void ChatPanel::userMessageForTest(const std::wstring &text) {
+    addMessage(Role::User, text, true);
+}
+
+void ChatPanel::relayoutMessagesForTest() { relayoutMessages(); }
+
+std::vector<std::pair<int, int>> ChatPanel::messageSpansForTest() const {
+    std::vector<std::pair<int, int>> spans;
+    spans.reserve(layouts_.size());
+    for (const MessageLayout &layout : layouts_) {
+        spans.emplace_back(layout.top, layout.height);
+    }
+    return spans;
 }
 
 std::wstring ChatPanel::acceptMentionForTest() {
@@ -724,6 +750,22 @@ void ChatPanel::layout() {
 void ChatPanel::relayoutMessages() {
     layouts_.clear();
     if (!window_) return;
+    HDC dc = GetDC(window_);
+    int y = 0;
+    for (size_t index = 0; index < messages_.size(); ++index) {
+        layouts_.push_back(measureMessage(index, dc, y));
+        y = layouts_.back().top + layouts_.back().height;
+    }
+    ReleaseDC(window_, dc);
+}
+
+// Measures one message at cumulative offset y. The full rebuild
+// (relayoutMessages) and the streaming fast path (relayoutStreamingMessage)
+// share this body, so both produce identical geometry.
+ChatPanel::MessageLayout ChatPanel::measureMessage(size_t index, HDC dc, int y) const {
+    const Message &message = messages_[index];
+    MessageLayout layout;
+    layout.top = y;
     RECT client{};
     GetClientRect(window_, &client);
     const int width = client.right;
@@ -732,125 +774,132 @@ void ChatPanel::relayoutMessages() {
     const int bubblePadX = S(theme_.chatBubblePaddingX);
     const int bubblePadY = S(theme_.chatBubblePaddingY);
     const int maxBubble = contentWidth * theme_.chatBubbleMaxPercent / 100;
-    const int bodyLine = S(theme_.chatBodyLineHeight);
 
-    HDC dc = GetDC(window_);
-    int y = 0;
-    for (size_t index = 0; index < messages_.size(); ++index) {
-        const Message &message = messages_[index];
-        MessageLayout layout;
-        layout.top = y;
-        const int topPad = index == 0 ? (message.role == Role::User
-                                            ? S(theme_.chatFirstItemPaddingTop)
-                                            : S(theme_.spacingUnit * 2))
-                                     : S(theme_.chatMessagePaddingY);
-        y += topPad;
+    const int topPad = index == 0 ? (message.role == Role::User
+                                        ? S(theme_.chatFirstItemPaddingTop)
+                                        : S(theme_.spacingUnit * 2))
+                                 : S(theme_.chatMessagePaddingY);
+    y += topPad;
 
-        if (message.role == Role::User) {
-            ChatMarkdownResult wide =
-                layoutChatMarkdown(dc, message.text, 10000, fonts(), markdownStyle(), dpi_, false,
-                                   0, 0);
-            int natural = wide.naturalWidth;
-            if (!wide.codeBlocks.empty()) natural = std::max(natural, S(theme_.chatCodeBubbleMinWidth));
-            const int bubbleWidth =
-                std::min(maxBubble, std::max(S(theme_.chatBubbleMinWidth), natural + 2 * bubblePadX));
-            const int innerWidth = std::max(1, bubbleWidth - 2 * bubblePadX);
-            ChatMarkdownResult measured = layoutChatMarkdown(
-                dc, message.text, innerWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
-            const int bubbleHeight = measured.height + 2 * bubblePadY;
-            layout.bubble = {padding + contentWidth - bubbleWidth, y,
-                             padding + contentWidth, y + bubbleHeight};
-            layout.content = {layout.bubble.left + bubblePadX, layout.bubble.top + bubblePadY,
-                              layout.bubble.right - bubblePadX,
-                              layout.bubble.bottom - bubblePadY};
-            layout.code = std::move(measured.codeBlocks);
-            y += bubbleHeight + S(theme_.chatMessagePaddingY);
-        } else {
-            const int detailGap = S(theme_.spacingUnit * 2);
-            const int detailHeight = S(theme_.chatSmallFontSize + 5);
-            const int detail = message.complete ? 0 : detailHeight + detailGap;
-            const int toolLine =
-                message.tools.empty() ? 0 : S(theme_.chatSmallFontSize + kToolLineGap);
-            const int toolsHeight = static_cast<int>(message.tools.size()) * toolLine;
-            // The collapsible reasoning part comes first, above the tool rows and
-            // the answer: chatListRenderer renders content parts in arrival order
-            // and the thinking part is the first one.
-            int reasoningHeight = 0;
-            if (!message.reasoning.empty()) {
-                // chat.css:1906 — 2 px vertical padding around an 18 px line.
-                const int headerHeight = S(22);
-                int textHeight = 0;
-                if (message.reasoningExpanded) {
-                    ChatMarkdownResult body = layoutChatMarkdown(
-                        dc, message.reasoning, contentWidth - 2 * S(3) - 2 * S(12), fonts(),
-                        markdownStyle(), dpi_, false, 0, 0);
-                    // chat.css:1831 body padding 4px 3px, chat.css:2675 run padding 6px 12px.
-                    textHeight = body.height + 2 * S(6) + 2 * S(4);
-                }
-                layout.reasoningTextHeight = textHeight;
-                reasoningHeight = headerHeight + (textHeight > 0 ? textHeight + S(2) : 0);
-                layout.reasoningHeader = {padding, y + S(theme_.spacingUnit * 2),
-                                          width - padding,
-                                          y + S(theme_.spacingUnit * 2) + headerHeight};
-                // The fit-content header button: chevron 12 px, 4 px gap, label,
-                // 2/6 px padding (chat.css:1886-1899).
-                {
-                    HGDIOBJ oldFont = SelectObject(dc, smallFont_);
-                    const std::wstring label = message.reasoningDone
-                                                   ? T(Str::ChatReasoningDone)
-                                                   : T(Str::ChatReasoningTitle);
-                    layout.reasoningButton = {
-                        layout.reasoningHeader.left, layout.reasoningHeader.top + S(2),
-                        layout.reasoningHeader.left + S(2) + S(12) + S(4) +
-                            measureTextWidth(dc, label) + S(6),
-                        layout.reasoningHeader.bottom - S(2)};
-                    SelectObject(dc, oldFont);
-                }
-                if (textHeight > 0) {
-                    layout.reasoningBody = {padding, layout.reasoningHeader.bottom + S(2),
-                                            width - padding,
-                                            layout.reasoningHeader.bottom + S(2) + textHeight};
-                }
+    if (message.role == Role::User) {
+        ChatMarkdownResult wide =
+            layoutChatMarkdown(dc, message.text, 10000, fonts(), markdownStyle(), dpi_, false,
+                               0, 0);
+        int natural = wide.naturalWidth;
+        if (!wide.codeBlocks.empty()) natural = std::max(natural, S(theme_.chatCodeBubbleMinWidth));
+        const int bubbleWidth =
+            std::min(maxBubble, std::max(S(theme_.chatBubbleMinWidth), natural + 2 * bubblePadX));
+        const int innerWidth = std::max(1, bubbleWidth - 2 * bubblePadX);
+        ChatMarkdownResult measured = layoutChatMarkdown(
+            dc, message.text, innerWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
+        const int bubbleHeight = measured.height + 2 * bubblePadY;
+        layout.bubble = {padding + contentWidth - bubbleWidth, y,
+                         padding + contentWidth, y + bubbleHeight};
+        layout.content = {layout.bubble.left + bubblePadX, layout.bubble.top + bubblePadY,
+                          layout.bubble.right - bubblePadX,
+                          layout.bubble.bottom - bubblePadY};
+        layout.code = std::move(measured.codeBlocks);
+        y += bubbleHeight + S(theme_.chatMessagePaddingY);
+    } else {
+        const int detailGap = S(theme_.spacingUnit * 2);
+        const int detailHeight = S(theme_.chatSmallFontSize + 5);
+        const int detail = message.complete ? 0 : detailHeight + detailGap;
+        const int toolLine =
+            message.tools.empty() ? 0 : S(theme_.chatSmallFontSize + kToolLineGap);
+        const int toolsHeight = static_cast<int>(message.tools.size()) * toolLine;
+        // The collapsible reasoning part comes first, above the tool rows and
+        // the answer: chatListRenderer renders content parts in arrival order
+        // and the thinking part is the first one.
+        int reasoningHeight = 0;
+        if (!message.reasoning.empty()) {
+            // chat.css:1906 — 2 px vertical padding around an 18 px line.
+            const int headerHeight = S(22);
+            int textHeight = 0;
+            if (message.reasoningExpanded) {
+                ChatMarkdownResult body = layoutChatMarkdown(
+                    dc, message.reasoning, contentWidth - 2 * S(3) - 2 * S(12), fonts(),
+                    markdownStyle(), dpi_, false, 0, 0);
+                // chat.css:1831 body padding 4px 3px, chat.css:2675 run padding 6px 12px.
+                textHeight = body.height + 2 * S(6) + 2 * S(4);
             }
-            layout.reasoningTop = y + S(theme_.spacingUnit * 2);
-            layout.reasoningHeight = reasoningHeight;
-            layout.toolsTop = y + S(theme_.spacingUnit * 2) + reasoningHeight + detail;
-            layout.toolsHeight = toolsHeight;
-            const int contentTop = layout.toolsTop + toolsHeight;
-            layout.content = {padding, contentTop, width - padding, contentTop};
-            ChatMarkdownResult measured = layoutChatMarkdown(
-                dc, message.text, contentWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
-            layout.code = measured.codeBlocks;
-            const int markdownHeight = measured.height;
-            layout.content.bottom = layout.content.top + markdownHeight;
-            layout.showFooter = message.complete;
-            if (message.complete) {
-                layout.footer = {padding,
-                                 layout.content.bottom + S(theme_.chatFooterPaddingTop),
-                                 width - padding,
-                                 layout.content.bottom + S(theme_.chatFooterPaddingTop) +
-                                     S(theme_.chatFooterHeight)};
-                const int action = S(theme_.chatActionSize);
-                const int gap = S(4);
-                int x = layout.footer.left;
-                for (int actionIndex = 0; actionIndex < 4; ++actionIndex) {
-                    layout.actions[actionIndex] = {x, layout.footer.top, x + action,
-                                                   layout.footer.top + action};
-                    x += action + gap;
-                }
-                y += S(theme_.spacingUnit * 2) + reasoningHeight + detail + toolsHeight +
-                     markdownHeight + S(theme_.chatFooterPaddingTop) +
-                     S(theme_.chatFooterHeight) + S(theme_.chatMessagePaddingY);
-            } else {
-                y += S(theme_.spacingUnit * 2) + reasoningHeight + detail + toolsHeight +
-                     markdownHeight + S(theme_.chatMessagePaddingY);
+            layout.reasoningTextHeight = textHeight;
+            reasoningHeight = headerHeight + (textHeight > 0 ? textHeight + S(2) : 0);
+            layout.reasoningHeader = {padding, y + S(theme_.spacingUnit * 2),
+                                      width - padding,
+                                      y + S(theme_.spacingUnit * 2) + headerHeight};
+            // The fit-content header button: chevron 12 px, 4 px gap, label,
+            // 2/6 px padding (chat.css:1886-1899).
+            {
+                HGDIOBJ oldFont = SelectObject(dc, smallFont_);
+                const std::wstring label = message.reasoningDone
+                                               ? T(Str::ChatReasoningDone)
+                                               : T(Str::ChatReasoningTitle);
+                layout.reasoningButton = {
+                    layout.reasoningHeader.left, layout.reasoningHeader.top + S(2),
+                    layout.reasoningHeader.left + S(2) + S(12) + S(4) +
+                        measureTextWidth(dc, label) + S(6),
+                    layout.reasoningHeader.bottom - S(2)};
+                SelectObject(dc, oldFont);
+            }
+            if (textHeight > 0) {
+                layout.reasoningBody = {padding, layout.reasoningHeader.bottom + S(2),
+                                        width - padding,
+                                        layout.reasoningHeader.bottom + S(2) + textHeight};
             }
         }
-        layout.height = y - layout.top;
-        layouts_.push_back(std::move(layout));
+        layout.reasoningTop = y + S(theme_.spacingUnit * 2);
+        layout.reasoningHeight = reasoningHeight;
+        layout.toolsTop = y + S(theme_.spacingUnit * 2) + reasoningHeight + detail;
+        layout.toolsHeight = toolsHeight;
+        const int contentTop = layout.toolsTop + toolsHeight;
+        layout.content = {padding, contentTop, width - padding, contentTop};
+        ChatMarkdownResult measured = layoutChatMarkdown(
+            dc, message.text, contentWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
+        layout.code = measured.codeBlocks;
+        const int markdownHeight = measured.height;
+        layout.content.bottom = layout.content.top + markdownHeight;
+        layout.showFooter = message.complete;
+        if (message.complete) {
+            layout.footer = {padding,
+                             layout.content.bottom + S(theme_.chatFooterPaddingTop),
+                             width - padding,
+                             layout.content.bottom + S(theme_.chatFooterPaddingTop) +
+                                 S(theme_.chatFooterHeight)};
+            const int action = S(theme_.chatActionSize);
+            const int gap = S(4);
+            int x = layout.footer.left;
+            for (int actionIndex = 0; actionIndex < 4; ++actionIndex) {
+                layout.actions[actionIndex] = {x, layout.footer.top, x + action,
+                                               layout.footer.top + action};
+                x += action + gap;
+            }
+            y += S(theme_.spacingUnit * 2) + reasoningHeight + detail + toolsHeight +
+                 markdownHeight + S(theme_.chatFooterPaddingTop) +
+                 S(theme_.chatFooterHeight) + S(theme_.chatMessagePaddingY);
+        } else {
+            y += S(theme_.spacingUnit * 2) + reasoningHeight + detail + toolsHeight +
+                 markdownHeight + S(theme_.chatMessagePaddingY);
+        }
     }
+    layout.height = y - layout.top;
+    return layout;
+}
+
+// Streaming fast path: drainAi used to rebuild the layout of every message on
+// every queued AI event - a user bubble is measured twice (natural width at
+// 10000 px, then final width), so a long conversation re-measured megabytes of
+// markdown per SSE chunk. Only the streaming message changes between drains;
+// reuse the cached layouts for everything before it and re-measure just the
+// last one. Falls back to the full rebuild whenever the cache could be stale.
+void ChatPanel::relayoutStreamingMessage() {
+    if (layouts_.size() != messages_.size() || messages_.size() < 2) {
+        relayoutMessages();
+        return;
+    }
+    const MessageLayout &previous = layouts_[layouts_.size() - 2];
+    HDC dc = GetDC(window_);
+    layouts_.back() = measureMessage(messages_.size() - 1, dc, previous.top + previous.height);
     ReleaseDC(window_, dc);
-    (void)bodyLine;
 }
 
 int ChatPanel::contentHeight() const {
@@ -1105,12 +1154,43 @@ void ChatPanel::drainAi() {
     if (!window_) return;
     AiEvent event;
     bool changed = false;
+    const size_t countBefore = messages_.size();
     while (ai_.poll(event)) {
         handleAiEvent(event);
         changed = true;
     }
     if (!changed) return;
-    relayoutMessages();
+    finishDrain(countBefore);
+}
+
+// Shared tail of drainAi: relayout, stick-to-bottom and repaint. Streaming
+// chunks only move the last message, so while a turn streams the re-measure is
+// throttled to kStreamRelayoutIntervalMs (the skipped pass is flushed by the
+// next drain or by the final event, which rebuilds everything anyway) and
+// re-measures just the streaming message instead of the whole transcript.
+void ChatPanel::finishDrain(size_t countBefore) {
+    const bool sameStructure = countBefore == messages_.size();
+    const bool complete = !messages_.empty() && messages_.back().complete;
+    const ULONGLONG now = GetTickCount64();
+    // The interval is measured from the start of the last flush and grows with
+    // the flush's own cost (self-pacing, 100 ms floor): a slow flush that is
+    // stamped after completion would make the very next drain immediately due
+    // again, and the cap would never engage.
+    const ULONGLONG interval = std::max(kStreamRelayoutIntervalMs,
+                                        lastStreamRelayoutCostMs_ * 3);
+    if (sameStructure && !complete && now - lastStreamRelayoutAt_ < interval) {
+        pendingStreamRelayout_ = true;
+    } else {
+        const ULONGLONG started = GetTickCount64();
+        if (sameStructure) {
+            relayoutStreamingMessage();
+        } else {
+            relayoutMessages();
+        }
+        lastStreamRelayoutAt_ = started;
+        lastStreamRelayoutCostMs_ = GetTickCount64() - started;
+        pendingStreamRelayout_ = false;
+    }
     if (stickToBottom_) scroll_ = maxScroll();
     InvalidateRect(window_, &list_, FALSE);
     InvalidateRect(window_, &header_, FALSE);

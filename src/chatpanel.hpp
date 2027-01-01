@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include <functional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,14 @@ public:
     std::wstring mentionDiagnostics() const;
     std::wstring acceptMentionForTest();
     std::string promptForTest() const;
+    // Probe hooks for the streaming-relayout benchmark: feed events exactly as
+    // the AI worker would post them (one drain per call), seed a user row,
+    // force the full rebuild, and read back the layout spans for invariant
+    // checks (fast-path geometry must match a full rebuild).
+    void aiEventsForTest(const std::vector<AiEvent> &events);
+    void userMessageForTest(const std::wstring &text);
+    void relayoutMessagesForTest();
+    std::vector<std::pair<int, int>> messageSpansForTest() const;
     void setModelDialogHandler(std::function<void()> handler) {
         modelDialogHandler_ = std::move(handler);
     }
@@ -137,6 +146,13 @@ private:
     void layout();
     void layoutComposer();
     void relayoutMessages();
+    // Measures one message at cumulative offset y; the full rebuild and the
+    // streaming fast path share it, so both produce identical geometry.
+    MessageLayout measureMessage(size_t index, HDC dc, int y) const;
+    // Re-measures only the last message, reusing the cached layouts before it.
+    void relayoutStreamingMessage();
+    // Shared tail of drainAi: throttled relayout, stick-to-bottom, repaint.
+    void finishDrain(size_t countBefore);
     void paint(HDC dc);
     void paintHeader(HDC dc);
     void paintWelcome(HDC dc, const RECT &area);
@@ -234,6 +250,13 @@ private:
 
     // Streaming state.
     bool streaming_ = false;
+    // Streaming relayout throttle: the last message is re-measured at most
+    // every kStreamRelayoutIntervalMs (self-paced against the flush's own
+    // cost); skipped passes are flushed by the next due drain or by the final
+    // event.
+    ULONGLONG lastStreamRelayoutAt_ = 0;
+    ULONGLONG lastStreamRelayoutCostMs_ = 0;
+    bool pendingStreamRelayout_ = false;
 
     int scroll_ = 0;
     TouchWindow touch_;
