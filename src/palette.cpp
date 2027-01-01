@@ -1,6 +1,7 @@
 #include "palette.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cwctype>
 
 namespace nc {
@@ -83,9 +84,20 @@ void PaletteModel::setSelection(int index) {
 }
 
 void PaletteModel::moveSelection(int delta) {
-    if (results_.empty()) return;
+    if (results_.empty() || delta == 0) return;
     const int count = static_cast<int>(results_.size());
-    selection_ = ((selection_ + delta) % count + count) % count;
+    const int step = delta > 0 ? 1 : -1;
+    int remaining = std::abs(delta);
+    int index = selection_;
+    // Separators are headers, not entries: step over them so the highlight only
+    // ever lands on something that can be accepted.
+    const int limit = count * (remaining + 2);
+    for (int guard = 0; guard < limit && remaining > 0; ++guard) {
+        index = ((index + step) % count + count) % count;
+        if (results_[static_cast<size_t>(index)]->separator) continue;
+        --remaining;
+    }
+    if (!results_[static_cast<size_t>(index)]->separator) selection_ = index;
 }
 
 const PaletteItem *PaletteModel::selected() const {
@@ -98,11 +110,12 @@ void PaletteModel::refilter() {
     selection_ = 0;
     if (query_.empty()) {
         for (const PaletteItem &item : items_) results_.push_back(&item);
-        return;
-    }
-
-    std::vector<std::pair<int, const PaletteItem *>> scored;
-    for (const PaletteItem &item : items_) {
+    } else {
+        std::vector<std::pair<int, const PaletteItem *>> scored;
+        for (const PaletteItem &item : items_) {
+            // Section headers vanish while filtering, like quickInput's separator
+            // rows.
+            if (item.separator) continue;
         // Match the localised label, the English label and the category, and keep
         // the best score. Without the English pass, typing "save" in the Chinese
         // UI would never find 保存.
@@ -130,11 +143,21 @@ void PaletteModel::refilter() {
             best = std::max(best, std::max(labelScore, combined));
         }
         if (best >= 0) scored.emplace_back(best, &item);
+        }
+        std::stable_sort(scored.begin(), scored.end(),
+                         [](const auto &a, const auto &b) { return a.first > b.first; });
+        for (const auto &entry : scored) results_.push_back(entry.second);
     }
-
-    std::stable_sort(scored.begin(), scored.end(),
-                     [](const auto &a, const auto &b) { return a.first > b.first; });
-    for (const auto &entry : scored) results_.push_back(entry.second);
+    // Never start on a separator.
+    if (selection_ < static_cast<int>(results_.size()) &&
+        results_[static_cast<size_t>(selection_)]->separator) {
+        for (size_t i = 0; i < results_.size(); ++i) {
+            if (!results_[i]->separator) {
+                selection_ = static_cast<int>(i);
+                break;
+            }
+        }
+    }
 }
 
 }  // namespace nc

@@ -88,6 +88,10 @@ public:
     bool hasIcon(const std::string &name, bool active, int sizeDip = 16);
     void drawIconTinted(const std::string &name, const RECT &box, Rgba tint,
                         int sizeDip = 16, float opacity = 1.0f);
+    // Same as drawIconTinted, rotated clockwise around the box centre by
+    // `angleRad` (codicon-modifiers.css:16-19, the codicon-spin keyframes).
+    void drawIconTintedRotated(const std::string &name, const RECT &box, Rgba tint,
+                               int sizeDip, float angleRad, float opacity = 1.0f);
     void drawIconVariant(const std::string &name, const RECT &box, const std::string &variant,
                          int sizeDip = 16, float opacity = 1.0f);
     void drawIconBitmap(const std::string &name, const RECT &box, bool active, int sizeDip = 16);

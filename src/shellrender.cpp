@@ -972,6 +972,77 @@ void ShellRenderer::drawIconTinted(const std::string &name, const RECT &box, Rgb
     alphaBlendDib(dstX, dstY, icon->width, icon->height, tinted.data(), 255);
 }
 
+void ShellRenderer::drawIconTintedRotated(const std::string &name, const RECT &box, Rgba tint,
+                                          int sizeDip, float angleRad, float opacity) {
+    if (!inFrame_) return;
+    const float cx = static_cast<float>(box.left + box.right) * 0.5f;
+    const float cy = static_cast<float>(box.top + box.bottom) * 0.5f;
+    const float w = static_cast<float>(scalePx(sizeDip));
+    const float h = static_cast<float>(scalePx(sizeDip));
+    const float alpha = std::clamp(static_cast<float>(tint.a) / 255.0f * opacity, 0.0f, 1.0f);
+    if (std::fabs(angleRad) < 1e-4f) {
+        drawIconTinted(name, box, tint, sizeDip, opacity);
+        return;
+    }
+    if (isDirect2D()) {
+        ID2D1Bitmap *bitmap = loadD2DIcon(name, "active", sizeDip);
+        if (!bitmap) return;
+        const D2D1_RECT_F dest = D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f,
+                                             cy + h * 0.5f);
+        brush_->SetColor(D2D1::ColorF(tint.r / 255.0f, tint.g / 255.0f, tint.b / 255.0f, alpha));
+        D2D1_MATRIX_3X2_F prev{};
+        renderTarget_->GetTransform(&prev);
+        // D2D1::Matrix3x2F::Rotation calls D2D1MakeRotateMatrix (d2d1.lib, which
+        // this exe does not link); build the same row-vector rotation around
+        // (cx, cy) inline.
+        const float c = std::cos(angleRad);
+        const float s = std::sin(angleRad);
+        const D2D1::Matrix3x2F rotation(c, s, -s, c, cx - cx * c + cy * s,
+                                        cy - cx * s - cy * c);
+        renderTarget_->SetTransform(rotation * prev);
+        const D2D1_ANTIALIAS_MODE prevAa = renderTarget_->GetAntialiasMode();
+        renderTarget_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        renderTarget_->FillOpacityMask(bitmap, brush_, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dest);
+        renderTarget_->SetAntialiasMode(prevAa);
+        renderTarget_->SetTransform(prev);
+        return;
+    }
+    const GdiIconEntry *icon = loadGdiIcon(name, "active", sizeDip);
+    if (!icon || icon->alpha.empty()) return;
+    const int iw = icon->width;
+    const int ih = icon->height;
+    const float icx = (static_cast<float>(iw) - 1.0f) * 0.5f;
+    const float icy = (static_cast<float>(ih) - 1.0f) * 0.5f;
+    const float c = std::cos(-angleRad);
+    const float s = std::sin(-angleRad);
+    std::vector<uint32_t> tinted(static_cast<size_t>(iw) * static_cast<size_t>(ih));
+    auto sample = [&](int px, int py) -> float {
+        if (px < 0 || py < 0 || px >= iw || py >= ih) return 0.0f;
+        return static_cast<float>(icon->alpha[static_cast<size_t>(py) * iw + px]) / 255.0f;
+    };
+    for (int y = 0; y < ih; ++y) {
+        for (int x = 0; x < iw; ++x) {
+            const float dx = static_cast<float>(x) - icx;
+            const float dy = static_cast<float>(y) - icy;
+            const float sx = icx + dx * c - dy * s;
+            const float sy = icy + dx * s + dy * c;
+            const int x0 = static_cast<int>(std::floor(sx));
+            const int y0 = static_cast<int>(std::floor(sy));
+            const float fx = sx - static_cast<float>(x0);
+            const float fy = sy - static_cast<float>(y0);
+            const float a = (sample(x0, y0) * (1.0f - fx) + sample(x0 + 1, y0) * fx) *
+                                (1.0f - fy) +
+                            (sample(x0, y0 + 1) * (1.0f - fx) + sample(x0 + 1, y0 + 1) * fx) * fy;
+            const int coverage =
+                static_cast<int>(std::lround(a * 255.0f * alpha));
+            tinted[static_cast<size_t>(y) * iw + x] = premulPixel(Rgba{tint.r, tint.g, tint.b, 255}, coverage);
+        }
+    }
+    const int dstX = static_cast<int>(std::lround(cx - iw * 0.5f));
+    const int dstY = static_cast<int>(std::lround(cy - ih * 0.5f));
+    alphaBlendDib(dstX, dstY, iw, ih, tinted.data(), 255);
+}
+
 void ShellRenderer::drawIconVariant(const std::string &name, const RECT &box,
                                     const std::string &variant, int sizeDip, float opacity) {
     if (!inFrame_) return;

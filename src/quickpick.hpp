@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,17 @@ public:
 
     // Called with the command id when the user accepts an entry.
     void setAcceptHandler(std::function<void(int)> handler);
+    // Multi-select quick pick (VS Code quickInput.canSelectMany = true, the
+    // history item reference picker): rows carry checkboxes, Space toggles the
+    // highlighted row, Enter accepts every checked entry. The handler receives
+    // the checked command ids in item order. Reset by hide(); call before show().
+    void setMultiSelect(bool enabled, const std::vector<int> &initiallyChecked = {});
+    void setMultiAcceptHandler(std::function<void(std::vector<int>)> handler);
+    // Called after a checkbox is newly checked, with the whole checked set; lets
+    // an exclusive entry (the history picker's "All"/"Auto") clear the rest.
+    void setMultiToggleHandler(std::function<void(int, std::set<int> &)> handler) {
+        multiToggleHandler_ = std::move(handler);
+    }
     // Called when the typed query changes (Quick Open switches between the
     // recently-opened list and workspace file results).
     void setQueryChangedHandler(std::function<void(const std::wstring &)> handler) {
@@ -80,6 +92,7 @@ private:
     void ensureSelectionVisible();
     void paint(HDC dc);
     void accept();
+    void toggleChecked(int command);
     int visibleRows() const;
     int rowAt(int y) const;
 
@@ -89,7 +102,11 @@ private:
     WNDPROC oldEditProc_ = nullptr;
     Theme theme_{};
     PaletteModel model_;
+    std::function<void(int, std::set<int> &)> multiToggleHandler_;
     std::function<void(int)> acceptHandler_;
+    std::function<void(std::vector<int>)> multiAcceptHandler_;
+    bool multiSelect_ = false;
+    std::set<int> checked_;
     std::function<void(std::wstring)> inputHandler_;
     std::function<void(const std::wstring &)> queryChangedHandler_;
     std::function<void()> closeHandler_;

@@ -21,6 +21,10 @@ public:
     // Loads `git log` for `repo`. Returns false when git failed, with `message`
     // holding the reason the sidebar then displays.
     bool load(const std::wstring &repo, std::wstring *message);
+    // Loads `git log` starting at `revs` (the history item reference filter's
+    // revisions; empty means HEAD). The revisions are kept for refresh/loadMore.
+    bool load(const std::wstring &repo, const std::vector<std::wstring> &revs,
+              std::wstring *message);
     // Re-reads the same repository, keeping the selected commit when it still exists.
     bool refresh();
     // Fetches the next page of commits and appends them to the graph.
@@ -30,6 +34,7 @@ public:
     bool hasMore() const { return hasMore_; }
 
     const std::wstring &repo() const { return repo_; }
+    const std::vector<std::wstring> &revs() const { return revs_; }
     const std::wstring &error() const { return error_; }
     const std::vector<GitCommit> &commits() const { return commits_; }
     const std::vector<GitGraphRow> &rows() const { return rows_; }
@@ -45,6 +50,7 @@ public:
 
 private:
     std::wstring repo_;
+    std::vector<std::wstring> revs_;
     std::wstring error_;
     std::vector<GitCommit> commits_;
     std::vector<GitGraphRow> rows_;

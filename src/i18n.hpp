@@ -733,6 +733,43 @@ enum class Str {
     SettingTerminalDefaultProfileDescription,
     SettingTerminalShellIntegrationLabel,
     SettingTerminalShellIntegrationDescription,
+    // Explorer EmptyView (VS Code 1.148.0 emptyView.ts / explorerViewlet.ts /
+    // ext:git viewsWelcome; see src/emptyview.hpp).
+    EmptyViewTitle,
+    EmptyViewNoFolderHelp,
+    EmptyViewNoFolderEditorsHelp,
+    EmptyViewOpenFolder,
+    EmptyViewAddFolder,
+    EmptyViewCloneRepositoryContent,
+    EmptyViewLearnMoreContent,
+    EmptyViewDotnetContent,
+    EmptyViewDotnetMissing,
+    EmptyViewDotnetPromptName,
+    EmptyViewDotnetCreating,
+    EmptyViewDotnetCreateFailed,
+    // SCM action button in-progress tooltips (actionButton.ts).
+    ScmCommittingChanges,
+    ScmSynchronizingChanges,
+    ScmPublishingBranch,
+    ScmPublishingBranchNoName,
+    // Source Control Graph title actions (scmHistoryViewPane.ts, git).
+    GraphRefsAll,
+    GraphRefsAuto,
+    GraphRefsItems,
+    GraphAllHistoryItemRefs,
+    GraphCurrentHistoryItemRef,
+    GraphRefsPlaceholder,
+    GraphCategoryBranches,
+    GraphCategoryRemoteBranches,
+    GraphCategoryTags,
+    GraphViewAsList,
+    GraphViewAsTree,
+    GraphNoRemotesToFetch,
+    GraphNoRemotesToPush,
+    GraphNoRemotesToPublish,
+    GraphGoToCurrentItem,
+    GraphRepositoryPicker,
+    GraphRefsPickerTitle,
     Count
 };
 

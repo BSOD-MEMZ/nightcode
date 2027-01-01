@@ -26,6 +26,12 @@ struct PaletteItem {
     // VS Code's toggle state buttons; the label stays clean so filtering is not
     // affected by the icon markup.
     std::string icon;
+    // Right-aligned description column (quick pick `description`, e.g. a ref's
+    // short hash). Not part of the match; the label alone is filtered.
+    std::wstring detail;
+    // Quick pick separator (`IQuickPickSeparator`): a non-selectable group header
+    // that carries its label in `text` and disappears while a filter is typed.
+    bool separator = false;
 };
 
 // Returns a score for matching `query` against `text`, or -1 when `query` is not

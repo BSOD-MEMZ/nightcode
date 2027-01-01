@@ -377,13 +377,48 @@ GitResult gitRemoveRemote(const std::wstring &repo, const std::wstring &name) {
 
 GitResult gitPush(const std::wstring &repo, bool setUpstream) {
     std::vector<std::wstring> args{L"push"};
-    if (setUpstream) args.push_back(L"--set-upstream");
+    if (setUpstream) {
+        // commands.ts publish -> pushTo(remotes[0].name, branchName, true):
+        // `git push --set-upstream <remote> <branch>`.
+        const std::wstring branch = gitCurrentBranch(repo);
+        const std::vector<std::wstring> remotes = gitRemotes(repo);
+        if (!branch.empty() && !remotes.empty()) {
+            std::wstring remote = remotes.front();
+            for (const auto &name : remotes) {
+                if (name == L"origin") {
+                    remote = name;
+                    break;
+                }
+            }
+            args.push_back(L"--set-upstream");
+            args.push_back(remote);
+            args.push_back(branch);
+        } else {
+            args.push_back(L"--set-upstream");
+        }
+    }
     // A push may wait for Git Credential Manager's browser sign-in, so this uses
     // the longest timeout of the module.
     return gitRun(repo, args, 300000);
 }
 
+GitResult gitPushTo(const std::wstring &repo, const std::wstring &remote,
+                    const std::wstring &branch, bool setUpstream) {
+    if (!validGitOperand(remote) || !validGitOperand(branch)) return localFailure();
+    std::vector<std::wstring> args{L"push"};
+    if (setUpstream) args.push_back(L"--set-upstream");
+    args.push_back(remote);
+    args.push_back(branch);
+    return gitRun(repo, args, 300000);
+}
+
 GitResult gitPull(const std::wstring &repo) { return gitRun(repo, {L"pull"}, 300000); }
+
+GitResult gitPullFrom(const std::wstring &repo, const std::wstring &remote,
+                      const std::wstring &branch) {
+    if (!validGitOperand(remote) || !validGitOperand(branch)) return localFailure();
+    return gitRun(repo, {L"pull", remote, branch}, 300000);
+}
 
 GitResult gitFetch(const std::wstring &repo) {
     return gitRun(repo, {L"fetch", L"--all", L"--prune"}, 300000);

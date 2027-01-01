@@ -69,6 +69,31 @@ int main() {
     check(model.results().empty(), "no match yields an empty list");
     check(model.selected() == nullptr, "empty list has no selection");
 
+    // Separator rows (quick pick groups, e.g. the history item reference
+    // picker): never selected, and hidden while a query filters the list.
+    nc::PaletteModel grouped;
+    std::vector<nc::PaletteItem> groupedItems(4);
+    groupedItems[0].command = 1;
+    groupedItems[0].text = L"All";
+    groupedItems[1].text = L"branches";
+    groupedItems[1].separator = true;
+    groupedItems[2].command = 2;
+    groupedItems[2].text = L"main";
+    groupedItems[3].command = 3;
+    groupedItems[3].text = L"dev";
+    grouped.setItems(groupedItems);
+    check(grouped.results().size() == 4, "empty query keeps separator rows");
+    grouped.moveSelection(1);
+    check(grouped.selected() != nullptr && grouped.selected()->command == 2,
+          "selection skips separator rows");
+    grouped.moveSelection(2);
+    check(grouped.selected() != nullptr && grouped.selected()->command == 1,
+          "selection wraps past a separator");
+    grouped.setQuery(L"ma");
+    check(grouped.results().size() == 1 && grouped.selected() != nullptr &&
+              grouped.selected()->command == 2,
+          "separators are hidden while filtering");
+
     if (failures == 0) {
         std::printf("all palette tests passed\n");
         return 0;

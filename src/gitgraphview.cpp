@@ -22,8 +22,14 @@ std::wstring widenUtf8(const std::string &text) {
 }  // namespace
 
 bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
+    return load(repo, {}, message);
+}
+
+bool GitGraphView::load(const std::wstring &repo, const std::vector<std::wstring> &revs,
+                        std::wstring *message) {
     const std::wstring previousSelection = selectedHash();
     repo_ = repo;
+    revs_ = revs;
     error_.clear();
     commits_.clear();
     rows_.clear();
@@ -38,7 +44,7 @@ bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
     }
 
     std::wstring error;
-    commits_ = gitLog(repo, kPageSize, &error);
+    commits_ = gitLog(repo, kPageSize, &error, 0, revs_);
     if (!error.empty()) {
         error_ = error;
         if (message) *message = error_;
@@ -74,7 +80,7 @@ bool GitGraphView::load(const std::wstring &repo, std::wstring *message) {
 }
 
 bool GitGraphView::refresh() {
-    return load(repo_, nullptr);
+    return load(repo_, revs_, nullptr);
 }
 
 bool GitGraphView::appendPage(std::vector<GitCommit> page) {
@@ -108,7 +114,7 @@ bool GitGraphView::appendPage(std::vector<GitCommit> page) {
 bool GitGraphView::loadMore() {
     if (repo_.empty() || !hasMore_) return false;
     std::wstring error;
-    auto page = gitLog(repo_, kPageSize, &error, static_cast<int>(commits_.size()));
+    auto page = gitLog(repo_, kPageSize, &error, static_cast<int>(commits_.size()), revs_);
     if (!error.empty()) {
         error_ = error;
         return false;

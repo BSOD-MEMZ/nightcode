@@ -156,7 +156,7 @@ rename、format document、diagnostics、HTML/XML 标签补全。缺的都是 VS
 
 | VS Code 能力 | NightCode 现状 | 差距 | 优先级 |
 |---|---|---|---|
-| Source Control Graph | 已有（侧边栏只读），下面新增了 SCM 变更/提交区；点击提交打开多文件 diff 页（文件列表 + 逐文件 diff），悬停显示提交详情 | 没有仓库选择、引用过滤、可展开的提交文件树、hover 操作、Outdated 徽章 | P2 |
+| Source Control Graph | 已有（侧边栏只读），下面新增了 SCM 变更/提交区；点击提交打开多文件 diff 页（文件列表 + 逐文件 diff），悬停显示提交详情。标题栏已补齐 `SCMHistoryTitle` 工具条：仓库选择（多仓库时）、引用筛选（多选，All/Auto/分支/远程分支/标签，`git log … revs` 过滤）、转到当前项、Fetch From All Remotes、Pull/Push 当前引用、Publish Branch、刷新、溢出 `…`（尾部动作 + View as List/Tree） | 没有列表布局的实际绘制（仅记录模式）、Auto 过滤缺 base ref（merge base）、可展开的提交文件树、行 hover 操作、Outdated 徽章 | P2 |
 | 暂存 / 取消暂存 / 提交框 / 提交 | **已有**：侧边栏 SCM 视图的输入框 + Commit 按钮，逐文件与全部暂存/取消暂存，Ctrl+Enter 提交 | 输入框是普通 EDIT，没有引用补全 | — |
 | 更改列表与 diff 编辑器 | **已有**：Staged Changes / Changes 两组 + 并排只读 diff 编辑器（行背景、词级高亮、同步滚动） | 没有忽略空白、逐文件折叠/跳转 | — |
 | 分支操作、stash、同步、blame | **分支切换 / 推送 / 拉取已有**（凭据交给 Git Credential Manager） | 没有 stash、blame、冲突解决 UI | P2 |

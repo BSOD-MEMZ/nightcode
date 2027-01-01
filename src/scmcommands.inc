@@ -357,12 +357,15 @@ void run(int command) {
         const std::wstring repo = g_gitGraph.repo();
         if (repo.empty() || !g_gitGraph.hasMore()) return;
         const int skip = static_cast<int>(g_gitGraph.commits().size());
-        std::thread([repo, skip] {
+        // The next page must come from the same ref filter as the rows already
+        // loaded, otherwise "Load More" jumps to the whole repository history.
+        std::vector<std::wstring> revs = g_gitGraph.revs();
+        std::thread([repo, skip, revs = std::move(revs)] {
             std::wstring error;
-            auto page = nc::gitLog(repo, 300, &error, skip);
-            postToUiThread([repo, error = std::move(error), page = std::move(page)]() mutable {
+            auto page = nc::gitLog(repo, 300, &error, skip, revs);
+            postToUiThread([repo, revs, error = std::move(error), page = std::move(page)]() mutable {
                 if (!error.empty()) return notify(InfobarSeverity::Error, error);
-                if (g_gitGraph.repo() != repo) return;
+                if (g_gitGraph.repo() != repo || g_gitGraph.revs() != revs) return;
                 if (g_gitGraph.appendPage(std::move(page))) {
                     InvalidateRect(g_main, nullptr, FALSE);
                 }

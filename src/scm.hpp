@@ -76,10 +76,17 @@ GitResult gitSetRemoteUrl(const std::wstring &repo, const std::wstring &name, co
 GitResult gitRenameRemote(const std::wstring &repo, const std::wstring &name, const std::wstring &newName);
 GitResult gitRemoveRemote(const std::wstring &repo, const std::wstring &name);
 
-// `git push`; `setUpstream` adds `--set-upstream origin <branch>` for a branch that
-// has no upstream yet (VS Code's "Publish Branch").
+// `git push`; `setUpstream` adds `--set-upstream <remote> <branch>` for a branch
+// that has no upstream yet (VS Code's "Publish Branch", commands.ts publish).
 GitResult gitPush(const std::wstring &repo, bool setUpstream);
+// `git push [--set-upstream] <remote> <branch>` (commands.ts pushTo; the graph's
+// publish with the picked remote and the `origin` shortcut use this form).
+GitResult gitPushTo(const std::wstring &repo, const std::wstring &remote,
+                    const std::wstring &branch, bool setUpstream);
 GitResult gitPull(const std::wstring &repo);
+// `git pull <remote> <branch>` (commands.ts git.pullRef -> repository.pullFrom).
+GitResult gitPullFrom(const std::wstring &repo, const std::wstring &remote,
+                      const std::wstring &branch);
 // `git fetch --all --prune`
 GitResult gitFetch(const std::wstring &repo);
 

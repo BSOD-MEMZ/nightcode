@@ -145,6 +145,17 @@ void CommandPalette::setAcceptHandler(std::function<void(int)> handler) {
     acceptHandler_ = std::move(handler);
 }
 
+void CommandPalette::setMultiSelect(bool enabled, const std::vector<int> &initiallyChecked) {
+    multiSelect_ = enabled;
+    checked_.clear();
+    if (enabled) checked_.insert(initiallyChecked.begin(), initiallyChecked.end());
+    if (!enabled) multiAcceptHandler_ = {};
+}
+
+void CommandPalette::setMultiAcceptHandler(std::function<void(std::vector<int>)> handler) {
+    multiAcceptHandler_ = std::move(handler);
+}
+
 void CommandPalette::setCloseHandler(std::function<void()> handler) {
     closeHandler_ = std::move(handler);
 }
@@ -180,7 +191,21 @@ void CommandPalette::hide() {
     ShowWindow(window_, SW_HIDE);
     if (inputHandler_ && edit_) SetWindowTextW(edit_, L"");
     inputHandler_ = {};
+    multiSelect_ = false;
+    checked_.clear();
+    multiAcceptHandler_ = {};
+    multiToggleHandler_ = {};
     if (owner_) SetForegroundWindow(owner_);
+}
+
+void CommandPalette::toggleChecked(int command) {
+    const bool wasChecked = checked_.count(command) != 0;
+    if (wasChecked) checked_.erase(command);
+    else checked_.insert(command);
+    // A newly checked entry may be exclusive (the graph history picker's
+    // All/Auto entries clear the other checks, and checking a ref clears them).
+    if (!wasChecked && multiToggleHandler_) multiToggleHandler_(command, checked_);
+    InvalidateRect(window_, nullptr, FALSE);
 }
 
 void CommandPalette::cycle(int delta) {
@@ -298,6 +323,16 @@ void CommandPalette::accept() {
         submit(std::move(text));
         return;
     }
+    if (multiSelect_) {
+        // QuickPick multi-select: Enter accepts the checked rows; with nothing
+        // checked it dismisses the picker (HistoryItemRefPicker onDidAccept
+        // resolves undefined for an empty selection).
+        std::vector<int> commands(checked_.begin(), checked_.end());
+        auto handler = std::move(multiAcceptHandler_);
+        hide();
+        if (!commands.empty() && handler) handler(std::move(commands));
+        return;
+    }
     const PaletteItem *item = model_.selected();
     const int command = item ? item->command : 0;
     hide();
@@ -407,6 +442,18 @@ void CommandPalette::paint(HDC dc) {
             RECT row{rowLeft, listTop + i * rowHeight, rowRight,
                      listTop + (i + 1) * rowHeight};
             const bool selected = index == model_.selection();
+            if (item.separator) {
+                // IQuickPickSeparator: a non-interactive group header in
+                // descriptionForeground.
+                RECT label{row.left + px(kInputListPadDip), row.top,
+                           row.right - px(kInputListPadDip), row.bottom};
+                HGDIOBJ previous = SelectObject(target, smallFont_ ? smallFont_ : uiFont_);
+                SetTextColor(target, toColor(theme_.descriptionForeground));
+                DrawTextW(target, item.text.c_str(), -1, &label,
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(target, previous);
+                continue;
+            }
             if (selected) {
                 HBRUSH brush = CreateSolidBrush(toColor(theme_.listActiveSelectionBackground));
                 HGDIOBJ old = SelectObject(target, brush);
@@ -438,9 +485,44 @@ void CommandPalette::paint(HDC dc) {
                                       &shortcutSize);
                 shortcutReserve = shortcutSize.cx + px(16);
             }
+            // Right-aligned description column (`IQuickPickItem.description`).
+            int detailReserve = 0;
+            if (!item.detail.empty()) {
+                SIZE detailSize{};
+                HGDIOBJ previous = SelectObject(target, smallFont_ ? smallFont_ : uiFont_);
+                GetTextExtentPoint32W(target, item.detail.c_str(),
+                                      static_cast<int>(item.detail.size()), &detailSize);
+                SelectObject(target, previous);
+                detailReserve = detailSize.cx + px(16);
+            }
             // .quick-input-list .quick-input-list-entry { padding: 0 6px }
-            RECT label{row.left + px(kInputListPadDip), row.top,
-                       row.right - px(kInputListPadDip) - shortcutReserve, row.bottom};
+            int checkReserve = 0;
+            if (multiSelect_) {
+                // canSelectMany: a 16 px checkbox before the entry
+                // (monaco-checkbox) doubles as the icon-less marker.
+                checkReserve = px(16) + px(6);
+                const int x = row.left + px(kInputListPadDip);
+                RECT box{x, row.top + (rowHeight - px(16)) / 2, x + px(16),
+                         row.top + (rowHeight + px(16)) / 2};
+                if (checked_.count(item.command) != 0) {
+                    drawAssetIcon(target, assetDir_, "check", selected ? "active" : "normal", box,
+                                  16, dpi_);
+                } else {
+                    const int inset = px(3);
+                    RECT outline{box.left + inset, box.top + inset, box.right - inset,
+                                 box.bottom - inset};
+                    HPEN pen = CreatePen(PS_SOLID, 1, toColor(theme_.descriptionForeground));
+                    HGDIOBJ oldP = SelectObject(target, pen);
+                    HGDIOBJ oldB = SelectObject(target, GetStockObject(NULL_BRUSH));
+                    Rectangle(target, outline.left, outline.top, outline.right, outline.bottom);
+                    SelectObject(target, oldB);
+                    SelectObject(target, oldP);
+                    DeleteObject(pen);
+                }
+            }
+            RECT label{row.left + px(kInputListPadDip) + checkReserve, row.top,
+                       row.right - px(kInputListPadDip) - shortcutReserve - detailReserve,
+                       row.bottom};
             if (!item.icon.empty()) {
                 // Asset icon (e.g. VS Code's eye / check buttons on a quick pick
                 // entry), then the label starts after it.
@@ -453,6 +535,16 @@ void CommandPalette::paint(HDC dc) {
             }
             DrawTextW(target, item.text.empty() ? T(item.label) : item.text.c_str(), -1, &label,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+            if (detailReserve > 0) {
+                HGDIOBJ previous = SelectObject(target, smallFont_ ? smallFont_ : uiFont_);
+                SetTextColor(target, toColor(theme_.descriptionForeground));
+                RECT detail{row.left, row.top,
+                            row.right - px(kInputListPadDip) - shortcutReserve, row.bottom};
+                DrawTextW(target, item.detail.c_str(), -1, &detail,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(target, previous);
+            }
 
             if (hasShortcut) {
                 SetTextColor(target, toColor(selected ? theme_.listActiveSelectionForeground
@@ -523,6 +615,16 @@ LRESULT CALLBACK CommandPalette::editProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             case VK_RETURN:
                 self->accept();
                 return 0;
+            case VK_SPACE:
+                if (self->multiSelect_) {
+                    // Space toggles the highlighted row's checkbox instead of
+                    // typing a space into the filter.
+                    if (const PaletteItem *item = self->model_.selected()) {
+                        if (!item->separator) self->toggleChecked(item->command);
+                    }
+                    return 0;
+                }
+                break;
             case VK_ESCAPE:
                 self->hide();
                 if (self->closeHandler_) self->closeHandler_();
@@ -574,7 +676,13 @@ LRESULT CommandPalette::handle(UINT msg, WPARAM wParam, LPARAM lParam) {
             const int row = rowAt(GET_Y_LPARAM(lParam));
             if (row >= 0) {
                 model_.setSelection(row);
-                accept();
+                if (multiSelect_) {
+                    if (const PaletteItem *item = model_.selected()) {
+                        if (!item->separator) toggleChecked(item->command);
+                    }
+                } else {
+                    accept();
+                }
             }
             return 0;
         }

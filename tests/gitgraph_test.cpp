@@ -2,9 +2,12 @@
 //
 // No repository is spawned: assignLanes() is a pure function over the parsed log,
 // so the tests describe histories directly.
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
+
+#include <windows.h>
 
 #include "gitgraph.hpp"
 
@@ -138,6 +141,51 @@ int main() {
     check(!remoteLanes[0].current, "swimlanes: a remote tip is not HEAD");
     check(remoteLanes[0].output[0].color == nc::kLaneColorRemote,
           "swimlanes: a remote ref colours its lane purple");
+
+    // Repository scan (model.ts traverseWorkspaceFolder): folders with `.git`
+    // become repositories, ignored folder names are not visited.
+    {
+        wchar_t tempPath[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tempPath);
+        const std::wstring root = std::wstring(tempPath) + L"nightcode-scan-test";
+        RemoveDirectoryW(root.c_str());
+        const auto makeDir = [](const std::wstring &path) {
+            CreateDirectoryW(path.c_str(), nullptr);
+        };
+        const auto makeGitDir = [&](const std::wstring &path) {
+            makeDir(path);
+            makeDir(path + L"\\.git");
+        };
+        makeDir(root);
+        makeGitDir(root + L"\\repo-a");
+        makeDir(root + L"\\plain");
+        makeGitDir(root + L"\\node_modules");
+        makeDir(root + L"\\node_modules\\nested");
+        makeDir(root + L"\\node_modules\\nested\\.git");
+
+        std::vector<std::wstring> repos = nc::gitScanRepositories(root, 1, {L"node_modules"});
+        check(repos.size() == 1 &&
+                  repos[0].find(L"repo-a") != std::wstring::npos,
+              "scan: a direct child with .git is a repository");
+        check(std::find(repos.begin(), repos.end(),
+                        root + L"\\node_modules\\nested") == repos.end(),
+              "scan: ignored folders are not descended into");
+
+        makeDir(root + L"\\.git");
+        repos = nc::gitScanRepositories(root, 1, {L"node_modules"});
+        check(repos.size() == 2 && repos[0] == root,
+              "scan: the workspace folder itself is listed first");
+
+        RemoveDirectoryW((root + L"\\.git").c_str());
+        RemoveDirectoryW((root + L"\\node_modules\\nested\\.git").c_str());
+        RemoveDirectoryW((root + L"\\node_modules\\nested").c_str());
+        RemoveDirectoryW((root + L"\\node_modules\\.git").c_str());
+        RemoveDirectoryW((root + L"\\node_modules").c_str());
+        RemoveDirectoryW((root + L"\\plain").c_str());
+        RemoveDirectoryW((root + L"\\repo-a\\.git").c_str());
+        RemoveDirectoryW((root + L"\\repo-a").c_str());
+        RemoveDirectoryW(root.c_str());
+    }
 
     // Pagination via skip parameter against the current repository (if it has >= 4 commits).
     {

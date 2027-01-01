@@ -2747,6 +2747,140 @@ constexpr Entry kStrings[] = {
      L"自动将 shell 集成脚本注入终端。",
      L"自動將 Shell 整合指令碼插入終端機。",
      L"シェル統合スクリプトをターミナルに自動的に挿入します。"}, // SettingTerminalShellIntegrationDescription
+    // Explorer EmptyView (emptyView.ts "No Folder Opened" + explorerViewlet.ts
+    // noFolderHelp / noFolderButEditorsHelp, 1.148.0).
+    {L"No Folder Opened",
+     L"无打开的文件夹",
+     L"沒有開啟的資料夾",
+     L"フォルダーが開かれていません"}, // EmptyViewTitle
+    {L"You have not yet opened a folder.\n{0}",
+     L"尚未打开文件夹。\r\n{0}",
+     L"尚未開啟資料夾。\r\n{0}",
+     L"フォルダーはまだ開かれていません。\n{0}"}, // EmptyNoFolderHelp
+    {L"You have not yet opened a folder.\n{0}\nOpening a folder will close all currently open editors. To keep them open, {1} instead.",
+     L"尚未打开文件夹。\r\n{0}\r\n打开文件夹将关闭所有当前打开的编辑器。要使其保持打开状态，请改为 {1}。",
+     L"尚未開啟資料夾。\r\n{0}\r\n開啟資料夾會關閉所有目前開啟的編輯器。若要讓它們保持開啟，請改為 {1}。",
+     L"フォルダーはまだ開かれていません。\n{0}\nフォルダーを開くと、現在開いているすべてのエディターが閉じられます。開いたままにするには、代わりに {1} を行ってください。"}, // EmptyNoFolderEditorsHelp
+    {L"Open Folder",
+     L"打开文件夹",
+     L"開啟資料夾",
+     L"フォルダーを開く"}, // EmptyOpenFolder
+    {L"add a folder",
+     L"添加文件夹",
+     L"新增資料夾",
+     L"フォルダーの追加"}, // EmptyAddFolder
+    {L"You can clone a repository locally.\n[Clone Repository](command:git.clone 'Clone a repository once the Git extension has activated')",
+     L"可以在本地克隆仓库。\r\n[克隆仓库](command:git.clone '启用 Git 扩展后立即克隆仓库')",
+     L"您可以在本機複製存放庫。\r\n[複製存放庫](command:git.clone '啟用 Git 擴充功能後立即複製存放庫')",
+     L"リポジトリをローカルに複製できます。\n[リポジトリの複製](command:git.clone 'Git 拡張機能がアクティブになったらリポジトリを複製します')"}, // EmptyCloneRepositoryContent
+    {L"To learn more about how to use Git and source control in VS Code [read our docs](https://aka.ms/vscode-scm).",
+     L"若要详细了解如何在 VS Code 中使用 Git 和源代码管理[参阅我们的文档](https://aka.ms/vscode-scm)。",
+     L"若要深入了解如何在 VS Code 中使用 Git 和原始檔控制，[請參閱我們的文件](https://aka.ms/vscode-scm)。",
+     L"VS Code での Git とソース管理の使用方法の詳細については、[ドキュメント](https://aka.ms/vscode-scm)をご覧ください。"}, // EmptyLearnMoreContent
+    {L"You can [open a folder containing a .NET project or solution](command:vscode.openFolder), or create a new .NET project.\n[Create .NET Project](command:csdevkit.addNewProject)",
+     L"可以[打开包含 .NET 项目或解决方案的文件夹](command:vscode.openFolder)，或创建新的 .NET 项目。\r\n[创建 .NET 项目](command:csdevkit.addNewProject)",
+     L"您可以[開啟包含 .NET 專案或解決方案的資料夾](command:vscode.openFolder)，或建立新的 .NET 專案。\r\n[建立 .NET 專案](command:csdevkit.addNewProject)",
+     L".NET プロジェクトまたはソリューションを含むフォルダーを[開く](command:vscode.openFolder)か、新しい .NET プロジェクトを作成できます。\n[.NET プロジェクトの作成](command:csdevkit.addNewProject)"}, // EmptyDotnetContent
+    {L"Creating a .NET project requires the .NET SDK (dotnet) and the C# DevKit extension.",
+     L"创建 .NET 项目需要 .NET SDK (dotnet) 和 C# DevKit 扩展。",
+     L"建立 .NET 專案需要 .NET SDK (dotnet) 和 C# DevKit 擴充功能。",
+     L".NET プロジェクトを作成するには .NET SDK (dotnet) と C# DevKit 拡張機能が必要です。"}, // EmptyDotnetMissing
+    {L"Project name",
+     L"项目名称",
+     L"專案名稱",
+     L"プロジェクト名"}, // EmptyDotnetPromptName
+    {L"Creating .NET project...",
+     L"正在创建 .NET 项目...",
+     L"正在建立 .NET 專案...",
+     L".NET プロジェクトを作成しています..."}, // EmptyDotnetCreating
+    {L"Could not create the .NET project.",
+     L"无法创建 .NET 项目。",
+     L"無法建立 .NET 專案。",
+     L".NET プロジェクトを作成できませんでした。"}, // EmptyDotnetCreateFailed
+    {L"Committing Changes...",
+     L"正在提交更改...",
+     L"正在認可變更...",
+     L"変更をコミットしています..."}, // ScmCommittingChanges
+    {L"Synchronizing Changes...",
+     L"正在同步更改...",
+     L"正在同步變更...",
+     L"変更を同期しています..."}, // ScmSynchronizingChanges
+    {L"Publishing Branch \"{0}\"...",
+     L"正在发布分支“{0}”...",
+     L"正在發佈分支「{0}」...",
+     L"ブランチ \"{0}\" を発行しています..."}, // ScmPublishingBranch
+    {L"Publishing Branch...",
+     L"正在发布分支...",
+     L"正在發佈分支...",
+     L"ブランチを発行しています..."}, // ScmPublishingBranchNoName
+    {L"All",
+     L"全部",
+     L"全部",
+     L"すべて"}, // GraphRefsAll
+    {L"Auto",
+     L"自动",
+     L"自動",
+     L"自動"}, // GraphRefsAuto
+    {L"{0} Items",
+     L"{0} 项",
+     L"{0} 項",
+     L"{0} 項目"}, // GraphRefsItems
+    {L"All history item references",
+     L"所有历史项引用",
+     L"所有歷程項目參照",
+     L"すべての履歴項目参照"}, // GraphAllHistoryItemRefs
+    {L"Current history item reference(s)",
+     L"当前历史项引用",
+     L"目前歷程項目參照",
+     L"現在の履歴項目参照"}, // GraphCurrentHistoryItemRef
+    {L"Select one/more history item references to view, type to filter",
+     L"选择一个或多个要查看的历史项引用，键入以过滤",
+     L"選取一或多個要檢視的歷程項目參照，輸入以篩選",
+     L"表示する履歴項目参照を 1 つ以上選択し、入力して絞り込む"}, // GraphRefsPlaceholder
+    {L"branches",
+     L"分支",
+     L"分支",
+     L"ブランチ"}, // GraphCategoryBranches
+    {L"remote branches",
+     L"远程分支",
+     L"遠端分支",
+     L"リモート ブランチ"}, // GraphCategoryRemoteBranches
+    {L"tags",
+     L"标签",
+     L"標籤",
+     L"タグ"}, // GraphCategoryTags
+    {L"View as List",
+     L"以列表查看",
+     L"以清單檢視",
+     L"リストとして表示"}, // GraphViewAsList
+    {L"View as Tree",
+     L"以树状查看",
+     L"以樹狀檢視",
+     L"ツリーとして表示"}, // GraphViewAsTree
+    {L"This repository has no remotes configured to fetch from.",
+     L"此仓库未配置可用于提取的远程。",
+     L"此存放庫未設定可用於擷取的遠端。",
+     L"このリポジトリにはフェッチ元のリモートが構成されていません。"}, // GraphNoRemotesToFetch
+    {L"Your repository has no remotes configured to push to.",
+     L"您的仓库未配置可用于推送的远程。",
+     L"您的存放庫未設定可用於推送的遠端。",
+     L"リポジトリにはプッシュ先のリモートが構成されていません。"}, // GraphNoRemotesToPush
+    {L"Your repository has no remotes configured to publish to.",
+     L"您的仓库未配置可用于发布的远程。",
+     L"您的存放庫未設定可用於發佈的遠端。",
+     L"リポジトリには発行先のリモートが構成されていません。"}, // GraphNoRemotesToPublish
+    {L"Go to Current History Item",
+     L"转到当前历史记录项",
+     L"移至目前的歷程記錄項目",
+     L"現在の履歴項目へ移動"}, // GraphGoToCurrentItem
+    {L"Repository Picker",
+     L"存储库选择器",
+     L"存放庫選擇器",
+     L"リポジトリの選択"}, // GraphRepositoryPicker
+    {L"History Item Reference Picker",
+     L"历史记录项引用选择器",
+     L"歷程記錄項目參考選擇器",
+     L"履歴項目参照の選択"}, // GraphRefsPickerTitle
 };
 
 Language g_language = Language::English;

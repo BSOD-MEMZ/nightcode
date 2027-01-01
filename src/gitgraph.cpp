@@ -207,17 +207,143 @@ std::vector<GitCommit> parseGitLog(const std::string &text) {
 }
 
 std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error,
-                              int skip) {
+                              int skip, const std::vector<std::wstring> &revs) {
     std::vector<GitCommit> commits;
     std::wstring args = L"log --topo-order -n " + std::to_wstring(count);
     if (skip > 0) args += L" --skip=" + std::to_wstring(skip);
     args += L" --pretty=format:";
     args += kGitLogPrettyFormat;
+    // The graph's reference filter hands `git log` its starting revisions
+    // (scmHistoryViewPane.ts _resolveHistoryItemFilter passes ref.revision to
+    // provideHistoryItems). Only hex object ids are accepted, so no ref name can
+    // be read as a cmd.exe metacharacter or an option.
+    for (const std::wstring &rev : revs) {
+        if (rev.size() < 4 || rev.size() > 64 ||
+            rev.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos) {
+            continue;
+        }
+        args += L" " + rev;
+    }
     std::string text;
     if (!runGit(repo, args, &text, error)) return commits;
     commits = parseGitLog(text);
     assignLanes(commits);
     return commits;
+}
+
+std::vector<GitRef> gitListRefs(const std::wstring &repo, std::wstring *error) {
+    std::vector<GitRef> refs;
+    std::string text;
+    if (!runGit(repo,
+                L"for-each-ref --format=\"%(refname)%09%(objectname)%09%(HEAD)\" refs/heads "
+                L"refs/remotes refs/tags",
+                &text, error)) {
+        return refs;
+    }
+    std::vector<GitRef> branches;
+    std::vector<GitRef> remotes;
+    std::vector<GitRef> tags;
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const size_t tab1 = line.find('\t');
+        if (tab1 == std::string::npos) continue;
+        const size_t tab2 = line.find('\t', tab1 + 1);
+        const std::string id = line.substr(0, tab1);
+        const std::string hash = line.substr(tab1 + 1, tab2 == std::string::npos
+                                                       ? std::string::npos
+                                                       : tab2 - tab1 - 1);
+        const bool head = tab2 != std::string::npos && tab2 + 1 < line.size() &&
+                          line[tab2 + 1] == '*';
+        if (hash.empty()) continue;
+        const auto toWide = [](const std::string &utf8) {
+            if (utf8.empty()) return std::wstring();
+            const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                                   static_cast<int>(utf8.size()), nullptr, 0);
+            std::wstring wide(static_cast<size_t>(needed), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
+                                wide.data(), needed);
+            return wide;
+        };
+        GitRef ref;
+        ref.id = toWide(id);
+        ref.revision = toWide(hash);
+        if (id.rfind("refs/heads/", 0) == 0) {
+            ref.kind = 0;
+            ref.name = toWide(id.substr(11));
+            ref.current = head;
+            branches.push_back(std::move(ref));
+        } else if (id.rfind("refs/remotes/", 0) == 0) {
+            const std::string name = id.substr(13);
+            // origin/HEAD is a symbolic alias, not a reference the picker lists.
+            if (name.find("/HEAD") == name.size() - 5) continue;
+            ref.kind = 1;
+            ref.name = toWide(name);
+            remotes.push_back(std::move(ref));
+        } else if (id.rfind("refs/tags/", 0) == 0) {
+            ref.kind = 2;
+            ref.name = toWide(id.substr(10));
+            tags.push_back(std::move(ref));
+        }
+    }
+    refs.reserve(branches.size() + remotes.size() + tags.size());
+    for (auto &ref : branches) refs.push_back(std::move(ref));
+    for (auto &ref : remotes) refs.push_back(std::move(ref));
+    for (auto &ref : tags) refs.push_back(std::move(ref));
+    return refs;
+}
+
+std::vector<std::wstring> gitScanRepositories(const std::wstring &root, int maxDepth,
+                                              const std::vector<std::wstring> &ignoredFolders) {
+    std::vector<std::wstring> repositories;
+    if (root.empty()) return repositories;
+    auto hasDotGit = [](const std::wstring &dir) {
+        const std::wstring dotGit = dir + L"\\.git";
+        return GetFileAttributesW(dotGit.c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+    auto ignored = [&ignoredFolders](const std::wstring &name) {
+        for (const auto &folder : ignoredFolders) {
+            if (_wcsicmp(folder.c_str(), name.c_str()) == 0) return true;
+        }
+        return false;
+    };
+    struct Pending {
+        std::wstring path;
+        int depth = 0;
+    };
+    std::vector<Pending> queue;
+    auto trimmed = root;
+    while (trimmed.size() > 3 && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
+        trimmed.pop_back();
+    }
+    if (hasDotGit(trimmed)) repositories.push_back(trimmed);
+    queue.push_back({trimmed, 0});
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const Pending current = queue[head];
+        if (!(current.depth < maxDepth || maxDepth == -1)) continue;
+        WIN32_FIND_DATAW entry{};
+        const std::wstring pattern = current.path + L"\\*";
+        HANDLE find = FindFirstFileW(pattern.c_str(), &entry);
+        if (find == INVALID_HANDLE_VALUE) continue;
+        std::vector<std::wstring> children;
+        do {
+            if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0) {
+                continue;
+            }
+            if (wcscmp(entry.cFileName, L".git") == 0) continue;
+            if (ignored(entry.cFileName)) continue;
+            children.push_back(current.path + L"\\" + entry.cFileName);
+        } while (FindNextFileW(find, &entry));
+        FindClose(find);
+        std::sort(children.begin(), children.end());
+        for (const auto &child : children) {
+            if (hasDotGit(child)) repositories.push_back(child);
+            queue.push_back({child, current.depth + 1});
+        }
+    }
+    return repositories;
 }
 
 GitCommitStats gitCommitStats(const std::wstring &repo, const std::string &hash) {

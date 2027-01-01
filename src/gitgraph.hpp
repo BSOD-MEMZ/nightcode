@@ -99,7 +99,7 @@ inline constexpr wchar_t kGitLogPrettyFormat[] =
 std::vector<GitCommit> parseGitLog(const std::string &text);
 
 std::vector<GitCommit> gitLog(const std::wstring &repo, int count, std::wstring *error,
-                              int skip = 0);
+                              int skip = 0, const std::vector<std::wstring> &revs = {});
 
 // `git show --numstat` for one commit, summed into the file/insertion/deletion
 // counts the history-item hover shows. Reads only numbers, so it is independent
@@ -138,5 +138,28 @@ bool isGitRepository(const std::wstring &dir);
 
 // The repository root for `dir`, or empty when there is none.
 std::wstring gitRepositoryRoot(const std::wstring &dir);
+
+// One entry of the Source Control Graph's history item reference picker
+// (historyProvider.ts provideHistoryItemRefs / toSourceControlHistoryItemRef).
+struct GitRef {
+    std::wstring id;        // refs/heads/main, refs/remotes/origin/main, refs/tags/v1
+    std::wstring name;      // main, origin/main, v1
+    std::wstring revision;  // object hash the ref points at
+    int kind = 0;           // 0 local branch, 1 remote branch, 2 tag
+    bool current = false;   // HEAD points at this branch
+};
+
+// Lists local branches, remote branches and tags in that order (the grouping
+// provideHistoryItemRefs returns), alphabetical within each group.
+std::vector<GitRef> gitListRefs(const std::wstring &repo, std::wstring *error = nullptr);
+
+// model.ts scanWorkspaceFolders / traverseWorkspaceFolder: breadth-first walk of
+// `root` down to `maxDepth` (default 1, -1 unlimited), skipping `.git` and the
+// ignored folder names (git.repositoryScanIgnoredFolders defaults to
+// ["node_modules"]). Every folder that is a repository root (has a `.git`
+// directory or file) is returned, the workspace folder itself first.
+std::vector<std::wstring> gitScanRepositories(
+    const std::wstring &root, int maxDepth = 1,
+    const std::vector<std::wstring> &ignoredFolders = std::vector<std::wstring>{L"node_modules"});
 
 }  // namespace nc
