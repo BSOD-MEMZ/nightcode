@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include <functional>
+#include <memory>
 #include <utility>
 #include <string>
 #include <vector>
@@ -112,6 +113,11 @@ private:
         RECT actions[4]{};  // copy, thumbs up, thumbs down, regenerate
         bool showFooter = false;
         std::vector<ChatCodeBlockHit> code;
+        // One parsed markdown document per message (and one for its reasoning
+        // part). Without these a scroll frame re-parsed every visible message's
+        // markdown again, which dominated painting a long conversation.
+        std::shared_ptr<ChatMarkdownCache> textCache;
+        std::shared_ptr<ChatMarkdownCache> reasoningCache;
         // The collapsible reasoning part (VS Code `.chat-used-context`): a 22 px
         // header row plus, when expanded, a 1 px-bordered body. `reasoningButton`
         // is the fit-content header button, computed with a real DC during
@@ -148,7 +154,8 @@ private:
     void relayoutMessages();
     // Measures one message at cumulative offset y; the full rebuild and the
     // streaming fast path share it, so both produce identical geometry.
-    MessageLayout measureMessage(size_t index, HDC dc, int y) const;
+    MessageLayout measureMessage(size_t index, HDC dc, int y,
+                                 const MessageLayout *reuse = nullptr) const;
     // Re-measures only the last message, reusing the cached layouts before it.
     void relayoutStreamingMessage();
     // Shared tail of drainAi: throttled relayout, stick-to-bottom, repaint.

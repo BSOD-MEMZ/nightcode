@@ -24,6 +24,13 @@ namespace {
 
 namespace fs = std::filesystem;
 
+std::shared_ptr<ChatMarkdownCache> makeMarkdownCache() {
+    return std::shared_ptr<ChatMarkdownCache>(
+        createChatMarkdownCache(), [](ChatMarkdownCache *cache) {
+            if (cache) destroyChatMarkdownCache(cache);
+        });
+}
+
 // The session directory lives in ChatSessionStore (chatsessions.cpp): the same
 // AppData-then-exe-directory fallback, plus ordering and deletion, unit tested.
 // The panel still reads and writes the file bodies itself, because the JSON keeps
@@ -748,12 +755,17 @@ void ChatPanel::layout() {
 }
 
 void ChatPanel::relayoutMessages() {
+    // Keep the previous layouts (and thus their parsed-markdown caches) while
+    // rebuilding, so a resize or a new message does not throw away every
+    // document the next scroll frame would otherwise re-parse.
+    std::vector<MessageLayout> previous = std::move(layouts_);
     layouts_.clear();
     if (!window_) return;
     HDC dc = GetDC(window_);
     int y = 0;
     for (size_t index = 0; index < messages_.size(); ++index) {
-        layouts_.push_back(measureMessage(index, dc, y));
+        const MessageLayout *reuse = index < previous.size() ? &previous[index] : nullptr;
+        layouts_.push_back(measureMessage(index, dc, y, reuse));
         y = layouts_.back().top + layouts_.back().height;
     }
     ReleaseDC(window_, dc);
@@ -762,10 +774,17 @@ void ChatPanel::relayoutMessages() {
 // Measures one message at cumulative offset y. The full rebuild
 // (relayoutMessages) and the streaming fast path (relayoutStreamingMessage)
 // share this body, so both produce identical geometry.
-ChatPanel::MessageLayout ChatPanel::measureMessage(size_t index, HDC dc, int y) const {
+ChatPanel::MessageLayout ChatPanel::measureMessage(size_t index, HDC dc, int y,
+                                                   const MessageLayout *reuse) const {
     const Message &message = messages_[index];
     MessageLayout layout;
     layout.top = y;
+    std::shared_ptr<ChatMarkdownCache> textCache = reuse ? reuse->textCache : nullptr;
+    if (!textCache) textCache = makeMarkdownCache();
+    std::shared_ptr<ChatMarkdownCache> reasoningCache =
+        reuse ? reuse->reasoningCache : nullptr;
+    layout.textCache = textCache;
+    layout.reasoningCache = reasoningCache;
     RECT client{};
     GetClientRect(window_, &client);
     const int width = client.right;
@@ -783,15 +802,16 @@ ChatPanel::MessageLayout ChatPanel::measureMessage(size_t index, HDC dc, int y) 
 
     if (message.role == Role::User) {
         ChatMarkdownResult wide =
-            layoutChatMarkdown(dc, message.text, 10000, fonts(), markdownStyle(), dpi_, false,
-                               0, 0);
+            layoutChatMarkdownCached(dc, textCache.get(), message.text, 10000, fonts(),
+                                     markdownStyle(), dpi_, false, 0, 0, -1, 0, 0);
         int natural = wide.naturalWidth;
         if (!wide.codeBlocks.empty()) natural = std::max(natural, S(theme_.chatCodeBubbleMinWidth));
         const int bubbleWidth =
             std::min(maxBubble, std::max(S(theme_.chatBubbleMinWidth), natural + 2 * bubblePadX));
         const int innerWidth = std::max(1, bubbleWidth - 2 * bubblePadX);
-        ChatMarkdownResult measured = layoutChatMarkdown(
-            dc, message.text, innerWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
+        ChatMarkdownResult measured = layoutChatMarkdownCached(
+            dc, textCache.get(), message.text, innerWidth, fonts(), markdownStyle(), dpi_, false,
+            0, 0, -1, 0, 0);
         const int bubbleHeight = measured.height + 2 * bubblePadY;
         layout.bubble = {padding + contentWidth - bubbleWidth, y,
                          padding + contentWidth, y + bubbleHeight};
@@ -816,9 +836,14 @@ ChatPanel::MessageLayout ChatPanel::measureMessage(size_t index, HDC dc, int y) 
             const int headerHeight = S(22);
             int textHeight = 0;
             if (message.reasoningExpanded) {
-                ChatMarkdownResult body = layoutChatMarkdown(
-                    dc, message.reasoning, contentWidth - 2 * S(3) - 2 * S(12), fonts(),
-                    markdownStyle(), dpi_, false, 0, 0);
+                if (!reasoningCache) reasoningCache = makeMarkdownCache();
+                layout.reasoningCache = reasoningCache;
+                ChatMarkdownStyle reasoningStyle = markdownStyle();
+                reasoningStyle.text = toColor(theme_.descriptionForeground);
+                ChatMarkdownResult body = layoutChatMarkdownCached(
+                    dc, reasoningCache.get(), message.reasoning,
+                    contentWidth - 2 * S(3) - 2 * S(12), fonts(), reasoningStyle, dpi_, false, 0, 0,
+                    -1, 0, 0);
                 // chat.css:1831 body padding 4px 3px, chat.css:2675 run padding 6px 12px.
                 textHeight = body.height + 2 * S(6) + 2 * S(4);
             }
@@ -853,8 +878,9 @@ ChatPanel::MessageLayout ChatPanel::measureMessage(size_t index, HDC dc, int y) 
         layout.toolsHeight = toolsHeight;
         const int contentTop = layout.toolsTop + toolsHeight;
         layout.content = {padding, contentTop, width - padding, contentTop};
-        ChatMarkdownResult measured = layoutChatMarkdown(
-            dc, message.text, contentWidth, fonts(), markdownStyle(), dpi_, false, 0, 0);
+        ChatMarkdownResult measured = layoutChatMarkdownCached(
+            dc, textCache.get(), message.text, contentWidth, fonts(), markdownStyle(), dpi_,
+            false, 0, 0, -1, 0, 0);
         layout.code = measured.codeBlocks;
         const int markdownHeight = measured.height;
         layout.content.bottom = layout.content.top + markdownHeight;
@@ -898,7 +924,8 @@ void ChatPanel::relayoutStreamingMessage() {
     }
     const MessageLayout &previous = layouts_[layouts_.size() - 2];
     HDC dc = GetDC(window_);
-    layouts_.back() = measureMessage(messages_.size() - 1, dc, previous.top + previous.height);
+    layouts_.back() =
+        measureMessage(messages_.size() - 1, dc, previous.top + previous.height, &layouts_.back());
     ReleaseDC(window_, dc);
 }
 
@@ -1873,6 +1900,10 @@ void ChatPanel::paintComposer(HDC dc) {
 void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
     const Message &message = messages_[index];
     const int top = list_.top + layout.top - scroll_;
+    // The message is entirely outside the list. Skipping here matters: this
+    // function used to lay out every message's markdown on every paint, even
+    // the ones scrolled far out of view.
+    if (top + layout.height <= list_.top || top >= list_.bottom) return;
     if (message.role == Role::User) {
         RECT bubble = offsetRect(layout.bubble, 0, list_.top - scroll_);
         if (bubble.bottom < list_.top || bubble.top > list_.bottom) return;
@@ -1880,8 +1911,10 @@ void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
                     blend(theme_.chatRequestBubbleBackground, theme_.sideBarBackground),
                     S(theme_.chatBubbleRadius));
         RECT content = offsetRect(layout.content, 0, list_.top - scroll_);
-        layoutChatMarkdown(dc, message.text, content.right - content.left, fonts(),
-                           markdownStyle(), dpi_, true, content.left, content.top, -1);
+        layoutChatMarkdownCached(dc, layout.textCache.get(), message.text,
+                                 content.right - content.left, fonts(), markdownStyle(), dpi_,
+                                 true, content.left, content.top, -1, list_.top - content.top,
+                                 list_.bottom - content.top);
         return;
     }
 
@@ -1947,9 +1980,10 @@ void ChatPanel::paintMessage(HDC dc, int index, const MessageLayout &layout) {
 
     RECT content = offsetRect(layout.content, 0, list_.top - scroll_);
     const int hoverCode = hoverCodeMessage_ == index ? hoverCodeIndex_ : -1;
-    ChatMarkdownResult result = layoutChatMarkdown(
-        dc, message.text, content.right - content.left, fonts(), markdownStyle(), dpi_, true,
-        content.left, content.top, hoverCode);
+    ChatMarkdownResult result = layoutChatMarkdownCached(
+        dc, layout.textCache.get(), message.text, content.right - content.left, fonts(),
+        markdownStyle(), dpi_, true, content.left, content.top, hoverCode, list_.top - content.top,
+        list_.bottom - content.top);
     if (hoverCode >= 0 && hoverCode < static_cast<int>(result.codeBlocks.size())) {
         drawCodiconGlyph(dc, assetDir_, 0xEBCCu /* copy */, 16, dpi_, theme_.iconForeground,
                          result.codeBlocks[hoverCode].copy);
@@ -2007,8 +2041,9 @@ void ChatPanel::paintReasoning(HDC dc, int index, const MessageLayout &layout) {
                      body.right - S(3) - S(12), body.bottom};
     ChatMarkdownStyle style = markdownStyle();
     style.text = toColor(theme_.descriptionForeground);
-    layoutChatMarkdown(dc, message.reasoning, inner.right - inner.left, fonts(), style, dpi_,
-                       true, inner.left, inner.top, -1);
+    layoutChatMarkdownCached(dc, layout.reasoningCache.get(), message.reasoning,
+                             inner.right - inner.left, fonts(), style, dpi_, true, inner.left,
+                             inner.top, -1, list_.top - inner.top, list_.bottom - inner.top);
 }
 
 void ChatPanel::toggleReasoning(int index) {
