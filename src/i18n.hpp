@@ -793,6 +793,16 @@ enum class Str {
     SettingMinimapRenderCharactersDescription,
     SettingMinimapSizeLabel,
     SettingMinimapSizeDescription,
+    // The four folding/whitespace rows wired up from parsed-only toggles
+    // (appended, do not insert).
+    SettingFoldingHighlightLabel,
+    SettingFoldingHighlightDescription,
+    SettingShowFoldingControlsLabel,
+    SettingShowFoldingControlsDescription,
+    SettingTrimAutoWhitespaceLabel,
+    SettingTrimAutoWhitespaceDescription,
+    SettingBracketColorizationLabel,
+    SettingBracketColorizationDescription,
     // The minimap context menu (contextmenu.ts _showScrollbarContextMenu).
     MinimapMenuMinimap,
     MinimapMenuRenderCharacters,

@@ -129,8 +129,8 @@ int main() {
     // of rows used to render but do nothing).
     {
         const char *const removed[] = {
-            "editor.foldingHighlight", "editor.showFoldingControls",
-            "editor.bracketPairColorization", "workbench.list.scrollbarSize",
+            "editor.bracketPairColorization",  // the real key is .enabled
+            "workbench.list.scrollbarSize",
             "workbench.editor.tabSizing", "files.saveConflictResolution",
         };
         for (const char *key : removed) {
@@ -257,6 +257,37 @@ int main() {
             }
         }
         check(minimapGroup, "the minimap rows are under Text Editor / Minimap");
+
+        // The four rows wired up from parsed-only toggles. All defaults match
+        // VS Code: foldingHighlight true, showFoldingControls mouseover,
+        // trimAutoWhitespace true, bracketPairColorization.enabled true.
+        nc::Settings wired;
+        std::string wiredValue;
+        check(nc::settingGet(wired, "editor.foldingHighlight", &wiredValue) &&
+                  wiredValue == "true" &&
+                  nc::settingSet(&wired, "editor.foldingHighlight", "false") &&
+                  !wired.editor.foldingHighlight,
+              "editor.foldingHighlight is a boolean defaulting to true");
+        check(nc::settingGet(wired, "editor.showFoldingControls", &wiredValue) &&
+                  wiredValue == "mouseover" &&
+                  nc::settingSet(&wired, "editor.showFoldingControls", "always") &&
+                  wired.editor.showFoldingControls == "always" &&
+                  !nc::settingSet(&wired, "editor.showFoldingControls", "sometimes"),
+              "editor.showFoldingControls is the three-value enum");
+        check(nc::settingGet(wired, "editor.trimAutoWhitespace", &wiredValue) &&
+                  wiredValue == "true" &&
+                  nc::settingSet(&wired, "editor.trimAutoWhitespace", "false") &&
+                  !wired.editor.trimAutoWhitespace,
+              "editor.trimAutoWhitespace is a boolean defaulting to true");
+        check(nc::settingGet(wired, "editor.bracketPairColorization.enabled", &wiredValue) &&
+                  wiredValue == "true" &&
+                  nc::settingSet(&wired, "editor.bracketPairColorization.enabled", "false") &&
+                  !wired.editor.bracketPairColorization,
+              "editor.bracketPairColorization.enabled is a boolean defaulting to true");
+        // The old nested shape (VS Code's own file shape) still parses.
+        check(nc::settingSet(&wired, "editor.showFoldingControls", "never") &&
+                  wired.editor.showFoldingControls == "never",
+              "showFoldingControls accepts the never mode");
 
         // The colour-theme row is an enum. A legacy file-base value still loads
         // and is normalised to the label VS Code shows in the dropdown.

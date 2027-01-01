@@ -237,14 +237,16 @@ void applyEditorSection(const Json &section, EditorSettings *out) {
     if (const auto *v = section.find("foldingStrategy"); v && v->isString())
         out->indentationFolding = v->stringValue == "indentation";
     out->foldingHighlight = boolOr(section.find("foldingHighlight"), out->foldingHighlight);
+    out->trimAutoWhitespace = boolOr(section.find("trimAutoWhitespace"), out->trimAutoWhitespace);
+    if (const Json *s = section.find("showFoldingControls"); s && s->isString()) {
+        const std::string &v = s->stringValue;
+        if (v == "always" || v == "never" || v == "mouseover") out->showFoldingControls = v;
+    }
     if (const Json *g = section.find("guides"); g && g->isObject()) {
         out->guidesIndentation = boolOr(g->find("indentation"), out->guidesIndentation);
     }
     if (const Json *b = section.find("bracketPairColorization"); b && b->isObject()) {
         out->bracketPairColorization = boolOr(b->find("enabled"), out->bracketPairColorization);
-    }
-    if (const Json *s = section.find("showFoldingControls"); s && s->isString()) {
-        out->showFoldingControlsOnHover = s->stringValue == "mouseover";
     }
     if (const Json *suggest = section.find("suggest"); suggest && suggest->isObject()) {
         out->suggestPreview = boolOr(suggest->find("preview"), out->suggestPreview);
@@ -703,8 +705,18 @@ std::vector<SettingDescriptor> buildDescriptors() {
     // directly under Text Editor, as do the trim/newline and indentation rows).
     add("editor.folding", SettingBoolean, Str::SettingFoldingLabel,
         Str::SettingFoldingDescription, kEditor, "");
+    add("editor.foldingHighlight", SettingBoolean, Str::SettingFoldingHighlightLabel,
+        Str::SettingFoldingHighlightDescription, kEditor, "");
+    addEnum("editor.showFoldingControls", Str::SettingShowFoldingControlsLabel,
+            Str::SettingShowFoldingControlsDescription, kEditor, "",
+            {L"always", L"never", L"mouseover"}, {"always", "never", "mouseover"});
+    add("editor.trimAutoWhitespace", SettingBoolean, Str::SettingTrimAutoWhitespaceLabel,
+        Str::SettingTrimAutoWhitespaceDescription, kEditor, "");
     add("editor.guides.indentation", SettingBoolean, Str::SettingIndentationLabel,
         Str::SettingIndentationDescription, kEditor, "");
+    add("editor.bracketPairColorization.enabled", SettingBoolean,
+        Str::SettingBracketColorizationLabel, Str::SettingBracketColorizationDescription,
+        kEditor, "");
     // Workbench / Appearance
     addEnum("workbench.colorTheme", Str::SettingColorThemeLabel,
             Str::SettingColorThemeDescription, kWorkbench, "Appearance",
@@ -850,6 +862,16 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     if (key == "editor.suggest.preview") { *value = boolString(e.suggestPreview); return true; }
     if (key == "editor.smoothScrolling") { *value = boolString(e.smoothScrolling); return true; }
     if (key == "editor.folding") { *value = boolString(e.folding); return true; }
+    if (key == "editor.foldingHighlight") { *value = boolString(e.foldingHighlight); return true; }
+    if (key == "editor.showFoldingControls") { *value = e.showFoldingControls; return true; }
+    if (key == "editor.trimAutoWhitespace") {
+        *value = boolString(e.trimAutoWhitespace);
+        return true;
+    }
+    if (key == "editor.bracketPairColorization.enabled") {
+        *value = boolString(e.bracketPairColorization);
+        return true;
+    }
     if (key == "editor.guides.indentation") { *value = boolString(e.guidesIndentation); return true; }
     if (key == "workbench.colorTheme") { *value = settings.colorTheme; return true; }
     if (key == "workbench.tree.indent") { *value = intString(settings.treeIndent); return true; }
@@ -1004,6 +1026,20 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
         if (!parseBoolValue(value, &flag)) return false;
         e.folding = flag;
         return true;
+    }
+    if (key == "editor.foldingHighlight") {
+        return parseBoolValue(value, &e.foldingHighlight);
+    }
+    if (key == "editor.showFoldingControls") {
+        if (value != "always" && value != "never" && value != "mouseover") return false;
+        e.showFoldingControls = value;
+        return true;
+    }
+    if (key == "editor.trimAutoWhitespace") {
+        return parseBoolValue(value, &e.trimAutoWhitespace);
+    }
+    if (key == "editor.bracketPairColorization.enabled") {
+        return parseBoolValue(value, &e.bracketPairColorization);
     }
     if (key == "editor.guides.indentation") {
         if (!parseBoolValue(value, &flag)) return false;

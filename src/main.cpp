@@ -96,6 +96,7 @@
 #include "widgets.hpp"
 #include "icons.hpp"
 #include "minimap.hpp"
+#include "bracketcolor.hpp"
 #include "vcdialog.hpp"
 #include "infobar.hpp"
 #include "diffview.hpp"
@@ -2859,6 +2860,44 @@ void setStyleFontSize(int style, int pixelSize) {
 // assuming editorForeground: a preprocessor line is #9B9B9B and editorForeground
 // is #D4D4D4, and fading the latter over a dark background gave #979797 — almost
 // identical to the unfaded preprocessor line.
+// Marker ids used by the folding margin. Scintilla's own SC_MARKNUM_* slots are
+// reused so the lexer's fold levels drive them, but the images are VS Code's
+// chevrons rather than Scintilla's boxed +/-. 22 (SC_MARK_BACKGROUND) is free
+// and paints editor.foldBackground over folded header lines (foldingHighlight).
+constexpr int kMarkerFoldHighlight = 22;
+// Indicator for bracket pair colourization: one TEXTFORE indicator whose colour
+// rides in the value (SC_INDICVALUEBIT), like the diagnostic fade at 14.
+constexpr int kBracketIndicator = 18;
+
+nc::LanguageId languageForEditor(HWND editor);
+void resetBracketColors(HWND editor);
+
+// editor.foldBackground derivation: the VS Code default is
+// transparent(editor.selectionBackground, 0.3) (editorColorRegistry.ts:17), so
+// an unset (0 alpha) theme value derives from the selection background.
+nc::Rgba foldedHeaderBackground() {
+    if (g_theme.foldBackground.a > 0) return g_theme.foldBackground;
+    nc::Rgba bg = g_theme.selectionBackground;
+    bg.a = static_cast<uint8_t>(bg.a * 3 / 10);
+    return bg;
+}
+
+// editorBracketHighlight.foregroundN for an opener at `depth` (1-based).
+// Transparent entries (4..6 by default) drop out of the pool and the depth
+// cycles through what remains, exactly like the upstream colourizer.
+nc::Rgba bracketDepthColour(int depth) {
+    const nc::Rgba palette[6] = {g_theme.bracketForeground1, g_theme.bracketForeground2,
+                                 g_theme.bracketForeground3, g_theme.bracketForeground4,
+                                 g_theme.bracketForeground5, g_theme.bracketForeground6};
+    nc::Rgba pool[6];
+    int count = 0;
+    for (const nc::Rgba &colour : palette) {
+        if (colour.a > 0) pool[count++] = colour;
+    }
+    if (count == 0) return g_theme.editorForeground;
+    return pool[(depth - 1) % count];
+}
+
 nc::Rgba fadedDiagnosticColour(const nc::Rgba &foreground) {
     const nc::Rgba &bg = g_theme.editorBackground;
     const int luminance = (bg.r * 299 + bg.g * 587 + bg.b * 114) / 1000;
@@ -2949,6 +2988,14 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     // DiagnosticTag.Deprecated (15): VS Code renders a line-through.
     SendMessageW(editor, SCI_INDICSETSTYLE, 15, INDIC_STRIKE);
     SendMessageW(editor, SCI_INDICSETFORE, 15, g_theme.editorForeground.colorref());
+
+    // Bracket pair colourization (editor.bracketPairColorization.enabled): the
+    // depth colour rides in the indicator value (SC_INDICVALUEBIT), like the
+    // diagnostic fade; the fallback is the token foreground.
+    SendMessageW(editor, SCI_INDICSETSTYLE, kBracketIndicator, INDIC_TEXTFORE);
+    SendMessageW(editor, SCI_INDICSETFLAGS, kBracketIndicator, SC_INDICFLAG_VALUEFORE);
+    SendMessageW(editor, SCI_INDICSETFORE, kBracketIndicator,
+                 g_theme.editorForeground.colorref());
 
     // Link underline (10): VS Code draws `.detected-link` with an underline in
     // editorLink.activeForeground while Ctrl is held.
@@ -3092,6 +3139,9 @@ void setEditorLanguage(HWND editor, nc::LanguageId language) {
     // Folding is a property of the lexer, so it is re-applied whenever the
     // language changes (Ctrl+K M, Save As to a new extension).
     applyFoldingToEditor(editor, language);
+    // Style ids mean different roles in the new lexer, so the bracket depth
+    // colouring restarts from scratch.
+    resetBracketColors(editor);
 }
 
 // ------------------------------------------------- per-editor model options
@@ -3101,9 +3151,60 @@ void setEditorLanguage(HWND editor, nc::LanguageId language) {
 // from its own Tab values (which come from settings.json plus, when
 // editor.detectIndentation is on, the file's own content).
 
-// Marker ids used by the folding margin. Scintilla's own SC_MARKNUM_* slots are
-// reused so the lexer's fold levels drive them, but the images are VS Code's
-// chevrons rather than Scintilla's boxed +/-.
+// Marker ids for the folding margin and the colourization indicator are
+// declared above applyThemeToEditorFor (both are set up there too).
+
+// Redefines the fold chevrons. `showExpandedChevron` follows
+// editor.showFoldingControls ('always') or the gutter hover ('mouseover');
+// collapsed lines always show theirs unless the mode is 'never'
+// (foldingDecorations.ts getDecorationOption).
+void defineFoldMarkers(HWND editor, bool showExpandedChevron, bool showCollapsedChevron) {
+    if (!editor) return;
+    if (!showExpandedChevron && !showCollapsedChevron) {
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPEN, SC_MARK_EMPTY);
+        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDER, SC_MARK_EMPTY);
+        return;
+    }
+    int imageSize = 16;
+    int w = 0, h = 0;
+    const unsigned char *down =
+        nc::loadAssetRgba(g_assetDir, "chevron-down", "normal", imageSize, &w, &h);
+    const unsigned char *right =
+        nc::loadAssetRgba(g_assetDir, "chevron-right", "normal", imageSize, &w, &h);
+    if (!down || !right) return;  // missing assets leave Scintilla's arrows
+    SendMessageW(editor, SCI_RGBAIMAGESETWIDTH, imageSize, 0);
+    SendMessageW(editor, SCI_RGBAIMAGESETHEIGHT, imageSize, 0);
+    // The intermediate fold slots keep Scintilla's defaults off, as before.
+    SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERSUB, SC_MARK_EMPTY);
+    SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERTAIL, SC_MARK_EMPTY);
+    SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEREND, SC_MARK_EMPTY);
+    SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPENMID, SC_MARK_EMPTY);
+    SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERMIDTAIL, SC_MARK_EMPTY);
+    SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPEN,
+                 showExpandedChevron ? SC_MARK_RGBAIMAGE : SC_MARK_EMPTY);
+    SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDER,
+                 showCollapsedChevron ? SC_MARK_RGBAIMAGE : SC_MARK_EMPTY);
+    SendMessageW(editor, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_FOLDEROPEN,
+                 reinterpret_cast<LPARAM>(down));
+    SendMessageW(editor, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_FOLDER,
+                 reinterpret_cast<LPARAM>(right));
+}
+
+// editor.showFoldingControls 'mouseover' hover state, per editor window.
+std::map<HWND, bool> g_foldGutterHover;
+
+void setFoldGutterHover(HWND editor, bool hover) {
+    if (!editor) return;
+    auto &current = g_foldGutterHover[editor];
+    if (current == hover) return;
+    current = hover;
+    const auto options =
+        g_settings.forLanguage(nc::language(languageForEditor(editor)).vscodeId);
+    if (!options.folding || options.showFoldingControls != "mouseover") return;
+    defineFoldMarkers(editor, hover, true);
+    InvalidateRect(editor, nullptr, FALSE);
+}
+
 
 void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
     if (!editor) return;
@@ -3146,31 +3247,272 @@ void applyFoldingToEditor(HWND editor, nc::LanguageId language) {
     SendMessageW(editor, SCI_SETMARGINWIDTHN, 2, width);
 
     // Codicon chevrons as RGBA marker images (16 px raster, scaled by Scintilla to
-    // the margin). Missing assets leave Scintilla's default arrows.
-    int imageSize = 16;
-    int w = 0, h = 0;
-    const unsigned char *down = nc::loadAssetRgba(g_assetDir, "chevron-down", "normal", imageSize,
-                                                  &w, &h);
-    const unsigned char *right = nc::loadAssetRgba(g_assetDir, "chevron-right", "normal",
-                                                   imageSize, &w, &h);
-    if (down && right) {
-        SendMessageW(editor, SCI_RGBAIMAGESETWIDTH, imageSize, 0);
-        SendMessageW(editor, SCI_RGBAIMAGESETHEIGHT, imageSize, 0);
-        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPEN, SC_MARK_RGBAIMAGE);
-        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDER, SC_MARK_RGBAIMAGE);
-        SendMessageW(editor, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_FOLDEROPEN,
-                     reinterpret_cast<LPARAM>(down));
-        SendMessageW(editor, SCI_MARKERDEFINERGBAIMAGE, SC_MARKNUM_FOLDER,
-                     reinterpret_cast<LPARAM>(right));
-        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERSUB, SC_MARK_EMPTY);
-        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERTAIL, SC_MARK_EMPTY);
-        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEREND, SC_MARK_EMPTY);
-        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPENMID, SC_MARK_EMPTY);
-        SendMessageW(editor, SCI_MARKERDEFINE, SC_MARKNUM_FOLDERMIDTAIL, SC_MARK_EMPTY);
-    }
+    // the margin), gated by editor.showFoldingControls (foldingDecorations.ts
+    // getDecorationOption): 'never' hides both, 'mouseover' keeps the collapsed
+    // chevron and shows the expanded one on gutter hover, 'always' shows both.
+    defineFoldMarkers(editor, options.showFoldingControls == "always" ||
+                                   (options.showFoldingControls == "mouseover" &&
+                                    g_foldGutterHover[editor]),
+                      options.showFoldingControls != "never");
     // The fold margin follows the editor background, not Scintilla's default grey.
     SendMessageW(editor, SCI_SETFOLDMARGINCOLOUR, 1, g_theme.editorBackground.colorref());
     SendMessageW(editor, SCI_SETFOLDMARGINHICOLOUR, 1, g_theme.editorBackground.colorref());
+
+    // editor.foldingHighlight: every collapsed fold header line gets the
+    // editor.foldBackground whole-line tint (foldingDecorations.ts
+    // COLLAPSED_HIGHLIGHTED_VISUAL_DECORATION). Marker 22 (SC_MARK_BACKGROUND)
+    // is added/removed per visible line by refreshFoldHighlight.
+    if (options.foldingHighlight) {
+        const nc::Rgba fold = foldedHeaderBackground();
+        SendMessageW(editor, SCI_MARKERDEFINE, kMarkerFoldHighlight, SC_MARK_BACKGROUND);
+        SendMessageW(editor, SCI_MARKERSETBACK, kMarkerFoldHighlight,
+                     static_cast<LPARAM>(RGB(fold.r, fold.g, fold.b)));
+        SendMessageW(editor, SCI_MARKERSETALPHA, kMarkerFoldHighlight,
+                     static_cast<LPARAM>(fold.a));
+    } else {
+        SendMessageW(editor, SCI_MARKERDELETEALL, kMarkerFoldHighlight, 0);
+    }
+}
+
+// editor.foldingHighlight: re-applies the foldBackground marker over the folded
+// header lines in (and slightly around) the viewport. VS Code decorates every
+// collapsed range; only the visible ones can be seen, so the loop stays O(view).
+void refreshFoldHighlight(HWND editor) {
+    if (!editor) return;
+    const auto options =
+        g_settings.forLanguage(nc::language(languageForEditor(editor)).vscodeId);
+    if (!options.folding || !options.foldingHighlight) return;
+    const int first = static_cast<int>(SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
+    const int visible =
+        std::max<int>(1, static_cast<int>(SendMessageW(editor, SCI_LINESONSCREEN, 0, 0)));
+    const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
+    SendMessageW(editor, SCI_MARKERDELETEALL, kMarkerFoldHighlight, 0);
+    const int begin = std::max(0, first - 1);
+    const int end = std::min(lineCount, first + visible + 2);
+    for (int line = begin; line < end; ++line) {
+        const long long level = SendMessageW(editor, SCI_GETFOLDLEVEL, static_cast<WPARAM>(line), 0);
+        if (!(level & SC_FOLDLEVELHEADERFLAG)) continue;
+        if (SendMessageW(editor, SCI_GETFOLDEXPANDED, static_cast<WPARAM>(line), 0) != 0) continue;
+        SendMessageW(editor, SCI_MARKERADD, static_cast<WPARAM>(line), kMarkerFoldHighlight);
+    }
+}
+
+// ------------------------------------------------ bracket pair colourization
+//
+// editor.bracketPairColorization.enabled. The depth cache follows the styled
+// text Scintilla produces: depthAtLine[L] is the bracket depth before the start
+// of line L, valid up to `validLines`, and an edit truncates it at the edited
+// line (text before that line is untouched, so the cached depths hold). The
+// colours themselves are INDIC_TEXTFORE fills, which follow edits and never
+// touch the lexer's style bytes.
+struct BracketColorCache {
+    const void *doc = nullptr;           // SCI_GETDOCPOINTER, so a tab switch resets
+    int themeRevision = -1;
+    nc::LanguageId language{};
+    std::vector<long long> depthAtLine;  // depth before each line start; [0] = 0
+    size_t validLines = 0;               // depthAtLine[0..validLines) valid
+    Sci_Position filledUpTo = 0;         // indicator applied up to this position
+    bool clearedWhileDisabled = false;
+};
+std::map<HWND, BracketColorCache> g_bracketColor;
+
+void resetBracketColors(HWND editor) { g_bracketColor.erase(editor); }
+
+void invalidateBracketColors(HWND editor, Sci_Position position) {
+    auto it = g_bracketColor.find(editor);
+    if (it == g_bracketColor.end()) return;
+    BracketColorCache &cache = it->second;
+    const int line = static_cast<int>(
+        SendMessageW(editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    if (static_cast<size_t>(line) < cache.validLines) cache.validLines = static_cast<size_t>(line);
+    const Sci_Position lineStart = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    cache.filledUpTo = std::min(cache.filledUpTo, lineStart);
+}
+
+void updateBracketColors(HWND editor) {
+    if (!editor) return;
+    BracketColorCache &cache = g_bracketColor[editor];
+    const int owner = tabIndexForEditor(editor);
+    const bool largeFile = owner >= 0 && g_tabs[static_cast<size_t>(owner)].largeFile;
+    const Sci_Position length = static_cast<Sci_Position>(SendMessageW(editor, SCI_GETLENGTH, 0, 0));
+    // Same size guard as the merge-conflict decoration pass.
+    const bool enabled =
+        g_settings.editor.bracketPairColorization && !largeFile && length <= 4u * 1024u * 1024u;
+    if (!enabled) {
+        if (!cache.clearedWhileDisabled) {
+            SendMessageW(editor, SCI_SETINDICATORCURRENT, kBracketIndicator, 0);
+            SendMessageW(editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+            cache.clearedWhileDisabled = true;
+            cache.filledUpTo = 0;
+            cache.validLines = 0;
+            cache.depthAtLine.clear();
+        }
+        return;
+    }
+    cache.clearedWhileDisabled = false;
+    const nc::LanguageId language = languageForEditor(editor);
+    const void *doc = reinterpret_cast<void *>(
+        SendMessageW(editor, SCI_GETDOCPOINTER, 0, 0));
+    if (cache.themeRevision != g_themeRevision || cache.language != language ||
+        cache.doc != doc) {
+        cache.themeRevision = g_themeRevision;
+        cache.language = language;
+        cache.doc = doc;
+        cache.depthAtLine.clear();
+        cache.validLines = 0;
+        cache.filledUpTo = 0;
+    }
+
+    const Sci_Position endStyled =
+        static_cast<Sci_Position>(SendMessageW(editor, SCI_GETENDSTYLED, 0, 0));
+    if (endStyled <= 0) return;
+    if (cache.filledUpTo > endStyled) cache.filledUpTo = 0;  // document shrank
+    const Sci_Position fillFrom = std::min<Sci_Position>(cache.filledUpTo, endStyled);
+    const int firstLine = static_cast<int>(
+        SendMessageW(editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(fillFrom), 0));
+    const int lastLine = static_cast<int>(
+        SendMessageW(editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(endStyled - 1), 0));
+    const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
+    if (cache.depthAtLine.size() < static_cast<size_t>(lineCount) + 1) {
+        cache.depthAtLine.resize(static_cast<size_t>(lineCount) + 1, 0);
+    } else if (cache.depthAtLine.size() > static_cast<size_t>(lineCount) + 1) {
+        cache.depthAtLine.resize(static_cast<size_t>(lineCount) + 1);
+        if (cache.validLines > cache.depthAtLine.size()) cache.validLines = cache.depthAtLine.size();
+    }
+
+    // Extend the depth cache from the last valid line to the fill range. Lines
+    // before an edit are unchanged, so only the truncated tail is rescanned.
+    if (cache.validLines <= static_cast<size_t>(firstLine)) {
+        for (size_t line = cache.validLines; line <= static_cast<size_t>(firstLine); ++line) {
+            if (line == 0) {
+                cache.depthAtLine[0] = 0;
+                continue;
+            }
+            const Sci_Position start = static_cast<Sci_Position>(
+                SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line - 1), 0));
+            const Sci_Position stop = static_cast<Sci_Position>(
+                SendMessageW(editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line - 1), 0));
+            std::vector<char> buf(static_cast<size_t>(stop - start) * 2 + 2, '\0');
+            Sci_TextRangeFull range{};
+            range.chrg.cpMin = start;
+            range.chrg.cpMax = stop;
+            range.lpstrText = buf.data();
+            SendMessageW(editor, SCI_GETSTYLEDTEXTFULL, 0, reinterpret_cast<LPARAM>(&range));
+            std::vector<char> text(static_cast<size_t>(stop - start));
+            std::vector<unsigned char> styles(static_cast<size_t>(stop - start));
+            for (Sci_Position i = 0; i < stop - start; ++i) {
+                text[static_cast<size_t>(i)] = buf[static_cast<size_t>(i) * 2];
+                styles[static_cast<size_t>(i)] =
+                    static_cast<unsigned char>(buf[static_cast<size_t>(i) * 2 + 1]);
+            }
+            cache.depthAtLine[line] = nc::collectBracketSpans(
+                language, text.data(), styles.data(), text.size(),
+                cache.depthAtLine[line - 1], nullptr);
+        }
+        cache.validLines = static_cast<size_t>(firstLine) + 1;
+    }
+
+    // One pass over the fill range: colour the brackets and keep the per-line
+    // depths current so the next fill starts further right.
+    std::vector<nc::BracketSpan> spans;
+    std::vector<char> buf;
+    SendMessageW(editor, SCI_SETINDICATORCURRENT, kBracketIndicator, 0);
+    for (int line = firstLine; line <= lastLine && line < lineCount; ++line) {
+        const Sci_Position start = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+        const Sci_Position stop = static_cast<Sci_Position>(
+            SendMessageW(editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+        if (stop <= start) continue;
+        buf.assign(static_cast<size_t>(stop - start) * 2 + 2, '\0');
+        Sci_TextRangeFull range{};
+        range.chrg.cpMin = start;
+        range.chrg.cpMax = stop;
+        range.lpstrText = buf.data();
+        SendMessageW(editor, SCI_GETSTYLEDTEXTFULL, 0, reinterpret_cast<LPARAM>(&range));
+        std::vector<char> text(static_cast<size_t>(stop - start));
+        std::vector<unsigned char> styles(static_cast<size_t>(stop - start));
+        for (Sci_Position i = 0; i < stop - start; ++i) {
+            text[static_cast<size_t>(i)] = buf[static_cast<size_t>(i) * 2];
+            styles[static_cast<size_t>(i)] =
+                static_cast<unsigned char>(buf[static_cast<size_t>(i) * 2 + 1]);
+        }
+        const long long before = cache.depthAtLine[static_cast<size_t>(line)];
+        const long long after = nc::collectBracketSpans(language, text.data(), styles.data(),
+                                                        text.size(), before, &spans);
+        for (const nc::BracketSpan &span : spans) {
+            const nc::Rgba colour = bracketDepthColour(span.depth);
+            SendMessageW(editor, SCI_SETINDICATORVALUE,
+                         static_cast<WPARAM>(colour.colorref() | SC_INDICVALUEBIT), 0);
+            SendMessageW(editor, SCI_INDICATORFILLRANGE,
+                         static_cast<WPARAM>(start + span.position), 1);
+        }
+        if (static_cast<size_t>(line) + 1 < cache.depthAtLine.size()) {
+            cache.depthAtLine[static_cast<size_t>(line) + 1] = after;
+            cache.validLines = std::max<size_t>(cache.validLines, static_cast<size_t>(line) + 1);
+        }
+    }
+    cache.filledUpTo = endStyled;
+}
+
+// ------------------------------------------------- editor.trimAutoWhitespace
+//
+// textModel.ts pushes the trim edits together with the *next* edit: lines that
+// were empty before an edit and are whitespace-only after it (which is exactly
+// what auto-indent produces) lose their whitespace. NightCode records the
+// candidate in applyEnterIndentation and trims on the next text edit, posted so
+// Scintilla is never edited from inside its own SCN_MODIFIED.
+constexpr UINT kTrimWhitespaceMessage = WM_APP + 0x360;
+bool g_trimWhitespacePending = false;
+// Candidates recorded by applyEnterIndentation, per editor.
+std::map<HWND, std::vector<int>> g_autoWhitespaceLines;
+// The candidates an edit consumed, snapshotted at schedule time so candidates
+// the same edit's Enter just recorded stay for the next one.
+std::vector<std::pair<HWND, std::vector<int>>> g_trimQueue;
+
+void scheduleTrimAutoWhitespace(HWND editor, std::vector<int> lines) {
+    g_trimQueue.push_back({editor, std::move(lines)});
+    if (g_trimWhitespacePending) return;
+    g_trimWhitespacePending = true;
+    PostMessageW(g_main, kTrimWhitespaceMessage, 0, 0);
+}
+
+void trimAutoWhitespace() {
+    g_trimWhitespacePending = false;
+    std::vector<std::pair<HWND, std::vector<int>>> queue = std::move(g_trimQueue);
+    g_trimQueue.clear();
+    for (auto &entry : queue) {
+        HWND editor = entry.first;
+        std::vector<int> &lines = entry.second;
+        if (lines.empty()) continue;
+        const auto options =
+            g_settings.forLanguage(nc::language(languageForEditor(editor)).vscodeId);
+        if (!options.trimAutoWhitespace) continue;
+        const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
+        bool startedUndo = false;
+        // Descending so an earlier trim cannot shift a later line's start.
+        for (auto line = lines.rbegin(); line != lines.rend(); ++line) {
+            if (*line < 0 || *line >= lineCount) continue;
+            const Sci_Position start = static_cast<Sci_Position>(SendMessageW(
+                editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(*line), 0));
+            const Sci_Position stop = static_cast<Sci_Position>(SendMessageW(
+                editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(*line), 0));
+            bool whitespace = stop > start;
+            for (Sci_Position i = start; whitespace && i < stop; ++i) {
+                const char c = static_cast<char>(SendMessageW(editor, SCI_GETCHARAT,
+                                                              static_cast<WPARAM>(i), 0));
+                whitespace = c == ' ' || c == '\t';
+            }
+            if (!whitespace) continue;  // the line was typed into; keep it
+            if (!startedUndo) {
+                SendMessageW(editor, SCI_BEGINUNDOACTION, 0, 0);
+                startedUndo = true;
+            }
+            SendMessageW(editor, SCI_DELETERANGE, static_cast<WPARAM>(start),
+                         static_cast<LPARAM>(stop - start));
+        }
+        if (startedUndo) SendMessageW(editor, SCI_ENDUNDOACTION, 0, 0);
+    }
 }
 
 // Applies the renderer-dependent Scintilla technology to one editor view. Called
@@ -14863,6 +15205,21 @@ void applyEnterIndentation(HWND editor, int ch) {
         SendMessageW(editor, SCI_INSERTTEXT, static_cast<WPARAM>(insertAt),
                      reinterpret_cast<LPARAM>(insert.c_str()));
     }
+    // editor.trimAutoWhitespace candidate: auto-indent just turned a previously
+    // empty line into a whitespace-only one (textModel.ts
+    // trimAutoWhitespaceLineNumbers). The next edit trims it unless text was
+    // typed into the line first.
+    {
+        const auto options =
+            g_settings.forLanguage(nc::language(languageForEditor(editor)).vscodeId);
+        bool allWhitespace = !insert.empty();
+        for (char c : insert) {
+            if (c != ' ' && c != '\t') allWhitespace = false;
+        }
+        if (options.trimAutoWhitespace && allWhitespace && movedDown.empty()) {
+            g_autoWhitespaceLines[editor].push_back(line);
+        }
+    }
     // IndentOutdent leaves the text that moved down on its own line, so the caret
     // belongs at the end of the indented middle line.
     SendMessageW(editor, SCI_GOTOPOS,
@@ -22406,6 +22763,19 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN || msg == WM_CHAR) {
         hideTouchSelectionHandles(true);
     }
+    // editor.showFoldingControls 'mouseover': hovering the gutter shows the
+    // chevrons of expanded fold headers (foldingDecorations.ts AUTO_HIDE).
+    if (msg == WM_MOUSEMOVE) {
+        const int gutter = static_cast<int>(SendMessageW(hwnd, SCI_GETMARGINWIDTHN, 0, 0)) +
+                           static_cast<int>(SendMessageW(hwnd, SCI_GETMARGINWIDTHN, 1, 0)) +
+                           static_cast<int>(SendMessageW(hwnd, SCI_GETMARGINWIDTHN, 2, 0));
+        const int x = GET_X_LPARAM(lParam);
+        setFoldGutterHover(hwnd, x >= 0 && x < gutter);
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&track);
+    } else if (msg == WM_MOUSELEAVE) {
+        setFoldGutterHover(hwnd, false);
+    }
     if (g_multiDrag == hwnd) {
         if (msg == WM_MOUSEMOVE && (wParam & MK_LBUTTON)) {
             const auto pos = SendMessageW(hwnd, SCI_CHARPOSITIONFROMPOINT, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
@@ -22908,6 +23278,13 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             autoSuggestAfterDelete(hwnd);
             return result;
         }
+    }
+    // Tab editors are destroyed with the tab: drop the per-window state the
+    // bracket colourizer, fold-gutter hover and whitespace trim keep.
+    if (msg == WM_NCDESTROY) {
+        g_bracketColor.erase(hwnd);
+        g_foldGutterHover.erase(hwnd);
+        g_autoWhitespaceLines.erase(hwnd);
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
@@ -25472,6 +25849,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             syncLinkedTagEdit();
             updateLinkedTag();
             return 0;
+        case kTrimWhitespaceMessage:
+            trimAutoWhitespace();
+            return 0;
         case kExplorerEditCommitMessage:
             explorerCommitEdit(true);
             return 0;
@@ -25798,11 +26178,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                     syncPreviewFromEditor();
                     if (ctrlHeld()) updateEditorLinks();
+                    if (vScrollOrContent) refreshFoldHighlight(nm->hwndFrom);
                     if (contentOrSelection) {
                         updateStatusFromCaret();
                         g_findBar.onEditorUpdate();
                         updateOccurrenceHighlight();
                         updateLinkedTag();
+                        // After styling: colour brackets and trim recorded
+                        // auto-indent whitespace if an edit landed.
+                        updateBracketColors(nm->hwndFrom);
                     }
                 } else if (nm->code == SCN_CHARADDED) {
                     const auto *scn = reinterpret_cast<SCNotification *>(nm);
@@ -25893,6 +26277,21 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         updateOccurrenceHighlight();
                         if (nm->hwndFrom == g_editor) {
                             refreshMergeConflictDecorations(g_editor);
+                        }
+                        // The bracket depth before the edited line is still valid;
+                        // everything from the edit onward is recoloured on the
+                        // next UPDATEUI.
+                        invalidateBracketColors(nm->hwndFrom, scn->position);
+                        // editor.trimAutoWhitespace: this edit consumes the
+                        // recorded auto-indent candidates (textModel.ts clears
+                        // _trimAutoWhitespaceLines on the next pushEditOperations);
+                        // candidates this edit's Enter just recorded stay.
+                        auto candidates = g_autoWhitespaceLines.find(nm->hwndFrom);
+                        if (candidates != g_autoWhitespaceLines.end() &&
+                            !candidates->second.empty()) {
+                            scheduleTrimAutoWhitespace(nm->hwndFrom,
+                                                       std::move(candidates->second));
+                            candidates->second.clear();
                         }
                         // Rename the matching tag after the edit lands; the work is
                         // posted because Scintilla must not be edited re-entrantly

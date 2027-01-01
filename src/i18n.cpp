@@ -2970,6 +2970,45 @@ constexpr Entry kStrings[] = {
      L"控制缩略图的大小。",
      L"控制縮圖的大小。",
      L"ミニマップのサイズを制御します。"}, // SettingMinimapSizeDescription
+    // The four folding/whitespace rows wired up from parsed-only toggles
+    // (appended, do not insert). Wording verbatim from the VS Code settings.
+    // editor.foldingHighlight (editorOptions.ts:6170-6173).
+    {L"Folding Highlight",
+     L"折叠高亮",
+     L"摺疊高亮",
+     L"折りたたみの強調表示"}, // SettingFoldingHighlightLabel
+    {L"Controls whether the editor should highlight folded ranges.",
+     L"控制编辑器是否应突出显示已折叠的区域。",
+     L"控制編輯器是否應強調顯示已摺疊的區域。",
+     L"エディターが折りたたまれた範囲を強調表示するかどうかを制御します。"}, // SettingFoldingHighlightDescription
+    // editor.showFoldingControls (editorOptions.ts:5750-5764).
+    {L"Show Folding Controls",
+     L"显示折叠控件",
+     L"顯示摺疊控制項",
+     L"折りたたみコントロールの表示"}, // SettingShowFoldingControlsLabel
+    {L"Controls when the folding controls on the gutter are shown.",
+     L"控制何时在边栏上显示折叠控件。",
+     L"控制何時在邊欄顯示摺疊控制項。",
+     L"ガターに折りたたみコントロールを表示するタイミングを制御します。"}, // SettingShowFoldingControlsDescription
+    // editor.trimAutoWhitespace (editorConfigurationSchema.ts:56-59).
+    {L"Trim Auto Whitespace",
+     L"移除自动插入的尾随空白",
+     L"移除自動插入的尾隨空白",
+     L"自動挿入された空白をトリム"}, // SettingTrimAutoWhitespaceLabel
+    {L"Remove trailing auto inserted whitespace.",
+     L"移除自动插入的尾随空白。",
+     L"移除自動插入的尾隨空白。",
+     L"自動的に挿入された末尾の空白を削除します。"}, // SettingTrimAutoWhitespaceDescription
+    // editor.bracketPairColorization.enabled (editorOptions.ts:4605-4609).
+    {L"Bracket Pair Colorization",
+     L"括号对着色",
+     L"括號對著色",
+     L"かっこペアの色付け"}, // SettingBracketColorizationLabel
+    {L"Controls whether bracket pair colorization is enabled or not. Use "
+     L"`#workbench.colorCustomizations#` to override the bracket highlight colors.",
+     L"控制是否启用括号对着色。使用 `#workbench.colorCustomizations#` 覆盖括号高亮颜色。",
+     L"控制是否啟用括號對著色。使用 `#workbench.colorCustomizations#` 覆蓋括號醒目提示色彩。",
+     L"かっこペアの色付けを有効にするかどうかを制御します。`#workbench.colorCustomizations#` を使用してかっこの強調表示色をオーバーライドします。"}, // SettingBracketColorizationDescription
     // The minimap context menu (contextmenu.ts _showScrollbarContextMenu).
     {L"Minimap",
      L"缩略图",

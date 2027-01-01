@@ -337,6 +337,33 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "editor.selectionBackground", &selectionBackground);
         applyColor(*colors, "editor.selectionForeground", &selectionForeground);
         applyColor(*colors, "editor.selectionHighlightBackground", &selectionHighlightBackground);
+        // Folded-range highlight + bracket pair colourization
+        // (editorColorRegistry.ts: editor.foldBackground,
+        // editorBracketHighlight.foreground1..6). foldBackground left at 0 alpha
+        // means "derive from editor.selectionBackground"; bracket 4..6 falling
+        // back to 1..3 mirrors the transparent upstream defaults.
+        applyColor(*colors, "editor.foldBackground", &foldBackground);
+        if (applyColor(*colors, "editorBracketHighlight.foreground1", &bracketForeground1) ||
+            applyColor(*colors, "editorBracketHighlight.foreground2", &bracketForeground2) ||
+            applyColor(*colors, "editorBracketHighlight.foreground3", &bracketForeground3) ||
+            applyColor(*colors, "editorBracketHighlight.foreground4", &bracketForeground4) ||
+            applyColor(*colors, "editorBracketHighlight.foreground5", &bracketForeground5) ||
+            applyColor(*colors, "editorBracketHighlight.foreground6", &bracketForeground6)) {
+            bracketColorsFromTheme = true;
+        }
+        if (!bracketColorsFromTheme) {
+            // Light defaults (editorColorRegistry.ts:76-78) until a theme file
+            // carries the keys, detected the same way fadedDiagnosticColour
+            // separates dark from light: by background luminance.
+            const int luminance =
+                (editorBackground.r * 299 + editorBackground.g * 587 + editorBackground.b * 114) /
+                1000;
+            if (luminance > 128) {
+                bracketForeground1 = Rgba{4, 49, 250, 255};    // #0431FA
+                bracketForeground2 = Rgba{49, 147, 49, 255};   // #319331
+                bracketForeground3 = Rgba{123, 56, 20, 255};   // #7B3814
+            }
+        }
         applyColor(*colors, "editor.wordHighlightBackground", &wordHighlightBackground);
         applyColor(*colors, "editor.wordHighlightStrongBackground", &wordHighlightStrongBackground);
         applyColor(*colors, "editor.linkedEditingBackground", &linkedEditingBackground);
@@ -1009,6 +1036,17 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "symbolIcon.fieldForeground", &symbolFieldForeground);
         applyColor(*colors, "symbolIcon.classForeground", &symbolClassForeground);
         applyColor(*colors, "editor.selectionHighlightBackground", &selectionHighlightBackground);
+        // Same folded-range/bracket keys as the VS Code theme path, so a
+        // tokens.json may carry them too.
+        applyColor(*colors, "editor.foldBackground", &foldBackground);
+        if (applyColor(*colors, "editorBracketHighlight.foreground1", &bracketForeground1) ||
+            applyColor(*colors, "editorBracketHighlight.foreground2", &bracketForeground2) ||
+            applyColor(*colors, "editorBracketHighlight.foreground3", &bracketForeground3) ||
+            applyColor(*colors, "editorBracketHighlight.foreground4", &bracketForeground4) ||
+            applyColor(*colors, "editorBracketHighlight.foreground5", &bracketForeground5) ||
+            applyColor(*colors, "editorBracketHighlight.foreground6", &bracketForeground6)) {
+            bracketColorsFromTheme = true;
+        }
         applyColor(*colors, "editor.wordHighlightBackground", &wordHighlightBackground);
         applyColor(*colors, "editor.wordHighlightStrongBackground", &wordHighlightStrongBackground);
         applyColor(*colors, "editor.linkedEditingBackground", &linkedEditingBackground);

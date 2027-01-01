@@ -50,7 +50,7 @@ struct EditorSettings {
     int tabSize = 4;                    // editor.tabSize
     bool insertSpaces = true;           // editor.insertSpaces
     bool detectIndentation = true;       // editor.detectIndentation
-    bool trimAutoWhitespace = true;     // editor.trimAutoWhitespace (Scintilla: SCI_SETAUTOTAB?)
+    bool trimAutoWhitespace = true;     // editor.trimAutoWhitespace
     bool trimTrailingWhitespace = false;  // editor.trimTrailingWhitespace
     bool insertFinalNewline = false;     // editor.insertFinalNewline
     bool trimFinalNewlines = false;      // editor.trimFinalNewlines
@@ -62,9 +62,15 @@ struct EditorSettings {
     bool folding = true;                // editor.folding
     bool indentationFolding = false;    // editor.foldingStrategy: auto | indentation
     bool foldingHighlight = true;       // editor.foldingHighlight
-    bool guidesIndentation = true;      // editor.guides.indentation
-    bool bracketPairColorization = true;  // editor.bracketPairColorization.enabled
-    bool showFoldingControlsOnHover = true;  // editor.showFoldingControls == "mouseover"
+    // editor.showFoldingControls: always | never | mouseover. mouseover shows
+    // the chevrons of expanded fold headers only while the mouse is over the
+    // gutter; folded (collapsed) lines always keep theirs, like folding.ts.
+    std::string showFoldingControls = "mouseover";
+    // editor.guides.indentation
+    bool guidesIndentation = true;
+    // editor.bracketPairColorization.enabled: brackets are coloured by nesting
+    // depth with editorBracketHighlight.foreground1..6.
+    bool bracketPairColorization = true;
     // editor.smoothScrolling. Animates wheel/touch scrolling; with the D2D
     // renderer the animation moves in whole pixels, with GDI it stays
     // line-quantised (Scintilla's GDI pipeline cannot shift text by a

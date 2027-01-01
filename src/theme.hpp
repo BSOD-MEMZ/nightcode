@@ -267,6 +267,24 @@ struct Theme {
     Rgba chartPurple{177, 128, 215, 255}; // charts.purple #B180D7
     Rgba chartsLines{204, 204, 204, 128}; // charts.lines = foreground @ 0.5
 
+    // Folding / bracket-pair colourization (editorColorRegistry.ts).
+    // foldBackground default is transparent(editor.selectionBackground, 0.3) in
+    // VS Code for both modes, so 0 alpha here means "derive from the theme's
+    // selection background" (see foldedHeaderBackground in main.cpp).
+    Rgba foldBackground{0, 0, 0, 0};      // editor.foldBackground
+    // editorBracketHighlight.foreground1..6 dark defaults. 4..6 default to
+    // transparent in VS Code (editorColorRegistry.ts:79-81) and the colourizer
+    // falls back to 1..3, so 0 alpha means "fall back" here too. Light themes
+    // get the light defaults (#0431FA/#319331/#7B3814) until the theme file
+    // defines the keys (bracketColorsFromTheme).
+    Rgba bracketForeground1{255, 215, 0, 255};   // #FFD700
+    Rgba bracketForeground2{218, 112, 214, 255}; // #DA70D6
+    Rgba bracketForeground3{23, 159, 255, 255};  // #179FFF
+    Rgba bracketForeground4{0, 0, 0, 0};
+    Rgba bracketForeground5{0, 0, 0, 0};
+    Rgba bracketForeground6{0, 0, 0, 0};
+    bool bracketColorsFromTheme = false;
+
     // Source Control Graph (src/vs/workbench/contrib/scm/browser/scmHistory.ts).
     // The lane palette is scmGraph.foreground1..5, NOT charts.*; the reference
     // colours come from the Git extension's current/remote/base refs.
