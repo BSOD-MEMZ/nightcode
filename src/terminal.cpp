@@ -1136,6 +1136,13 @@ void Terminal::write(const std::string &text) {
 }
 
 void Terminal::readerLoop() {
+    // The panel only pumps while it is visible (main.cpp arms its pump timer in
+    // toggleTerminal and kills it on hide). A shell that keeps writing while the
+    // panel is hidden - a dev server, a long build - would otherwise grow this
+    // queue without bound. Once the cap is hit, keep the newest half: on reopen
+    // the screen continues from the freshest output, and the VT interpreter
+    // resyncs on the next complete escape sequence after any cut mid-sequence.
+    constexpr size_t kMaxPendingBytes = 4 * 1024 * 1024;
     char buffer[4096];
     while (running_.load()) {
         DWORD read = 0;
@@ -1145,6 +1152,11 @@ void Terminal::readerLoop() {
         }
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
+            if (queue_.size() >= kMaxPendingBytes) {
+                const size_t drop = queue_.size() - kMaxPendingBytes / 2;
+                queue_.erase(0, drop);
+                dropped_.fetch_add(drop, std::memory_order_relaxed);
+            }
             queue_.append(buffer, read);
             received_.fetch_add(read);
             if (sample_.size() < 2048)

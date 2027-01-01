@@ -238,6 +238,9 @@ public:
     const std::string &sample() const { return sample_; }
     // Bytes received from the shell so far (diagnostics only).
     size_t receivedBytes() const { return received_.load(); }
+    // Bytes dropped from the front of the pending queue once it exceeded the
+    // cap (diagnostics only; see readerLoop for the rationale).
+    size_t droppedBytes() const { return dropped_.load(); }
     // Bytes written to the shell's stdin so far (diagnostics only).
     size_t writtenBytes() const { return written_.load(); }
     // Reader thread state (diagnostics): last ReadFile error, and whether the
@@ -271,6 +274,7 @@ private:
 
     std::mutex queueMutex_;
     std::string queue_;
+    std::atomic<size_t> dropped_{0};
     // Window during which ConPTY's post-resize re-render is discarded. Windows
     // 10's ConPTY replays the whole buffer with the cursor left at home after
     // ResizePseudoConsole; keeping our grid and cursor is the only way to stay

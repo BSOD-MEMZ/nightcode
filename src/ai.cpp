@@ -1779,16 +1779,63 @@ struct BackgroundJob {
     std::thread reader;
     std::mutex mutex;
     std::string pending;      // output the caller has not read yet
+    bool overflowed = false;  // guarded by mutex: pending hit kMaxPendingOutput
     size_t totalOutput = 0;   // bytes produced so far, for the "still running" reply
     std::atomic<bool> exited{false};
     std::atomic<bool> running{true};
+    std::atomic<bool> readerDone{false};
+    unsigned long long finishedAt = 0;  // set by the reader right before readerDone
     long long startedAt = 0;
     DWORD exitCode = 0;
+    // The map entries are the only strong references, so this runs when a sweep
+    // drops a finished job. The reader thread is gone by then: after it stores
+    // readerDone it never touches this object again.
+    ~BackgroundJob() {
+        if (job) CloseHandle(job);
+        if (process) CloseHandle(process);
+    }
 };
 
 std::mutex g_jobsMutex;
 std::map<std::string, std::shared_ptr<BackgroundJob>> g_jobs;
 int g_jobCounter = 0;
+
+// Unread-output cap per job. job_output truncates its reply to kMaxToolOutput
+// anyway, so once this budget is full the oldest bytes are dropped and the
+// newest are kept (a build log's tail is what a follow-up question needs).
+constexpr size_t kMaxPendingOutput = 256 * 1024;
+// Finished jobs stay findable for job_output/job_kill for a while, then the
+// sweeps below reclaim them (process/job handles included). The count cap
+// bounds the table even if the model never touches jobs again afterwards.
+constexpr size_t kMaxFinishedJobs = 16;
+constexpr unsigned long long kFinishedJobRetentionMs = 5 * 60 * 1000;
+
+// Must be called with g_jobsMutex held. Only jobs whose reader thread has
+// stored readerDone are erased: after that store the reader never dereferences
+// the object again, so destroying the shared_ptr here cannot race it.
+void pruneJobsLocked() {
+    const unsigned long long now = GetTickCount64();
+    for (auto it = g_jobs.begin(); it != g_jobs.end();) {
+        if (it->second->readerDone.load() &&
+            now - it->second->finishedAt > kFinishedJobRetentionMs) {
+            it = g_jobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    size_t finished = 0;
+    for (const auto &entry : g_jobs) {
+        if (entry.second->readerDone.load()) ++finished;
+    }
+    for (auto it = g_jobs.begin(); it != g_jobs.end() && finished > kMaxFinishedJobs;) {
+        if (it->second->readerDone.load()) {
+            it = g_jobs.erase(it);
+            --finished;
+        } else {
+            ++it;
+        }
+    }
+}
 
 // Starts `command` with the same pipes and kill-on-close job object as the
 // foreground path; the only difference is that nothing waits for it.
@@ -1843,6 +1890,7 @@ std::string startBackgroundJob(const std::string &command, const fs::path &cwd) 
     job->job = killJob;
     {
         std::lock_guard<std::mutex> lock(g_jobsMutex);
+        pruneJobsLocked();
         job->id = "job-" + std::to_string(++g_jobCounter);
         g_jobs[job->id] = job;
     }
@@ -1854,6 +1902,10 @@ std::string startBackgroundJob(const std::string &command, const fs::path &cwd) 
         while (ReadFile(readPipe, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
             std::lock_guard<std::mutex> lock(raw->mutex);
             raw->pending.append(buffer, std::min<size_t>(read, kMaxToolOutput));
+            if (raw->pending.size() > kMaxPendingOutput) {
+                raw->overflowed = true;
+                raw->pending.erase(0, raw->pending.size() - kMaxPendingOutput);
+            }
             raw->totalOutput += read;
         }
         DWORD code = 0;
@@ -1862,6 +1914,10 @@ std::string startBackgroundJob(const std::string &command, const fs::path &cwd) 
         raw->exited.store(true);
         raw->running.store(false);
         CloseHandle(readPipe);
+        raw->finishedAt = GetTickCount64();
+        // Last write: once a sweep observes this, no thread touches the object
+        // again and the map entry can be erased safely.
+        raw->readerDone.store(true);
     });
     job->reader.detach();
 
@@ -1871,6 +1927,7 @@ std::string startBackgroundJob(const std::string &command, const fs::path &cwd) 
 
 std::shared_ptr<BackgroundJob> findJob(const std::string &id) {
     std::lock_guard<std::mutex> lock(g_jobsMutex);
+    pruneJobsLocked();
     const auto found = g_jobs.find(id);
     return found == g_jobs.end() ? nullptr : found->second;
 }
@@ -1898,9 +1955,12 @@ std::string toolJobOutput(const Json &args, std::string &error) {
         Sleep(50);
     }
     std::string output;
+    bool droppedOlder = false;
     {
         std::lock_guard<std::mutex> lock(job->mutex);
         output.swap(job->pending);
+        droppedOlder = job->overflowed;
+        job->overflowed = false;
     }
     std::string out;
     if (job->exited.load()) {
@@ -1914,12 +1974,17 @@ std::string toolJobOutput(const Json &args, std::string &error) {
     } else {
         out += output;
     }
+    if (droppedOlder) {
+        out += "\n(older output was dropped once the unread buffer reached its cap; " +
+               std::to_string(job->totalOutput) + " bytes were produced in total)\n";
+    }
     return truncate(out, kMaxToolOutput);
 }
 
 std::string toolJobList(std::string &error) {
     (void)error;
     std::lock_guard<std::mutex> lock(g_jobsMutex);
+    pruneJobsLocked();
     if (g_jobs.empty()) return "No background jobs.\n";
     std::string out;
     for (const auto &entry : g_jobs) {
