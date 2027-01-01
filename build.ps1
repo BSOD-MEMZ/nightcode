@@ -1,17 +1,24 @@
 # Builds NightCode with LLVM-MinGW (clang + UCRT, static, single exe).
 #
-#   .\build.ps1          # release
-#   .\build.ps1 -Debug   # debug symbols
+#   .\build.ps1                  # release, x64, output in build\
+#   .\build.ps1 -Debug           # debug symbols
+#   .\build.ps1 -Arch x86        # 32-bit x86 (Win7 SP1+)
+#   .\build.ps1 -Arch arm64      # Windows 10/11 ARM64
+#   .\build.ps1 -OutDir build\stage\x86 -Arch x86   # per-arch output folder
 #
 # Requires: winget install MartinStorsjo.LLVM-MinGW.UCRT
 
 param(
     [switch]$Debug,
     [switch]$Clean,
-    [string]$Arch = 'x86-64'
+    [string]$Arch = 'x64',
+    [string]$OutDir = 'build'
 )
 
 $ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'tools\arch.ps1')
+$archInfo = Get-NightCodeArch $Arch
 
 $binDir = $null
 $toolchains = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -ErrorAction SilentlyContinue |
@@ -23,8 +30,8 @@ if ($toolchains) {
     if ($bin) { $binDir = $bin.FullName }
 }
 if (-not $binDir) {
-    $cmd = Get-Command 'x86_64-w64-mingw32-clang++.exe' -ErrorAction SilentlyContinue
-    if (-not $cmd) { $cmd = Get-Command 'x86_64-w64-mingw32-clang++' -ErrorAction SilentlyContinue }
+    $cmd = Get-Command "$($archInfo.Triple)-clang++.exe" -ErrorAction SilentlyContinue
+    if (-not $cmd) { $cmd = Get-Command "$($archInfo.Triple)-clang++" -ErrorAction SilentlyContinue }
     if ($cmd) { $binDir = Split-Path $cmd.Source -Parent }
 }
 if (-not $binDir) {
@@ -32,30 +39,34 @@ if (-not $binDir) {
 }
 
 $env:PATH = "$binDir;$env:PATH"
-$cxx = Join-Path $binDir 'x86_64-w64-mingw32-clang++.exe'
-$resource = Join-Path $binDir 'x86_64-w64-mingw32-windres.exe'
+$cxx = Join-Path $binDir "$($archInfo.Triple)-clang++.exe"
+$resource = Join-Path $binDir "$($archInfo.Triple)-windres.exe"
 
 $root = $PSScriptRoot
 $scintilla = Join-Path $root 'third_party\scintilla'
 $lexilla = Join-Path $root 'third_party\lexilla'
-$scintillaLib = Join-Path $root 'build\lib\libnightcode_editor.a'
-$outDir = Join-Path $root 'build'
+$scintillaLib = Join-Path $root "build\lib\$($archInfo.Name)\libnightcode_editor.a"
+$outDir = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
 
 # Clean only the app outputs; the editor core library lives under build\lib too,
 # so rebuild it afterwards if it went away.
 if ($Clean) {
     Remove-Item (Join-Path $outDir 'NightCode.exe') -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $outDir 'obj\app') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $outDir 'nightcode-res.o') -Force -ErrorAction SilentlyContinue
+    # The app object cache moved under build\obj\app\<arch>\<mode>; clean only
+    # this architecture's cache, not the other two.
+    Remove-Item (Join-Path $root "build\obj\app\$($archInfo.Name)") -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $outDir 'themes') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $outDir 'prompts') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $outDir 'assets') -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # Always let the editor-core script decide whether anything needs rebuilding.
 # It now checks headers and object timestamps, so an edit under third_party that
 # changes a class layout (Editor.h) cannot leave a half-old library behind when
 # only build.ps1 is run. It exits immediately when every object is current.
-Write-Host "Checking editor core..."
-& (Join-Path $root 'build-editor.ps1') -Arch $Arch
+Write-Host "Checking editor core for $($archInfo.Name)..."
+& (Join-Path $root 'build-editor.ps1') -Arch $archInfo.Name
 if ($LASTEXITCODE -ne 0) { throw "Editor core build failed." }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
@@ -64,14 +75,23 @@ $sources = Get-ChildItem (Join-Path $root 'src') -Filter *.cpp | ForEach-Object 
 $common = @(
     '-std=c++20', '-municode', '-mwindows', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN',
     '-DUNICODE', '-D_UNICODE', '-D_WIN32_WINNT=0x0601', '-DWINVER=0x0601',
-    "-march=$Arch",
+    "-march=$($archInfo.March)",
     "-I$lexilla\include", "-I$lexilla\lexlib", "-I$scintilla\include", "-I$($root)\src"
 )
 
 $mode = if ($Debug) { @('-g', '-O0', '-D_DEBUG') } else { @('-O2', '-DNDEBUG', '-s') }
 
+$objMode = if ($Debug) { 'debug' } else { 'release' }
+# Per-arch object cache: build\obj\app\<arch>\<mode>. The cache name includes
+# the architecture so x86 and arm64 objects can never be linked into an x64
+# build (or the reverse) just because they were the newest ones on disk.
+$appObjDir = Join-Path $root "build\obj\app\$($archInfo.Name)\$objMode"
+New-Item -ItemType Directory -Force -Path $appObjDir | Out-Null
+
 $exe = Join-Path $outDir 'NightCode.exe'
-$res = Join-Path $outDir 'nightcode-res.o'
+# Keep the compiled resource in the object cache, not in the output folder:
+# it used to be written next to NightCode.exe and ended up inside every release zip.
+$res = Join-Path $appObjDir 'nightcode-res.o'
 
 # The link step writes straight over NightCode.exe, so any handle still open on the
 # old exe fails with ld.lld's "failed to write output ... Permission denied" and
@@ -103,10 +123,6 @@ Write-Host "Compiling resources..."
 if ($LASTEXITCODE -ne 0) { throw "Resource compile failed ($LASTEXITCODE)" }
 
 Write-Host "Compiling $($sources.Count) sources (parallel incremental) -> $exe"
-
-$objMode = if ($Debug) { 'debug' } else { 'release' }
-$appObjDir = Join-Path $outDir "obj\app\$objMode"
-New-Item -ItemType Directory -Force -Path $appObjDir | Out-Null
 
 $newestHeader = (Get-ChildItem (Join-Path $root 'src') -File |
     Where-Object { $_.Extension -in @('.hpp', '.h', '.inc') } |
@@ -172,7 +188,7 @@ if ($jobs.Count -gt 0) {
     Write-Host "  all $($sources.Count) objects up to date."
 }
 
-Write-Host "Linking $exe..."
+Write-Host "Linking $exe ($($archInfo.Name))..."
 & $cxx @mode $objects $res $scintillaLib `
     '-municode' '-mwindows' `
     '-ldwmapi' '-lcomctl32' '-lgdi32' '-luser32' `
@@ -180,9 +196,11 @@ Write-Host "Linking $exe..."
     '-static' '-o' $exe
 if ($LASTEXITCODE -ne 0) { throw "Link failed ($LASTEXITCODE)" }
 
-# The target is Windows 7: a direct import of a Windows 8/10 API would make the
-# loader refuse to start the app there. This fails the build instead, pointing
-# at the exact import to replace with a wincompat.cpp / LoadLibrary wrapper.
+# The x86/x64 targets are Windows 7: a direct import of a Windows 8/10 API would
+# make the loader refuse to start the app there. This fails the build instead,
+# pointing at the exact import to replace with a wincompat.cpp / LoadLibrary
+# wrapper. arm64 has no Windows 7, but the same audit is still a cheap guard
+# against a static import of an API the Win10 ARM64 baseline lacks.
 & (Join-Path $root 'tools\check-win7-imports.ps1') -Exe $exe -Objdump (Join-Path $binDir 'llvm-objdump.exe')
 if ($LASTEXITCODE -ne 0) { throw "Win7 import audit failed." }
 
@@ -205,12 +223,22 @@ foreach ($folder in @('themes', 'prompts', 'assets')) {
 # WinPTY is the Windows 7/8 terminal fallback. Windows 10 1809+ uses ConPTY and
 # never loads these files; keeping them beside the exe is what lets one build
 # run on both. The DLL and agent are copied together because the DLL launches
-# winpty-agent.exe from its own directory.
-$winptyBin = Join-Path $root 'vendor\winpty\bin\x64'
-foreach ($name in @('winpty.dll', 'winpty-agent.exe')) {
-    Copy-Item (Join-Path $winptyBin $name) (Join-Path $outDir $name) -Force
+# winpty-agent.exe from its own directory. The repository only ships x64 WinPTY
+# binaries, so the x86 and arm64 packages omit them: Win10/11 on those targets
+# never needs them, and Win7 x86 terminal support would need a 32-bit build of
+# WinPTY added under vendor\winpty\bin\x86.
+$winptyBin = Join-Path $root "vendor\winpty\bin\$($archInfo.Name)"
+if (Test-Path $winptyBin) {
+    foreach ($name in @('winpty.dll', 'winpty-agent.exe')) {
+        Copy-Item (Join-Path $winptyBin $name) (Join-Path $outDir $name) -Force
+    }
+    Copy-Item (Join-Path $root 'vendor\winpty\LICENSE') (Join-Path $outDir 'winpty-LICENSE.txt') -Force
+} else {
+    Write-Host "No WinPTY binaries for $($archInfo.Name); skipping the pre-ConPTY terminal fallback."
 }
-Copy-Item (Join-Path $root 'vendor\winpty\LICENSE') (Join-Path $outDir 'winpty-LICENSE.txt') -Force
+
+# MIT requires the licence text to travel with the binary.
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $outDir 'LICENSE') -Force
 
 $info = Get-Item $exe
-Write-Host ("Built {0} ({1:N0} KB)" -f $info.Name, ($info.Length / 1KB))
+Write-Host ("Built {0} {1} ({2:N0} KB) -> {3}" -f $archInfo.Name, $info.Name, ($info.Length / 1KB), $exe)

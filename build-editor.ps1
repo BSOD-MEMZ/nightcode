@@ -1,14 +1,17 @@
 # Builds the editor core (Scintilla 5 + Lexilla 5) into a static library.
 # Cached: re-runs are near-instant unless sources change.
 #
-#   .\build-editor.ps1 [-Force]
+#   .\build-editor.ps1 [-Force] [-Arch x86|x64|arm64]
 
 param(
     [switch]$Force,
-    [string]$Arch = 'x86-64'
+    [string]$Arch = 'x64'
 )
 
 $ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'tools\arch.ps1')
+$archInfo = Get-NightCodeArch $Arch
 
 $cxx = $null
 $ar = $null
@@ -18,13 +21,13 @@ if ($toolchains) {
     $bin = Get-ChildItem $toolchains[0].FullName -Directory -Recurse -Depth 2 |
         Where-Object { $_.Name -eq 'bin' } | Select-Object -First 1
     if ($bin) {
-        $cxx = Join-Path $bin.FullName 'x86_64-w64-mingw32-clang++.exe'
+        $cxx = Join-Path $bin.FullName "$($archInfo.Triple)-clang++.exe"
         $ar = Join-Path $bin.FullName 'llvm-ar.exe'
     }
 }
 if (-not $cxx -or -not (Test-Path $cxx)) {
-    $cmd = Get-Command 'x86_64-w64-mingw32-clang++.exe' -ErrorAction SilentlyContinue
-    if (-not $cmd) { $cmd = Get-Command 'x86_64-w64-mingw32-clang++' -ErrorAction SilentlyContinue }
+    $cmd = Get-Command "$($archInfo.Triple)-clang++.exe" -ErrorAction SilentlyContinue
+    if (-not $cmd) { $cmd = Get-Command "$($archInfo.Triple)-clang++" -ErrorAction SilentlyContinue }
     if ($cmd) {
         $cxx = $cmd.Source
         $arCandidate = Join-Path (Split-Path $cxx -Parent) 'llvm-ar.exe'
@@ -42,8 +45,13 @@ if (-not $ar -or -not (Test-Path $ar)) { throw "llvm-ar not found next to $cxx o
 $root = $PSScriptRoot
 $sci = Join-Path $root 'third_party\scintilla'
 $lex = Join-Path $root 'third_party\lexilla'
-$objRoot = Join-Path $root 'build\obj'
-$libDir = Join-Path $root 'build\lib'
+# One object/lib cache per architecture: mixing x86, x64 and arm64 objects in
+# one archive would make the linker reject the app (or silently pick the wrong
+# Scintilla class layout). The x64 cache used to live in build\obj and
+# build\lib; it now lives under the x64 subfolder so a multi-arch release can
+# keep all three builds hot at once.
+$objRoot = Join-Path $root "build\obj\$($archInfo.Name)"
+$libDir = Join-Path $root "build\lib\$($archInfo.Name)"
 $libPath = Join-Path $libDir 'libnightcode_editor.a'
 
 New-Item -ItemType Directory -Force -Path (Join-Path $objRoot 'scintilla'),
@@ -59,7 +67,7 @@ $defs = @(
     '-std=c++20', '-O2', '-DNDEBUG',
     '-D_WIN32_WINNT=0x0601', '-DWINVER=0x0601',
     '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-DUNICODE', '-D_UNICODE',
-    "-march=$Arch"
+    "-march=$($archInfo.March)"
 )
 
 $scintillaInc = @("-I$sci\include", "-I$sci\src")
@@ -113,7 +121,7 @@ $newestHeader = Get-ChildItem $sci, $lex -Recurse -Include *.h, *.hpp |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $headerStamp = if ($newestHeader) { $newestHeader.LastWriteTime.Ticks } else { 0 }
 
-Write-Host "Compiling $($jobs.Count) editor sources..."
+Write-Host "Compiling $($jobs.Count) editor sources for $($archInfo.Name) ($($archInfo.Triple))..."
 
 if ($PSVersionTable.PSVersion.Major -ge 7) {
     $results = $jobs | ForEach-Object -Parallel {
