@@ -159,6 +159,33 @@ winget install MartinStorsjo.LLVM-MinGW.UCRT   # clang + UCRT, no MSVC needed
 .\build\NightCode.exe samples\demo.cpp
 ```
 
+Architecture builds (each keeps its own object/library cache under `build\obj\<arch>` and
+`build\lib\<arch>`; the exe goes to `build\NightCode.exe` unless `-OutDir` is given):
+
+```powershell
+.\build.ps1 -Arch x86                          # 32-bit x86, Windows 7 SP1+
+.\build.ps1 -Arch x64                          # x86-64, Windows 7 SP1+ (default)
+.\build.ps1 -Arch arm64                        # Windows 10/11 ARM64 (no Windows 7 ARM64)
+.\build.ps1 -Arch x86 -OutDir build\stage\x86  # keep the per-arch output
+```
+
+Release packaging and publishing:
+
+```powershell
+.\release.ps1                    # build x86+x64+arm64, zip into dist\, write SHA256SUMS.txt
+.\release.ps1 -Version v1.0.0    # explicit version / tag name
+.\release.ps1 -Arch x64,arm64    # subset
+.\release.ps1 -Version v1.0.0 -Publish          # tag HEAD + push tag + gh release create
+.\release.ps1 -Version v1.0.0 -Publish -Draft   # upload as a draft release
+```
+
+`release.ps1` refuses a dirty tracked tree, runs the Win7 import audit for each arch, checks
+the PE machine type of every exe, and uploads `dist\NightCode-<version>-win-<arch>.zip` plus
+`SHA256SUMS.txt` through the GitHub CLI (`gh auth login` first). Each zip's root folder
+`NightCode-<version>-win-<arch>\` holds the exe, `themes\`, `prompts\`, `assets\`, `LICENSE`,
+`README.md` and, for x64 only, the WinPTY pair. `-NoBuild` repackages/re-uploads from the last
+stage.
+
 The renderer is `nightcode.useDirectWrite` (Ctrl+, → Workbench > Appearance > DirectWrite
 Mode): off is the pure GDI pipeline (the default, lower memory), on loads Direct2D/DirectWrite
 for the shell and editor. Changes apply immediately. `NIGHTCODE_DIRECTWRITE=1` /
@@ -177,11 +204,13 @@ tag/attribute/quote completion, `--lsp-check` asks the active server for complet
 The build targets Windows 7 SP1 (`_WIN32_WINNT=0x0601`); every Windows 8/10 API is resolved
 through `src/wincompat.*` / `LoadLibrary` and is used only when the running OS exports it, so
 Windows 10/11 keep the modern path. The terminal uses ConPTY on Windows 10 1809+ and WinPTY on
-older Windows; `winpty.dll` + `winpty-agent.exe` are copied beside the exe from `vendor\winpty`
-and are never loaded on Windows 10/11 (shell integration's OSC 633 is likewise ConPTY-only, since
-Windows 7's console would print it literally). Windows 7 SP1 also needs the Universal C Runtime
-(KB2999226); Windows 8+ includes it. `tools\check-win7-imports.ps1` runs on every build and fails
-if an API that is absent on Windows 7 becomes a static import.
+older Windows; for x64, `winpty.dll` + `winpty-agent.exe` are copied beside the exe from
+`vendor\winpty\bin\x64` and are never loaded on Windows 10/11 (shell integration's OSC 633 is
+likewise ConPTY-only, since Windows 7's console would print it literally). Only x64 WinPTY
+binaries are vendored: the x86 package has no terminal fallback on Windows 7/8 (ConPTY works on
+Windows 10+), and the arm64 build targets Windows 10/11 ARM64 only. Windows 7 SP1 also needs the
+Universal C Runtime (KB2999226); Windows 8+ includes it. `tools\check-win7-imports.ps1` runs on
+every build and fails if an API that is absent on Windows 7 becomes a static import.
 
 Language servers are optional and not bundled; NightCode looks on `PATH` and in the npm
 global folders. Examples:
