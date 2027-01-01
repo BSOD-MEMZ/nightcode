@@ -37,7 +37,16 @@ struct EditorSettings {
     // files.contribution.ts:190-205: both are language-overridable.
     std::string encoding = "utf8";
     bool autoGuessEncoding = false;
+    // editor.fontFamily. Default is EDITOR_FONT_DEFAULTS.fontFamily for Windows
+    // (editorOptions.ts:5599): 'Consolas, \'Courier New\', monospace'. The value
+    // is a CSS-style family list; Scintilla takes one name, so the shell applies
+    // the first non-generic family (see applySettingsToTheme).
+    std::string fontFamily = "Consolas, 'Courier New', monospace";
     int fontSize = 14;                  // editor.fontSize
+    // editor.wordWrap: off | on | wordWrapColumn | bounded. Scintilla can only
+    // wrap at the viewport, so wordWrapColumn/bounded behave like "on" (VS Code
+    // itself wraps both at the viewport when the column is never reached).
+    std::string wordWrap = "off";
     int tabSize = 4;                    // editor.tabSize
     bool insertSpaces = true;           // editor.insertSpaces
     bool detectIndentation = true;       // editor.detectIndentation
@@ -61,6 +70,14 @@ struct EditorSettings {
     // line-quantised (Scintilla's GDI pipeline cannot shift text by a
     // fraction of a line).
     bool smoothScrolling = false;
+    // editor.minimap.*. VS Code defaults (editorOptions.ts minimap registration):
+    // enabled true, renderCharacters true, size 'proportional', showSlider
+    // 'mouseover'. `minimapSize` is proportional | fill | fit; `minimapShowSlider`
+    // is mouseover | always. The minimap context menu writes the same keys.
+    bool minimapEnabled = true;               // editor.minimap.enabled
+    bool minimapRenderCharacters = true;      // editor.minimap.renderCharacters
+    std::string minimapSize = "proportional"; // editor.minimap.size
+    std::string minimapShowSlider = "mouseover";  // editor.minimap.showSlider
 };
 
 struct Settings {

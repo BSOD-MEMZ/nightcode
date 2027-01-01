@@ -2902,6 +2902,111 @@ constexpr Entry kStrings[] = {
      L"控制编辑器是否使用动画进行滚动。",
      L"控制編輯器是否使用動畫進行捲動。",
      L"エディターがアニメーションを使用してスクロールするかどうかを制御します。"}, // SettingSmoothScrollingDescription
+    // Text Editor > Minimap (settingsLayout.ts; appended, do not insert).
+    {L"Minimap",
+     L"缩略图",
+     L"縮圖",
+     L"ミニマップ"}, // TocMinimap
+    // editor.fontFamily (editorOptions.ts:6187-6191).
+    {L"Font Family",
+     L"字体系列",
+     L"字型系列",
+     L"フォント ファミリ"}, // SettingFontFamilyLabel
+    {L"Controls the font family.",
+     L"控制字体系列。",
+     L"控制字型系列。",
+     L"フォント ファミリを制御します。"}, // SettingFontFamilyDescription
+    // editor.wordWrap (editorOptions.ts:6613-6641).
+    {L"Word Wrap",
+     L"自动换行",
+     L"自動換行",
+     L"折り返し"}, // SettingWordWrapLabel
+    {L"Controls how lines should wrap.",
+     L"控制行的换行方式。",
+     L"控制行的換行方式。",
+     L"行の折り返し方法を制御します。"}, // SettingWordWrapDescription
+    // editor.renderWhitespace (editorOptions.ts renderWhitespace registration).
+    {L"Render Whitespace",
+     L"呈现空白字符",
+     L"呈現空白字元",
+     L"空白文字の表示"}, // SettingRenderWhitespaceLabel
+    {L"Controls how the editor should render whitespace characters.",
+     L"控制编辑器应如何呈现空白字符。",
+     L"控制編輯器應如何呈現空白字元。",
+     L"エディターで空白文字を表示する方法を制御します。"}, // SettingRenderWhitespaceDescription
+    // editor.minimap.enabled (editorOptions.ts:3366-3370).
+    {L"Minimap",
+     L"缩略图",
+     L"縮圖",
+     L"ミニマップ"}, // SettingMinimapEnabledLabel
+    {L"Controls whether the minimap is shown.",
+     L"控制是否显示缩略图。",
+     L"控制是否顯示縮圖。",
+     L"ミニマップを表示するかどうかを制御します。"}, // SettingMinimapEnabledDescription
+    // editor.minimap.showSlider (editorOptions.ts:3399-3404).
+    {L"Show Slider",
+     L"显示滑块",
+     L"顯示滑桿",
+     L"スライダーの表示"}, // SettingMinimapShowSliderLabel
+    {L"Controls when the minimap slider is shown.",
+     L"控制何时显示缩略图滑块。",
+     L"控制何時顯示縮圖滑桿。",
+     L"ミニマップ スライダーを表示するタイミングを制御します。"}, // SettingMinimapShowSliderDescription
+    // editor.minimap.renderCharacters (editorOptions.ts:3413-3417).
+    {L"Render Characters",
+     L"呈现实际字符",
+     L"呈現實際字元",
+     L"文字を描画"}, // SettingMinimapRenderCharactersLabel
+    {L"Render the actual characters on a line as opposed to color blocks.",
+     L"渲染一行上的实际字符，而不是色块。",
+     L"呈現一行上的實際字元，而不是色塊。",
+     L"色のブロックではなく、行の実際の文字を描画します。"}, // SettingMinimapRenderCharactersDescription
+    // editor.minimap.size (editorOptions.ts:3382-3392).
+    {L"Size",
+     L"大小",
+     L"大小",
+     L"サイズ"}, // SettingMinimapSizeLabel
+    {L"Controls the size of the minimap.",
+     L"控制缩略图的大小。",
+     L"控制縮圖的大小。",
+     L"ミニマップのサイズを制御します。"}, // SettingMinimapSizeDescription
+    // The minimap context menu (contextmenu.ts _showScrollbarContextMenu).
+    {L"Minimap",
+     L"缩略图",
+     L"縮圖",
+     L"ミニマップ"}, // MinimapMenuMinimap
+    {L"Render Characters",
+     L"渲染字符",
+     L"轉譯字元",
+     L"文字を描画"}, // MinimapMenuRenderCharacters
+    {L"Vertical size",
+     L"垂直大小",
+     L"垂直大小",
+     L"縦のサイズ"}, // MinimapMenuSize
+    {L"Proportional",
+     L"按比例",
+     L"按比例",
+     L"プロポーショナル"}, // MinimapMenuSizeProportional
+    {L"Fill",
+     L"填充",
+     L"填滿",
+     L"塗りつぶし"}, // MinimapMenuSizeFill
+    {L"Fit",
+     L"适应",
+     L"適合",
+     L"合わせる"}, // MinimapMenuSizeFit
+    {L"Slider",
+     L"滑块",
+     L"滑桿",
+     L"スライダー"}, // MinimapMenuSlider
+    {L"Mouse Over",
+     L"鼠标悬停",
+     L"滑鼠移過",
+     L"マウスオーバー"}, // MinimapMenuSliderMouseOver
+    {L"Always",
+     L"始终",
+     L"永遠",
+     L"常に"}, // MinimapMenuSliderAlways
 };
 
 Language g_language = Language::English;

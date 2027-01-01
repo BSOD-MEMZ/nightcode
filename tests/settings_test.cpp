@@ -212,6 +212,52 @@ int main() {
         }
         check(terminalDescriptor, "the terminal profile row is in the Terminal group");
 
+        // editor.fontFamily / editor.wordWrap (restored from VS Code's settings
+        // model) plus the editor.minimap.* rows the minimap context menu writes.
+        nc::Settings fontWrap;
+        std::string fontValue;
+        check(nc::settingGet(fontWrap, "editor.fontFamily", &fontValue) &&
+                  fontValue == "Consolas, 'Courier New', monospace",
+              "editor.fontFamily defaults to the Windows font stack");
+        check(nc::settingSet(&fontWrap, "editor.fontFamily", "'Cascadia Code', monospace") &&
+                  fontWrap.editor.fontFamily == "'Cascadia Code', monospace",
+              "editor.fontFamily accepts a family list");
+        check(!nc::settingSet(&fontWrap, "editor.fontFamily", ""),
+              "an empty font family is rejected");
+        check(nc::settingGet(fontWrap, "editor.wordWrap", &fontValue) && fontValue == "off",
+              "editor.wordWrap defaults to off");
+        check(nc::settingSet(&fontWrap, "editor.wordWrap", "bounded") &&
+                  fontWrap.editor.wordWrap == "bounded" &&
+                  !nc::settingSet(&fontWrap, "editor.wordWrap", "maybe"),
+              "editor.wordWrap is the four-value enum");
+        check(nc::settingGet(fontWrap, "editor.renderWhitespace", &fontValue) &&
+                  fontValue == "selection" &&
+                  nc::settingSet(&fontWrap, "editor.renderWhitespace", "all") &&
+                  fontWrap.editor.renderWhitespaceMode == nc::RenderWhitespace::All &&
+                  fontWrap.editor.renderWhitespace,
+              "editor.renderWhitespace exposes the honoured modes");
+        check(nc::settingGet(fontWrap, "editor.minimap.enabled", &fontValue) &&
+                  fontValue == "true" &&
+                  nc::settingSet(&fontWrap, "editor.minimap.enabled", "false") &&
+                  !fontWrap.editor.minimapEnabled,
+              "editor.minimap.enabled is a boolean");
+        check(nc::settingSet(&fontWrap, "editor.minimap.size", "fill") &&
+                  fontWrap.editor.minimapSize == "fill" &&
+                  !nc::settingSet(&fontWrap, "editor.minimap.size", "huge"),
+              "editor.minimap.size is the three-value enum");
+        check(nc::settingSet(&fontWrap, "editor.minimap.showSlider", "always") &&
+                  fontWrap.editor.minimapShowSlider == "always" &&
+                  !nc::settingSet(&fontWrap, "editor.minimap.showSlider", "never"),
+              "editor.minimap.showSlider is mouseover | always");
+        bool minimapGroup = false;
+        for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
+            if (descriptor.key == "editor.minimap.size") {
+                minimapGroup = descriptor.category == "Text Editor" &&
+                               descriptor.subcategory == "Minimap";
+            }
+        }
+        check(minimapGroup, "the minimap rows are under Text Editor / Minimap");
+
         // The colour-theme row is an enum. A legacy file-base value still loads
         // and is normalised to the label VS Code shows in the dropdown.
         nc::Settings themeSettings;

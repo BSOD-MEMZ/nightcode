@@ -250,6 +250,26 @@ void applyEditorSection(const Json &section, EditorSettings *out) {
         out->suggestPreview = boolOr(suggest->find("preview"), out->suggestPreview);
     }
     out->smoothScrolling = boolOr(section.find("smoothScrolling"), out->smoothScrolling);
+    if (const Json *v = section.find("fontFamily"); v && v->isString() && !v->stringValue.empty())
+        out->fontFamily = v->stringValue;
+    if (const Json *v = section.find("wordWrap"); v && v->isString()) {
+        const std::string &s = v->stringValue;
+        if (s == "off" || s == "on" || s == "wordWrapColumn" || s == "bounded")
+            out->wordWrap = s;
+    }
+    if (const Json *m = section.find("minimap"); m && m->isObject()) {
+        out->minimapEnabled = boolOr(m->find("enabled"), out->minimapEnabled);
+        out->minimapRenderCharacters =
+            boolOr(m->find("renderCharacters"), out->minimapRenderCharacters);
+        if (const Json *v = m->find("size"); v && v->isString()) {
+            const std::string &s = v->stringValue;
+            if (s == "proportional" || s == "fill" || s == "fit") out->minimapSize = s;
+        }
+        if (const Json *v = m->find("showSlider"); v && v->isString()) {
+            const std::string &s = v->stringValue;
+            if (s == "mouseover" || s == "always") out->minimapShowSlider = s;
+        }
+    }
 }
 
 // Flattens a nested editor section into dotted keys for the raw map.
@@ -623,8 +643,37 @@ std::vector<SettingDescriptor> buildDescriptors() {
     // from the key (`wordifyKey`), descriptions come from the settings' own
     // registration. Keeping the wording upstream is what makes the rows
     // recognisable and lets the translations come from VS Code's language packs.
+    add("editor.fontFamily", SettingText, Str::SettingFontFamilyLabel,
+        Str::SettingFontFamilyDescription, kEditor, "Font");
     add("editor.fontSize", SettingNumber, Str::SettingFontSizeLabel,
         Str::SettingFontSizeDescription, kEditor, "Font");
+    // editor.wordWrap (editorOptions.ts:6613-6641): the exact four-value enum
+    // with VS Code's own wording. wordWrapColumn/bounded wrap at the viewport
+    // here (Scintilla has no fixed-column wrap).
+    addEnum("editor.wordWrap", Str::SettingWordWrapLabel, Str::SettingWordWrapDescription,
+            kEditor, "",
+            {L"off", L"on", L"wordWrapColumn", L"bounded"},
+            {"off", "on", "wordWrapColumn", "bounded"});
+    // editor.renderWhitespace (editorOptions.ts renderWhitespace registration).
+    // The shell already honours all five modes; this row surfaces them.
+    addEnum("editor.renderWhitespace", Str::SettingRenderWhitespaceLabel,
+            Str::SettingRenderWhitespaceDescription, kEditor, "",
+            {L"none", L"boundary", L"selection", L"trailing", L"all"},
+            {"none", "boundary", "selection", "trailing", "all"});
+    // Text Editor / Minimap. VS Code keeps a Minimap TOC group under Text Editor
+    // (settingsLayout.ts) with exactly these four rows first.
+    add("editor.minimap.enabled", SettingBoolean, Str::SettingMinimapEnabledLabel,
+        Str::SettingMinimapEnabledDescription, kEditor, "Minimap");
+    addEnum("editor.minimap.showSlider", Str::SettingMinimapShowSliderLabel,
+            Str::SettingMinimapShowSliderDescription, kEditor, "Minimap",
+            {L"always", L"mouseover"}, {"always", "mouseover"});
+    add("editor.minimap.renderCharacters", SettingBoolean,
+        Str::SettingMinimapRenderCharactersLabel, Str::SettingMinimapRenderCharactersDescription,
+        kEditor, "Minimap");
+    addEnum("editor.minimap.size", Str::SettingMinimapSizeLabel,
+            Str::SettingMinimapSizeDescription, kEditor, "Minimap",
+            {L"proportional", L"fill", L"fit"},
+            {"proportional", "fill", "fit"});
     add("editor.tabSize", SettingNumber, Str::SettingTabSizeLabel,
         Str::SettingTabSizeDescription, kEditor, "");
     add("editor.insertSpaces", SettingBoolean, Str::SettingInsertSpacesLabel,
@@ -772,7 +821,20 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     const EditorSettings &e = settings.editor;
     if (key == "files.encoding") { *value = e.encoding; return true; }
     if (key == "files.autoGuessEncoding") { *value = boolString(e.autoGuessEncoding); return true; }
+    if (key == "editor.fontFamily") { *value = e.fontFamily; return true; }
     if (key == "editor.fontSize") { *value = intString(e.fontSize); return true; }
+    if (key == "editor.wordWrap") { *value = e.wordWrap; return true; }
+    if (key == "editor.renderWhitespace") {
+        *value = renderWhitespaceToString(e.renderWhitespaceMode);
+        return true;
+    }
+    if (key == "editor.minimap.enabled") { *value = boolString(e.minimapEnabled); return true; }
+    if (key == "editor.minimap.renderCharacters") {
+        *value = boolString(e.minimapRenderCharacters);
+        return true;
+    }
+    if (key == "editor.minimap.size") { *value = e.minimapSize; return true; }
+    if (key == "editor.minimap.showSlider") { *value = e.minimapShowSlider; return true; }
     if (key == "editor.tabSize") { *value = intString(e.tabSize); return true; }
     if (key == "editor.insertSpaces") { *value = boolString(e.insertSpaces); return true; }
     if (key == "editor.detectIndentation") { *value = boolString(e.detectIndentation); return true; }
@@ -829,9 +891,59 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
     EditorSettings &e = settings->editor;
     if (key == "files.encoding" && !value.empty()) { e.encoding = value; return true; }
     if (key == "files.autoGuessEncoding") return parseBoolValue(value, &e.autoGuessEncoding);
+    if (key == "editor.fontFamily") {
+        // Empty would fall back to the shell default anyway; keep the key
+        // honest by rejecting it like VS Code rejects a non-string.
+        if (value.empty()) return false;
+        e.fontFamily = value;
+        return true;
+    }
     bool flag = false;
     int number = 0;
     double ratio = 0;
+    if (key == "editor.wordWrap") {
+        if (value != "off" && value != "on" && value != "wordWrapColumn" &&
+            value != "bounded") {
+            return false;
+        }
+        e.wordWrap = value;
+        return true;
+    }
+    if (key == "editor.renderWhitespace") {
+        if (value == "none") {
+            e.renderWhitespace = false;
+            e.renderWhitespaceMode = RenderWhitespace::None;
+        } else if (value == "boundary") {
+            e.renderWhitespace = true;
+            e.renderWhitespaceMode = RenderWhitespace::Boundary;
+        } else if (value == "trailing") {
+            e.renderWhitespace = true;
+            e.renderWhitespaceMode = RenderWhitespace::Trailing;
+        } else if (value == "all") {
+            e.renderWhitespace = true;
+            e.renderWhitespaceMode = RenderWhitespace::All;
+        } else if (value == "selection") {
+            e.renderWhitespace = true;
+            e.renderWhitespaceMode = RenderWhitespace::Selection;
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if (key == "editor.minimap.enabled") return parseBoolValue(value, &e.minimapEnabled);
+    if (key == "editor.minimap.renderCharacters") {
+        return parseBoolValue(value, &e.minimapRenderCharacters);
+    }
+    if (key == "editor.minimap.size") {
+        if (value != "proportional" && value != "fill" && value != "fit") return false;
+        e.minimapSize = value;
+        return true;
+    }
+    if (key == "editor.minimap.showSlider") {
+        if (value != "mouseover" && value != "always") return false;
+        e.minimapShowSlider = value;
+        return true;
+    }
     if (key == "editor.fontSize") {
         if (!parseIntValue(value, &number)) return false;
         e.fontSize = std::clamp(number, 6, 100);

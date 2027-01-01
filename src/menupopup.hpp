@@ -21,6 +21,9 @@ struct MenuItem {
     // Code's Manage menu uses, and this popup supports exactly that level.
     const MenuItem *submenu = nullptr;
     int submenuCount = 0;
+    // VS Code's toggle/radio actions (the minimap context menu): a checked row
+    // draws the codicon check glyph in the icon gutter before the label.
+    bool checked = false;
 };
 
 // Shows the popup at screen position (x, y) and blocks until the user picks an

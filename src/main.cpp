@@ -989,6 +989,9 @@ void requestRename();
 void requestSymbolNavigation(nc::LspNavigationKind kind);
 void jumpToLocation(const std::wstring &path, int line, int characterUtf16);
 void showEditorContextMenu(POINT screenPoint);
+void showMinimapContextMenu(POINT screenPoint);
+void applyMinimapSettingKey(const char *key, const std::string &value);
+void layoutChildren();
 void explorerRevealActiveFile();
 void jumpToAdjacentProblem(bool forward);
 bool placeCaretOnRepeatedIdentifier();
@@ -2287,6 +2290,15 @@ enum Command {
     CmdOpenUserTasks = 142,       // workbench.action.tasks.openUserTasks
     CmdSelectFileIconTheme = 143, // workbench.action.selectIconTheme
     CmdSelectProductIconTheme = 144, // workbench.action.selectProductIconTheme
+    // The minimap context menu (contextmenu.ts _showScrollbarContextMenu). Each
+    // entry writes the matching editor.minimap.* setting, like updateValue.
+    CmdMinimapToggle = 145,           // editor.minimap.enabled
+    CmdMinimapRenderCharacters = 146, // editor.minimap.renderCharacters
+    CmdMinimapSizeProportional = 147, // editor.minimap.size: proportional
+    CmdMinimapSizeFill = 148,         // editor.minimap.size: fill
+    CmdMinimapSizeFit = 149,          // editor.minimap.size: fit
+    CmdMinimapSliderMouseOver = 150,  // editor.minimap.showSlider: mouseover
+    CmdMinimapSliderAlways = 151,     // editor.minimap.showSlider: always
 };
 
 struct MenuEntry {
@@ -2575,7 +2587,8 @@ Layout computeLayout(HWND hwnd) {
     static const bool kNoMinimap = std::getenv("NIGHTCODE_NO_MINIMAP") != nullptr;
     static const bool kNoHScroll = std::getenv("NIGHTCODE_NO_HSCROLL") != nullptr;
     int minimapWidth = 0;
-    if (g_editor && !g_showWelcome && !g_split && !kNoMinimap) {
+    if (g_editor && !g_showWelcome && !g_split && !kNoMinimap &&
+        g_settings.editor.minimapEnabled) {
         const int remaining = (editorContentRight - scrollWidth) - editorLeft;
         // SCI_TEXTWIDTH is the real advance of one glyph in the editor font, which
         // is VS Code's typicalHalfwidthCharacterWidth. Cache per DPI/theme revision.
@@ -12433,9 +12446,17 @@ long long minimapLineForSliderTop(const Layout &l, int sliderTop) {
     const int visible =
         std::max<int>(1, static_cast<int>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)));
     if (lineCount <= visible) return 0;
-    const int charHeight = std::max(1, g_minimap.lineHeight());
     const int height = l.minimap.bottom - l.minimap.top;
     if (height <= 0) return 0;
+    if (g_minimap.compressed()) {
+        // editor.minimap.size fill/fit compressed strip: the strip maps 1:1 onto
+        // the document and the pointer position is the viewport centre
+        // (minimapHeightIsEditorHeight; the slider spans the whole strip).
+        const long long target = static_cast<long long>(
+            static_cast<double>(sliderTop) / height * lineCount - visible / 2.0 + 0.5);
+        return std::clamp<long long>(target, 0, lineCount - visible);
+    }
+    const int charHeight = std::max(1, g_minimap.lineHeight());
     const int rows = std::max(1, height / charHeight);
     const int sliderRows = std::min(rows, std::max(1, visible));
     const int sliderHeight = sliderRows * charHeight;
@@ -16255,6 +16276,53 @@ void showEditorContextMenu(POINT screenPoint) {
 
     const int chosen = nc::showMenuPopup(g_main, screenPoint.x, screenPoint.y, items.data(),
                                          static_cast<int>(items.size()), g_theme);
+    if (chosen) executeCommand(chosen);
+    if (g_editor) SetFocus(g_editor);
+}
+
+// Writes one editor.minimap.* setting and applies it to the running window, the
+// native counterpart of _configurationService.updateValue in
+// contextmenu.ts _showScrollbarContextMenu.
+void applyMinimapSettingKey(const char *key, const std::string &value) {
+    if (!nc::settingSet(&g_settings, key, value)) return;
+    g_settings.save();
+    applySettingsToEditors();
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, TRUE);
+}
+
+// Right-click on the minimap (contextmenu.ts _showScrollbarContextMenu): the
+// Minimap toggle, then Render Characters, the Vertical size enum and the Slider
+// enum, each with a check on its current value. The popup returns the command,
+// which executeCommand routes back into applyMinimapSettingKey.
+void showMinimapContextMenu(POINT screenPoint) {
+    const nc::EditorSettings &e = g_settings.editor;
+    // Non-static: the checked flags follow the current settings, and the arrays
+    // only need to outlive the modal popup loop.
+    const nc::MenuItem kSizeItems[] = {
+        {CmdMinimapSizeProportional, nc::T(nc::Str::MinimapMenuSizeProportional), L"", nullptr, 0,
+         e.minimapSize == "proportional"},
+        {CmdMinimapSizeFill, nc::T(nc::Str::MinimapMenuSizeFill), L"", nullptr, 0,
+         e.minimapSize == "fill"},
+        {CmdMinimapSizeFit, nc::T(nc::Str::MinimapMenuSizeFit), L"", nullptr, 0,
+         e.minimapSize == "fit"},
+    };
+    const nc::MenuItem kSliderItems[] = {
+        {CmdMinimapSliderMouseOver, nc::T(nc::Str::MinimapMenuSliderMouseOver), L"", nullptr, 0,
+         e.minimapShowSlider == "mouseover"},
+        {CmdMinimapSliderAlways, nc::T(nc::Str::MinimapMenuSliderAlways), L"", nullptr, 0,
+         e.minimapShowSlider == "always"},
+    };
+    nc::MenuItem items[] = {
+        {CmdMinimapToggle, nc::T(nc::Str::MinimapMenuMinimap), L"", nullptr, 0, e.minimapEnabled},
+        {0, L"", L""},
+        {CmdMinimapRenderCharacters, nc::T(nc::Str::MinimapMenuRenderCharacters), L"", nullptr, 0,
+         e.minimapRenderCharacters},
+        {0, L"", L"", kSizeItems, 3},
+        {0, L"", L"", kSliderItems, 2},
+    };
+    const int chosen = nc::showMenuPopup(g_main, screenPoint.x, screenPoint.y, items, 5, g_theme,
+                                         g_assetDir);
     if (chosen) executeCommand(chosen);
     if (g_editor) SetFocus(g_editor);
 }
@@ -24372,9 +24440,31 @@ void executeCommand(int command) {
             SetFocus(g_editor);
             break;
         case CmdFindInFiles: runFindInFiles(); break;
-        case CmdToggleWrap:
-            g_wrapLines = !g_wrapLines;
-            SendMessageW(g_editor, SCI_SETWRAPMODE, g_wrapLines ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+        case CmdToggleWrap: toggleWordWrap(); break;
+
+        // The minimap context menu (contextmenu.ts _showScrollbarContextMenu).
+        case CmdMinimapToggle:
+            applyMinimapSettingKey("editor.minimap.enabled",
+                                   g_settings.editor.minimapEnabled ? "false" : "true");
+            break;
+        case CmdMinimapRenderCharacters:
+            applyMinimapSettingKey("editor.minimap.renderCharacters",
+                                   g_settings.editor.minimapRenderCharacters ? "false" : "true");
+            break;
+        case CmdMinimapSizeProportional:
+            applyMinimapSettingKey("editor.minimap.size", "proportional");
+            break;
+        case CmdMinimapSizeFill:
+            applyMinimapSettingKey("editor.minimap.size", "fill");
+            break;
+        case CmdMinimapSizeFit:
+            applyMinimapSettingKey("editor.minimap.size", "fit");
+            break;
+        case CmdMinimapSliderMouseOver:
+            applyMinimapSettingKey("editor.minimap.showSlider", "mouseover");
+            break;
+        case CmdMinimapSliderAlways:
+            applyMinimapSettingKey("editor.minimap.showSlider", "always");
             break;
         case CmdZoomIn: SendMessageW(g_editor, SCI_ZOOMIN, 0, 0); break;
         case CmdZoomOut: SendMessageW(g_editor, SCI_ZOOMOUT, 0, 0); break;
@@ -28517,6 +28607,22 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     static_cast<int>(SendMessageW(g_editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
                 const int visible = std::max<int>(
                     1, static_cast<int>(SendMessageW(g_editor, SCI_LINESONSCREEN, 0, 0)));
+                if (g_minimap.compressed()) {
+                    // editor.minimap.size fill/fit: the whole strip is the slider
+                    // (minimapHeightIsEditorHeight), so any press starts a drag and
+                    // the document stays put under the pointer until it moves.
+                    const int height =
+                        std::max<int>(1, layout.minimap.bottom - layout.minimap.top);
+                    const long long lineCount =
+                        SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0);
+                    const int sliderTop0 = static_cast<int>(
+                        (first + visible / 2.0) / std::max<long long>(1, lineCount) * height);
+                    g_scrollDragGrab = pt.y - layout.minimap.top - sliderTop0;
+                    g_scrollDrag = 3;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, &layout.minimap, FALSE);
+                    return 0;
+                }
                 const RECT slider =
                     g_minimap.sliderRect(layout.minimap, g_editor, first, visible);
                 const bool onSlider =
@@ -28995,6 +29101,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
             }
+            // Right-click on the minimap opens the minimap menu
+            // (contextmenu.ts _showScrollbarContextMenu). The strip rect is empty
+            // in split view and on the welcome page, so those keep their menus.
+            if (PtInRect(&layout.minimap, pt)) {
+                POINT screen = pt;
+                ClientToScreen(hwnd, &screen);
+                showMinimapContextMenu(screen);
+                return 0;
+            }
             break;
         }
         case WM_LBUTTONDBLCLK: {
@@ -29138,6 +29253,54 @@ std::wstring g_startupTheme;
 // The theme file the last loadTheme() resolved, reported by --diag.
 std::wstring g_loadedThemeFile;
 
+// editor.fontFamily is a CSS-style family list (`Consolas, 'Courier New',
+// monospace`); Scintilla takes a single name. Like a browser falling through
+// the stack, the first non-generic family wins; quotes are stripped and the
+// generic keywords are skipped. Empty when the list has no usable family, in
+// which case the theme font stays.
+std::string firstEditorFontFamily(const std::string &fontFamily) {
+    size_t start = 0;
+    while (start <= fontFamily.size()) {
+        const size_t comma = fontFamily.find(',', start);
+        const std::string item = fontFamily.substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start);
+        const size_t begin = item.find_first_not_of(" \t");
+        const size_t end = item.find_last_not_of(" \t");
+        if (begin != std::string::npos) {
+            std::string name = item.substr(begin, end - begin + 1);
+            if (name.size() >= 2 &&
+                ((name.front() == '"' && name.back() == '"') ||
+                 (name.front() == '\'' && name.back() == '\''))) {
+                name = name.substr(1, name.size() - 2);
+            }
+            std::string lowered = name;
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lowered != "monospace" && lowered != "serif" && lowered != "sans-serif") {
+                return name;
+            }
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return {};
+}
+
+// editor.wordWrap drives the wrap state of newly opened tabs. Alt+Z / the View
+// menu command is a transient per-window override (VS Code's wordWrapOverride2):
+// toggling it does not write settings.json.
+bool wordWrapSettingOn() { return g_settings.editor.wordWrap != "off"; }
+
+// editor.minimap.*: push the four options onto the Minimap object. Called at
+// startup and from applySettingsToEditors, like VS Code's configuration change.
+void applyMinimapSettings() {
+    g_minimap.setRenderCharacters(g_settings.editor.minimapRenderCharacters);
+    g_minimap.setShowSliderAlways(g_settings.editor.minimapShowSlider == "always");
+    g_minimap.setSizeMode(g_settings.editor.minimapSize == "fill"   ? nc::Minimap::SizeFill
+                          : g_settings.editor.minimapSize == "fit" ? nc::Minimap::SizeFit
+                                                                   : nc::Minimap::SizeProportional);
+}
+
 // Settings that override a theme/token metric. VS Code treats editor.fontSize
 // and workbench.tree.indent as user settings even though the theme layer also
 // carries defaults, so they are applied to the in-memory theme after every load.
@@ -29145,6 +29308,10 @@ std::wstring g_loadedThemeFile;
 void applySettingsToTheme() {
     g_theme.editorFontSizePx = std::clamp(g_settings.editor.fontSize, 6, 100);
     g_theme.treeIndent = std::clamp(g_settings.treeIndent, 4, 40);
+    // editor.fontFamily (editorOptions.ts fontFamily registration). The
+    // D2D shell style and the minimap read g_theme.editorFont too.
+    const std::string family = firstEditorFontFamily(g_settings.editor.fontFamily);
+    if (!family.empty()) g_theme.editorFont = family;
 }
 
 void loadTheme() {
@@ -29272,6 +29439,9 @@ void applyThemeEverywhere() {
 // the native equivalent, called from the editor's `apply` callback.
 void applySettingsToEditors() {
     ++g_themeRevision;
+    // editor.wordWrap: the setting selects the wrap mode; the transient Alt+Z
+    // override is reset to it, like a configuration change re-creating the view.
+    g_wrapLines = wordWrapSettingOn();
     // editor.fontSize drives the Scintilla font, which is per-language.
     for (int g = 0; g < 2; ++g) {
         if (!g_groupViews[g]) continue;
@@ -29284,9 +29454,15 @@ void applySettingsToEditors() {
             applyFoldingToEditor(g_groupViews[g], lang);
             g_groupViewLang[g] = lang;
             g_groupViewThemeRev[g] = g_themeRevision;
+            // Large files keep SC_WRAP_NONE for the same reason toggleWordWrap
+            // refuses to wrap them.
+            const bool wrap = g_wrapLines && !tab.largeFile;
+            SendMessageW(g_groupViews[g], SCI_SETWRAPMODE, wrap ? SC_WRAP_WORD : SC_WRAP_NONE, 0);
+            SendMessageW(g_groupViews[g], SCI_SETSCROLLWIDTHTRACKING, wrap ? 0 : 1, 0);
         }
     }
     // The minimap caches its rendered strip, and the shell reads the rest live.
+    applyMinimapSettings();
     g_minimap.invalidate();
     g_terminal.setDefaultProfile(widen(g_settings.terminalDefaultProfile));
     g_terminal.setShellIntegrationEnabled(g_settings.terminalShellIntegration);
@@ -30494,6 +30670,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
             OutputDebugStringA("\n");
         }
         g_settingsLoaded = true;
+        // editor.wordWrap selects the wrap state of newly opened tabs;
+        // editor.minimap.* must be on the Minimap before the first paint.
+        g_wrapLines = wordWrapSettingOn();
+        applyMinimapSettings();
     }
     startupTrace("settings");
 

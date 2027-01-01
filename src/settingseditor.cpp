@@ -99,6 +99,7 @@ constexpr TocGroupDef kTocGroups[] = {
     {"Commonly Used", "", Str::TocCommonlyUsed, 1},
     {"Text Editor", "", Str::TocTextEditor, 1},
     {"Text Editor", "Font", Str::TocFont, 2},
+    {"Text Editor", "Minimap", Str::TocMinimap, 2},
     {"Text Editor", "Formatting", Str::TocFormatting, 2},
     {"Text Editor", "Suggestions", Str::TocSuggestions, 2},
     {"Text Editor", "Files", Str::TocFiles, 2},

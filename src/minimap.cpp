@@ -80,8 +80,11 @@ void Minimap::ensureAtlas() {
     const double ratio = dpi_ / 96.0;
     const int scale = ratio >= 2.0 ? 2 : 1;
     charWidth_ = std::max(1, theme_.minimapCharWidth * scale);
-    charHeight_ = theme_.minimapLineHeight * scale;
-    if (charHeight_ < 1) charHeight_ = 1;
+    // baseCharHeight is 2 for text and 3 for blocks (editorOptions.ts:2658:
+    // `const baseCharHeight = minimapRenderCharacters ? 2 : 3;`).
+    const int baseCharHeight =
+        renderCharacters_ ? theme_.minimapLineHeight : theme_.minimapLineHeight + 1;
+    charHeight_ = std::max(1, baseCharHeight * scale);
 
     const int supersample = kSupersample;
     const int cellW = charWidth_ * supersample;
@@ -180,14 +183,35 @@ void Minimap::rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, 
     auto *pixels = content_.data();
     const int maxColumn = std::min(theme_.minimapMaxColumn,
                                    std::max(1, width / std::max(1, charWidth_)));
+    // Compressed rows are 1 px tall (one strip per document line).
+    const int rowHeight = compressed_ ? 1 : charHeight_;
+    const int cellHeight = rowHeight;
     const Sci_Position endStyled =
         static_cast<Sci_Position>(SendMessageW(editor, SCI_GETENDSTYLED, 0, 0));
 
     auto drawGlyph = [&](int left, int top, int index, const Rgba &colour) {
         if (left + charWidth_ > width) return;
+        const uint32_t colourPixel = (0xFFu << 24) |
+                                     (static_cast<uint32_t>(colour.r) << 16) |
+                                     (static_cast<uint32_t>(colour.g) << 8) |
+                                     static_cast<uint32_t>(colour.b);
+        if (!renderCharacters_) {
+            // RenderMinimap.Blocks: each cell is a solid block of the token
+            // colour (minimapCharRenderer.blockRenderChar).
+            for (int y = 0; y < cellHeight; ++y) {
+                const int py = top + y;
+                if (py < 0 || py >= height) continue;
+                for (int x = 0; x < charWidth_; ++x) {
+                    pixels[py * width + left + x] = colourPixel;
+                    ++inkPixels_;
+                }
+            }
+            return;
+        }
+        if (left + charWidth_ > width) return;
         const uint8_t *glyph = atlas_.coverage.data() +
                                static_cast<size_t>(index) * charWidth_ * charHeight_;
-        for (int y = 0; y < charHeight_; ++y) {
+        for (int y = 0; y < cellHeight; ++y) {
             const int py = top + y;
             if (py < 0 || py >= height) continue;
             for (int x = 0; x < charWidth_; ++x) {
@@ -218,7 +242,9 @@ void Minimap::rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, 
     const Rgba defaultColour = roleColours[static_cast<int>(TokenRole::Default)];
 
     constexpr Sci_Position kMaxBatchBytes = 512 * 1024;
-    if (blockLen > 0 && blockLen <= kMaxBatchBytes) {
+    // The batched styled-text fetch assumes contiguous lines; compressed rows
+    // sample every stride_-th line, so they always take the per-line path.
+    if (!compressed_ && blockLen > 0 && blockLen <= kMaxBatchBytes) {
         const Sci_Position styledSplit = std::clamp(endStyled, blockStart, blockEnd);
         const Sci_Position styledLen = styledSplit - blockStart;
         const Sci_Position plainLen = blockEnd - styledSplit;
@@ -244,7 +270,7 @@ void Minimap::rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, 
 
         int row = rowBegin;
         int column = 0;
-        int top = row * charHeight_;
+        int top = row * rowHeight;
         Sci_Position pos = blockStart;
 
         auto consumeByte = [&](unsigned char ch, int style, bool isStyled, Sci_Position &idx,
@@ -253,7 +279,7 @@ void Minimap::rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, 
             if (ch == '\n') {
                 ++row;
                 column = 0;
-                top = row * charHeight_;
+                top = row * rowHeight;
                 return;
             }
             if (row >= rowEnd || column >= maxColumn) {
@@ -296,11 +322,13 @@ void Minimap::rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, 
             consumeByte(ch, 0, false, i, plainLen, peekPlain);
         }
         (void)pos;
-    } else if (blockLen > 0) {
-        // Fallback for very long lines (e.g. minified bundles): read capped prefixes per line.
+    } else if (blockLen > 0 || compressed_) {
+        // Fallback for very long lines (e.g. minified bundles) and for the
+        // compressed fill/fit strip: one document line per row, sampled by
+        // stride_ when the whole document cannot fit at 1 px per line.
         std::vector<char> buf;
         for (int row = rowBegin; row < rowEnd; ++row) {
-            const int line = startLine + row;
+            const int line = startLine + row * stride_;
             if (line >= lineCount) break;
             const Sci_Position start =
                 static_cast<Sci_Position>(SendMessageW(editor, SCI_POSITIONFROMLINE,
@@ -324,7 +352,7 @@ void Minimap::rasterizeRows(int startLine, int rowBegin, int rowEnd, int width, 
                 SendMessageW(editor, SCI_GETTEXTRANGEFULL, 0, reinterpret_cast<LPARAM>(&range));
             }
 
-            const int top = row * charHeight_;
+            const int top = row * rowHeight;
             int column = 0;
             for (int i = 0; i < length && column < maxColumn; ++i) {
                 const unsigned char ch =
@@ -400,13 +428,30 @@ void Minimap::rebuild(const RECT &rect, HWND editor, int firstVisibleLine, int v
     for (int i = 0; i < width * height; ++i) pixels[i] = backgroundPixel;
 
     const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
-    const int rows = std::max(1, height / charHeight_);
-    const int startLine = computeStartLine(height, charHeight_, firstVisibleLine, lineCount,
-                                           visibleLines);
+    const int rows2px = std::max(1, height / charHeight_);
+    // editor.minimap.size fill/fit: when the document does not fit at one row per
+    // line, the whole document is compressed into the strip with 1 px rows
+    // (VS Code's minimapIsSampling path of _computeMinimapLayout). Beyond the
+    // strip's height the rows are sampled with an even stride.
+    compressed_ = sizeMode_ != SizeProportional && lineCount > rows2px;
+    int rows = 0;
+    int startLine = 0;
+    if (compressed_) {
+        rows = height;
+        stride_ = std::max(1, (lineCount + rows - 1) / rows);
+        startLine = 0;
+    } else {
+        stride_ = 1;
+        rows = rows2px;
+        startLine = computeStartLine(height, charHeight_, firstVisibleLine, lineCount,
+                                     visibleLines);
+    }
 
     cachedStartLine_ = startLine;
     cachedFirstVisible_ = firstVisibleLine;
     cachedLines_ = lineCount;
+    cachedCompressed_ = compressed_;
+    cachedStride_ = stride_;
     inkPixels_ = 0;
 
     rasterizeRows(startLine, 0, rows, width, height, lineCount, editor);
@@ -461,15 +506,24 @@ inline uint32_t blendPixel(uint32_t dst, const Rgba &colour) {
 RECT Minimap::sliderRect(const RECT &rect, HWND editor, int firstVisibleLine,
                          int visibleLines) const {
     if (!editor) return RECT{};
-    const int charHeight = charHeight_ > 0 ? charHeight_
-                                           : std::max(1, theme_.minimapLineHeight);
+    const int charHeight = charHeight_ > 0
+                               ? charHeight_
+                               : std::max(1, (renderCharacters_ ? theme_.minimapLineHeight
+                                                                : theme_.minimapLineHeight + 1));
     const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
-    int top = 0;
-    int height = 0;
-    if (!sliderLayout(rect, charHeight, firstVisibleLine, lineCount, visibleLines, &top, &height)) {
+    const int height = rect.bottom - rect.top;
+    // The compressed fill/fit strip has no slider (minimapHeightIsEditorHeight).
+    if (height > 0 && sizeMode_ != SizeProportional &&
+        lineCount > std::max(1, height / charHeight)) {
         return RECT{};
     }
-    return RECT{rect.left, rect.top + top, rect.right, rect.top + top + height};
+    int top = 0;
+    int heightOut = 0;
+    if (!sliderLayout(rect, charHeight, firstVisibleLine, lineCount, visibleLines, &top,
+                      &heightOut)) {
+        return RECT{};
+    }
+    return RECT{rect.left, rect.top + top, rect.right, rect.top + top + heightOut};
 }
 
 void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
@@ -515,11 +569,23 @@ void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
     }
 
     const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
-    const int rows = std::max(1, height / charHeight_);
-    const int startLine =
-        computeStartLine(height, charHeight_, firstVisibleLine, lineCount, visibleLines);
+    const int rows2px = std::max(1, height / charHeight_);
+    compressed_ = sizeMode_ != SizeProportional && lineCount > rows2px;
+    int rows = 0;
+    int startLine = 0;
+    if (compressed_) {
+        rows = height;
+        stride_ = std::max(1, (lineCount + rows - 1) / rows);
+        startLine = 0;
+    } else {
+        stride_ = 1;
+        rows = rows2px;
+        startLine = computeStartLine(height, charHeight_, firstVisibleLine, lineCount,
+                                     visibleLines);
+    }
     const bool cacheValid = !dirty_ && contentWidth_ == width && contentHeight_ == height &&
                             cachedLines_ == lineCount && cachedStartLine_ >= 0 &&
+                            cachedCompressed_ == compressed_ && cachedStride_ == stride_ &&
                             content_.size() == static_cast<size_t>(width) * static_cast<size_t>(height);
 
     if (cacheValid && cachedStartLine_ == startLine) {
@@ -531,7 +597,8 @@ void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
             }
         }
         cachedFirstVisible_ = firstVisibleLine;
-    } else if (cacheValid && std::abs(startLine - cachedStartLine_) < rows) {
+    } else if (cacheValid && !compressed_ &&
+               std::abs(startLine - cachedStartLine_) < rows) {
         const int delta = startLine - cachedStartLine_;
         const int paintedRowsHeight = rows * charHeight_;
         const Rgba background = opaqueOver(theme_.minimapBackground, theme_.editorBackground);
@@ -585,12 +652,13 @@ void Minimap::paint(HDC dc, const RECT &rect, HWND editor, int firstVisibleLine,
 
     int sliderTop = 0;
     int sliderHeight = 0;
-    sliderValid_ = sliderLayout(rect, charHeight_, firstVisibleLine, lineCount, visibleLines,
+    sliderValid_ = !compressed_ &&
+                   sliderLayout(rect, charHeight_, firstVisibleLine, lineCount, visibleLines,
                                 &sliderTop, &sliderHeight);
     slider_ = sliderValid_ ? RECT{rect.left, rect.top + sliderTop, rect.right,
                                   rect.top + sliderTop + sliderHeight}
                            : RECT{};
-    if (sliderValid_) {
+    if (sliderValid_ && (hovered || sliderAlways_)) {
         const Rgba colour = hovered ? theme_.minimapSliderHover : theme_.minimapSliderBackground;
         const int y0 = std::max(0, sliderTop);
         const int y1 = std::min(height, sliderTop + sliderHeight);

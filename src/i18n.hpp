@@ -776,6 +776,33 @@ enum class Str {
     // editor.smoothScrolling (VS Code's settings row; appended, do not insert).
     SettingSmoothScrollingLabel,
     SettingSmoothScrollingDescription,
+    // editor.fontFamily / editor.wordWrap / editor.renderWhitespace rows and the
+    // Text Editor > Minimap TOC group (appended, do not insert).
+    TocMinimap,
+    SettingFontFamilyLabel,
+    SettingFontFamilyDescription,
+    SettingWordWrapLabel,
+    SettingWordWrapDescription,
+    SettingRenderWhitespaceLabel,
+    SettingRenderWhitespaceDescription,
+    SettingMinimapEnabledLabel,
+    SettingMinimapEnabledDescription,
+    SettingMinimapShowSliderLabel,
+    SettingMinimapShowSliderDescription,
+    SettingMinimapRenderCharactersLabel,
+    SettingMinimapRenderCharactersDescription,
+    SettingMinimapSizeLabel,
+    SettingMinimapSizeDescription,
+    // The minimap context menu (contextmenu.ts _showScrollbarContextMenu).
+    MinimapMenuMinimap,
+    MinimapMenuRenderCharacters,
+    MinimapMenuSize,
+    MinimapMenuSizeProportional,
+    MinimapMenuSizeFill,
+    MinimapMenuSizeFit,
+    MinimapMenuSlider,
+    MinimapMenuSliderMouseOver,
+    MinimapMenuSliderAlways,
     Count
 };
 

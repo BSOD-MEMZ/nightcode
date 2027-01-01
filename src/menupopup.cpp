@@ -441,6 +441,15 @@ void paintRows(State &state, HDC dc, const MenuList &list, int originX, int orig
             selected ? state.theme.menuSelectionForeground : state.theme.foreground;
         SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
 
+        // menu.ts: a checked action renders the codicon check (16 px) in the icon
+        // space before the label; the 1.8em label padding leaves room for it.
+        if (item.checked && !state.assetDir.empty()) {
+            RECT glyph{row.left + S(state, 5), top + (height - S(state, 16)) / 2,
+                       row.left + S(state, 5) + S(state, 16),
+                       top + (height + S(state, 16)) / 2};
+            drawCodiconGlyph(dc, state.assetDir, 0xEAB2u /* check */, 16, state.dpi, fg, glyph);
+        }
+
         RECT label{row.left + S(state, kPadX), top, row.right - S(state, kPadX), top + height};
         DrawTextW(dc, item.label, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 

@@ -28,6 +28,36 @@ public:
     void setDpi(int dpi);
     // Style-id -> token-role map comes from the tab's language.
     void setLanguage(LanguageId language) { language_ = language; }
+    // editor.minimap.renderCharacters: false paints solid colour blocks instead
+    // of glyphs (VS Code's RenderMinimap.Blocks; the character cell grows from
+    // 2 to 3 device px, editorOptions.ts:2658 baseCharHeight).
+    void setRenderCharacters(bool render) {
+        if (render != renderCharacters_) {
+            renderCharacters_ = render;
+            atlas_ = Atlas{};
+            dirty_ = true;
+        }
+    }
+    // editor.minimap.showSlider == "always": the slider is painted without hover.
+    void setShowSliderAlways(bool always) {
+        if (always != sliderAlways_) {
+            sliderAlways_ = always;
+            dirty_ = true;
+        }
+    }
+    // editor.minimap.size: 0 = proportional, 1 = fill, 2 = fit. Both non-
+    // proportional sizes compress the whole document into the strip (1 px rows,
+    // sampled past that) and hide the slider, like minimapIsSampling.
+    enum SizeMode { SizeProportional = 0, SizeFill = 1, SizeFit = 2 };
+    void setSizeMode(SizeMode mode) {
+        if (mode != sizeMode_) {
+            sizeMode_ = mode;
+            dirty_ = true;
+        }
+    }
+    // True when the last rebuild/paint ran in compressed (whole-document) mode.
+    // The shell reads it for the fill/fit slider-drag mapping.
+    bool compressed() const { return compressed_; }
     // Device-pixel width of the minimap for an editor content width, following
     // `minimapWidth = min(maxColumn * charWidth,
     //   floor((remainingWidth - scrollbarWidth - 2) * charWidth /
@@ -89,9 +119,18 @@ private:
 
     bool dirty_ = true;
     int inkPixels_ = 0;
+    // editor.minimap options (see the setters above).
+    bool renderCharacters_ = true;
+    bool sliderAlways_ = false;
+    SizeMode sizeMode_ = SizeProportional;
+    // Whole-document compressed mode: 1 px rows, stride sampling, no slider.
+    bool compressed_ = false;
+    int stride_ = 1;
     int cachedStartLine_ = -1;
     int cachedFirstVisible_ = -1;
     int cachedLines_ = -1;
+    bool cachedCompressed_ = false;
+    int cachedStride_ = 1;
     long long cachedEndStyled_ = -1;
     bool hasUnstyledRows_ = false;
 };
