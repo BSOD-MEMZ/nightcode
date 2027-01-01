@@ -377,6 +377,9 @@ std::string toolArgSummary(const std::string &name, const std::string &arguments
 // A null host means "no editor integration and no approvals".
 std::string aiExecuteToolForTest(const std::wstring &workspace, const std::string &name,
                                  const std::string &arguments, AiHost *host = nullptr);
+// The exact tool schemas sent to a provider. Exposed so tests can reject the
+// JSON-Schema mistakes that make every request fail validation.
+std::string aiToolSchemasJsonForTest();
 
 // Test seam for the tools whose result is an image rather than text.
 std::string aiExecuteImageToolForTest(const std::wstring &workspace, const std::string &name,

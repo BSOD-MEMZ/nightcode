@@ -582,9 +582,10 @@ Json todoArrayProperty() {
     property.set("type", Json::makeString("array"));
     property.set("description",
                  Json::makeString("The COMPLETE task list, replacing any previous list."));
-    Json items = Json::makeArray();
-    items.push(std::move(item));
-    property.set("items", std::move(items));
+    // JSON Schema's `items` is one schema object, not an array of schemas. The
+    // array form made the provider reject every request that included the tool:
+    // "Invalid schema for function 'todo_write' ... is not of types boolean, object".
+    property.set("items", std::move(item));
     return property;
 }
 
@@ -614,9 +615,7 @@ Json questionArrayProperty() {
     options.set("description",
                 Json::makeString("Optional choices to show the user. If you recommend one, put "
                                  "it first and append \"(Recommended)\" to that label."));
-    Json optionItems = Json::makeArray();
-    optionItems.push(std::move(option));
-    options.set("items", std::move(optionItems));
+    options.set("items", std::move(option));
     questionProperties.set("options", std::move(options));
     questionProperties.set("multi_select",
                            boolProperty("Whether the user may select more than one option."));
@@ -628,9 +627,7 @@ Json questionArrayProperty() {
     Json property = Json::makeObject();
     property.set("type", Json::makeString("array"));
     property.set("description", Json::makeString("Questions to ask the user."));
-    Json questionItems = Json::makeArray();
-    questionItems.push(std::move(question));
-    property.set("items", std::move(questionItems));
+    property.set("items", std::move(question));
     return property;
 }
 
@@ -853,9 +850,8 @@ Json toolSchemas() {
         queries.set("type", Json::makeString("array"));
         queries.set("description", Json::makeString("1-3 search queries; their results are "
                                                     "merged."));
-        Json items = Json::makeArray();
-        items.push(stringProperty("One search query."));
-        queries.set("items", std::move(items));
+        // `items` is a schema object, not an array of schemas (see todoArrayProperty).
+        queries.set("items", stringProperty("One search query."));
         properties.set("queries", std::move(queries));
         tools.push(toolSchema("web_search",
                               "Search the web for current information. Returns an optional "
@@ -3272,6 +3268,8 @@ int aiModelContextWindow(const std::string &kind, const std::string &model) {
     if (kind == "kimi") return 262144;
     return 200000;
 }
+
+std::string aiToolSchemasJsonForTest() { return toolSchemas().dump(); }
 
 std::string aiWireName(AiWire wire) {    switch (wire) {
         case AiWire::Responses: return "responses";

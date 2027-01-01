@@ -3,6 +3,7 @@
 // deps: context.cpp applypatch.cpp glob.cpp todolist.cpp terminal.cpp extensions.cpp settings.cpp editreview.cpp diff.cpp
 #include "../src/ai.hpp"
 #include "../src/terminal.hpp"
+#include "../src/json.hpp"
 
 #include <windows.h>
 
@@ -73,6 +74,34 @@ public:
     }
 };
 
+// Every JSON-Schema array must describe its elements with one schema object.
+// The provider rejects the request with HTTP 400 when `items` is an array; the
+// todo_write schema shipped that way and broke every KanadeAI turn.
+bool arrayItemsAreSchemas(const nc::Json &node, std::string &bad) {
+    if (node.isObject()) {
+        const nc::Json *type = node.find("type");
+        const nc::Json *items = node.find("items");
+        if (type && type->asString() == "array") {
+            if (!items || !items->isObject()) {
+                bad = "array property has no object items schema";
+                return false;
+            }
+        }
+        if (items && items->isArray()) {
+            bad = "items is an array";
+            return false;
+        }
+        for (const auto &entry : node.objectValue) {
+            if (!arrayItemsAreSchemas(entry.second, bad)) return false;
+        }
+    } else if (node.isArray()) {
+        for (const nc::Json &value : node.arrayValue) {
+            if (!arrayItemsAreSchemas(value, bad)) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -82,6 +111,49 @@ int main() {
     const std::string chinese = "你好，KanadeAI";
     check(narrowUtf8(widenUtf8(chinese)) == chinese, "UTF-8 round trip");
     check(widenUtf8("abc") == L"abc", "ASCII widen");
+
+    // Tool schemas: the provider validates them before the model sees the turn.
+    // `items` must be one schema object, never an array of schemas.
+    {
+        std::string error;
+        Json schemas = Json::parse(aiToolSchemasJsonForTest(), &error);
+        check(error.empty() && schemas.isArray() && !schemas.arrayValue.empty(),
+              "tool schemas: parse");
+        std::string bad;
+        check(arrayItemsAreSchemas(schemas, bad), "tool schemas: arrays use object items");
+        bool todoOk = false, askOk = false, webOk = false;
+        for (const Json &tool : schemas.arrayValue) {
+            const Json *function = tool.find("function");
+            const Json *name = function ? function->find("name") : nullptr;
+            const Json *parameters = function ? function->find("parameters") : nullptr;
+            const Json *properties = parameters ? parameters->find("properties") : nullptr;
+            if (!name || !properties) continue;
+            if (name->asString() == "todo_write") {
+                const Json *todos = properties->find("todos");
+                const Json *items = todos ? todos->find("items") : nullptr;
+                const Json *itemProperties = items ? items->find("properties") : nullptr;
+                todoOk = items && items->isObject() && itemProperties &&
+                         itemProperties->find("content") && itemProperties->find("status");
+            } else if (name->asString() == "ask_user_question") {
+                const Json *questions = properties->find("questions");
+                const Json *items = questions ? questions->find("items") : nullptr;
+                const Json *itemProperties = items ? items->find("properties") : nullptr;
+                const Json *options = itemProperties ? itemProperties->find("options") : nullptr;
+                const Json *optionItems = options ? options->find("items") : nullptr;
+                askOk = items && items->isObject() && itemProperties &&
+                        itemProperties->find("question") && optionItems && optionItems->isObject() &&
+                        optionItems->find("properties");
+            } else if (name->asString() == "web_search") {
+                const Json *queries = properties->find("queries");
+                const Json *items = queries ? queries->find("items") : nullptr;
+                webOk = items && items->isObject() && items->find("type") &&
+                        items->find("type")->asString() == "string";
+            }
+        }
+        check(todoOk, "tool schemas: todo_write items is an object with content/status");
+        check(askOk, "tool schemas: ask_user_question option items is an object");
+        check(webOk, "tool schemas: web_search query items is a string schema");
+    }
 
     // SSE: arbitrary byte splits, CRLF and a [DONE] sentinel.
     {
