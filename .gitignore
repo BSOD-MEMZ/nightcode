@@ -34,3 +34,7 @@ __pycache__/
 
 # Release zips built by release.ps1
 /dist/
+
+# Misc
+.workbuddy/
+/searched-images/
