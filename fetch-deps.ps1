@@ -54,7 +54,9 @@ foreach ($pkg in $packages) {
 
 # Apply NightCode's local patches (patches/*.patch, unified diffs against the
 # pristine zips above) so a re-fetch cannot silently wipe vendored changes.
-# Currently: scintilla-pixel-offset.patch (SCI_SETVERTICALPIXELOFFSET).
+# Currently: scintilla-pixel-offset.patch (SCI_SETVERTICALPIXELOFFSET plus
+# SCI_SETFRACTIONALSCROLLPOS, which shifts the painted client and repaints only
+# the newly exposed band).
 # All patches are relative to third_party/scintilla and applied there.
 # NOTE: the patch file is piped through stdin on purpose — this machine's
 # Git for Windows patch.exe silently no-ops when given a file argument.

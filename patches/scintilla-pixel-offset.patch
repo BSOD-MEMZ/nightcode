@@ -1,19 +1,18 @@
-diff --git a/include/Scintilla.h b/include/Scintilla.h
 --- a/include/Scintilla.h
 +++ b/include/Scintilla.h
-@@ -340,6 +340,8 @@ typedef sptr_t (*SciFnDirectStatus)(sptr_t ptr, unsigned int iMessage, uptr_t wP
+@@ -340,6 +340,9 @@
  #define SCI_SETCARETLINELAYER 2765
  #define SCI_GETCARETLINEHIGHLIGHTSUBLINE 2773
  #define SCI_SETCARETLINEHIGHLIGHTSUBLINE 2774
 +#define SCI_GETVERTICALPIXELOFFSET 2805
 +#define SCI_SETVERTICALPIXELOFFSET 2806
++#define SCI_SETFRACTIONALSCROLLPOS 2807
  #define SCI_SETCARETFORE 2069
  #define SCI_ASSIGNCMDKEY 2070
  #define SCI_CLEARCMDKEY 2071
-diff --git a/include/ScintillaMessages.h b/include/ScintillaMessages.h
 --- a/include/ScintillaMessages.h
 +++ b/include/ScintillaMessages.h
-@@ -159,6 +159,12 @@ enum class Message {
+@@ -159,6 +159,17 @@
  	SetCaretLineLayer = 2765,
  	GetCaretLineHighlightSubLine = 2773,
  	SetCaretLineHighlightSubLine = 2774,
@@ -23,13 +22,17 @@ diff --git a/include/ScintillaMessages.h b/include/ScintillaMessages.h
 +	// first visible line is partially cut at the top of the view.
 +	GetVerticalPixelOffset = 2805,
 +	SetVerticalPixelOffset = 2806,
++	// NightCode: set the top display line and the sub-line pixel offset in one
++	// operation. The platform shifts the already-painted window content and only
++	// the newly exposed strip is repainted, so a smooth-scroll frame costs a
++	// blit plus a few lines of text instead of a full-window directwrite pass.
++	SetFractionalScrollPos = 2807,
  	SetCaretFore = 2069,
  	AssignCmdKey = 2070,
  	ClearCmdKey = 2071,
-diff --git a/src/EditModel.h b/src/EditModel.h
 --- a/src/EditModel.h
 +++ b/src/EditModel.h
-@@ -100,6 +100,10 @@ public:
+@@ -100,6 +100,10 @@
  	virtual Sci::Line TopLineOfMain() const noexcept = 0;
  	virtual Point GetVisibleOriginInMain() const = 0;
  	virtual Sci::Line LinesOnScreen() const = 0;
@@ -40,10 +43,9 @@ diff --git a/src/EditModel.h b/src/EditModel.h
  	bool BidirectionalEnabled() const noexcept;
  	bool BidirectionalR2L() const noexcept;
  	SurfaceMode CurrentSurfaceMode() const noexcept;
-diff --git a/src/EditView.cxx b/src/EditView.cxx
 --- a/src/EditView.cxx
 +++ b/src/EditView.cxx
-@@ -2521,7 +2521,14 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
+@@ -2521,7 +2521,14 @@
  
  		const Point ptOrigin = model.GetVisibleOriginInMain();
  
@@ -59,7 +61,7 @@ diff --git a/src/EditView.cxx b/src/EditView.cxx
  		const int xOrigin = vsDraw.textStart - model.xOffset + static_cast<int>(ptOrigin.x);
  
  		const SelectionPosition posCaret = model.posDrag.IsValid() ? model.posDrag : model.sel.RangeMain().caret;
-@@ -2562,7 +2569,7 @@ void EditView::PaintText(Surface *surfaceWindow, const EditModel &model, const V
+@@ -2562,7 +2569,7 @@
  			phase = DrawPhase::back;
  		}
  		for (;;) {
@@ -68,10 +70,9 @@ diff --git a/src/EditView.cxx b/src/EditView.cxx
  			int ypos = bufferedDraw ? 0 : yposScreen;
  			Sci::Line lineVisible = model.TopLineOfMain() + screenLinePaintFirst;
  			while (lineVisible < model.pcs->LinesDisplayed() && yposScreen < rcArea.bottom) {
-diff --git a/src/Editor.cxx b/src/Editor.cxx
 --- a/src/Editor.cxx
 +++ b/src/Editor.cxx
-@@ -283,7 +283,9 @@ PointDocument Editor::DocumentPointFromView(Point ptView) const {
+@@ -283,7 +283,9 @@
  		ptDocument.y += ptOrigin.y;
  	} else {
  		ptDocument.x += xOffset;
@@ -82,7 +83,7 @@ diff --git a/src/Editor.cxx b/src/Editor.cxx
  	}
  	return ptDocument;
  }
-@@ -294,6 +296,11 @@ Sci::Line Editor::TopLineOfMain() const noexcept {
+@@ -294,6 +296,11 @@
  	return topLine;
  }
  
@@ -94,7 +95,7 @@ diff --git a/src/Editor.cxx b/src/Editor.cxx
  Point Editor::ClientSize() const {
  	const PRectangle rcClient = GetClientRectangle();
  	return Point(rcClient.Width(), rcClient.Height());
-@@ -360,7 +367,11 @@ Point Editor::LocationFromPosition(SelectionPosition pos, PointEnd pe) {
+@@ -360,7 +367,11 @@
  	const PRectangle rcClient = GetTextRectangle();
  	RefreshStyleData();
  	AutoSurface surface(this);
@@ -107,7 +108,7 @@ diff --git a/src/Editor.cxx b/src/Editor.cxx
  }
  
  Point Editor::LocationFromPosition(Sci::Position pos, PointEnd pe) {
-@@ -417,7 +428,9 @@ Sci::Position Editor::PositionFromLineX(Sci::Line lineDoc, int x) {
+@@ -417,7 +428,9 @@
  }
  
  Sci::Line Editor::LineFromLocation(Point pt) const noexcept {
@@ -118,7 +119,7 @@ diff --git a/src/Editor.cxx b/src/Editor.cxx
  }
  
  void Editor::SetTopLine(Sci::Line topLineNew) {
-@@ -428,6 +441,20 @@ void Editor::SetTopLine(Sci::Line topLineNew) {
+@@ -428,6 +441,49 @@
  	posTopLine = pdoc->LineStart(pcs->DocFromDisplay(topLine));
  }
  
@@ -136,10 +137,39 @@ diff --git a/src/Editor.cxx b/src/Editor.cxx
 +	RedrawRect(GetClientRectangle());
 +}
 +
++// NightCode: fractional scrolling in one step. A smooth-scroll frame changes
++// the top line and the sub-line offset together; doing that with the two
++// existing messages first invalidates the whole client and then scrolls, so
++// every frame repainted the full text view (~13 ms on the probe machine, which
++// cannot reach 60 Hz). Here the content is shifted by the exact pixel delta and
++// only the newly exposed band is invalidated.
++void Editor::SetFractionalScrollPos(Sci::Line line, Sci::Position offset) {
++	const Sci::Position lineHeight = std::max<Sci::Position>(1, vs.lineHeight);
++	line = std::clamp<Sci::Line>(line, 0, MaxScrollPos());
++	offset = std::clamp<Sci::Position>(offset, 0, lineHeight - 1);
++	const Sci::Position oldPosition = static_cast<Sci::Position>(topLine) * lineHeight + pixelOffsetY;
++	const Sci::Position newPosition = static_cast<Sci::Position>(line) * lineHeight + offset;
++	if (newPosition == oldPosition)
++		return;
++	SetTopLine(line);
++	// StyleAreaBounded is deliberately not called here: the paint that follows
++	// styles exactly the invalidated band. Calling it here can invalidate the
++	// whole view when styling near the end of the window, which is the cost this
++	// message exists to avoid.
++	pixelOffsetY = offset;
++	ContainerNeedsUpdate(Update::VScroll);
++	ScrollPixels(static_cast<int>(oldPosition - newPosition));
++	UpdateSystemCaret();
++}
++
++void Editor::ScrollPixels(int /* dy */) {
++	RedrawRect(GetClientRectangle());
++}
++
  /**
   * If painting then abandon the painting because a wider redraw is needed.
   * @return true if calling code should stop drawing.
-@@ -6400,6 +6427,14 @@ sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {
+@@ -6400,6 +6456,19 @@
  		ScrollTo(LineFromUPtr(wParam));
  		break;
  
@@ -151,13 +181,17 @@ diff --git a/src/Editor.cxx b/src/Editor.cxx
 +		SetVerticalPixelOffset(static_cast<Sci::Position>(wParam));
 +		break;
 +
++	case Message::SetFractionalScrollPos:
++		SetFractionalScrollPos(static_cast<Sci::Line>(wParam),
++			static_cast<Sci::Position>(lParam));
++		break;
++
  	case Message::GetLine: {	// Risk of overwriting the end of the buffer
  			const Sci::Position lineStart =
  				pdoc->LineStart(LineFromUPtr(wParam));
-diff --git a/src/Editor.h b/src/Editor.h
 --- a/src/Editor.h
 +++ b/src/Editor.h
-@@ -258,6 +258,10 @@ protected:	// ScintillaBase subclass needs access to much of Editor
+@@ -258,6 +258,10 @@
  	SelectionSegment targetRange;
  	Scintilla::FindOption searchFlags;
  	Sci::Line topLine;
@@ -168,20 +202,31 @@ diff --git a/src/Editor.h b/src/Editor.h
  	Sci::Position posTopLine;
  	Sci::Position lengthForEncode;
  
-@@ -340,6 +344,9 @@ protected:	// ScintillaBase subclass needs access to much of Editor
+@@ -340,6 +344,10 @@
  	Sci::Position PositionFromLineX(Sci::Line lineDoc, int x);
  	Sci::Line LineFromLocation(Point pt) const noexcept;
  	void SetTopLine(Sci::Line topLineNew);
 +	// NightCode: fractional vertical scrolling (SCI_SETVERTICALPIXELOFFSET).
 +	Sci::Position PixelOffsetY() const noexcept override;
 +	void SetVerticalPixelOffset(Sci::Position offset);
++	void SetFractionalScrollPos(Sci::Line line, Sci::Position offset);
  
  	virtual bool AbandonPaint();
  	virtual void RedrawRect(PRectangle rc);
-diff --git a/src/MarginView.cxx b/src/MarginView.cxx
+@@ -389,6 +397,10 @@
+ 
+ 	void ScrollTo(Sci::Line line, bool moveThumb=true);
+ 	virtual void ScrollText(Sci::Line linesToMove);
++	// NightCode: move the already-painted content by a vertical pixel delta.
++	// The platform implementation blits the window and invalidates only the
++	// exposed band; the default repaints everything (correct on any platform).
++	virtual void ScrollPixels(int dy);
+ 	void HorizontalScrollTo(int xPos);
+ 	void VerticalCentreCaret();
+ 	void MoveSelectedLines(int lineDelta);
 --- a/src/MarginView.cxx
 +++ b/src/MarginView.cxx
-@@ -276,9 +276,14 @@ constexpr LineMarker::FoldPart PartForBar(bool markBefore, bool markAfter) {
+@@ -276,9 +276,14 @@
  void MarginView::PaintOneMargin(Surface *surface, PRectangle rc, PRectangle rcOneMargin, const MarginStyle &marginStyle,
  	const EditModel &model, const ViewStyle &vs) const {
  	const Point ptOrigin = model.GetVisibleOriginInMain();
@@ -198,3 +243,253 @@ diff --git a/src/MarginView.cxx b/src/MarginView.cxx
  	// Work out whether the top line is whitespace located after a
  	// lessening of fold level which implies a 'fold tail' but which should not
  	// be displayed until the last of a sequence of whitespace.
+--- a/win32/ScintillaWin.cxx
++++ b/win32/ScintillaWin.cxx
+@@ -597,6 +597,23 @@
+ 	bool PaintDC(HDC hdc);
+ 	sptr_t WndPaint();
+ 
++	// NightCode: smooth-scroll snapshot. One pending pixel shift is handled
++	// inside WM_PAINT by moving the previous frame from snapshotDC_ and letting
++	// Scintilla paint only the uncovered band; after the paint the client is
++	// copied back so the next frame can repeat the shift.
++	int pendingScrollPixels = 0;
++	bool snapshotValid = false;
++	bool snapshotReady = false;
++	HDC snapshotDC = nullptr;
++	HBITMAP snapshotBitmap = nullptr;
++	HGDIOBJ snapshotOld = nullptr;
++	int snapshotWidth = 0;
++	int snapshotHeight = 0;
++	void ReleaseScrollSnapshot();
++	bool EnsureScrollSnapshot(HDC reference, int width, int height);
++	void CaptureScrollSnapshot();
++	void BlitScrollSnapshot(HDC hdc, int dy, int width, int height);
++
+ 	// DBCS
+ 	void ImeStartComposition();
+ 	void ImeEndComposition();
+@@ -632,6 +649,7 @@
+ 	void UpdateBaseElements() override;
+ 	bool PaintContains(PRectangle rc) override;
+ 	void ScrollText(Sci::Line linesToMove) override;
++	void ScrollPixels(int dy) override;
+ 	void NotifyCaretMove() override;
+ 	void UpdateSystemCaret() override;
+ 	void SetVerticalScrollPos() override;
+@@ -803,6 +821,7 @@
+ 		::DeleteObject(sysCaretBitmap);
+ 		sysCaretBitmap = {};
+ 	}
++	ReleaseScrollSnapshot();
+ }
+ 
+ void ScintillaWin::Finalise() {
+@@ -1293,7 +1312,10 @@
+ }
+ 
+ bool ScintillaWin::PaintDC(HDC hdc) {
++	const int scrollDy = pendingScrollPixels;
++	pendingScrollPixels = 0;
+ 	if (technology == Technology::Default) {
++		snapshotValid = false;
+ 		AutoSurface surfaceWindow(hdc, this);
+ 		if (surfaceWindow) {
+ 			Paint(surfaceWindow, rcPaint);
+@@ -1307,22 +1329,72 @@
+ 		RefreshStyleData();
+ 
+ 		EnsureRenderTarget(hdc);
++		bool scrollFrame = false;
++		if (scrollDy != 0 && snapshotValid && snapshotReady &&
++			snapshotWidth == static_cast<int>(GetClientRectangle().Width()) &&
++			snapshotHeight == static_cast<int>(GetClientRectangle().Height())) {
++			PRectangle band;
++			if (scrollDy > 0) {
++				band = PRectangle(0, 0, snapshotWidth, scrollDy);
++			} else {
++				band = PRectangle(0, snapshotHeight + scrollDy, snapshotWidth, snapshotHeight);
++			}
++			const bool onlyBandDirty = rcPaint.left >= band.left && rcPaint.right <= band.right &&
++				rcPaint.top >= band.top && rcPaint.bottom <= band.bottom;
++			if (onlyBandDirty) {
++				// The BeginPaint DC is clipped to the uncovered band; the snapshot
++				// has to move the rest of the client too, so lift the clip for this
++				// frame. Paint still narrows its own drawing to the band.
++				::SelectClipRgn(hdc, nullptr);
++				BlitScrollSnapshot(hdc, scrollDy, snapshotWidth, snapshotHeight);
++				rcPaint = band;
++				paintingAllText = false;
++				scrollFrame = true;
++			} else {
++				// Something else is dirty too, or the update region is the union of
++				// two opposite shifts. The snapshot shift would leave those other
++				// invalid regions showing the old view, so repaint from scratch.
++				snapshotValid = false;
++				rcPaint = GetClientRectangle();
++				paintingAllText = true;
++			}
++		} else {
++			snapshotValid = false;
++		}
+ 		if (ID2D1RenderTarget *pRenderTarget = targets.RenderTarget()) {
+ 			AutoSurface surfaceWindow(pRenderTarget, this);
+ 			if (surfaceWindow) {
+ 				SetRenderingParams(surfaceWindow);
+ 				pRenderTarget->BeginDraw();
+ 				Paint(surfaceWindow, rcPaint);
++				const PaintState stateAfterPaint = paintState;
+ 				surfaceWindow->Release();
+ 				const HRESULT hr = pRenderTarget->EndDraw();
+ 				if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
++					snapshotValid = false;
+ 					DropRenderTarget();
+ 					return false;
+ 				}
++				if (scrollFrame && snapshotDC && stateAfterPaint != PaintState::abandoned) {
++					// Only the uncovered band was repainted; copy that band back
++					// into the snapshot. The rest was already the source of the
++					// shift, so a full-client readback would be wasted traffic.
++					const int copyTop = scrollDy > 0 ? 0 : snapshotHeight + scrollDy;
++					const int copyHeight = scrollDy > 0 ? scrollDy : -scrollDy;
++					const bool copied = ::BitBlt(snapshotDC, 0, copyTop, snapshotWidth,
++						copyHeight, hdc, 0, copyTop, SRCCOPY) != 0;
++					snapshotValid = copied;
++				} else if (scrollFrame) {
++					// Paint abandoned the band (styling changed). WndPaint is about
++					// to redraw the whole client; the next frame must capture that
++					// result instead of reusing this half-updated snapshot.
++					snapshotValid = false;
++				}
+ 				if ((technology == Technology::DirectWrite1) && pDXGISwapChain) {
+ 					const DXGI_PRESENT_PARAMETERS parameters{};
+ 					const HRESULT hrPresent = pDXGISwapChain->Present1(1, 0, &parameters);
+ 					if (FAILED(hrPresent)) {
++						snapshotValid = false;
+ 						DropRenderTarget();
+ 						return false;
+ 					}
+@@ -2658,6 +2730,123 @@
+ 	UpdateSystemCaret();
+ }
+ 
++// NightCode: release the smooth-scroll frame snapshot. The bitmap is kept
++// selected into snapshotDC for the lifetime of the animation, so restore the
++// original bitmap before deleting the DC.
++void ScintillaWin::ReleaseScrollSnapshot() {
++	if (snapshotDC) {
++		if (snapshotOld) {
++			::SelectObject(snapshotDC, snapshotOld);
++			snapshotOld = nullptr;
++		}
++		::DeleteDC(snapshotDC);
++		snapshotDC = nullptr;
++	}
++	if (snapshotBitmap) {
++		::DeleteObject(snapshotBitmap);
++		snapshotBitmap = nullptr;
++	}
++	snapshotReady = false;
++	snapshotValid = false;
++	snapshotWidth = 0;
++	snapshotHeight = 0;
++	pendingScrollPixels = 0;
++}
++
++bool ScintillaWin::EnsureScrollSnapshot(HDC reference, int width, int height) {
++	if (snapshotDC && snapshotBitmap && snapshotWidth == width && snapshotHeight == height)
++		return true;
++	ReleaseScrollSnapshot();
++	snapshotDC = ::CreateCompatibleDC(reference);
++	if (!snapshotDC)
++		return false;
++	snapshotBitmap = ::CreateCompatibleBitmap(reference, width, height);
++	if (!snapshotBitmap) {
++		::DeleteDC(snapshotDC);
++		snapshotDC = nullptr;
++		return false;
++	}
++	snapshotOld = ::SelectObject(snapshotDC, snapshotBitmap);
++	snapshotWidth = width;
++	snapshotHeight = height;
++	snapshotReady = true;
++	return true;
++}
++
++void ScintillaWin::BlitScrollSnapshot(HDC hdc, int dy, int width, int height) {
++	if (dy > 0) {
++		::BitBlt(hdc, 0, dy, width, height - dy, snapshotDC, 0, 0, SRCCOPY);
++	} else {
++		::BitBlt(hdc, 0, 0, width, height + dy, snapshotDC, 0, -dy, SRCCOPY);
++	}
++}
++
++// NightCode: smooth-scroll frame. The window surface is not touched here: GDI
++// writes outside WM_PAINT (ScrollWindowEx, GetDC/BitBlt) invalidated the whole
++// client on the Direct2D-bound child, giving back the 11 ms full text repaint.
++// Record the pixel delta instead; PaintDC moves the previous frame from a
++// snapshot and lets Scintilla redraw only the uncovered band.
++void ScintillaWin::ScrollPixels(int dy) {
++	if (dy == 0)
++		return;
++	HWND hwnd = MainHWND();
++	RECT rc{};
++	::GetClientRect(hwnd, &rc);
++	const int width = rc.right - rc.left;
++	const int height = rc.bottom - rc.top;
++	if (width <= 0 || height <= 0)
++		return;
++	if (std::abs(dy) >= height) {
++		pendingScrollPixels = 0;
++		snapshotValid = false;
++		::InvalidateRect(hwnd, nullptr, FALSE);
++		return;
++	}
++	if (!snapshotValid || !snapshotReady || snapshotWidth != width || snapshotHeight != height) {
++		HDC windowDC = ::GetDC(hwnd);
++		if (!windowDC) {
++			pendingScrollPixels = 0;
++			snapshotValid = false;
++			::InvalidateRect(hwnd, nullptr, FALSE);
++			return;
++		}
++		const bool ready = EnsureScrollSnapshot(windowDC, width, height);
++		if (ready) {
++			::BitBlt(snapshotDC, 0, 0, width, height, windowDC, rc.left, rc.top, SRCCOPY);
++			snapshotValid = true;
++		} else {
++			pendingScrollPixels = 0;
++			snapshotValid = false;
++		}
++		::ReleaseDC(hwnd, windowDC);
++		if (!ready) {
++			::InvalidateRect(hwnd, nullptr, FALSE);
++			return;
++		}
++	}
++	if (std::abs(pendingScrollPixels + dy) >= height) {
++		pendingScrollPixels = 0;
++		snapshotValid = false;
++		::InvalidateRect(hwnd, nullptr, FALSE);
++		return;
++	}
++	pendingScrollPixels += dy;
++	// Invalidate only the band the shift uncovers. Invalidating the whole
++	// client made the window manager validate the full surface after each
++	// frame, which cost as much as the text it was meant to save. PaintDC
++	// removes the BeginPaint clip before moving the snapshot so the rest of
++	// the client is still updated without being dirty.
++	RECT band{ rc.left, rc.top, rc.right, rc.bottom };
++	if (pendingScrollPixels > 0) {
++		band.bottom = rc.top + pendingScrollPixels;
++	} else if (pendingScrollPixels < 0) {
++		band.top = rc.bottom + pendingScrollPixels;
++	}
++	if (band.bottom > band.top) {
++		::InvalidateRect(hwnd, &band, FALSE);
++	}
++}
++
+ void ScintillaWin::NotifyCaretMove() {
+ 	NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, MainHWND(), OBJID_CARET, CHILDID_SELF);
+ }

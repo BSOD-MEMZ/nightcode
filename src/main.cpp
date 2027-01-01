@@ -1975,6 +1975,19 @@ inline double editorScrollPosition(HWND editor) {
     return first + static_cast<double>(off) / lineHeight;
 }
 
+// Programmatic vertical scroll from the scrollbar, minimap or the Markdown
+// preview. Under Direct2D this goes through the pixel-offset message so the
+// already-painted client can shift and only the uncovered band repaints; the
+// old SetFirstVisibleLine always invalidated the whole text view.
+inline void editorScrollToLine(HWND editor, int line) {
+    if (!editor) return;
+    if (g_useDirectWrite) {
+        SendMessageW(editor, SCI_SETFRACTIONALSCROLLPOS, static_cast<WPARAM>(line), 0);
+    } else {
+        SendMessageW(editor, SCI_SETFIRSTVISIBLELINE, static_cast<WPARAM>(line), 0);
+    }
+}
+
 // Auto-save bookkeeping: when the active buffer last changed, and whether it has
 // been left alone long enough to save under files.autoSave = afterDelay.
 unsigned long long g_lastEditTick = 0;
@@ -12647,8 +12660,7 @@ void scrollToThumbStart(const ScrollThumb &t, int thumbStart, bool horizontal) {
         SendMessageW(g_editor, SCI_SETXOFFSET,
                      static_cast<WPARAM>(std::max<long long>(0, target)), 0);
     } else {
-        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
-                     static_cast<WPARAM>(std::max<long long>(0, target)), 0);
+        editorScrollToLine(g_editor, static_cast<int>(std::max<long long>(0, target)));
     }
 }
 
@@ -20998,19 +21010,15 @@ void editorTouchScroll(HWND editor, TouchTargetState &state, int dx, int dy) {
         state.panCarryY -= dy;
         const double pos = state.panBasePos +
                            static_cast<double>(state.panCarryY) / lineHeight;
-        const int targetLine = static_cast<int>(std::floor(pos + 1e-9));
-        // Scintilla clamps into [0, MaxScrollPos]; read back what it landed on.
-        SendMessageW(editor, SCI_SETFIRSTVISIBLELINE,
-                     static_cast<WPARAM>(std::max(0, targetLine)), 0);
-        // Read back: Scintilla clamped to MaxScrollPos, keep the offset
-        // consistent with the line it actually landed on.
-        const int actual = static_cast<int>(
-            SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0));
-        int off = static_cast<int>(
-            std::lround((pos - actual) * lineHeight));
-        off = std::clamp(off, 0, lineHeight - 1);
-        SendMessageW(editor, SCI_SETVERTICALPIXELOFFSET,
-                     static_cast<WPARAM>(off), 0);
+        const int lineCount = static_cast<int>(SendMessageW(editor, SCI_GETLINECOUNT, 0, 0));
+        const int linesOnScreen = static_cast<int>(SendMessageW(editor, SCI_LINESONSCREEN, 0, 0));
+        const int maxFirst = std::max(0, lineCount - std::max(1, linesOnScreen));
+        const int targetLine =
+            std::clamp(static_cast<int>(std::floor(pos + 1e-9)), 0, maxFirst);
+        const int off = std::clamp(
+            static_cast<int>(std::lround((pos - targetLine) * lineHeight)), 0, lineHeight - 1);
+        SendMessageW(editor, SCI_SETFRACTIONALSCROLLPOS, static_cast<WPARAM>(targetLine),
+                     static_cast<LPARAM>(off));
     } else if (dy != 0) {
         const long long first =
             SendMessageW(editor, SCI_GETFIRSTVISIBLELINE, 0, 0);
@@ -26426,19 +26434,23 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         std::lround((pos - targetLine) * lineHeight));
                     offNew = std::clamp(offNew, 0, lineHeight - 1);
                     bool changed = false;
-                    if (targetLine != firstLine) {
+                    if (g_useDirectWrite) {
+                        // One message moves the top line and the sub-line offset
+                        // together and shifts the painted content; the previous
+                        // set-line + set-offset pair invalidated the full editor
+                        // on every frame.
+                        const int offCur = static_cast<int>(
+                            SendMessageW(ed, SCI_GETVERTICALPIXELOFFSET, 0, 0));
+                        if (targetLine != firstLine || offNew != offCur) {
+                            SendMessageW(ed, SCI_SETFRACTIONALSCROLLPOS,
+                                         static_cast<WPARAM>(targetLine),
+                                         static_cast<LPARAM>(offNew));
+                            changed = true;
+                        }
+                    } else if (targetLine != firstLine) {
                         SendMessageW(ed, SCI_SETFIRSTVISIBLELINE,
                                      static_cast<WPARAM>(targetLine), 0);
                         changed = true;
-                    }
-                    if (g_useDirectWrite) {
-                        const int offCur = static_cast<int>(
-                            SendMessageW(ed, SCI_GETVERTICALPIXELOFFSET, 0, 0));
-                        if (offNew != offCur) {
-                            SendMessageW(ed, SCI_SETVERTICALPIXELOFFSET,
-                                         static_cast<WPARAM>(offNew), 0);
-                            changed = true;
-                        }
                     }
                     if (changed) scrollPosDirty = true;
                 } else if (g_smoothScroll.active) {
@@ -26454,11 +26466,12 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (menuDirty) InvalidateRect(hwnd, &al.menuBar, FALSE);
                     if (scrollAnimDirty || scrollPosDirty) {
                         InvalidateRect(hwnd, &al.scrollbar, FALSE);
-                        InvalidateRect(hwnd, &al.hScroll, FALSE);
-                        if (scrollPosDirty) {
-                            InvalidateRect(hwnd, &al.minimap, FALSE);
-                            InvalidateRect(hwnd, &al.statusBar, FALSE);
-                        }
+                        // The vertical glide changes the thumb and the minimap
+                        // slider, but not the horizontal bar or the status bar
+                        // (Ln/Col track the caret, which does not move). Those
+                        // two were repainted on every frame for nothing.
+                        if (scrollAnimDirty) InvalidateRect(hwnd, &al.hScroll, FALSE);
+                        if (scrollPosDirty) InvalidateRect(hwnd, &al.minimap, FALSE);
                     }
                 }
                 const bool anyActive =
@@ -27847,6 +27860,46 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     } else {
                         fwprintf(file, L"spec error=[%hs]\n", error.c_str());
                     }
+                    // 10. Scroll cost: the settings list repaints only the
+                    // invalidated band, so a wheel step should stay cheap even
+                    // though a row is wrapped text. Alternate directions so the
+                    // list never hits an edge and every step has content to draw.
+                    {
+                        g_settingsEditor.selectCategoryForTest("Text Editor", "");
+                        HWND settingsWindow = g_settingsEditor.hwnd();
+                        RECT settingsClient{};
+                        GetClientRect(settingsWindow, &settingsClient);
+                        POINT point{settingsClient.right * 3 / 4, settingsClient.bottom / 2};
+                        ClientToScreen(settingsWindow, &point);
+                        auto threadCpuMs = []() -> double {
+                            FILETIME created{}, exited{}, kernel{}, user{};
+                            if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel,
+                                                &user)) {
+                                return 0.0;
+                            }
+                            auto ticks = [](const FILETIME &ft) {
+                                ULARGE_INTEGER value{};
+                                value.LowPart = ft.dwLowDateTime;
+                                value.HighPart = ft.dwHighDateTime;
+                                return value.QuadPart;
+                            };
+                            return static_cast<double>(ticks(kernel) + ticks(user)) / 10000.0;
+                        };
+                        const double cpuStart = threadCpuMs();
+                        const unsigned long long wallStart = GetTickCount64();
+                        const int frames = 120;
+                        for (int i = 0; i < frames; ++i) {
+                            const int delta = (i & 1) ? WHEEL_DELTA : -WHEEL_DELTA;
+                            SendMessageW(settingsWindow, WM_MOUSEWHEEL,
+                                         MAKEWPARAM(0, static_cast<WORD>(delta)),
+                                         MAKELPARAM(point.x, point.y));
+                            UpdateWindow(settingsWindow);
+                        }
+                        const unsigned long long wall = GetTickCount64() - wallStart;
+                        const double cpu = threadCpuMs() - cpuStart;
+                        fwprintf(file, L"scroll frames=%d wall_ms=%llu cpu_ms=%.1f\n", frames,
+                                 wall, cpu);
+                    }
                     fwprintf(file, L"opened=%d\n", opened ? 1 : 0);
                     std::fclose(file);
                     if (g_settingsUiHold) {
@@ -28075,9 +28128,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd, &dragged.hScroll, FALSE);
                 } else {
                     const int sliderTop = pt.y - dragged.minimap.top - g_scrollDragGrab;
-                    SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
-                                 static_cast<WPARAM>(minimapLineForSliderTop(dragged, sliderTop)),
-                                 0);
+                    editorScrollToLine(g_editor, minimapLineForSliderTop(dragged, sliderTop));
                     InvalidateRect(hwnd, &dragged.minimap, FALSE);
                 }
                 return 0;
@@ -29031,8 +29082,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_scrollDrag = 3;
                 SetCapture(hwnd);
                 const int sliderTop = pt.y - layout.minimap.top - g_scrollDragGrab;
-                SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
-                             static_cast<WPARAM>(minimapLineForSliderTop(layout, sliderTop)), 0);
+                editorScrollToLine(g_editor, minimapLineForSliderTop(layout, sliderTop));
                 InvalidateRect(hwnd, &layout.minimap, FALSE);
                 return 0;
             }
@@ -31200,8 +31250,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         const long long first = static_cast<long long>(
             static_cast<double>(scroll) / maximum * (lines - visible) + 0.5);
         g_syncingPreviewScroll = true;
-        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE,
-                     static_cast<WPARAM>(std::max<long long>(0, first)), 0);
+        editorScrollToLine(g_editor, static_cast<int>(std::max<long long>(0, first)));
         g_syncingPreviewScroll = false;
     });
     if (g_hexViewer.create(g_main)) {
@@ -32894,6 +32943,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         // the real animation timer, then the fractional-scroll invariants and
         // the per-frame repaint cost. The window is shown so UpdateWindow in
         // the perf section paints the actual D2D/GDI pipeline.
+        ShowWindow(g_main, SW_MAXIMIZE);
         ShowWindow(g_main, SW_SHOW);
         startupTrace("scroll-check-show");
         if (!g_editor) newDocument();
@@ -33008,23 +33058,93 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
 
         // Per-frame repaint cost: pixel offset (full-client repaint) vs the
         // integer-line blit path. Both through the real WM_PAINT pipeline.
-        LARGE_INTEGER freq{}, t0{}, t1{};
+        LARGE_INTEGER freq{}, t0{}, t1{}, t2{};
         QueryPerformanceFrequency(&freq);
         const int half = std::max(1, std::min(7, lineHeight / 2));
         double pixelMs = 0.0, lineMs = 0.0;
         const int benchFrames = 120;
+        auto threadCpuMs = []() -> double {
+            FILETIME created{}, exited{}, kernel{}, user{};
+            if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0.0;
+            auto ticks = [](const FILETIME &ft) {
+                ULARGE_INTEGER value{};
+                value.LowPart = ft.dwLowDateTime;
+                value.HighPart = ft.dwHighDateTime;
+                return value.QuadPart;
+            };
+            return static_cast<double>(ticks(kernel) + ticks(user)) / 10000.0;
+        };
+        double bandCpuMs = 0.0, pixelCpuMs = 0.0, smoothCpuMs = 0.0;
+        double bandMs = 0.0;
+        {
+            RECT client{};
+            GetClientRect(g_editor, &client);
+            RECT band{0, 0, client.right, std::min<long>(8, client.bottom)};
+            const double cpuStart = threadCpuMs();
+            for (int i = 0; i < benchFrames; ++i) {
+                InvalidateRect(g_editor, &band, FALSE);
+                QueryPerformanceCounter(&t0);
+                UpdateWindow(g_editor);
+                QueryPerformanceCounter(&t1);
+                bandMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                          static_cast<double>(freq.QuadPart);
+            }
+            bandCpuMs = (threadCpuMs() - cpuStart) / benchFrames;
+            bandMs /= benchFrames;
+        }
         SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 40, 0);
         SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
         UpdateWindow(g_editor);
-        for (int i = 0; i < benchFrames; ++i) {
-            QueryPerformanceCounter(&t0);
-            SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, (i & 1) ? half : 0, 0);
-            UpdateWindow(g_editor);
-            QueryPerformanceCounter(&t1);
-            pixelMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
-                       static_cast<double>(freq.QuadPart);
+        {
+            const double cpuStart = threadCpuMs();
+            for (int i = 0; i < benchFrames; ++i) {
+                QueryPerformanceCounter(&t0);
+                SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, (i & 1) ? half : 0, 0);
+                UpdateWindow(g_editor);
+                QueryPerformanceCounter(&t1);
+                pixelMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                           static_cast<double>(freq.QuadPart);
+            }
+            pixelCpuMs = (threadCpuMs() - cpuStart) / benchFrames;
         }
         SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        UpdateWindow(g_editor);
+        // The incremental path the smooth-scroll timer actually uses: one
+        // message shifts the painted content and repaints only the exposed band.
+        double smoothPixelMs = 0.0, smoothLineMs = 0.0;
+        double smoothMsgMs = 0.0, smoothPaintMs = 0.0;
+        SendMessageW(g_editor, SCI_SETFRACTIONALSCROLLPOS, 40, 0);
+        UpdateWindow(g_editor);
+        {
+            const double cpuStart = threadCpuMs();
+            for (int i = 0; i < benchFrames; ++i) {
+                QueryPerformanceCounter(&t0);
+                SendMessageW(g_editor, SCI_SETFRACTIONALSCROLLPOS, 40, (i & 1) ? 1 : 0);
+                QueryPerformanceCounter(&t1);
+                UpdateWindow(g_editor);
+                QueryPerformanceCounter(&t2);
+                smoothPixelMs += static_cast<double>(t2.QuadPart - t0.QuadPart) * 1000.0 /
+                                 static_cast<double>(freq.QuadPart);
+                smoothMsgMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                               static_cast<double>(freq.QuadPart);
+                smoothPaintMs += static_cast<double>(t2.QuadPart - t1.QuadPart) * 1000.0 /
+                                 static_cast<double>(freq.QuadPart);
+            }
+            smoothCpuMs = (threadCpuMs() - cpuStart) / benchFrames;
+        }
+        SendMessageW(g_editor, SCI_SETFRACTIONALSCROLLPOS, 40, 0);
+        UpdateWindow(g_editor);
+        for (int i = 0; i < benchFrames; ++i) {
+            QueryPerformanceCounter(&t0);
+            SendMessageW(g_editor, SCI_SETFRACTIONALSCROLLPOS, (i & 1) ? 41 : 40, 0);
+            UpdateWindow(g_editor);
+            QueryPerformanceCounter(&t1);
+            smoothLineMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                            static_cast<double>(freq.QuadPart);
+        }
+        smoothPixelMs /= benchFrames;
+        smoothLineMs /= benchFrames;
+        SendMessageW(g_editor, SCI_SETFRACTIONALSCROLLPOS, 40, 0);
         UpdateWindow(g_editor);
         for (int i = 0; i < benchFrames; ++i) {
             QueryPerformanceCounter(&t0);
@@ -33036,6 +33156,128 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         }
         pixelMs /= benchFrames;
         lineMs /= benchFrames;
+
+        // One real smooth-scroll frame: the animation timer's editor update plus
+        // the shell regions it invalidates (minimap + vertical scrollbar).
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        g_smoothScroll.reset();
+        wheel(3);
+        double frameMs = 0.0;
+        int frameCount = 0;
+        while (g_smoothScroll.active && frameCount < 600) {
+            QueryPerformanceCounter(&t0);
+            SendMessageW(g_main, WM_TIMER, kUiAnimTimer, 0);
+            UpdateWindow(g_main);
+            UpdateWindow(g_editor);
+            QueryPerformanceCounter(&t1);
+            frameMs += static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                       static_cast<double>(freq.QuadPart);
+            ++frameCount;
+        }
+        if (frameCount > 0) frameMs /= frameCount;
+        startupTrace("scroll-check-frame-perf");
+
+        // Real cadence: pump the actual message loop (no synchronous WM_TIMER
+        // sends) for one wheel animation and count the timer frames. This is
+        // what the user sees: if a frame took longer than the timer period the
+        // animation misses ticks and the frame count per second drops.
+        SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+        g_smoothScroll.reset();
+        const unsigned long long liveStart = GetTickCount64();
+        FILETIME liveCreate{}, liveExit{}, liveKernel{}, liveUser{};
+        GetThreadTimes(GetCurrentThread(), &liveCreate, &liveExit, &liveKernel, &liveUser);
+        wheel(3);
+        int liveFrames = 0;
+        unsigned long long liveMs = 0;
+        while (GetTickCount64() - liveStart < 2000) {
+            MSG message{};
+            if (!GetMessageW(&message, nullptr, 0, 0)) break;
+            if (message.message == WM_TIMER && message.wParam == kUiAnimTimer &&
+                g_smoothScroll.active) {
+                ++liveFrames;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            if (!g_smoothScroll.active) {
+                liveMs = GetTickCount64() - liveStart;
+                break;
+            }
+        }
+        if (liveMs == 0) liveMs = GetTickCount64() - liveStart;
+        FILETIME liveCreate2{}, liveExit2{}, liveKernel2{}, liveUser2{};
+        GetThreadTimes(GetCurrentThread(), &liveCreate2, &liveExit2, &liveKernel2, &liveUser2);
+        auto fileTimeTicks = [](const FILETIME &ft) {
+            ULARGE_INTEGER value{};
+            value.LowPart = ft.dwLowDateTime;
+            value.HighPart = ft.dwHighDateTime;
+            return value.QuadPart;
+        };
+        const double liveCpuMs =
+            static_cast<double>(fileTimeTicks(liveKernel2) - fileTimeTicks(liveKernel) +
+                                fileTimeTicks(liveUser2) - fileTimeTicks(liveUser)) /
+            10000.0;
+        startupTrace("scroll-check-live");
+
+        // Pixel equivalence: a frame shifted by the incremental path must match
+        // a full repaint of the same position. This guards the snapshot/half-
+        // repaint logic that the per-frame timings cannot see.
+        bool pixelSmoothSame = false;
+        {
+            auto captureClient = [&](std::vector<uint32_t> &out) {
+                RECT client{};
+                GetClientRect(g_editor, &client);
+                const int width = client.right;
+                const int height = client.bottom;
+                out.assign(static_cast<size_t>(std::max(0, width)) *
+                               static_cast<size_t>(std::max(0, height)),
+                           0u);
+                if (width <= 0 || height <= 0) return;
+                HDC windowDC = GetDC(g_editor);
+                HDC memory = CreateCompatibleDC(windowDC);
+                BITMAPINFO info{};
+                info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                info.bmiHeader.biWidth = width;
+                info.bmiHeader.biHeight = -height;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                info.bmiHeader.biCompression = BI_RGB;
+                void *bits = nullptr;
+                HBITMAP bitmap =
+                    CreateDIBSection(windowDC, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (bitmap && bits && memory) {
+                    HGDIOBJ old = SelectObject(memory, bitmap);
+                    BitBlt(memory, 0, 0, width, height, windowDC, 0, 0, SRCCOPY);
+                    SelectObject(memory, old);
+                    std::memcpy(out.data(), bits,
+                                static_cast<size_t>(width) * height * sizeof(uint32_t));
+                }
+                if (bitmap) DeleteObject(bitmap);
+                if (memory) DeleteDC(memory);
+                ReleaseDC(g_editor, windowDC);
+            };
+            SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 40, 0);
+            SendMessageW(g_editor, SCI_SETVERTICALPIXELOFFSET, 0, 0);
+            InvalidateRect(g_editor, nullptr, FALSE);
+            UpdateWindow(g_editor);
+            // Several consecutive whole-line shifts, so a frame that skipped a
+            // repaint would leave the captured screen stale.
+            for (int step = 1; step <= 5; ++step) {
+                SendMessageW(g_editor, SCI_SETFRACTIONALSCROLLPOS, 40 + step, 0);
+                UpdateWindow(g_editor);
+            }
+            std::vector<uint32_t> incremental;
+            captureClient(incremental);
+            InvalidateRect(g_editor, nullptr, FALSE);
+            UpdateWindow(g_editor);
+            std::vector<uint32_t> full;
+            captureClient(full);
+            pixelSmoothSame = incremental.size() == full.size() && !incremental.empty() &&
+                              std::memcmp(incremental.data(), full.data(),
+                                          incremental.size() * sizeof(uint32_t)) == 0;
+        }
+        startupTrace("scroll-check-pixels");
         startupTrace("scroll-check-bench");
 
         SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
@@ -33058,14 +33300,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                          "continuity=%d maxBack=%.3f frames=%d\n"
                          "hittest=%d top=%d below=%d first=%d\n"
                          "caret=%d firstAfter=%d caretLine=%d offAfter=%d\n"
-                         "perf_pixel=%.3fms perf_line=%.3fms\n",
+                         "perf_pixel=%.3fms perf_line=%.3fms\n"
+                         "perf_smooth_pixel=%.3fms perf_smooth_line=%.3fms\n"
+                         "perf_smooth_msg=%.3fms perf_smooth_paint=%.3fms\n"
+                         "perf_band=%.3fms\n"
+                         "perf_cpu band=%.3f pixel=%.3f smooth=%.3f\n"
+                         "perf_frame=%.3fms frames=%d\n"
+                         "live_frames=%d live_ms=%llu live_fps=%.1f live_cpu_ms=%.1f\n"
+                         "pixel_smooth_same=%d\n",
                          g_useDirectWrite ? "directwrite" : "gdi", lineHeight, linesOnScreen,
                          wheelOk ? 1 : 0, firstLine, offset, framesRun,
                          offsetRangeOk ? 1 : 0,
                          continuityOk ? 1 : 0, maxBack, continuityFrames,
                          hitTestOk ? 1 : 0, topLine, belowLine, firstNow,
                          caretOk ? 1 : 0, firstAfterGoto, caretLine, offAfterGoto,
-                         pixelMs, lineMs);
+                         pixelMs, lineMs, smoothPixelMs, smoothLineMs,
+                         smoothMsgMs / benchFrames, smoothPaintMs / benchFrames, bandMs,
+                         bandCpuMs, pixelCpuMs, smoothCpuMs,
+                         frameMs, frameCount, liveFrames, liveMs,
+                         liveMs > 0 ? static_cast<double>(liveFrames) * 1000.0 /
+                                          static_cast<double>(liveMs)
+                                    : 0.0,
+                         liveCpuMs, pixelSmoothSame ? 1 : 0);
             std::fclose(file);
         }
         PostMessageW(g_main, WM_CLOSE, 0, 0);
