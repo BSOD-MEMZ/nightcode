@@ -1172,7 +1172,6 @@ void scmPull();
 void scmShowBranchMenu();
 namespace gitUi { void showMenu(RECT anchor); }
 void scmShowRowMenu(const nc::ScmRow &row, POINT screen);
-void scmApplyThemeToEdit();
 void togglePinActiveTab();
 void closeTabsOtherThan(int keep);
 void closeTabsToTheRight(int from);
@@ -2106,7 +2105,6 @@ struct ExplorerEditState {
 };
 ExplorerEditState g_explorerEdit;
 HWND g_explorerEditHwnd = nullptr;
-WNDPROC g_explorerEditProc = nullptr;
 RECT g_explorerEditRect{};
 bool g_explorerEditClosing = false;
 int g_explorerHoverAction = -1;  // reserved for row hover actions
@@ -5721,7 +5719,6 @@ HWND g_searchQueryEdit = nullptr;
 HWND g_searchReplaceEdit = nullptr;
 HWND g_searchIncludeEdit = nullptr;
 HWND g_searchExcludeEdit = nullptr;
-WNDPROC g_searchEditProc = nullptr;
 bool g_searchReplaceVisible = true;   // searchView.ts:601 showReplace defaults to true
 bool g_searchFiltersVisible = false;  // query-details starts collapsed (searchView.ts:441-443)
 bool g_searchPreserveCase = false;    // replace input's preserve-case toggle
@@ -5781,7 +5778,6 @@ int paintSearchInputs(const Layout &l, int top);
 // Editor-actions button (the editor type dropdown) at the right of the breadcrumbs.
 RECT editorModeButtonBounds(const Layout &l);
 void showEditorModePicker();
-void searchSetEditMargins(HWND edit, int left, int right);
 // Search result row actions (defined below with the rest of the search view).
 void openSearchResultsInEditor();
 void dismissSearchFile(const SearchRow &entry);
@@ -5859,26 +5855,54 @@ HBRUSH editBackgroundBrush() {
     return g_editBrush;
 }
 
-// The four search inputs. Each is a real EDIT so IME, caret, selection and the
-// clipboard behave, but the chrome around them (border, radius, 26 px height) is
-// painted by the shell and the placeholder is drawn by the subclass below in
-// input.placeholderForeground rather than the system cue-banner grey.
-struct EditCue {
-    HWND edit = nullptr;
-    const wchar_t *text = L"";
+// ---------------------------------------------------------------- input edits
+//
+// One component for every EDIT the workbench owns (the search view's four
+// fields, the SCM commit box, the Extensions search field and the Explorer's
+// inline rename box). VS Code routes all single-line fields through its
+// InputBox and the SCM input through an editor; NightCode uses native EDITs so
+// IME, selection and the clipboard come for free, but the creation, font,
+// margins, placeholder painting and focus handling must exist once. Earlier
+// every surface had its own copy of this, which is how the SCM box ended up
+// unfocusable while the search box worked.
+enum class InputEditKind {
+    Search,
+    ScmMessage,
+    ExtensionSearch,
+    ExplorerInline,
 };
-EditCue g_editCues[5];  // 0..3 = the search view, 4 = the Extensions view search box
 
-const wchar_t *searchCueFor(HWND edit) {
-    for (const EditCue &cue : g_editCues) {
-        if (cue.edit == edit) return cue.text ? cue.text : L"";
+struct InputEditEntry {
+    HWND hwnd = nullptr;
+    InputEditKind kind = InputEditKind::Search;
+    std::wstring cue;
+    int searchSlot = -1;
+};
+
+std::vector<InputEditEntry> g_inputEdits;
+
+// The SCM placeholder names the checked-out branch, so it is rebuilt from the
+// active repository rather than stored at creation. Defined with the SCM view.
+std::wstring scmInputPlaceholderText();
+void scmInputEditKillFocus(HWND hwnd);
+
+InputEditEntry *inputEditEntry(HWND hwnd) {
+    for (InputEditEntry &entry : g_inputEdits) {
+        if (entry.hwnd == hwnd) return &entry;
     }
-    return L"";
+    return nullptr;
 }
 
-void paintEditCue(HDC dc, HWND edit) {
-    const wchar_t *cue = searchCueFor(edit);
-    if (!cue || !*cue) return;
+std::wstring inputEditCueText(const InputEditEntry &entry) {
+    if (entry.kind == InputEditKind::ScmMessage) return scmInputPlaceholderText();
+    return entry.cue;
+}
+
+// The placeholder is painted in input.placeholderForeground over the control's
+// own client paint, in the same pass so the field never flickers between the
+// two. Margin + 1 matches the padding VS Code's InputBox puts before its input.
+void paintInputEditCue(HDC dc, HWND edit, const std::wstring &cue) {
+    if (cue.empty()) return;
     if (GetWindowTextLengthW(edit) > 0) return;
     const DWORD margins = static_cast<DWORD>(SendMessageW(edit, EM_GETMARGINS, 0, 0));
     RECT rc{};
@@ -5886,19 +5910,11 @@ void paintEditCue(HDC dc, HWND edit) {
     rc.left += static_cast<LONG>(LOWORD(margins)) + S(1);
     const HGDIOBJ old = SelectObject(dc, editFont());
     SetBkMode(dc, TRANSPARENT);
-    const nc::Rgba colour =
-        blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground);
+    const nc::Rgba colour = blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground);
     SetTextColor(dc, RGB(colour.r, colour.g, colour.b));
-    DrawTextW(dc, cue, -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+    DrawTextW(dc, cue.c_str(), -1, &rc,
+              DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     SelectObject(dc, old);
-}
-
-int searchHistorySlotForEdit(HWND edit) {
-    if (edit && edit == g_searchQueryEdit) return 0;
-    if (edit && edit == g_searchReplaceEdit) return 1;
-    if (edit && edit == g_searchIncludeEdit) return 2;
-    if (edit && edit == g_searchExcludeEdit) return 3;
-    return -1;
 }
 
 void searchHistoryAdd(int slot, const std::wstring &text) {
@@ -5935,82 +5951,184 @@ void searchHistoryRecall(int slot, int delta) {
     SendMessageW(edit, EM_SETSEL, 0, -1);
 }
 
-LRESULT CALLBACK searchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+// F2 while renaming in the Explorer: explorerViewer.ts:1133-1148 cycles the
+// selection prefix -> all -> suffix.
+void explorerCycleFilenameSelection(HWND hwnd) {
+    const int length = GetWindowTextLengthW(hwnd);
+    DWORD start = 0, end = 0;
+    SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+    wchar_t text[1024]{};
+    GetWindowTextW(hwnd, text, static_cast<int>(std::size(text)));
+    int dot = -1;
+    for (int i = length - 1; i > 0; --i) {
+        if (text[i] == L'.') {
+            dot = i;
+            break;
+        }
+    }
+    if (dot <= 0) return;
+    if (start == 0 && end == static_cast<DWORD>(dot)) {
+        SendMessageW(hwnd, EM_SETSEL, 0, length);
+    } else if (start == 0 && end == static_cast<DWORD>(length)) {
+        SendMessageW(hwnd, EM_SETSEL, dot, length);
+    } else {
+        SendMessageW(hwnd, EM_SETSEL, 0, dot);
+    }
+}
+
+LRESULT CALLBACK inputEditSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR /*id*/, DWORD_PTR /*data*/) {
+    InputEditEntry *entry = inputEditEntry(hwnd);
+    if (!entry) return DefSubclassProc(hwnd, msg, wParam, lParam);
     switch (msg) {
         case WM_KEYDOWN:
-            if ((wParam == VK_UP || wParam == VK_DOWN) &&
-                (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
-                (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
-                searchHistoryRecall(searchHistorySlotForEdit(hwnd), wParam == VK_UP ? -1 : 1);
-                return 0;
-            }
-            if (wParam == VK_RETURN) {
-                // Enter records the value in the input's history (searchWidget.ts'
-                // onSearchSubmit / patternInputWidget Enter) before running.
-                searchHistoryAdd(searchHistorySlotForEdit(hwnd), searchEditText(hwnd));
-                // Enter searches immediately instead of waiting for the debounce.
-                if (g_searchDebounceArmed) {
-                    KillTimer(g_main, 40);
-                    g_searchDebounceArmed = false;
+            if (entry->kind == InputEditKind::Search) {
+                if ((wParam == VK_UP || wParam == VK_DOWN) &&
+                    (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+                    (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
+                    searchHistoryRecall(entry->searchSlot, wParam == VK_UP ? -1 : 1);
+                    return 0;
                 }
-                searchRunFromEdits();
-                return 0;
-            }
-            if (wParam == VK_ESCAPE) {
-                SetFocus(g_editor);
-                return 0;
+                if (wParam == VK_RETURN) {
+                    // Enter records the value in the input's history (searchWidget.ts'
+                    // onSearchSubmit / patternInputWidget Enter) before running.
+                    searchHistoryAdd(entry->searchSlot, searchEditText(hwnd));
+                    // Enter searches immediately instead of waiting for the debounce.
+                    if (g_searchDebounceArmed) {
+                        KillTimer(g_main, 40);
+                        g_searchDebounceArmed = false;
+                    }
+                    searchRunFromEdits();
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE) {
+                    SetFocus(g_editor);
+                    return 0;
+                }
+            } else if (entry->kind == InputEditKind::ScmMessage) {
+                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                // Ctrl+Enter commits, exactly like VS Code's SCM input box.
+                if (ctrl && wParam == VK_RETURN) {
+                    executeCommand(CmdScmCommit);
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE) {
+                    SetFocus(g_editor);
+                    return 0;
+                }
+            } else if (entry->kind == InputEditKind::ExplorerInline) {
+                if (wParam == VK_RETURN) {
+                    explorerCommitEdit(false);
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE) {
+                    explorerCancelEdit();
+                    return 0;
+                }
+                if (wParam == VK_F2) {
+                    explorerCycleFilenameSelection(hwnd);
+                    return 0;
+                }
+            } else if (entry->kind == InputEditKind::ExtensionSearch) {
+                if (wParam == VK_ESCAPE) {
+                    SetFocus(g_editor);
+                    return 0;
+                }
             }
             break;
         case WM_CHAR:
-            // A single-line EDIT beeps on Return; the handler above took it.
-            if (wParam == VK_RETURN) return 0;
+            // Single-line fields must not beep/insert a newline on Enter; the
+            // commit box's Ctrl+Enter was already taken in WM_KEYDOWN.
+            if (entry->kind != InputEditKind::ExplorerInline && wParam == VK_RETURN) return 0;
+            if (entry->kind == InputEditKind::ExplorerInline &&
+                (wParam == L'\r' || wParam == L'\n' || wParam == 27)) {
+                return 0;
+            }
+            break;
+        case WM_SETFOCUS:
+            InvalidateRect(g_main, nullptr, FALSE);
             break;
         case WM_KILLFOCUS:
             InvalidateRect(g_main, nullptr, FALSE);
+            if (entry->kind == InputEditKind::ScmMessage) {
+                scmInputEditKillFocus(hwnd);
+            } else if (entry->kind == InputEditKind::ExplorerInline && !g_explorerEditClosing) {
+                PostMessageW(g_main, kExplorerEditCommitMessage, 0, 0);
+            }
             break;
         case WM_PAINT: {
-            // Paint the control itself, then the placeholder over it, in one pass so
-            // the field never flickers between the two.
-            PAINTSTRUCT ps{};
-            HDC dc = BeginPaint(hwnd, &ps);
-            SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
-            paintEditCue(dc, hwnd);
-            EndPaint(hwnd, &ps);
-            return 0;
+            // Let the EDIT control paint its own background, selection and text
+            // (through the subclass chain), then overlay the placeholder while the
+            // field is empty. Calling the previous WNDPROC through CallWindowProcW
+            // was wrong for comctl32's EDIT proc: the text never rendered, and a
+            // multiline EDIT's WM_PRINTCLIENT invalidated the BeginPaint DC.
+            const LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
+            const std::wstring cue = inputEditCueText(*entry);
+            if (!cue.empty() && GetWindowTextLengthW(hwnd) == 0) {
+                if (HDC dc = GetDC(hwnd)) {
+                    paintInputEditCue(dc, hwnd, cue);
+                    ReleaseDC(hwnd, dc);
+                }
+            }
+            return result;
         }
         default:
             break;
     }
-    return CallWindowProcW(g_searchEditProc ? g_searchEditProc : DefWindowProcW, hwnd, msg,
-                           wParam, lParam);
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+HWND createInputEdit(InputEditKind kind, bool multiline, int leftMargin, int rightMargin,
+                     std::wstring cue, int searchSlot = -1) {
+    const DWORD style = WS_CHILD | ES_LEFT | WS_TABSTOP |
+                        (multiline ? (ES_MULTILINE | ES_AUTOVSCROLL) : ES_AUTOHSCROLL);
+    HWND edit = CreateWindowExW(0, L"EDIT", L"", style, 0, 0, 10, 10, g_main, nullptr, g_instance,
+                                nullptr);
+    if (!edit) return nullptr;
+    InputEditEntry entry;
+    entry.hwnd = edit;
+    entry.kind = kind;
+    entry.cue = std::move(cue);
+    entry.searchSlot = searchSlot;
+    g_inputEdits.push_back(std::move(entry));
+    SetWindowSubclass(edit, inputEditSubclass, 1, 0);
+    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                 MAKELONG(std::max(0, leftMargin), std::max(0, rightMargin)));
+    return edit;
+}
+
+// Clicking a shell-painted input (the SCM box, the Extensions search field)
+// arrives as a click on the parent window. Win32 then assigns focus to the
+// shell after the click, and the shell's WM_SETFOCUS forwards to Scintilla,
+// so a bare SetFocus(edit) inside WM_LBUTTONDOWN was immediately undone. The
+// shell remembers the child for that activation and hands it the focus in
+// WM_SETFOCUS instead. The request expires quickly so a later click on the
+// chrome can never jump back into an old field.
+HWND g_pendingFocusChild = nullptr;
+ULONGLONG g_pendingFocusTick = 0;
+
+void focusInputEdit(HWND edit) {
+    if (!edit) return;
+    g_pendingFocusChild = edit;
+    g_pendingFocusTick = GetTickCount64();
+    SetFocus(edit);
 }
 
 void searchEnsureEdits() {
     if (g_searchQueryEdit) return;
-    auto create = []() {
-        return CreateWindowExW(0, L"EDIT", L"",
-                               WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10,
-                               g_main, nullptr, g_instance, nullptr);
-    };
-    g_searchQueryEdit = create();
-    g_searchReplaceEdit = create();
-    g_searchIncludeEdit = create();
-    g_searchExcludeEdit = create();
-    const EditCue cues[] = {{g_searchQueryEdit, nc::T(nc::Str::SearchQueryPlaceholder)},
-                             {g_searchReplaceEdit, nc::T(nc::Str::ReplaceInputPlaceholder)},
-                             {g_searchIncludeEdit, nc::T(nc::Str::FilesToIncludeHint)},
-                             {g_searchExcludeEdit, nc::T(nc::Str::FilesToExcludeHint)}};
-    for (size_t i = 0; i < std::size(cues); ++i) g_editCues[i] = cues[i];
-    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
-                      g_searchExcludeEdit}) {
-        if (!edit) continue;
-        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
-        // 6 px left padding, 2 px right (searchview.css:59-62). Set once here: doing
-        // it on every paint made the control repaint under the caret.
-        searchSetEditMargins(edit, S(g_theme.searchInputPaddingX - 1), S(2));
-        g_searchEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-            edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(searchEditProc)));
-    }
+    g_searchQueryEdit = createInputEdit(
+        InputEditKind::Search, false, S(g_theme.searchInputPaddingX - 1), S(2),
+        nc::T(nc::Str::SearchQueryPlaceholder), 0);
+    g_searchReplaceEdit = createInputEdit(
+        InputEditKind::Search, false, S(g_theme.searchInputPaddingX - 1), S(2),
+        nc::T(nc::Str::ReplaceInputPlaceholder), 1);
+    g_searchIncludeEdit = createInputEdit(
+        InputEditKind::Search, false, S(g_theme.searchInputPaddingX - 1), S(2),
+        nc::T(nc::Str::FilesToIncludeHint), 2);
+    g_searchExcludeEdit = createInputEdit(
+        InputEditKind::Search, false, S(g_theme.searchInputPaddingX - 1), S(2),
+        nc::T(nc::Str::FilesToExcludeHint), 3);
 }
 
 // Clear Search Results: empties the four inputs and the tree (searchView.ts:2310-2320).
@@ -6300,12 +6418,6 @@ void paintIconAction(const RECT &box, const char *icon, bool hovered) {
 
 // Sets an EDIT's internal margins so text starts at VS Code's 6 px padding and
 // stops before the in-input toggles (searchview.css:59-62).
-void searchSetEditMargins(HWND edit, int left, int right) {
-    if (!edit) return;
-    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                 MAKELONG(std::max(0, left), std::max(0, right)));
-}
-
 // Draws the input rows and returns the y where the result rows start. All hit
 // boxes land in g_searchFrame so clicks and paint can never disagree.
 int paintSearchInputs(const Layout &l, int top) {
@@ -7852,7 +7964,6 @@ bool showGraphHoverForRow(HWND hwnd, int row) {
 // VS Code (scmViewPane.ts:693-704): the input row is contentHeight + 10 px, the
 // button row 36 px, then 22 px group and file rows.
 HWND g_scmMessageEdit = nullptr;
-WNDPROC g_scmMessageProc = nullptr;
 int g_scmHoverNode = -1;
 int g_scmScroll = 0;
 
@@ -8269,47 +8380,30 @@ std::wstring scmCommitPlaceholder(const ScmBranchState &branch) {
     return text;
 }
 
-// The commit input is a real EDIT control: it gives IME, caret, selection and
-// clipboard for free, and it is a child of the shell inside the sidebar band the
-// Direct2D clip never paints (the same trick as the terminal panel's find field).
+// The commit input is the shared child EDIT (see "input edits" above): IME,
+// caret, selection and clipboard come for free, and the shell's clip excludes
+// the child the same way it excludes the search inputs.
+std::wstring scmInputPlaceholderText() {
+    if (g_scmSlots.empty()) return scmCommitPlaceholder(ScmBranchState{});
+    return scmCommitPlaceholder(scmActiveSlot().branch);
+}
+
+void scmInputEditKillFocus(HWND hwnd) {
+    // Push the text back into the model so a commit from anywhere uses it.
+    wchar_t buffer[4096]{};
+    const int length = GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
+    g_scm.setMessage(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
+                                : std::wstring());
+    layoutChildren();
+    InvalidateRect(g_main, nullptr, FALSE);
+}
+
 void scmEnsureMessageEdit() {
     if (g_scmMessageEdit) return;
-    g_scmMessageEdit = CreateWindowExW(
-        0, L"EDIT", L"",
-        WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10, g_main,
-        nullptr, g_instance, nullptr);
-    if (!g_scmMessageEdit) return;
-    SendMessageW(g_scmMessageEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
-    g_scmMessageProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-        g_scmMessageEdit, GWLP_WNDPROC,
-        reinterpret_cast<LONG_PTR>(+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-            if (msg == WM_KEYDOWN) {
-                // Ctrl+Enter commits, exactly like VS Code's SCM input box.
-                const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-                if (ctrl && wParam == VK_RETURN) {
-                    executeCommand(CmdScmCommit);
-                    return 0;
-                }
-                if (wParam == VK_ESCAPE) {
-                    SetFocus(g_editor);
-                    return 0;
-                }
-            }
-            if (msg == WM_KILLFOCUS) {
-                // Push the text back into the model so a commit from anywhere uses it.
-                wchar_t buffer[4096]{};
-                const int length =
-                    GetWindowTextW(hwnd, buffer, static_cast<int>(std::size(buffer)));
-                g_scm.setMessage(length > 0 ? std::wstring(buffer, static_cast<size_t>(length))
-                                            : std::wstring());
-                // The shell paints the placeholder itself; the EDIT is only overlaid
-                // while focused or non-empty (layoutChildren owns its placement).
-                layoutChildren();
-                InvalidateRect(g_main, nullptr, FALSE);
-            }
-            return CallWindowProcW(g_scmMessageProc ? g_scmMessageProc : DefWindowProcW, hwnd, msg,
-                                   wParam, lParam);
-        })));
+    // The row is one line tall (scmInputLineHeight + padding); a multiline EDIT
+    // at 18 px client height does not draw its first line at all, which made the
+    // commit box accept keys invisibly. Keep it single-line until the box can grow.
+    g_scmMessageEdit = createInputEdit(InputEditKind::ScmMessage, false, 0, 0, L"");
 }
 
 // Copies the model's message into the EDIT when the view loads (a refresh must not
@@ -8325,24 +8419,16 @@ void scmSyncMessageEdit() {
     }
 }
 
-void scmApplyThemeToEdit() {
-    if (!g_scmMessageEdit) return;
-    SendMessageW(g_scmMessageEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
-    InvalidateRect(g_scmMessageEdit, nullptr, TRUE);
-}
-
-// Every EDIT the shell owns (the search view's four fields and the SCM commit
-// message) gets its font once, at creation, and nothing re-sent WM_SETFONT: a DPI
-// change or a theme change left them drawing in the old face at the old pixel size
-// while the rows around them rescaled. Called from WM_DPICHANGED and
+// Every EDIT the shell owns (search, SCM, Extensions, Explorer inline edit) is
+// created through createInputEdit(); a DPI or theme change must rebuild their
+// font once, otherwise they keep drawing in the old face at the old pixel size
+// while the rows around them rescale. Called from WM_DPICHANGED and
 // applyThemeEverywhere, never from a paint.
 void reapplyChildEditFonts() {
-    scmApplyThemeToEdit();
-    for (HWND edit : {g_searchQueryEdit, g_searchReplaceEdit, g_searchIncludeEdit,
-                      g_searchExcludeEdit}) {
-        if (!edit) continue;
-        SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
-        InvalidateRect(edit, nullptr, TRUE);
+    for (InputEditEntry &entry : g_inputEdits) {
+        if (!entry.hwnd) continue;
+        SendMessageW(entry.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
+        InvalidateRect(entry.hwnd, nullptr, TRUE);
     }
 }
 
@@ -9776,7 +9862,6 @@ int paintScmBody(const Layout &l) {
                 ++out.headerActionCount;
             }
         } else if (tn.kind == ScmNodeKind::Input) {
-            ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(tn.slot)];
             const int editorHeight = inputH - S(10);
             const int editorTop = screenTop + (inputH - editorHeight) / 2;
             const RECT box{rowLeft, editorTop, rowRight, editorTop + editorHeight};
@@ -9790,28 +9875,8 @@ int paintScmBody(const Layout &l) {
                                           box.bottom - S(1)};
                 scmEnsureMessageEdit();
             }
-            const RECT textRect{box.left + S(4), box.top + S(g_theme.scmInputPaddingY),
-                                box.right - S(4), box.bottom - S(g_theme.scmInputPaddingY)};
-            const std::wstring &message = slot.view.message();
-            if (message.empty()) {
-                const std::wstring hint = scmCommitPlaceholder(slot.branch);
-                const nc::Rgba colour =
-                    blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground);
-                drawText(elideText(hint, g_fmtUiSmall,
-                                   static_cast<float>(textRect.right - textRect.left)),
-                         g_fmtUiSmall, colour, static_cast<float>(textRect.left),
-                         static_cast<float>(textRect.top),
-                         static_cast<float>(textRect.right - textRect.left),
-                         static_cast<float>(textRect.bottom - textRect.top));
-            } else {
-                drawText(elideText(message, g_fmtUiSmall,
-                                   static_cast<float>(textRect.right - textRect.left)),
-                         g_fmtUiSmall, g_theme.inputForeground,
-                         static_cast<float>(textRect.left),
-                         static_cast<float>(textRect.top),
-                         static_cast<float>(textRect.right - textRect.left),
-                         static_cast<float>(textRect.bottom - textRect.top));
-            }
+            // The EDIT child (shared input component) paints the text and the
+            // placeholder itself; the shell only draws the box around it.
         } else if (tn.kind == ScmNodeKind::ActionButton) {
             ScmRepoSlot &slot = g_scmSlots[static_cast<size_t>(tn.slot)];
             const ScmButtonModel button = scmButtonModelFor(slot);
@@ -10854,7 +10919,7 @@ bool scmHandleClick(const Layout &l, POINT pt, bool rightClick) {
                 ShowWindow(g_scmMessageEdit, SW_SHOWNA);
             }
             scmSyncMessageEdit();
-            SetFocus(g_scmMessageEdit);
+            focusInputEdit(g_scmMessageEdit);
         }
         InvalidateRect(g_main, nullptr, FALSE);
         return true;
@@ -11124,19 +11189,9 @@ void extensionReloadInstalled() {
 // placeChild() moved it, which showed up as a doubled placeholder glyph.
 void extensionEnsureSearchEdit() {
     if (g_extensionSearchEdit) return;
-    g_extensionSearchEdit = CreateWindowExW(
-        0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT | WS_TABSTOP, 0, 0, 10, 10, g_main,
-        nullptr, g_instance, nullptr);
-    if (!g_extensionSearchEdit) return;
-    SendMessageW(g_extensionSearchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
-    // 4 px padding inside a 1 px border (extensionsViewlet.css:37-41). Set once:
-    // re-setting the margins from the paint path makes the control flicker.
-    SendMessageW(g_extensionSearchEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                 MAKELPARAM(S(g_theme.extensionsSearchPadding) + S(1), S(2)));
-    // No subclass and no painted cue: the EDIT is hidden while it is empty and
-    // unfocused, and the shell draws the prompt with Direct2D. Drawing a cue over a
-    // live EDIT painted the string twice, two pixels apart.
-    ShowWindow(g_extensionSearchEdit, SW_HIDE);
+    g_extensionSearchEdit = createInputEdit(
+        InputEditKind::ExtensionSearch, false, S(g_theme.extensionsSearchPadding) + S(1), S(2),
+        nc::T(nc::Str::ExtensionsSearchPlaceholder));
 }
 
 // Applies every installed extension's language contributions and records the
@@ -11313,16 +11368,13 @@ void extensionSetQuery(const std::wstring &value, bool focusSearch) {
         }
     }
     extensionRebuildRows();
-    if (focusSearch) {
-        extensionEnsureSearchEdit();
-        if (g_extensionSearchEdit) {
-            ShowWindow(g_extensionSearchEdit, SW_SHOW);
-            SetFocus(g_extensionSearchEdit);
-        }
-    }
     const Layout layout = computeLayout(g_main);
     extensionClampScroll(layout);
     layoutChildren();
+    if (focusSearch) {
+        extensionEnsureSearchEdit();
+        focusInputEdit(g_extensionSearchEdit);
+    }
     InvalidateRect(g_main, nullptr, FALSE);
 }
 
@@ -11420,11 +11472,8 @@ bool extensionsHandleClick(const POINT &pt) {
     }
     if (rectContains(view.searchBox, pt)) {
         extensionEnsureSearchEdit();
-        if (g_extensionSearchEdit) {
-            ShowWindow(g_extensionSearchEdit, SW_SHOW);
-            SetFocus(g_extensionSearchEdit);
-        }
         layoutChildren();
+        focusInputEdit(g_extensionSearchEdit);
         InvalidateRect(g_main, nullptr, FALSE);
         return true;
     }
@@ -11752,17 +11801,6 @@ void paintExtensionsSidebar(const Layout &l) {
 
     const bool searchFocused = g_extensionSearchEdit && GetFocus() == g_extensionSearchEdit;
     paintInputBox(view.searchBox, searchFocused);
-    if (g_extensionQuery.empty() && !searchFocused) {
-        // The EDIT is hidden until focused, so this is the only copy of the
-        // prompt while empty. Its 4 px padding puts the text where the control's
-        // own text starts.
-        const int left = view.searchBox.left + S(g_theme.extensionsSearchPadding) + S(1);
-        drawText(nc::T(nc::Str::ExtensionsSearchPlaceholder), g_fmtUi,
-                 blendColor(g_theme.inputPlaceholderForeground, g_theme.inputBackground),
-                 static_cast<float>(left), static_cast<float>(view.searchBox.top),
-                 static_cast<float>(view.searchBox.right - left),
-                 static_cast<float>(view.searchBox.bottom - view.searchBox.top));
-    }
     paintIconAction(view.filterBox, "filter", rectContains(view.filterBox, g_mousePoint));
     if (!g_extensionQuery.empty()) {
         paintIconAction(view.clearBox, "clear-all", rectContains(view.clearBox, g_mousePoint));
@@ -13700,12 +13738,11 @@ void layoutChildren() {
     // The Extensions view's search field is placed here, never from the paint path.
     // Moving a child EDIT while the shell paints makes it repaint itself over the
     // pixels it just left, which showed up as a doubled placeholder.
+    if (g_sidebarVisible && g_activityIndex == 4) extensionEnsureSearchEdit();
     if (g_extensionSearchEdit) {
-        // The field is only shown when it is focused or has text; otherwise the
-        // shell's Direct2D prompt is what the box shows.
-        const bool show = g_sidebarVisible && g_activityIndex == 4 &&
-                          (GetFocus() == g_extensionSearchEdit || !g_extensionQuery.empty());
-        if (show) {
+        // The field is a real EDIT through the shared input component and owns
+        // its placeholder, so it is simply shown whenever the view is active.
+        if (g_sidebarVisible && g_activityIndex == 4) {
             const RECT box = extensionSearchBoxRect(l);
             placeChild(g_extensionSearchEdit,
                        RECT{box.left + S(1), box.top + S(1), box.right - S(1), box.bottom - S(1)});
@@ -13713,18 +13750,15 @@ void layoutChildren() {
             ShowWindow(g_extensionSearchEdit, SW_HIDE);
         }
     }
-    // The SCM commit input follows the same rule as the Extensions search field:
-    // the shell paints the rounded box and placeholder/message; the EDIT is
-    // overlaid only while focused or holding text. Positioning it from this
-    // layout path (never from the paint path) keeps it from repainting over the
-    // pixels it just left.
+    // The SCM commit input is the same shared input component (multiline): the
+    // shell paints the rounded box, the EDIT covers its interior and paints its
+    // own text and placeholder. Positioning it from this layout path (never from
+    // the paint path) keeps it from repainting over the pixels it just left.
+    if (g_sidebarVisible && g_activityIndex == 2) scmEnsureMessageEdit();
     if (g_scmMessageEdit) {
         RECT editRect{};
         const bool visible = scmActiveInputEditRect(l, &editRect);
-        const bool hasText = !g_scm.message().empty() ||
-                             GetWindowTextLengthW(g_scmMessageEdit) > 0;
-        const bool show = visible && (GetFocus() == g_scmMessageEdit || hasText);
-        if (show) placeChild(g_scmMessageEdit, editRect);
+        if (visible) placeChild(g_scmMessageEdit, editRect);
         else ShowWindow(g_scmMessageEdit, SW_HIDE);
     }
     g_graphScroll =
@@ -19787,57 +19821,7 @@ void explorerRevealActiveFile() {
 
 void explorerEditWindow() {
     if (g_explorerEditHwnd) return;
-    g_explorerEditHwnd = CreateWindowExW(
-        0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, g_main, nullptr,
-        g_instance, nullptr);
-    if (!g_explorerEditHwnd) return;
-    SendMessageW(g_explorerEditHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(editFont()), TRUE);
-    g_explorerEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
-        g_explorerEditHwnd, GWLP_WNDPROC,
-        reinterpret_cast<LONG_PTR>(+[](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-            if (msg == WM_KEYDOWN) {
-                if (wParam == VK_RETURN) {
-                    explorerCommitEdit(false);
-                    return 0;
-                }
-                if (wParam == VK_ESCAPE) {
-                    explorerCancelEdit();
-                    return 0;
-                }
-                if (wParam == VK_F2) {
-                    // explorerViewer.ts:1133-1148: F2 cycles prefix -> all -> suffix
-                    // while editing a file name.
-                    const int length = GetWindowTextLengthW(hwnd);
-                    DWORD start = 0, end = 0;
-                    SendMessageW(hwnd, EM_GETSEL, reinterpret_cast<WPARAM>(&start),
-                                 reinterpret_cast<LPARAM>(&end));
-                    wchar_t text[1024]{};
-                    GetWindowTextW(hwnd, text, static_cast<int>(std::size(text)));
-                    int dot = -1;
-                    for (int i = length - 1; i > 0; --i) {
-                        if (text[i] == L'.') {
-                            dot = i;
-                            break;
-                        }
-                    }
-                    if (dot > 0) {
-                        if (start == 0 && end == static_cast<DWORD>(dot)) {
-                            SendMessageW(hwnd, EM_SETSEL, 0, length);
-                        } else if (start == 0 && end == static_cast<DWORD>(length)) {
-                            SendMessageW(hwnd, EM_SETSEL, dot, length);
-                        } else {
-                            SendMessageW(hwnd, EM_SETSEL, 0, dot);
-                        }
-                    }
-                    return 0;
-                }
-            }
-            if (msg == WM_CHAR && (wParam == L'\r' || wParam == L'\n' || wParam == 27)) return 0;
-            if (msg == WM_KILLFOCUS && !g_explorerEditClosing) {
-                PostMessageW(g_main, kExplorerEditCommitMessage, 0, 0);
-            }
-            return CallWindowProcW(g_explorerEditProc, hwnd, msg, wParam, lParam);
-        })));
+    g_explorerEditHwnd = createInputEdit(InputEditKind::ExplorerInline, false, 0, 0, L"");
     ShowWindow(g_explorerEditHwnd, SW_HIDE);
 }
 
@@ -26314,6 +26298,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
+                if (source == g_scmMessageEdit) {
+                    // Keep the repository's commit message in step with the EDIT:
+                    // a status refresh (or any workspace change) calls
+                    // scmSyncMessageEdit(), and with a stale model that used to
+                    // overwrite what the user was typing.
+                    wchar_t text[4096]{};
+                    const int length =
+                        GetWindowTextW(source, text, static_cast<int>(std::size(text)));
+                    g_scm.setMessage(length > 0 ? std::wstring(text, static_cast<size_t>(length))
+                                                : std::wstring());
+                    return 0;
+                }
                 if (source == g_searchQueryEdit || source == g_searchIncludeEdit ||
                     source == g_searchExcludeEdit || source == g_searchReplaceEdit) {
                     if (source == g_searchReplaceEdit) {
@@ -29580,7 +29576,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (index >= 0) {
                     if (g_explorerEdit.kind != ExplorerEditNone && !g_showingResults &&
                         index == g_explorerEdit.row) {
-                        if (g_explorerEditHwnd) SetFocus(g_explorerEditHwnd);
+                        if (g_explorerEditHwnd) focusInputEdit(g_explorerEditHwnd);
                         return 0;
                     }
                     if (g_showingResults &&
@@ -29863,13 +29859,24 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             break;
-        case WM_SETFOCUS:
+        case WM_SETFOCUS: {
             if (g_keepShellFocus) {
                 g_keepShellFocus = false;
                 return 0;
             }
+            // A click on a shell-painted input asked for focus before Win32
+            // handed the shell activation: hand it to that child now.
+            if (g_pendingFocusChild && IsWindow(g_pendingFocusChild) &&
+                GetTickCount64() - g_pendingFocusTick < 600) {
+                HWND target = g_pendingFocusChild;
+                g_pendingFocusChild = nullptr;
+                SetFocus(target);
+                return 0;
+            }
+            g_pendingFocusChild = nullptr;
             if (g_editor) SetFocus(g_editor);
             return 0;
+        }
         case WM_ACTIVATEAPP:
             // files.autoSave onFocusChange / onWindowChange save when this window
             // stops being the active one (VS Code hooks the same event).
