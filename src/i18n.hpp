@@ -814,6 +814,16 @@ enum class Str {
     MinimapMenuSlider,
     MinimapMenuSliderMouseOver,
     MinimapMenuSliderAlways,
+    // Search editor and search.maxResults (VS Code searchEditor + search.contribution).
+    SearchTitleWithQuery,
+    SearchEditorNoResults,
+    SearchEditorOneResult,
+    SearchEditorManyResults,
+    SearchEditorOneFile,
+    SearchEditorManyFiles,
+    SearchEditorLimitWarning,
+    SettingSearchMaxResultsLabel,
+    SettingSearchMaxResultsDescription,
     Count
 };
 

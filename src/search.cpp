@@ -689,8 +689,11 @@ ReplaceResult replaceInFiles(const SearchRequest &request, const std::string &re
         std::string text;
         if (!readWholeFileBytes(path, &text) || looksBinary(text.data(), text.size())) continue;
         hits.clear();
-        if (!searchBufferCompiled(request, path, text, &hits, request.maxResults + 1, compiled) ||
-            hits.size() > request.maxResults) {
+        const size_t limit = request.maxResults == kUnlimitedSearchResults
+                                 ? kUnlimitedSearchResults
+                                 : request.maxResults + 1;
+        if (!searchBufferCompiled(request, path, text, &hits, limit, compiled) ||
+            (limit != kUnlimitedSearchResults && hits.size() > request.maxResults)) {
             result.failed.push_back(path);
             continue;
         }

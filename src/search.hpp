@@ -11,11 +11,18 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string_view>
 #include <string>
 #include <vector>
 
 namespace nc {
+
+// VS Code's search.maxResults default (search.contribution.ts). `null` in the
+// setting is represented by kUnlimitedSearchResults, which the engine treats as
+// "no cap" rather than as a zero limit.
+constexpr size_t kDefaultMaxSearchResults = 20000;
+constexpr size_t kUnlimitedSearchResults = std::numeric_limits<size_t>::max();
 
 struct SearchRequest {
     std::wstring root;                 // directory to search
@@ -27,7 +34,7 @@ struct SearchRequest {
     std::vector<std::string> includeExtensions;  // e.g. {".cpp", ".h"}; empty = all text
     // Applied during enumeration, before the result limit. Called on the caller's thread.
     std::function<bool(const std::wstring &)> acceptPath;
-    size_t maxResults = 2000;
+    size_t maxResults = kDefaultMaxSearchResults;
     size_t maxFileSize = 16u * 1024u * 1024u;    // skip bigger files
 };
 

@@ -3048,6 +3048,42 @@ constexpr Entry kStrings[] = {
      L"始终",
      L"永遠",
      L"常に"}, // MinimapMenuSliderAlways
+    {L"Search: %s",
+     L"搜索: %s",
+     L"搜尋: %s",
+     L"検索: %s"}, // SearchTitleWithQuery
+    {L"No Results",
+     L"无结果",
+     L"無結果",
+     L"結果なし"}, // SearchEditorNoResults
+    {L"1 result",
+     L"1 个结果",
+     L"1 個結果",
+     L"1 件の結果"}, // SearchEditorOneResult
+    {L"%d results",
+     L"%d 个结果",
+     L"%d 個結果",
+     L"%d 件の結果"}, // SearchEditorManyResults
+    {L"1 file",
+     L"1 个文件",
+     L"1 個檔案",
+     L"1 ファイル"}, // SearchEditorOneFile
+    {L"%d files",
+     L"%d 个文件",
+     L"%d 個檔案",
+     L"%d ファイル"}, // SearchEditorManyFiles
+    {L"The result set only contains a subset of all matches. Be more specific in your search to narrow down the results.",
+     L"结果集仅包含全部匹配项中的一部分。请更具体地搜索以缩小结果范围。",
+     L"結果集僅包含全部相符項目中的一部分。請更精確地搜尋以縮小結果範圍。",
+     L"結果セットにはすべての一致のうち一部のみが含まれています。検索をより具体的にして結果を絞り込んでください。"}, // SearchEditorLimitWarning
+    {L"Max Results",
+     L"最大结果数",
+     L"最大結果數",
+     L"最大結果数"}, // SettingSearchMaxResultsLabel
+    {L"Controls the maximum number of search results, this can be set to null (empty) to return unlimited results.",
+     L"控制搜索结果的最大数量，将其设为 null（空）可返回无限结果。",
+     L"控制搜尋結果的最大數量，將其設為 null（空白）可傳回無限結果。",
+     L"検索結果の最大数を制御します。null (空) に設定すると結果を無制限に返します。"}, // SettingSearchMaxResultsDescription
 };
 
 Language g_language = Language::English;

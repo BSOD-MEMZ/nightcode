@@ -513,7 +513,10 @@ bool Settings::saveTo(const std::wstring &path) const {
         // The accessor stores every value as the scalar the editor shows: a bare
         // "afterDelay" is not JSON, so the type decides how it is serialised.
         switch (descriptor.type) {
-            case SettingNumber: parent->set(leaf, Json::makeNumber(std::atof(value.c_str()))); break;
+            case SettingNumber:
+                if (value == "null") parent->set(leaf, Json{});
+                else parent->set(leaf, Json::makeNumber(std::atof(value.c_str())));
+                break;
             case SettingBoolean: parent->set(leaf, Json::makeBool(value == "true")); break;
             default: parent->set(leaf, Json::makeString(value)); break;
         }
@@ -754,6 +757,11 @@ std::vector<SettingDescriptor> buildDescriptors() {
     add("terminal.integrated.shellIntegration.enabled", SettingBoolean,
         Str::SettingTerminalShellIntegrationLabel, Str::SettingTerminalShellIntegrationDescription,
         kTerminal, "");
+    // Features / Search. VS Code registers search.maxResults as number | null,
+    // default 20000, where null means unlimited. The editor's text field stores
+    // null literally, so the row can round-trip what settings.json carries.
+    add("search.maxResults", SettingNumber, Str::SettingSearchMaxResultsLabel,
+        Str::SettingSearchMaxResultsDescription, kChat, "Search");
     // KanadeAI (Features / Chat)
     add("kanadeai.compact.thresholdRatio", SettingNumber, Str::SettingCompactThresholdLabel,
         Str::SettingCompactThresholdDescription, kChat, "Chat");
@@ -885,6 +893,10 @@ bool settingGet(const Settings &settings, const std::string &key, std::string *v
     }
     if (key == "terminal.integrated.shellIntegration.enabled") {
         *value = boolString(settings.terminalShellIntegration);
+        return true;
+    }
+    if (key == "search.maxResults") {
+        *value = settings.searchMaxResults < 0 ? "null" : intString(settings.searchMaxResults);
         return true;
     }
     if (key == "kanadeai.compact.thresholdRatio") {
@@ -1075,6 +1087,15 @@ bool settingSet(Settings *settings, const std::string &key, const std::string &v
     }
     if (key == "terminal.integrated.shellIntegration.enabled") {
         return parseBoolValue(value, &settings->terminalShellIntegration);
+    }
+    if (key == "search.maxResults") {
+        if (value == "null") {
+            settings->searchMaxResults = -1;
+            return true;
+        }
+        if (!parseIntValue(value, &number) || number < 0) return false;
+        settings->searchMaxResults = number;
+        return true;
     }
     if (key == "kanadeai.compact.thresholdRatio") {
         if (!parseDoubleValue(value, &ratio)) return false;

@@ -47,6 +47,7 @@ int main() {
 
     std::printf("literal, case-insensitive:\n");
     nc::SearchRequest request;
+    expect(request.maxResults == 20000, "default result limit is VS Code's 20000");
     request.root = dir;
     request.query = "CACHE";
     request.includeExtensions = {".cpp", ".h"};

@@ -34,6 +34,7 @@ int main() {
     check(defaults.saveConflictResolution == nc::SaveConflictResolution::AskUser,
           "default saveConflictResolution is askUser");
     check(!defaults.useDirectWrite, "default nightcode.useDirectWrite is false (GDI)");
+    check(defaults.searchMaxResults == 20000, "default search.maxResults is 20000");
 
     wchar_t directory[MAX_PATH]{};
     GetTempPathW(MAX_PATH, directory);
@@ -43,6 +44,7 @@ int main() {
         "editor": { "tabSize": 2, "insertSpaces": false, "folding": false },
         "files": { "autoSave": "afterDelay", "autoSaveDelay": 250, "encoding": "gbk" },
         "nightcode.useDirectWrite": true,
+        "search.maxResults": 12345,
         "[python]": { "editor.tabSize": 8, "editor.insertFinalNewline": true,
                       "files.encoding": "utf8", "files.autoGuessEncoding": true }
     })";
@@ -63,6 +65,7 @@ int main() {
     check(settings.autoSave == nc::AutoSaveMode::AfterDelay, "files.autoSave parsed");
     check(settings.autoSaveDelay == 250, "files.autoSaveDelay parsed");
     check(settings.useDirectWrite, "nightcode.useDirectWrite parsed");
+    check(settings.searchMaxResults == 12345, "search.maxResults parsed");
 
     const nc::EditorSettings python = settings.forLanguage("python");
     check(python.tabSize == 8, "[python].editor.tabSize overrides");
@@ -211,6 +214,42 @@ int main() {
             }
         }
         check(terminalDescriptor, "the terminal profile row is in the Terminal group");
+
+        // search.maxResults: number, default 20000, null unlimited. This is the
+        // one VS Code setting whose type is `number | null`, so the row must be
+        // able to carry "null" through get/set and the JSON round trip.
+        nc::Settings searchLimit;
+        std::string searchValue;
+        check(nc::settingGet(searchLimit, "search.maxResults", &searchValue) &&
+                  searchValue == "20000",
+              "search.maxResults defaults to 20000");
+        check(nc::settingSet(&searchLimit, "search.maxResults", "null") &&
+                  searchLimit.searchMaxResults == -1 &&
+                  nc::settingGet(searchLimit, "search.maxResults", &searchValue) &&
+                  searchValue == "null",
+              "search.maxResults accepts null for unlimited");
+        check(nc::settingSet(&searchLimit, "search.maxResults", "750") &&
+                  searchLimit.searchMaxResults == 750 &&
+                  !nc::settingSet(&searchLimit, "search.maxResults", "-1") &&
+                  !nc::settingSet(&searchLimit, "search.maxResults", "lots"),
+              "search.maxResults accepts non-negative integers only");
+        searchLimit.searchMaxResults = -1;
+        check(searchLimit.saveTo(path), "settings with unlimited search results save");
+        nc::Settings searchReload;
+        check(searchReload.loadFrom(path, &error) &&
+                  searchReload.searchMaxResults == -1 &&
+                  nc::settingGet(searchReload, "search.maxResults", &searchValue) &&
+                  searchValue == "null",
+              "null search.maxResults round-trips through JSON");
+        bool searchDescriptor = false;
+        for (const nc::SettingDescriptor &descriptor : nc::settingDescriptors()) {
+            if (descriptor.key == "search.maxResults") {
+                searchDescriptor = descriptor.category == "Features" &&
+                                   descriptor.subcategory == "Search" &&
+                                   descriptor.type == nc::SettingNumber;
+            }
+        }
+        check(searchDescriptor, "the max results row is under Features / Search");
 
         // editor.fontFamily / editor.wordWrap (restored from VS Code's settings
         // model) plus the editor.minimap.* rows the minimap context menu writes.

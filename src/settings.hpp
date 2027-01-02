@@ -107,6 +107,9 @@ struct Settings {
     int treeIndent = 8;
     int listScrollbarSize = 10;
     std::string tabSizing = "fit";
+    // search.maxResults. VS Code registers type `number | null`, default 20000;
+    // null means unlimited. -1 is the in-memory sentinel for null.
+    int searchMaxResults = 20000;
     // `"[python]": { "editor.tabSize": 2 }` — only the keys present override.
     std::map<std::string, EditorSettings> languageOverrides;
     // Raw language-section keys, so an unknown key is kept and not lost on save.
