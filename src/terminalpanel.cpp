@@ -126,10 +126,8 @@ std::vector<FontRange> fontCoverage(HDC dc, HFONT font) {
     return result;
 }
 
-std::wstring upperCase(std::wstring text) {
-    if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
-    return text;
-}
+// upperCase is the strconv.hpp inline definition; the local copy this file
+// used to carry was byte-identical.
 
 std::wstring trimTitle(const std::wstring &title) {
     // ConPTY titles are "C:\Windows\system32\cmd.exe - <program> <args>". Take

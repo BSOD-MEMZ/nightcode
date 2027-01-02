@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cwctype>
 #include <string>
 
 namespace nc {
@@ -41,6 +42,21 @@ inline std::string narrowUtf8(const std::wstring &text) {
 // widen/narrow (UTF-8)"), previously defined out-of-line in shellutil.cpp.
 inline std::wstring widen(const std::string &text) { return widenUtf8(text); }
 inline std::string narrow(const std::wstring &text) { return narrowUtf8(text); }
+
+// Whitespace-trim and case helpers the chat composers shared (chatpanel.cpp
+// and inlinechat.cpp carried byte-identical copies).
+inline std::wstring trimCopy(const std::wstring &text) {
+    size_t first = 0;
+    while (first < text.size() && iswspace(text[first])) ++first;
+    size_t last = text.size();
+    while (last > first && iswspace(text[last - 1])) --last;
+    return text.substr(first, last - first);
+}
+
+inline std::wstring upperCase(std::wstring text) {
+    if (!text.empty()) CharUpperBuffW(text.data(), static_cast<DWORD>(text.size()));
+    return text;
+}
 
 // Encodes one scalar value as UTF-16, mapping surrogates and out-of-range
 // values to U+FFFD like the decoders do. terminal.cpp called this appendUtf16,

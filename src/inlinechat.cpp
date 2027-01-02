@@ -9,6 +9,7 @@
 
 #include "i18n.hpp"
 #include "icons.hpp"
+#include "composer.hpp"
 #include "widgets.hpp"
 #include "wincompat.hpp"
 
@@ -28,18 +29,14 @@ constexpr int kHoverModel = 5;
 // Shared gdih.hpp colour/rounded-rect helpers (via widgets.hpp); the copies
 // this file used to carry were byte-identical to chatpanel's, so they now live
 // in nc::gdi only.
+using nc::composer::editLineCount;
+using nc::composer::editText;
+using nc::composer::refreshPlaceholder;
 using nc::gdi::blend;
 using nc::gdi::fillRounded;
 using nc::gdi::frameRounded;
 using nc::gdi::toColor;
-
-std::wstring trimCopy(const std::wstring &text) {
-    size_t first = 0;
-    while (first < text.size() && iswspace(text[first])) ++first;
-    size_t last = text.size();
-    while (last > first && iswspace(text[last - 1])) --last;
-    return text.substr(first, last - first);
-}
+using nc::trimCopy;
 
 }  // namespace
 
@@ -143,27 +140,9 @@ ChatFontSet InlineChat::fonts() const {
 }
 
 ChatMarkdownStyle InlineChat::markdownStyle() const {
-    ChatMarkdownStyle style;
-    style.text = toColor(theme_.foreground);
-    style.muted = toColor(theme_.descriptionForeground);
-    style.link = toColor(theme_.textLinkForeground);
-    style.codeText = toColor(theme_.textPreformatForeground);
-    style.codeBackground = toColor(theme_.editorBackground);
-    style.codeBorder = blend(theme_.chatRequestBorder, theme_.editorBackground);
-    style.blockBorder = toColor(theme_.widgetBorder);
-    style.quoteBackground = toColor(theme_.widgetBackground);
-    style.quoteBorder = toColor(theme_.widgetBorder);
-    style.toolbarBackground = toColor(theme_.editorBackground);
-    style.toolbarForeground = toColor(theme_.iconForeground);
-    style.toolbarBorder = blend(theme_.chatRequestBorder, theme_.editorBackground);
-    for (int role = 0; role < static_cast<int>(TokenRole::Count); ++role) {
-        style.token[role] = toColor(theme_.token(static_cast<TokenRole>(role)).foreground);
-    }
-    style.codeBlockRadius = S(theme_.chatCodeBlockRadius);
-    style.codeBlockPadding = S(theme_.chatCodeBlockPadding);
-    style.codeBlockToolbarHeight = S(theme_.chatCodeBlockToolbarHeight);
-    style.codeBlockToolbarTop = S(theme_.chatCodeBlockToolbarTop);
-    return style;
+    // Shared composer helper (composer.hpp); this was a byte-identical copy
+    // of ChatPanel::markdownStyle.
+    return nc::composer::chatMarkdownStyleFrom(theme_, dpi_);
 }
 
 void InlineChat::setTheme(const Theme &theme) {
@@ -270,13 +249,7 @@ void InlineChat::close() {
 }
 
 void InlineChat::showPlaceholder() {
-    if (!input_ || GetWindowTextLengthW(input_) > 0) {
-        placeholder_ = false;
-        if (input_) InvalidateRect(input_, nullptr, TRUE);
-        return;
-    }
-    placeholder_ = true;
-    if (input_) InvalidateRect(input_, nullptr, TRUE);
+    placeholder_ = nc::composer::refreshPlaceholder(input_);
 }
 
 void InlineChat::clearPlaceholder() {
@@ -286,24 +259,9 @@ void InlineChat::clearPlaceholder() {
 }
 
 void InlineChat::paintPlaceholder(HWND edit) {
-    if (!placeholder_ || !edit || GetWindowTextLengthW(edit) > 0) return;
-    HDC dc = GetDC(edit);
-    if (!dc) return;
-    RECT rc{};
-    GetClientRect(edit, &rc);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, toColor(theme_.inputPlaceholderForeground));
-    HGDIOBJ old = SelectObject(dc, uiFont_);
-    TEXTMETRICW metrics{};
-    GetTextMetricsW(dc, &metrics);
-    RECT text = rc;
-    text.left += S(6);
-    text.right -= S(6);
-    text.top += std::max<int>(0, (S(theme_.chatInputLineHeight) - metrics.tmHeight) / 2);
-    DrawTextW(dc, T(Str::AskCopilot), -1, &text,
-              DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    SelectObject(dc, old);
-    ReleaseDC(edit, dc);
+    nc::composer::paintPlaceholder(edit, placeholder_, uiFont_,
+                                   toColor(theme_.inputPlaceholderForeground),
+                                   S(theme_.chatInputLineHeight), dpi_, T(Str::AskCopilot));
 }
 
 bool InlineChat::hasInput() const {
@@ -311,31 +269,11 @@ bool InlineChat::hasInput() const {
 }
 
 std::wstring InlineChat::inputText() const {
-    if (!input_) return L"";
-    const int length = GetWindowTextLengthW(input_);
-    if (length <= 0) return L"";
-    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
-    GetWindowTextW(input_, text.data(), length + 1);
-    text.resize(static_cast<size_t>(length));
-    return text;
+    return nc::composer::editText(input_);
 }
 
 int InlineChat::inputLineCount(int textWidth) const {
-    if (!input_) return 1;
-    const int length = GetWindowTextLengthW(input_);
-    if (length <= 0) return 1;
-    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
-    GetWindowTextW(input_, text.data(), length + 1);
-    text.resize(static_cast<size_t>(length));
-    HDC dc = GetDC(input_);
-    HGDIOBJ old = SelectObject(dc, uiFont_);
-    TEXTMETRICW metrics{};
-    GetTextMetricsW(dc, &metrics);
-    RECT rect{0, 0, std::max<int>(1, textWidth), 0};
-    DrawTextW(dc, text.c_str(), -1, &rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    SelectObject(dc, old);
-    ReleaseDC(input_, dc);
-    return std::max<int>(1, (rect.bottom + metrics.tmHeight - 1) / std::max<int>(1, metrics.tmHeight));
+    return nc::composer::editLineCount(input_, uiFont_, textWidth);
 }
 
 int InlineChat::editorHeight() const {
