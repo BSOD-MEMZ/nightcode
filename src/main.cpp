@@ -16789,8 +16789,8 @@ void showMinimapContextMenu(POINT screenPoint) {
         {0, L"", L""},
         {CmdMinimapRenderCharacters, nc::T(nc::Str::MinimapMenuRenderCharacters), L"", nullptr, 0,
          e.minimapRenderCharacters},
-        {0, L"", L"", kSizeItems, 3},
-        {0, L"", L"", kSliderItems, 2},
+        {0, nc::T(nc::Str::MinimapMenuSize), L"", kSizeItems, 3},
+        {0, nc::T(nc::Str::MinimapMenuSlider), L"", kSliderItems, 2},
     };
     const int chosen = nc::showMenuPopup(g_main, screenPoint.x, screenPoint.y, items, 5, g_theme,
                                          g_assetDir);
