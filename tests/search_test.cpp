@@ -56,6 +56,15 @@ int main() {
     expect(result.filesMatched == 2, "two files matched");
     expect(result.matches[0].line >= 1, "line numbers are 1-based");
 
+    request.maxResults = nc::kUnlimitedSearchResults;
+    result = nc::findInFiles(request);
+    expect(result.matches.size() == 3 && !result.truncated,
+           "unlimited result cap keeps every match");
+    request.maxResults = 2;
+    result = nc::findInFiles(request);
+    expect(result.truncated, "a finite cap reports truncation");
+    request.maxResults = nc::kDefaultMaxSearchResults;
+
     std::printf("literal, case-sensitive:\n");
     request.caseSensitive = true;
     result = nc::findInFiles(request);
