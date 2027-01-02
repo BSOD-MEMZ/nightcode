@@ -13,6 +13,7 @@
 
 #include "chatmarkdown.hpp"
 #include "theme.hpp"
+#include "gdih.hpp"
 #include "touchwin.hpp"
 
 namespace nc {
@@ -75,11 +76,7 @@ private:
     HFONT h3_ = nullptr;
     HFONT code_ = nullptr;
     HFONT small_ = nullptr;
-    HDC memDC_ = nullptr;
-    HBITMAP memBitmap_ = nullptr;
-    HGDIOBJ memOld_ = nullptr;
-    int memWidth_ = 0;
-    int memHeight_ = 0;
+    gdi::GdiBackbuffer mem_;
 };
 
 // Diagnostics for --preview-check: how many full document layouts vs. paints the

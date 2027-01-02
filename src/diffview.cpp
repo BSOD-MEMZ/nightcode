@@ -12,6 +12,7 @@
 #include "Lexilla.h"
 #include "Scintilla.h"
 #include "gdih.hpp"
+#include "widgets.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "syntax.hpp"
@@ -25,14 +26,7 @@ constexpr int kMarkerFiller = 1;    // Scintilla marker slot for alignment fille
 constexpr int kMarkerGutterBar = 2; // Scintilla marker slot for VS Code '+' / '−' gutter bar
 constexpr int kStyleLineNum = 240;  // custom margin text style (avoids Lexilla styles 0..kStyleCount)
 
-TouchConfig touchConfigFor(const Theme &theme, int dpi) {
-    TouchConfig config;
-    config.holdDelayMs = theme.touchHoldDelay;
-    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
-    config.tapCountWindowMs = theme.touchTapCountWindow;
-    config.pinchStepPercent = theme.touchPinchStepPercent;
-    return config;
-}
+using nc::widget::touchConfigFor;
 
 // Blends a translucent theme colour over the editor background, because Scintilla
 // markers and margins take an opaque COLORREF. The old local copy used float

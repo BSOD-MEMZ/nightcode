@@ -22,11 +22,26 @@
 
 #include "gdih.hpp"
 #include "theme.hpp"
+#include "touch.hpp"
 
 namespace nc {
 namespace widget {
 
 inline int scalePx(int value, int dpi) { return MulDiv(value, dpi, 96); }
+
+// ---------------------------------------------------------------- touch config
+
+// TouchConfig is the pure model in touch.hpp; building one from the theme
+// needs MulDiv (Win32), so the factory lives here with the other shared
+// widget helpers. Seven GDI panels carried this exact copy.
+inline TouchConfig touchConfigFor(const Theme &theme, int dpi) {
+    TouchConfig config;
+    config.holdDelayMs = theme.touchHoldDelay;
+    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
+    config.tapCountWindowMs = theme.touchTapCountWindow;
+    config.pinchStepPercent = theme.touchPinchStepPercent;
+    return config;
+}
 
 // ---------------------------------------------------------------- count badge
 

@@ -105,6 +105,68 @@ inline uint32_t dibPixel(COLORREF colour) {
            static_cast<uint32_t>(GetBValue(colour));
 }
 
+// ---------------------------------------------------------------- double buffer
+
+// The GDI panels (chat, inline chat, find bar, markdown preview, command
+// palette, settings editor) each carried the same five members and the same
+// ensure-backbuffer dance at the top of paint(). One object owns it now: the
+// DC returned by begin() is a memory DC backed by a 32-bpp DIB sized to the
+// client rect, or the window DC itself when the DIB cannot be created.
+struct GdiBackbuffer {
+    HDC dc = nullptr;
+    int width = 0;
+    int height = 0;
+
+    GdiBackbuffer() = default;
+    GdiBackbuffer(const GdiBackbuffer &) = delete;
+    GdiBackbuffer &operator=(const GdiBackbuffer &) = delete;
+    ~GdiBackbuffer() { release(); }
+
+    HDC begin(HDC window, int w, int h) {
+        if (dc && (width != w || height != h)) release();
+        if (!dc) {
+            HDC memory = CreateCompatibleDC(window);
+            if (memory) {
+                BITMAPINFO info{};
+                info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                info.bmiHeader.biWidth = w;
+                info.bmiHeader.biHeight = -h;
+                info.bmiHeader.biPlanes = 1;
+                info.bmiHeader.biBitCount = 32;
+                info.bmiHeader.biCompression = BI_RGB;
+                void *bits = nullptr;
+                bitmap = CreateDIBSection(window, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (bitmap) {
+                    old = SelectObject(memory, bitmap);
+                    dc = memory;
+                    width = w;
+                    height = h;
+                } else {
+                    DeleteDC(memory);
+                }
+            }
+        }
+        return dc ? dc : window;
+    }
+
+    void release() {
+        if (dc) {
+            if (old) SelectObject(dc, old);
+            DeleteDC(dc);
+            dc = nullptr;
+        }
+        if (bitmap) {
+            DeleteObject(bitmap);
+            bitmap = nullptr;
+        }
+        width = 0;
+        height = 0;
+    }
+
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ old = nullptr;
+};
+
 inline RECT offsetRect(const RECT &rect, int dx, int dy) {
     return RECT{rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy};
 }

@@ -16,14 +16,7 @@ constexpr wchar_t kClassName[] = L"NC_HexViewer";
 
 COLORREF toColor(Rgba c) { return RGB(c.r, c.g, c.b); }
 
-TouchConfig touchConfigFor(const Theme &theme, int dpi) {
-    TouchConfig config;
-    config.holdDelayMs = theme.touchHoldDelay;
-    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
-    config.tapCountWindowMs = theme.touchTapCountWindow;
-    config.pinchStepPercent = theme.touchPinchStepPercent;
-    return config;
-}
+using nc::widget::touchConfigFor;
 
 }  // namespace
 

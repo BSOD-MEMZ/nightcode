@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "theme.hpp"
+#include "gdih.hpp"
 
 namespace nc {
 
@@ -166,11 +167,7 @@ private:
     HBRUSH editBrush_ = nullptr;
     WNDPROC oldQueryProc_ = nullptr;
     WNDPROC oldReplaceProc_ = nullptr;
-    HDC memDC_ = nullptr;
-    HBITMAP memBitmap_ = nullptr;
-    HGDIOBJ memOld_ = nullptr;
-    int memWidth_ = 0;
-    int memHeight_ = 0;
+    gdi::GdiBackbuffer mem_;
 };
 
 }  // namespace nc

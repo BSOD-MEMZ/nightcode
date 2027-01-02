@@ -15,6 +15,7 @@
 #include "ai.hpp"
 #include "chatmarkdown.hpp"
 #include "theme.hpp"
+#include "gdih.hpp"
 
 namespace nc {
 
@@ -91,11 +92,7 @@ private:
     HBRUSH inputBrush_ = nullptr;
     WNDPROC oldEditProc_ = nullptr;
 
-    HDC memDC_ = nullptr;
-    HBITMAP memBitmap_ = nullptr;
-    HGDIOBJ memOld_ = nullptr;
-    int memWidth_ = 0;
-    int memHeight_ = 0;
+    gdi::GdiBackbuffer mem_;
 
     RECT inputContainer_{};
     RECT editRect_{};

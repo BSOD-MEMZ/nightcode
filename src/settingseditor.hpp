@@ -19,6 +19,7 @@
 
 #include "settings.hpp"
 #include "theme.hpp"
+#include "gdih.hpp"
 #include "touchwin.hpp"
 
 namespace nc {
@@ -176,11 +177,7 @@ private:
     HBRUSH backgroundBrush_ = nullptr;
     HBRUSH inputBrush_ = nullptr;
 
-    HDC memDC_ = nullptr;
-    HBITMAP memBitmap_ = nullptr;
-    HGDIOBJ memOld_ = nullptr;
-    int memWidth_ = 0;
-    int memHeight_ = 0;
+    gdi::GdiBackbuffer mem_;
 
     TouchWindow touch_;
     bool touchInToc_ = false;

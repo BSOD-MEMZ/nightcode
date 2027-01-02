@@ -25,14 +25,7 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"NC_SettingsEditor";
 
-TouchConfig touchConfigFor(const Theme &theme, int dpi) {
-    TouchConfig config;
-    config.holdDelayMs = theme.touchHoldDelay;
-    config.tapSlop = MulDiv(theme.touchTapSlop, dpi > 0 ? dpi : 96, 96);
-    config.tapCountWindowMs = theme.touchTapCountWindow;
-    config.pinchStepPercent = theme.touchPinchStepPercent;
-    return config;
-}
+using nc::widget::touchConfigFor;
 
 // ---------------------------------------------------------------- metrics
 //
@@ -947,38 +940,9 @@ void SettingsEditor::paint(HDC dc, const RECT &invalid) {
     if (!IntersectRect(&dirty, &invalid, &client)) return;
     if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) return;
 
-    HDC target = dc;
-    if (!memDC_ || memWidth_ != width || memHeight_ != height) {
-        if (memDC_) {
-            if (memOld_) SelectObject(memDC_, memOld_);
-            DeleteDC(memDC_);
-            memDC_ = nullptr;
-        }
-        if (memBitmap_) {
-            DeleteObject(memBitmap_);
-            memBitmap_ = nullptr;
-        }
-        memDC_ = CreateCompatibleDC(dc);
-        if (memDC_) {
-            BITMAPINFO info{};
-            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            info.bmiHeader.biWidth = width;
-            info.bmiHeader.biHeight = -height;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB;
-            void *bits = nullptr;
-            memBitmap_ = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-            if (memBitmap_) {
-                memOld_ = SelectObject(memDC_, memBitmap_);
-                memWidth_ = width;
-                memHeight_ = height;
-                target = memDC_;
-            }
-        }
-    } else {
-        target = memDC_;
-    }
+    // One shared backbuffer (gdih.hpp GdiBackbuffer) replaces the five members
+    // and the ensure-backbuffer dance every panel used to carry here.
+    HDC target = mem_.begin(dc, width, height);
 
     auto overlaps = [&dirty](const RECT &r) {
         return dirty.left < r.right && dirty.right > r.left && dirty.top < r.bottom &&
