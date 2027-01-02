@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "json.hpp"
+#include "envutil.hpp"
 #include "strconv.hpp"
 
 namespace nc {
@@ -19,22 +20,10 @@ namespace {
 using nc::narrowUtf8;
 using nc::widenUtf8;
 
-std::wstring envString(const wchar_t *name) {
-    const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
-    if (needed == 0) return {};
-    std::wstring value(needed, L'\0');
-    const DWORD written = GetEnvironmentVariableW(name, value.data(), needed);
-    if (written == 0) return {};
-    value.resize(written);
-    return value;
-}
-
-std::filesystem::path executableDirectory() {
-    wchar_t module[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, module, MAX_PATH);
-    PathRemoveFileSpecW(module);
-    return std::filesystem::path(module);
-}
+// envString / executableDirectory are the shared shellutil.hpp helpers
+// (this file's variants were the robust ones and became the single copy).
+using nc::envutil::envString;
+using nc::envutil::executableDirectory;
 
 std::filesystem::path resolveDirectory() {
     const std::wstring overrideDir = envString(L"NIGHTCODE_SESSION_DIR");

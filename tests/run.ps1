@@ -21,8 +21,16 @@ if (-not $cxx -or -not (Test-Path $cxx)) { throw "LLVM-MinGW not found. Run: win
 
 $root = Split-Path $PSScriptRoot -Parent
 $lexillaInc = Join-Path $root 'third_party\lexilla\include'
+$scintillaInc = Join-Path $root 'third_party\scintilla\include'
 $out = Join-Path $root 'build\tests'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+# The test exes read assets/ and themes/ relative to the CURRENT directory, so
+# run the whole suite from the repository root no matter where it was invoked
+# from; otherwise icons_test / theme_test fail on missing files for reasons
+# that have nothing to do with the code.
+Push-Location $root
+try {
 
 $failed = 0
 $tests = Get-ChildItem $PSScriptRoot -Filter '*_test.cpp'
@@ -31,7 +39,7 @@ if (-not $tests) { Write-Host "no tests found"; exit 0 }
 $commonFlags = @(
     '-std=c++20', '-O1', '-DNOMINMAX', '-DWIN32_LEAN_AND_MEAN', '-DUNICODE', '-D_UNICODE',
     '-DNIGHTCODE_TEST_BUILD',
-    "-I$root\src", "-I$lexillaInc"
+    "-I$root\src", "-I$lexillaInc", "-I$scintillaInc"
 )
 $linkFlags = @('-static', '-lgdi32', '-luser32', '-lmsimg32', '-lshlwapi', '-lwindowscodecs', '-lole32', '-lwinhttp')
 
@@ -132,3 +140,7 @@ if ($failed -eq 0) {
 }
 Write-Host "$failed test file(s) failed"
 exit 1
+
+} finally {
+    Pop-Location
+}

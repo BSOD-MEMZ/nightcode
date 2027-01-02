@@ -7,26 +7,16 @@
 #include <cwctype>
 #include <filesystem>
 
+#include "envutil.hpp"
+
 namespace nc {
 namespace {
 
 namespace fs = std::filesystem;
 
-std::wstring envString(const wchar_t *name) {
-    DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
-    if (length == 0) return {};
-    std::wstring value(length, L'\0');
-    GetEnvironmentVariableW(name, value.data(), length);
-    value.resize(length - 1);
-    return value;
-}
-
-fs::path executableDirectory() {
-    wchar_t module[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, module, MAX_PATH);
-    PathRemoveFileSpecW(module);
-    return fs::path(module);
-}
+// envString / executableDirectory are the shared shellutil.hpp helpers.
+using nc::envutil::envString;
+using nc::envutil::executableDirectory;
 
 // AppData is the right home in a normal install, but the agent sandbox in this
 // repository denies writes outside the workspace, so the exe directory is the

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "i18n.hpp"
+#include "envutil.hpp"
 #include "strconv.hpp"
 
 namespace nc {
@@ -33,14 +34,7 @@ std::wstring extFormat2(Str id, const std::wstring &first, const std::wstring &s
 constexpr size_t kMaxManifestBytes = 1024 * 1024;
 constexpr size_t kMaxSkillBytes = 64 * 1024;
 
-std::wstring envString(const wchar_t *name) {
-    DWORD length = GetEnvironmentVariableW(name, nullptr, 0);
-    if (length == 0) return {};
-    std::wstring value(length, L'\0');
-    GetEnvironmentVariableW(name, value.data(), length);
-    value.resize(length - 1);
-    return value;
-}
+using nc::envutil::envString;
 
 using nc::narrow;
 using nc::widen;
