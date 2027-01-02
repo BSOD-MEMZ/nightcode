@@ -70,6 +70,15 @@
  			int ypos = bufferedDraw ? 0 : yposScreen;
  			Sci::Line lineVisible = model.TopLineOfMain() + screenLinePaintFirst;
  			while (lineVisible < model.pcs->LinesDisplayed() && yposScreen < rcArea.bottom) {
+@@ -2665,7 +2672,7 @@
+ 		PRectangle rcBeyondEOF = (vsDraw.marginInside) ? rcClient : rcArea;
+ 		rcBeyondEOF.left = static_cast<XYPOSITION>(vsDraw.textStart);
+ 		rcBeyondEOF.right = rcBeyondEOF.right - ((vsDraw.marginInside) ? vsDraw.rightMarginWidth : 0);
+-		rcBeyondEOF.top = static_cast<XYPOSITION>((model.pcs->LinesDisplayed() - model.TopLineOfMain()) * vsDraw.lineHeight);
++		rcBeyondEOF.top = static_cast<XYPOSITION>((model.pcs->LinesDisplayed() - model.TopLineOfMain()) * vsDraw.lineHeight) - static_cast<XYPOSITION>(pixelOffset);
+ 		if (rcBeyondEOF.top < rcBeyondEOF.bottom) {
+ 			surfaceWindow->FillRectangleAligned(rcBeyondEOF, Fill(vsDraw.styles[StyleDefault].back));
+ 			if (vsDraw.edgeState == EdgeVisualStyle::Line) {
 --- a/src/Editor.cxx
 +++ b/src/Editor.cxx
 @@ -283,7 +283,9 @@
@@ -169,7 +178,36 @@
  /**
   * If painting then abandon the painting because a wider redraw is needed.
   * @return true if calling code should stop drawing.
-@@ -6400,6 +6456,19 @@
+@@ -541,12 +597,17 @@
+ 	PRectangle rc;
+ 	const int leftTextOverlap = ((xOffset == 0) && (vs.leftMarginWidth > 0)) ? 1 : 0;
+ 	rc.left = static_cast<XYPOSITION>(vs.textStart - leftTextOverlap);
+-	rc.top = static_cast<XYPOSITION>((minLine - TopLineOfMain()) * vs.lineHeight - overlap);
++	// NightCode: the painted content is shifted up by PixelOffsetY(), so the
++	// rectangle to invalidate moves up by the same amount. Without this the
++	// caret/selection repaint lands a few pixels off the line it belongs to and
++	// the update region clips the newly painted caret.
++	const XYPOSITION pixelOffset = static_cast<XYPOSITION>(pixelOffsetY);
++	rc.top = static_cast<XYPOSITION>((minLine - TopLineOfMain()) * vs.lineHeight - pixelOffset - overlap);
+ 	if (rc.top < rcClientDrawing.top)
+ 		rc.top = rcClientDrawing.top;
+ 	// Extend to right of prepared area if any to prevent artifacts from caret line highlight
+ 	rc.right = rcClientDrawing.right;
+-	rc.bottom = static_cast<XYPOSITION>((maxLine - TopLineOfMain() + 1) * vs.lineHeight + overlap);
++	rc.bottom = static_cast<XYPOSITION>((maxLine - TopLineOfMain() + 1) * vs.lineHeight - pixelOffset + overlap);
+ 
+ 	return rc;
+ }
+@@ -5365,7 +5426,7 @@
+ 	// The start of the document line after the display line after the area
+ 	// This often means that the line after a modification is restyled which helps
+ 	// detect multiline comment additions and heals single line comments
+-	const Sci::Line lineAfter = TopLineOfMain() + static_cast<Sci::Line>(rcArea.bottom - 1) / vs.lineHeight + 1;
++	const Sci::Line lineAfter = TopLineOfMain() + static_cast<Sci::Line>(rcArea.bottom - 1 + pixelOffsetY) / vs.lineHeight + 1;
+ 	if (lineAfter < pcs->LinesDisplayed()) {
+ 		return pdoc->LineStart(pcs->DocFromDisplay(lineAfter) + 1);
+ 	}
+@@ -6400,6 +6461,19 @@
  		ScrollTo(LineFromUPtr(wParam));
  		break;
  
