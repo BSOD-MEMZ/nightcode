@@ -3136,6 +3136,19 @@ const wchar_t *uiFontFamily() {
     return L"Segoe UI";
 }
 
+std::string uiFontFamilyFromStack(const std::vector<std::string> &stack) {
+    if (isJapanese()) return "Yu Gothic UI";
+    if (stack.empty()) {
+        const std::wstring wide = uiFontFamily();
+        return std::string(wide.begin(), wide.end());  // face names are ASCII
+    }
+    // VS Code renders the array as a CSS font-family list; the browser walks
+    // it per glyph. GDI takes one face, so the display language picks the
+    // index that carries the CJK entry ("Microsoft YaHei UI" for zh).
+    const size_t index = isChinese() && stack.size() > 1 ? 1 : 0;
+    return stack[index];
+}
+
 const wchar_t *languageTag(Language lang) {
     switch (lang) {
         case Language::SimplifiedChinese: return L"zh-cn";

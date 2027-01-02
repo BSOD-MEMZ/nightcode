@@ -568,7 +568,11 @@ inline void wakeEditorScrollbar(bool hovered, bool keepVisible = false) {
     ensureUiAnimTimer();
     if (g_main) {
         KillTimer(g_main, kScrollbarFadeDelayTimer);
-        if (!hovered && !keepVisible) {
+        // tokens.json scrollbar.overlayStyle: "always" is the VS Code overlay
+        // thumb (fades when the pointer leaves and scrolling stops); "visible"
+        // keeps it painted, like editor.scrollbar.vertical = "visible".
+        const bool fadeWhenIdle = g_theme.scrollbarOverlayStyle != "visible";
+        if (fadeWhenIdle && !hovered && !keepVisible) {
             SetTimer(g_main, kScrollbarFadeDelayTimer, 600, nullptr);
         }
     }
@@ -2819,7 +2823,7 @@ void focusShellForGraph() {
 // ---------------------------------------------------------------- shell render wrappers
 
 void rebuildTextFormats() {
-    if (g_uiFontFamily.empty()) g_uiFontFamily = nc::uiFontFamily();
+    if (g_uiFontFamily.empty()) g_uiFontFamily = nc::widenUtf8(g_theme.uiFont);
     g_render.setDpi(g_dpi);
     g_render.setTheme(g_theme);
     g_render.setAssetDir(g_assetDir);
@@ -11269,7 +11273,14 @@ RECT extensionSearchBoxRect(const Layout &l) {
         0, static_cast<int>(l.sidebar.right - l.sidebar.left) -
                S(g_theme.extensionsSearchReserve));
     const int top = headerTop + S(g_theme.extensionsHeaderPadTop);
-    return RECT{left, top, left + width, top + S(g_theme.extensionsSearchHeight)};
+    // extensionsViewlet.css:26 pads the header 5px 12px 6px 20px; the search
+    // input must fit inside that padding box (41 - 5 - 6 at the defaults) no
+    // matter what the tokens say, so extensionsHeaderPadBottom has a reader.
+    const int maxHeight = S(g_theme.extensionsHeaderHeight) - S(g_theme.extensionsHeaderPadTop) -
+                          S(g_theme.extensionsHeaderPadBottom);
+    const int height =
+        std::min(S(g_theme.extensionsSearchHeight), std::max(0, maxHeight));
+    return RECT{left, top, left + width, top + height};
 }
 
 struct ExtensionViewLayout {
@@ -21540,7 +21551,8 @@ HFONT touchToolbarFont() {
     g_toolbarFont = CreateFontW(-MulDiv(px, g_dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                 DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-                                nc::uiFontFamily());
+                                g_uiFontFamily.empty() ? nc::uiFontFamily()
+                                                       : g_uiFontFamily.c_str());
     g_toolbarFontDpi = g_dpi;
     g_toolbarFontPx = px;
     return g_toolbarFont;
@@ -29978,7 +29990,20 @@ void applySettingsToTheme() {
     // editor.fontFamily (editorOptions.ts fontFamily registration). The
     // D2D shell style and the minimap read g_theme.editorFont too.
     const std::string family = firstEditorFontFamily(g_settings.editor.fontFamily);
-    if (!family.empty()) g_theme.editorFont = family;
+    if (!family.empty()) {
+        g_theme.editorFont = family;
+    } else {
+        // No setting: tokens.json fontStack.editor is the default stack, and
+        // it gets the same CSS-list walk as the setting ("Consolas" first,
+        // generic names skipped).
+        for (const std::string &name : g_theme.editorFontStack) {
+            const std::string usable = firstEditorFontFamily(name);
+            if (!usable.empty()) {
+                g_theme.editorFont = usable;
+                break;
+            }
+        }
+    }
 }
 
 void loadTheme() {

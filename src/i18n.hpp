@@ -3,6 +3,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace nc {
 
@@ -835,6 +836,13 @@ const wchar_t *TEnglish(Str id);
 // Chinese variants, Yu Gothic UI for Japanese, Segoe UI otherwise. Every GDI
 // child uses this instead of a per-file isChinese() ternary.
 const wchar_t *uiFontFamily();
+
+// Resolves tokens.json fontStack.ui to the single face GDI can use. VS Code
+// applies the array as a CSS font-family list and the browser walks it per
+// glyph; natively the display language picks the index (zh -> the CJK entry).
+// Japanese keeps the Yu Gothic UI default because tokens.json documents the
+// en/zh stack only. Returns UTF-8 (font family names are ASCII in practice).
+std::string uiFontFamilyFromStack(const std::vector<std::string> &stack);
 
 // Locale tags and the Windows detection rules.
 const wchar_t *languageTag(Language language);

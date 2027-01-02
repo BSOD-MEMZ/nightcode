@@ -308,6 +308,12 @@ struct Theme {
     Rgba gitSubmodule{141, 185, 226, 255};    // #8db9e2
 
     // Typography
+    // fontStack.* from tokens.json: VS Code applies these arrays as CSS
+    // font-family lists and lets the browser walk them. GDI picks one face, so
+    // loadTokensFromFile() resolves the list to the face named in `uiFont` /
+    // `editorFont` (locale index for ui, first installed family for editor).
+    std::vector<std::string> uiFontStack = {"Segoe UI", "Microsoft YaHei UI"};
+    std::vector<std::string> editorFontStack = {"Consolas", "Courier New", "monospace"};
     std::string uiFont = "Segoe UI";
     std::string editorFont = "Consolas";
     int editorFontSizePx = 14;
@@ -559,6 +565,11 @@ struct Theme {
     int menuBarItemPadding = 8;      // menubar item horizontal padding
     int scrollbarMinSliderSize = 20; // VS Code: MINIMUM_SLIDER_SIZE
     int scrollbarTrackPadding = 2;   // thumb inset inside the track
+    // tokens.json scrollbar.overlayStyle: "always" is VS Code's overlay thumb
+    // (fades out when the pointer leaves and scrolling stops — the current
+    // wakeEditorScrollbar behaviour); "visible" keeps the thumb painted at
+    // full opacity, like editor.scrollbar.vertical = "visible".
+    std::string scrollbarOverlayStyle = "always";
     int activityBarIndicatorWidth = 2;
     int activityBarIndicatorInset = 10;
     int splitSashWidth = 4;

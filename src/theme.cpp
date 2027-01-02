@@ -8,6 +8,7 @@
 #include <sstream>
 #include <utility>
 
+#include "i18n.hpp"
 #include "json.hpp"
 
 namespace nc {
@@ -336,6 +337,7 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "editorLineNumber.activeForeground", &lineNumberActiveForeground);
         applyColor(*colors, "editor.selectionBackground", &selectionBackground);
         applyColor(*colors, "editor.selectionForeground", &selectionForeground);
+        applyColor(*colors, "editor.findMatchHighlightBackground", &searchMatchHighlight);
         applyColor(*colors, "editor.selectionHighlightBackground", &selectionHighlightBackground);
         // Folded-range highlight + bracket pair colourization
         // (editorColorRegistry.ts: editor.foldBackground,
@@ -955,6 +957,40 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
     metric("minimapGutter", &minimapGutter);
     metric("minimapLineHeight", &minimapLineHeight);
 
+    // fontStack.ui / fontStack.editor: the CSS font stacks VS Code applies to
+    // the workbench and the editor. This model resolves the ui list by display
+    // language (the browser walks the CSS list per glyph instead). The editor
+    // stack is resolved to the first *installed* family by the shell, which
+    // owns GDI; see firstInstalledFont() in main.cpp.
+    if (const Json *fontStack = root.find("fontStack")) {
+        if (const Json *ui = fontStack->find("ui"); ui && ui->isArray()) {
+            std::vector<std::string> stack;
+            for (const Json &item : ui->arrayValue) {
+                if (item.type == Json::Type::String && !item.stringValue.empty()) {
+                    stack.push_back(item.stringValue);
+                }
+            }
+            if (!stack.empty()) uiFontStack = std::move(stack);
+        }
+        if (const Json *editor = fontStack->find("editor"); editor && editor->isArray()) {
+            std::vector<std::string> stack;
+            for (const Json &item : editor->arrayValue) {
+                if (item.type == Json::Type::String && !item.stringValue.empty()) {
+                    stack.push_back(item.stringValue);
+                }
+            }
+            if (!stack.empty()) editorFontStack = std::move(stack);
+        }
+    }
+    uiFont = uiFontFamilyFromStack(uiFontStack);
+
+    // tokens.json scrollbar.overlayStyle (see Theme::scrollbarOverlayStyle).
+    if (const Json *scrollbar = root.find("scrollbar")) {
+        if (const Json *style = scrollbar->find("overlayStyle"); style && style->isString()) {
+            scrollbarOverlayStyle = style->stringValue;
+        }
+    }
+
     const Json *colors = root.find("colors");
     if (colors && colors->isObject()) {
         applyColor(*colors, "descriptionForeground", &descriptionForeground);
@@ -1017,6 +1053,7 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "editorLineNumber.foreground", &lineNumberForeground);
         applyColor(*colors, "editorLineNumber.activeForeground", &lineNumberActiveForeground);
         applyColor(*colors, "editor.selectionBackground", &selectionBackground);
+        applyColor(*colors, "editor.findMatchHighlightBackground", &searchMatchHighlight);
         applyColor(*colors, "editor.lineHighlightBackground", &currentLineBackground);
         applyColor(*colors, "editorIndentGuide.background1", &indentGuide);
         applyColor(*colors, "editorWidget.background", &widgetBackground);
