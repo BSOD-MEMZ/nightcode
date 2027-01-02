@@ -25,51 +25,13 @@ constexpr int kHoverDiscard = 3;
 constexpr int kHoverAttach = 4;
 constexpr int kHoverModel = 5;
 
-COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
-
-COLORREF blend(const Rgba &foreground, const Rgba &background) {
-    if (foreground.a >= 255) return toColor(foreground);
-    if (foreground.a <= 0) return toColor(background);
-    const int a = foreground.a;
-    auto mix = [a](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * a + b * (255 - a) + 127) / 255);
-    };
-    Rgba out{mix(foreground.r, background.r), mix(foreground.g, background.g),
-             mix(foreground.b, background.b), 255};
-    return toColor(out);
-}
-
-void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    if (radius <= 0) {
-        HBRUSH brush = CreateSolidBrush(colour);
-        FillRect(dc, &rect, brush);
-        DeleteObject(brush);
-        return;
-    }
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(brush);
-}
-
-void frameRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    HPEN pen = CreatePen(PS_SOLID, 1, colour);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    if (radius <= 0) {
-        Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
-    } else {
-        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    }
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
+// Shared gdih.hpp colour/rounded-rect helpers (via widgets.hpp); the copies
+// this file used to carry were byte-identical to chatpanel's, so they now live
+// in nc::gdi only.
+using nc::gdi::blend;
+using nc::gdi::fillRounded;
+using nc::gdi::frameRounded;
+using nc::gdi::toColor;
 
 std::wstring trimCopy(const std::wstring &text) {
     size_t first = 0;

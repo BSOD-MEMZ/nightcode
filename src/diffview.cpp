@@ -11,6 +11,7 @@
 #include "ILexer.h"
 #include "Lexilla.h"
 #include "Scintilla.h"
+#include "gdih.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "syntax.hpp"
@@ -34,15 +35,11 @@ TouchConfig touchConfigFor(const Theme &theme, int dpi) {
 }
 
 // Blends a translucent theme colour over the editor background, because Scintilla
-// markers and margins take an opaque COLORREF.
-Rgba blendOver(const Rgba &colour, const Rgba &background) {
-    const float alpha = static_cast<float>(colour.a) / 255.0f;
-    auto mix = [alpha](int top, int bottom) {
-        return static_cast<uint8_t>(static_cast<float>(top) * alpha +
-                                    static_cast<float>(bottom) * (1.0f - alpha));
-    };
-    return Rgba{mix(colour.r, background.r), mix(colour.g, background.g),
-                mix(colour.b, background.b), 255};
+// markers and margins take an opaque COLORREF. The old local copy used float
+// math without rounding (up to 1 LSB darker per channel); gdih.hpp's rounded
+// integer blend is the single implementation now.
+inline Rgba blendOver(const Rgba &colour, const Rgba &background) {
+    return nc::gdi::blendRgba(colour, background);
 }
 
 }  // namespace

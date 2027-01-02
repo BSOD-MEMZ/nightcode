@@ -6,6 +6,7 @@
 #include <map>
 
 #include "Scintilla.h"
+#include "gdih.hpp"
 #include "icons.hpp"
 #include "json.hpp"
 
@@ -225,13 +226,9 @@ std::wstring shortTimelineRef(const std::wstring &ref) {
 }
 
 Rgba blendColor(Rgba foreground, Rgba background) {
-    const int alpha = foreground.a;
-    if (alpha >= 255) return foreground;
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
-    };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
+    // Single implementation lives in gdih.hpp; shell::blendColor stays for the
+    // shell-side callers (main.cpp) — same rounded integer blend.
+    return nc::gdi::blendRgba(foreground, background);
 }
 
 COLORREF blendTintOver(Rgba bg, int r, int g, int b, int alpha) {

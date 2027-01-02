@@ -56,14 +56,9 @@ TouchConfig touchConfigFor(const Theme &theme, int dpi) {
 
 // Flattens a translucent theme colour over an opaque background. GDI has no
 // alpha brush; every translucent token is pre-blended before it is used.
-Rgba blendOver(Rgba foreground, Rgba background) {
-    const int alpha = foreground.a;
-    if (alpha >= 255) return foreground;
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
-    };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
+// blendOver was a private copy of nc::gdi::blendRgba and now aliases it.
+inline Rgba blendOver(Rgba foreground, Rgba background) {
+    return nc::gdi::blendRgba(foreground, background);
 }
 
 std::string utf8FromCodepoint(uint32_t cp) {
@@ -284,21 +279,13 @@ COLORREF color256(int index) {
 
 bool isWordChar(wchar_t c) { return std::iswalnum(c) || c == L'_' || c == L'-' || c == L'.'; }
 
-void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(brush);
-}
-
-void fillSolid(HDC dc, const RECT &rect, COLORREF colour) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush);
-}
+// The private fillRounded this file used to carry passed `radius` to RoundRect
+// instead of the corner ellipse DIAMETER (radius * 2), so every corner drawn
+// through it was half the intended roundness while nc::gdi::fillRounded calls
+// a few lines below were correct. Both names now resolve to gdih.hpp's single
+// implementation, which also adds the empty-rect and radius<=0 guards.
+using nc::gdi::fillRounded;
+using nc::gdi::fillSolid;
 
 unsigned terminalCodicon(const char *name) {
     if (!name) return 0;

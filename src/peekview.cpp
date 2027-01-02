@@ -33,20 +33,14 @@ constexpr int kRowHeightDip = 23;
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
-Rgba blendOver(const Rgba &top, const Rgba &bottom) {
-    const int alpha = std::clamp(static_cast<int>(top.a), 0, 255);
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((static_cast<int>(f) * alpha +
-                                     static_cast<int>(b) * (255 - alpha) + 127) /
-                                    255);
-    };
-    return Rgba{mix(top.r, bottom.r), mix(top.g, bottom.g), mix(top.b, bottom.b), 255};
+// blendOver/fillSolid were private copies of the gdih.hpp helpers and now
+// delegate to the single implementations.
+inline Rgba blendOver(const Rgba &top, const Rgba &bottom) {
+    return nc::gdi::blendRgba(top, bottom);
 }
 
 void fillSolid(HDC dc, const RECT &rc, COLORREF colour) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    FillRect(dc, &rc, brush);
-    DeleteObject(brush);
+    nc::gdi::fillSolid(dc, rc, colour);
 }
 
 std::wstring widen(const std::string &text) {

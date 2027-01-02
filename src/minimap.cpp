@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "Scintilla.h"
+#include "gdih.hpp"
 #include "languages.hpp"
 
 namespace nc {
@@ -22,14 +23,8 @@ int charIndex(unsigned char code) {
 }
 
 Rgba opaqueOver(const Rgba &foreground, const Rgba &background) {
-    if (foreground.a >= 255) return foreground;
-    if (foreground.a <= 0) return background;
-    const int a = foreground.a;
-    auto mix = [a](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * a + b * (255 - a) + 127) / 255);
-    };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
+    // Single implementation lives in gdih.hpp (rounded integer blend).
+    return nc::gdi::blendRgba(foreground, background);
 }
 
 }  // namespace

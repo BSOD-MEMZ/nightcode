@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <iterator>
 
+#include "gdih.hpp"
 #include "i18n.hpp"
 #include "menupopup.hpp"
 #include "wincompat.hpp"
@@ -29,49 +30,12 @@ constexpr int kHoverCancel = 42;
 constexpr int kHoverDelete = 43;
 constexpr int kHoverClose = 44;
 
-COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
-
-COLORREF blend(const Rgba &foreground, const Rgba &background) {
-    if (foreground.a >= 255) return toColor(foreground);
-    if (foreground.a <= 0) return toColor(background);
-    const int a = foreground.a;
-    auto mix = [a](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * a + b * (255 - a) + 127) / 255);
-    };
-    Rgba out{mix(foreground.r, background.r), mix(foreground.g, background.g),
-             mix(foreground.b, background.b), 255};
-    return toColor(out);
-}
-
-void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    if (radius <= 0) {
-        Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
-    } else {
-        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    }
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(brush);
-}
-
-void frameRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    HPEN pen = CreatePen(PS_SOLID, 1, colour);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    if (radius <= 0) {
-        Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
-    } else {
-        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    }
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
+// Shared gdih.hpp colour/rounded-rect helpers; the copies this file used to
+// carry only differed in the radius<=0 branch, which gdih.hpp now has too.
+using nc::gdi::blend;
+using nc::gdi::fillRounded;
+using nc::gdi::frameRounded;
+using nc::gdi::toColor;
 
 std::string trimAscii(const std::string &text) {
     size_t begin = 0;

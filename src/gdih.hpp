@@ -45,9 +45,22 @@ inline Rgba blendRgba(const Rgba &foreground, const Rgba &background) {
 }
 
 // GDI's RoundRect takes the corner ellipse DIAMETER, not the radius, so every
-// caller would otherwise multiply by two by hand (and forget to).
+// caller would otherwise multiply by two by hand (and forget to). radius <= 0
+// takes the plain FillRect path: RoundRect with a zero ellipse draws the same
+// square but pays for the pen/brush juggling.
+inline void fillSolid(HDC dc, const RECT &rect, COLORREF colour) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    HBRUSH brush = CreateSolidBrush(colour);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
 inline void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
     if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    if (radius <= 0) {
+        fillSolid(dc, rect, colour);
+        return;
+    }
     HBRUSH brush = CreateSolidBrush(colour);
     HGDIOBJ oldBrush = SelectObject(dc, brush);
     HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -57,8 +70,23 @@ inline void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
     DeleteObject(brush);
 }
 
+inline void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    HPEN pen = CreatePen(PS_SOLID, 1, colour);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
 inline void frameRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
     if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+    if (radius <= 0) {
+        frameRect(dc, rect, colour);
+        return;
+    }
     HPEN pen = CreatePen(PS_SOLID, 1, colour);
     HGDIOBJ oldPen = SelectObject(dc, pen);
     HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -68,6 +96,15 @@ inline void frameRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) 
     DeleteObject(pen);
 }
 
+// A 32-bpp DIB section stores pixels as memory bytes B,G,R,X, i.e. the DWORD
+// 0x00RRGGBB. COLORREF packs the same value the other way round, so painting
+// straight into CreateDIBSection bits needs this swap.
+inline uint32_t dibPixel(COLORREF colour) {
+    return (static_cast<uint32_t>(GetRValue(colour)) << 16) |
+           (static_cast<uint32_t>(GetGValue(colour)) << 8) |
+           static_cast<uint32_t>(GetBValue(colour));
+}
+
 inline RECT offsetRect(const RECT &rect, int dx, int dy) {
     return RECT{rect.left + dx, rect.top + dy, rect.right + dx, rect.bottom + dy};
 }
@@ -75,13 +112,6 @@ inline RECT offsetRect(const RECT &rect, int dx, int dy) {
 inline bool contains(const RECT &rect, POINT point) {
     return point.x >= rect.left && point.x < rect.right && point.y >= rect.top &&
            point.y < rect.bottom;
-}
-
-inline void fillSolid(HDC dc, const RECT &rect, COLORREF colour) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    HBRUSH brush = CreateSolidBrush(colour);
-    FillRect(dc, &rect, brush);
-    DeleteObject(brush);
 }
 
 }  // namespace gdi

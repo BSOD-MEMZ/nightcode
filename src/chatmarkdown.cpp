@@ -8,6 +8,7 @@
 #include <utility>
 #include <wincodec.h>
 
+#include "gdih.hpp"
 #include "i18n.hpp"
 
 namespace nc {
@@ -786,24 +787,13 @@ Document buildDocument(HDC dc, const std::vector<ChatBlock> &blocks, int width,
     return doc;
 }
 
-void fillRoundedRect(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(brush);
+// Shared gdih.hpp helpers under their historical names (single implementation;
+// the copies here had already drifted once from the panel versions).
+inline void fillRoundedRect(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    nc::gdi::fillRounded(dc, rect, colour, radius);
 }
-
-void frameRoundedRect(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    HPEN pen = CreatePen(PS_SOLID, 1, colour);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
+inline void frameRoundedRect(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    nc::gdi::frameRounded(dc, rect, colour, radius);
 }
 
 void drawLine(HDC dc, const Line &line, int x, int top, int lineHeight,

@@ -18,24 +18,27 @@ constexpr wchar_t kScrimClass[] = L"NC_VcDialogScrim";
 
 COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
 
-// A COLORREF is 0x00BBGGRR; a 32 bpp BI_RGB DIB pixel is 0x00RRGGBB. Comparing
-// the two directly made the ink diagnostic count every pixel in the box (it
-// reported exactly w*h), i.e. it proved nothing.
-uint32_t dibPixel(COLORREF colour) {
-    return (static_cast<uint32_t>(GetRValue(colour)) << 16) |
-           (static_cast<uint32_t>(GetGValue(colour)) << 8) |
-           static_cast<uint32_t>(GetBValue(colour));
+// Colour/rounded-rect helpers are shared nc::gdi definitions now (via
+// widgets.hpp -> gdih.hpp). The local names stay as one-line aliases so the
+// call sites keep their historical spelling; the implementations are single.
+using nc::gdi::dibPixel;
+inline Rgba blend(const Rgba &foreground, const Rgba &background) {
+    return nc::gdi::blendRgba(foreground, background);
+}
+inline void fillRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    nc::gdi::fillRounded(dc, rect, colour, radius);
+}
+inline void frameRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    nc::gdi::frameRounded(dc, rect, colour, radius);
 }
 
-Rgba blend(const Rgba &foreground, const Rgba &background) {
-    if (foreground.a >= 255) return foreground;
-    if (foreground.a <= 0) return background;
-    const int a = foreground.a;
-    auto mix = [a](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * a + b * (255 - a) + 127) / 255);
-    };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
+// frameRect stays local: it is the GDI FrameRect API (1 px band just inside the
+// rect, brush-based), not the pen-stroked nc::gdi::frameRect, and the focus
+// outline is tuned to it.
+void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
+    HBRUSH brush = CreateSolidBrush(colour);
+    FrameRect(dc, &rect, brush);
+    DeleteObject(brush);
 }
 
 HFONT dlgFont(int sizePx, int dpi, int weight = FW_NORMAL) {
@@ -48,34 +51,6 @@ HFONT dlgFont(int sizePx, int dpi, int weight = FW_NORMAL) {
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, uiFontFamily());
     cache[key] = font;
     return font;
-}
-
-void fillRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(brush);
-}
-
-void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    FrameRect(dc, &rect, brush);
-    DeleteObject(brush);
-}
-
-void frameRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return;
-    HPEN pen = CreatePen(PS_SOLID, 1, colour);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
 }
 
 int measureHeight(HDC dc, HFONT font, const std::wstring &text, int width) {

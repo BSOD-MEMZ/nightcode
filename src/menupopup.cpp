@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "anim.hpp"
+#include "gdih.hpp"
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "wincompat.hpp"
@@ -388,24 +389,11 @@ void handleKey(State &state, HWND hwnd, WPARAM key) {
     }
 }
 
-void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(brush);
-}
-
-void strokeRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    HPEN pen = CreatePen(PS_SOLID, 1, colour);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
+// Shared gdih.hpp helpers; strokeRounded was this file's private name for
+// nc::gdi::frameRounded and is called through the alias below.
+using nc::gdi::fillRounded;
+inline void strokeRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
+    nc::gdi::frameRounded(dc, rect, colour, radius);
 }
 
 void paintRows(State &state, HDC dc, const MenuList &list, int originX, int originY, int hover) {

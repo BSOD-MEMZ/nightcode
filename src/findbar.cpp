@@ -37,46 +37,14 @@ constexpr int kIndicator = 10;  // 8/9 are diagnostics
 enum ButtonId { kCase = 0, kWord = 1, kRegex = 2, kPrev = 3, kNext = 4, kClose = 5,
                 kReplaceOne = 6, kReplaceAll = 7, kPreserveCase = 8 };
 
-COLORREF toColor(const Rgba &c) { return RGB(c.r, c.g, c.b); }
-
-Rgba blendOver(Rgba foreground, Rgba background) {
-    const int alpha = foreground.a;
-    if (alpha >= 255) return foreground;
-    auto mix = [alpha](uint8_t f, uint8_t b) {
-        return static_cast<uint8_t>((f * alpha + b * (255 - alpha) + 127) / 255);
-    };
-    return Rgba{mix(foreground.r, background.r), mix(foreground.g, background.g),
-                mix(foreground.b, background.b), 255};
-}
-
-void fillRounded(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    HBRUSH brush = CreateSolidBrush(colour);
-    HGDIOBJ oldBrush = SelectObject(dc, brush);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
-    DeleteObject(brush);
-}
-
-void frameRect(HDC dc, const RECT &rect, COLORREF colour) {
-    HPEN pen = CreatePen(PS_SOLID, 1, colour);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-}
-
-void frameRound(HDC dc, const RECT &rect, COLORREF colour, int radius) {
-    HPEN pen = CreatePen(PS_SOLID, 1, colour);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
+// Shared gdih.hpp helpers (via widgets.hpp). blendOver was a private Rgba
+// copy of nc::gdi::blendRgba and stays as a one-line alias for its call sites.
+using nc::gdi::fillRounded;
+using nc::gdi::frameRect;
+using nc::gdi::frameRounded;
+using nc::gdi::toColor;
+inline Rgba blendOver(Rgba foreground, Rgba background) {
+    return nc::gdi::blendRgba(foreground, background);
 }
 
 std::wstring selectionText(HWND editor) {
@@ -873,7 +841,7 @@ void FindBar::paint(HDC dc) {
     HBRUSH background = CreateSolidBrush(toColor(theme_.widgetBackground));
     FillRect(target, &client, background);
     DeleteObject(background);
-    frameRound(target, client, toColor(theme_.widgetBorder), MulDiv(4, dpi_, 96));
+    frameRounded(target, client, toColor(theme_.widgetBorder), MulDiv(4, dpi_, 96));
 
     const Geometry g = geometry();
     auto S = [this](int value) { return MulDiv(value, dpi_, 96); };
