@@ -54,7 +54,6 @@ public:
     bool preserveCase() const { return preserveCase_; }
     bool inSelection() const { return inSelection_; }
     int matchCount() const { return static_cast<int>(matches_.size()); }
-    int currentMatch() const { return current_; }
     void setPreserveCase(bool on) { preserveCase_ = on; }
     // --find-check hooks: drive the replace path without synthetic keystrokes.
     void setReplacementText(const std::wstring &text);

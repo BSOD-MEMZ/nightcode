@@ -1449,13 +1449,6 @@ ChatMarkdownCache *createChatMarkdownCache() { return new ChatMarkdownCache(); }
 
 void destroyChatMarkdownCache(ChatMarkdownCache *cache) { delete cache; }
 
-void resetChatMarkdownCache(ChatMarkdownCache *cache) {
-    if (!cache) return;
-    cache->valid = false;
-    cache->text.clear();
-    cache->doc = Document{};
-}
-
 ChatMarkdownResult layoutChatMarkdown(HDC dc, const std::wstring &markdown, int width,
                                       const ChatFontSet &fonts, const ChatMarkdownStyle &style,
                                       int dpi, bool paint, int x, int y, int hoverCodeBlock) {

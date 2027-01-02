@@ -432,19 +432,6 @@ Json positionParams(const std::wstring &path, int line, int character) {
     return params;
 }
 
-// Reads a Position's line/character when present. Missing fields keep the
-// defaults, matching how the formatting parser has always treated partial ranges.
-void readPositionFields(const Json *position, int *line, int *character) {
-    if (!position || !position->isObject()) return;
-    if (const Json *value = position->find("line"); value && value->type == Json::Type::Number) {
-        *line = static_cast<int>(value->numberValue);
-    }
-    if (const Json *value = position->find("character");
-        value && value->type == Json::Type::Number) {
-        *character = static_cast<int>(value->numberValue);
-    }
-}
-
 bool nonnegativeInt(const Json *value, int *out) {
     if (!value || value->type != Json::Type::Number || !std::isfinite(value->numberValue) ||
         value->numberValue < 0 || value->numberValue > INT_MAX ||

@@ -35,7 +35,6 @@ public:
     HWND hwnd() const { return window_; }
 
     // Probe hooks for --touch-panels-check; safe without a digitizer.
-    int scrollForTest() const { return scroll_; }
     void dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs);
 
 private:

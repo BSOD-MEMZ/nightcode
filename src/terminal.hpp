@@ -79,8 +79,8 @@ public:
 
     // ---- scrollback ------------------------------------------------------
     // Lines that scrolled off the top. `line` 0 is the oldest kept line, the
-    // visible grid starts at scrollbackLines(). Bounded by scrollbackLimit()
-    // (VS Code's terminal.integrated.scrollback default is 1000).
+    // visible grid starts at scrollbackLines(). Bounded by the scrollback
+    // limit (VS Code's terminal.integrated.scrollback default is 1000).
     int scrollbackLines() const { return static_cast<int>(history_.size()); }
     int totalLines() const { return scrollbackLines() + rows_; }
     const TermCell &lineCell(int line, int column) const;
@@ -94,7 +94,6 @@ public:
     std::wstring lineText(int line, std::vector<int> *columnStart = nullptr,
                           std::vector<int> *columnEnd = nullptr) const;
     void setScrollbackLimit(int lines);
-    int scrollbackLimit() const { return scrollbackLimit_; }
     void clearScrollback() { history_.clear(); }
 
     // ---- OSC 0/2 window title -------------------------------------------
@@ -113,10 +112,6 @@ public:
     const std::wstring &lastCommand() const { return lastCommand_; }
     int lastExitCode() const { return lastExitCode_; }
     bool hasLastExitCode() const { return hasLastExitCode_; }
-
-    // Set by BEL; the panel can use it for a bell indicator.
-    bool bell() const { return bell_; }
-    void clearBell() { bell_ = false; }
 
     // ---- Windows 10 ConPTY cooked-read erase workaround -------------------
     // When the last character of a cooked input line is deleted, the inbox

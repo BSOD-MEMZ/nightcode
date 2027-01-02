@@ -11,10 +11,6 @@ namespace nc {
 struct Rgba {
     uint8_t r = 0, g = 0, b = 0, a = 255;
 
-    uint32_t argb() const {
-        return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(r) << 16) |
-               (static_cast<uint32_t>(g) << 8) | b;
-    }
     // Scintilla wants COLORREF: 0x00BBGGRR
     uint32_t colorref() const {
         return (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(g) << 8) | r;

@@ -15,11 +15,6 @@ std::wstring lowerCase(std::wstring text) {
     return text;
 }
 
-bool samePath(const std::wstring &a, const std::wstring &b) {
-    if (a.empty() || b.empty()) return false;
-    return lowerCase(a) == lowerCase(b);
-}
-
 std::wstring trimTabs(std::wstring text) {
     size_t first = 0;
     while (first < text.size() && text[first] == L'\t') ++first;

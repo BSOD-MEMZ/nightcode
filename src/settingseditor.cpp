@@ -47,7 +47,6 @@ constexpr int kBodyMarginTop = 14;         // :171-173
 constexpr int kHeaderTabsGap = 10;         // :71-76 .settings-header-controls margin-top
 constexpr int kTabPaddingX = 8;            // settings-tabs-widget .action-label padding: 7px 8px 6.5px
 constexpr int kActionLabelSize = 22;       // actionbar.css:41-53 16 px glyph + 2 * 3 px padding
-constexpr int kCountPaddingX = 3;          // countBadge.css .long padding: 2px 3px
 constexpr int kNoResultsMarginTop = 20;    // settingsEditor2.css:205-207 no-results margin-top
 constexpr int kTocWidth = 200;             // settingsEditor2.ts:116
 constexpr int kTocMinWidth = 100;          // :115
@@ -69,7 +68,6 @@ constexpr int kModifiedBarLeft = 5;        // :409
 constexpr int kModifiedBarTop = 15;        // :410
 constexpr int kModifiedBarBottom = 18;     // :411
 constexpr int kCheckboxSize = 18;          // toggle.css:40-50
-constexpr int kCheckboxRadius = 3;         // toggle.css:40-50
 constexpr int kTextInputWidth = 420;       // :654-656
 constexpr int kTextInputPaddingX = 6;      // inputBox.css:11-22
 constexpr int kTextInputHeight = 28;       // 4+4 pad + 1+1 border + 18 line
@@ -111,13 +109,6 @@ constexpr TocGroupDef kTocGroups[] = {
     {"Features", "Chat", Str::TocChat, 2},
     {"Terminal", "", Str::Terminal, 1},
 };
-
-const TocGroupDef *tocGroupFor(const std::string &category, const std::string &subcategory) {
-    for (const TocGroupDef &group : kTocGroups) {
-        if (category == group.category && subcategory == group.subcategory) return &group;
-    }
-    return nullptr;
-}
 
 // The search box is a real EDIT so typing works without a custom key handler.
 

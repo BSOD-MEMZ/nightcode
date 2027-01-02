@@ -133,8 +133,6 @@ public:
     // One inertia frame. Returns true while the flick should keep its timer.
     bool tickInertia(long long nowMs);
     bool inertiaRunning() const { return inertia_.running(); }
-    void setInertiaEnabled(bool enabled) { inertiaEnabled_ = enabled; }
-    bool inertiaEnabled() const { return inertiaEnabled_; }
 
     const TouchGesture &gesture() const { return gesture_; }
 

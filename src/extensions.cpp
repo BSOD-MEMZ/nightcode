@@ -31,7 +31,6 @@ std::wstring extFormat2(Str id, const std::wstring &first, const std::wstring &s
 }
 
 constexpr size_t kMaxManifestBytes = 1024 * 1024;
-constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxSkillBytes = 64 * 1024;
 
 std::wstring envString(const wchar_t *name) {

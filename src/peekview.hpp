@@ -65,8 +65,6 @@ public:
     void refresh();
 
     // State for automated checks (no pixels involved).
-    int locationCount() const { return static_cast<int>(entries_.size()); }
-    int selectedIndex() const { return selected_; }
     int selectedLine() const;
     bool previewFocused() const;
     bool loading() const { return loading_; }

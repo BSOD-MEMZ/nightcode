@@ -51,14 +51,10 @@ public:
     void selectCategoryForTest(const std::string &category, const std::string &subcategory) {
         selectCategory(category, subcategory);
     }
-    int tocRowAtForTest(POINT point) const { return tocRowAt(point); }
     int tocHitTestRowForTest(int row) const;
     void clickTocRowForTest(int row);
     std::string selectedCategoryForTest() const { return selectedCategory_; }
     std::string selectedSubcategoryForTest() const { return selectedSubcategory_; }
-    RECT searchBoxForTest() const { return searchBox_; }
-    RECT clearButtonForTest() const { return searchClear_; }
-    RECT filterButtonForTest() const { return searchFilter_; }
     std::wstring diagnostics() const;
 
 private:

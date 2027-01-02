@@ -36,8 +36,6 @@ public:
     bool hasImage() const { return bitmap_ != nullptr; }
 
     // Probe hooks for --touch-panels-check; safe without a digitizer.
-    double zoomForTest() const { return zoom_; }
-    POINT panForTest() const { return POINT{panX_, panY_}; }
     void dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs);
 
 private:

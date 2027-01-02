@@ -167,10 +167,6 @@ constexpr nc::TextStyle g_fmtUiSmall = nc::TextStyle::UiSmall;
 constexpr nc::TextStyle g_fmtUiTiny = nc::TextStyle::UiTiny;
 constexpr nc::TextStyle g_fmtUiTinyBold = nc::TextStyle::UiTinyBold;
 constexpr nc::TextStyle g_fmtUiDescription = nc::TextStyle::UiDescription;
-constexpr nc::TextStyle g_fmtSection = nc::TextStyle::Section;
-constexpr nc::TextStyle g_fmtIcons = nc::TextStyle::Icons;
-constexpr nc::TextStyle g_fmtCodicon = nc::TextStyle::Codicon;
-constexpr nc::TextStyle g_fmtSeti = nc::TextStyle::Seti;
 std::wstring g_assetDir;
 std::wstring g_uiFontFamily;
 
@@ -658,7 +654,6 @@ constexpr UINT kAsyncUiCallbackMessage = WM_APP + 55;
 std::mutex g_asyncUiMutex;
 std::deque<std::function<void()>> g_asyncUiQueue;
 std::atomic<bool> g_uiShuttingDown{false};
-uint64_t g_scmReloadGen = 0;
 uint64_t g_timelineGen = 0;
 
 void postToUiThread(std::function<void()> fn) {
@@ -769,8 +764,6 @@ int g_outlineSelectedRow = -1;
 int g_outlineScroll = 0;
 RECT g_outlineHeaderRect{};
 RECT g_outlineBodyRect{};
-RECT g_outlineCollapseRect{};
-RECT g_outlineExpandRect{};
 std::vector<RECT> g_outlineRowRects;
 std::vector<RECT> g_outlineTwistyRects;
 bool g_outlineVisible = true;
@@ -1121,7 +1114,6 @@ struct TabDragState {
     bool indicatorValid = false;
 };
 TabDragState g_tabDrag;
-std::vector<HWND> g_allEditors;  // every Scintilla child, tracked or not
 
 // Editor navigation history (workbench.action.navigateBack / navigateForward).
 // VS Code keeps a stack of editor locations per group; this shell stores the
@@ -2109,9 +2101,7 @@ struct ExplorerEditState {
 };
 ExplorerEditState g_explorerEdit;
 HWND g_explorerEditHwnd = nullptr;
-RECT g_explorerEditRect{};
 bool g_explorerEditClosing = false;
-int g_explorerHoverAction = -1;  // reserved for row hover actions
 bool g_showWelcome = true;
 // The footer checkbox's state ("Show welcome page on startup"). VS Code persists
 // workbench.startupEditor as "welcomePage"/"none"; the same two states are kept in

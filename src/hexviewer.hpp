@@ -32,10 +32,8 @@ public:
     HWND hwnd() const { return window_; }
 
     uint64_t fileSize() const { return size_; }
-    bool hasFile() const { return data_ != nullptr; }
 
     // Probe hooks for --touch-panels-check; safe without a digitizer.
-    int scrollRowForTest() const { return scrollRow_; }
     void dispatchTouchForTest(const TouchPoint *points, size_t count, long long nowMs);
 
 private:

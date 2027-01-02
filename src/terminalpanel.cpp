@@ -2383,7 +2383,7 @@ void TerminalPanel::selectWordAt(int line, int column) {
     const VtScreen &screen = session->terminal->screen();
     const int columns = screen.columns();
     if (columns <= 0) return;
-    auto wordAt = [&screen, line, columns](int c) {
+    auto wordAt = [&screen, line](int c) {
         const TermCell &cell = screen.lineCell(line, c);
         if (cell.width == 0 || cell.codepoint == 0 || cell.codepoint > 0xFFFF) return false;
         return isWordChar(static_cast<wchar_t>(cell.codepoint));
