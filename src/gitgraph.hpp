@@ -109,6 +109,12 @@ GitCommitStats gitCommitStats(const std::wstring &repo, const std::string &hash)
 // Reads `git status --porcelain -b` in `repo`.
 std::vector<GitStatus> gitStatus(const std::wstring &repo, std::wstring *error);
 
+// Files and directories matched by `.gitignore` (and the exclude settings), from
+// `git ls-files --others --ignored --exclude-standard -z --directory`. Paths are
+// relative to `repo` with backslashes; ignored directories carry a trailing
+// backslash. Untracked files that are not ignored are not included.
+std::vector<std::wstring> gitIgnoredPaths(const std::wstring &repo);
+
 // Reads `git diff --numstat` (unstaged) plus `--cached` (staged) in `repo`.
 struct GitDiffStat {
     std::wstring path;

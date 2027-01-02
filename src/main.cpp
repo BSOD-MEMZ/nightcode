@@ -2066,6 +2066,10 @@ struct TreeItem {
     int depth = 0;
     bool isDirectory = false;
     bool expanded = false;
+    // Listed by `git ls-files --ignored` (or inside an ignored directory): the
+    // Explorer paints the label with gitDecoration.ignoredResourceForeground,
+    // like VS Code's git decoration provider.
+    bool ignored = false;
 };
 
 std::vector<TreeItem> g_treeRows;
@@ -2142,41 +2146,125 @@ int g_hoverActivity = -1;
 bool g_wrapLines = false;
 int g_activityIndex = 0;
 
+std::wstring lowerFold(std::wstring text) {
+    for (wchar_t &c : text) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    return text;
+}
+
+struct IgnoredPathSet {
+    std::unordered_set<std::wstring> exact;
+    std::vector<std::wstring> directoryPrefixes;  // e.g. "build\\"
+
+    bool matches(const std::wstring &relativeLower) const {
+        if (exact.count(relativeLower)) return true;
+        for (const std::wstring &prefix : directoryPrefixes) {
+            if (relativeLower.size() >= prefix.size() &&
+                relativeLower.compare(0, prefix.size(), prefix) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+// The repository-relative paths git reports as ignored below `root` (the
+// Explorer's workspace folder). `root` may be the repository root or a
+// subdirectory; the returned set is always keyed the way the tree walk names
+// entries (relative to `root`, backslashes, lowercase).
+IgnoredPathSet explorerIgnoredPaths() {
+    IgnoredPathSet set;
+    if (g_rootDir.empty()) return set;
+    const std::wstring repoRoot = nc::gitRepositoryRoot(g_rootDir);
+    if (repoRoot.empty()) return set;
+    std::wstring rootRelative;
+    if (g_rootDir.size() > repoRoot.size()) {
+        rootRelative = lowerFold(g_rootDir.substr(repoRoot.size()));
+        while (!rootRelative.empty() && rootRelative.front() == L'\\') rootRelative.erase(0, 1);
+        if (!rootRelative.empty()) rootRelative.push_back(L'\\');
+    }
+    for (std::wstring path : nc::gitIgnoredPaths(repoRoot)) {
+        path = lowerFold(path);
+        const bool directory = !path.empty() && path.back() == L'\\';
+        if (directory) path.pop_back();
+        if (rootRelative.empty()) {
+            if (path.empty()) continue;
+            set.exact.insert(path);
+            if (directory) set.directoryPrefixes.push_back(path + L'\\');
+            continue;
+        }
+        // Only paths at or below the workspace folder can appear in its tree.
+        if (path == rootRelative.substr(0, rootRelative.size() - 1)) continue;
+        if (path.size() <= rootRelative.size() ||
+            path.compare(0, rootRelative.size(), rootRelative) != 0) {
+            continue;
+        }
+        const std::wstring relative = path.substr(rootRelative.size());
+        set.exact.insert(relative);
+        if (directory) set.directoryPrefixes.push_back(relative + L'\\');
+    }
+    return set;
+}
+
 void rebuildTree() {
     ensureWorkspaceWatch();
     g_treeRows.clear();
     if (g_rootDir.empty()) return;
-
-    std::function<void(const std::wstring &, int)> walk = [&](const std::wstring &dir, int depth) {
-        if (g_treeRows.size() > 3000) return;
-        std::vector<std::wstring> dirs, files;
-        WIN32_FIND_DATAW fd{};
-        HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
-        if (find == INVALID_HANDLE_VALUE) return;
-        do {
-            if (fd.cFileName[0] == L'.') continue;  // . .. and dotfiles
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                dirs.push_back(fd.cFileName);
-            } else {
-                files.push_back(fd.cFileName);
-            }
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
-
-        std::sort(dirs.begin(), dirs.end());
-        std::sort(files.begin(), files.end());
-
-        for (const auto &d : dirs) {
-            const std::wstring full = dir + L"\\" + d;
-            const bool open = g_expanded.count(full) != 0;
-            g_treeRows.push_back({d, full, depth, true, open});
-            if (open) walk(full, depth + 1);
+    const IgnoredPathSet ignoredPaths = explorerIgnoredPaths();
+    // VS Code's default files.exclude: these names never show in the Explorer,
+    // but every other dotfile (.gitignore, .github, .editorconfig, ...) does.
+    auto hiddenByDefault = [](const std::wstring &name, bool directory) {
+        if (directory) {
+            return _wcsicmp(name.c_str(), L".git") == 0 ||
+                   _wcsicmp(name.c_str(), L".svn") == 0 ||
+                   _wcsicmp(name.c_str(), L".hg") == 0 ||
+                   _wcsicmp(name.c_str(), L"CVS") == 0;
         }
-        for (const auto &f : files) {
-            g_treeRows.push_back({f, dir + L"\\" + f, depth, false, false});
-        }
+        return _wcsicmp(name.c_str(), L".DS_Store") == 0 ||
+               _wcsicmp(name.c_str(), L"Thumbs.db") == 0;
     };
-    walk(g_rootDir, 0);
+
+    std::function<void(const std::wstring &, int, const std::wstring &, bool)> walk =
+        [&](const std::wstring &dir, int depth, const std::wstring &relativeDir,
+            bool inheritedIgnored) {
+            if (g_treeRows.size() > 3000) return;
+            std::vector<std::wstring> dirs, files;
+            WIN32_FIND_DATAW fd{};
+            HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+            if (find == INVALID_HANDLE_VALUE) return;
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if (hiddenByDefault(fd.cFileName, isDir)) continue;
+                if (isDir) {
+                    dirs.push_back(fd.cFileName);
+                } else {
+                    files.push_back(fd.cFileName);
+                }
+            } while (FindNextFileW(find, &fd));
+            FindClose(find);
+
+            std::sort(dirs.begin(), dirs.end());
+            std::sort(files.begin(), files.end());
+
+            for (const auto &d : dirs) {
+                const std::wstring full = dir + L"\\" + d;
+                const std::wstring relative =
+                    relativeDir.empty() ? lowerFold(d) : relativeDir + L"\\" + lowerFold(d);
+                const bool ignored = inheritedIgnored || ignoredPaths.matches(relative);
+                const bool open = g_expanded.count(full) != 0;
+                g_treeRows.push_back({d, full, depth, true, open, ignored});
+                if (open) walk(full, depth + 1, relative, ignored);
+            }
+            for (const auto &f : files) {
+                const std::wstring relative =
+                    relativeDir.empty() ? lowerFold(f) : relativeDir + L"\\" + lowerFold(f);
+                const bool ignored = inheritedIgnored || ignoredPaths.matches(relative);
+                g_treeRows.push_back({f, dir + L"\\" + f, depth, false, false, ignored});
+            }
+        };
+    walk(g_rootDir, 0, L"", false);
 }
 
 // ---------------------------------------------------------------- menus
@@ -7166,7 +7254,8 @@ void paintExplorerTree(const Layout &l, int top) {
         const TreeItem &node = g_treeRows[k];
         const bool activeSel = selected && focused;
         const nc::Rgba color = activeSel ? g_theme.listActiveSelectionForeground
-                                         : g_theme.foreground;
+                                         : node.ignored ? g_theme.gitIgnored
+                                                        : g_theme.foreground;
         const int indent = S(g_theme.treeIndent) * (node.depth + 1);
         if (node.isDirectory) {
             RECT chevron{l.sidebar.left + indent + S(g_theme.listTwistyInset), y,

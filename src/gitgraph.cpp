@@ -548,6 +548,34 @@ std::vector<GitStatus> gitStatus(const std::wstring &repo, std::wstring *error) 
     return status;
 }
 
+std::vector<std::wstring> gitIgnoredPaths(const std::wstring &repo) {
+    std::vector<std::wstring> paths;
+    std::string text;
+    std::wstring error;
+    if (!runGit(repo, L"ls-files --others --ignored --exclude-standard -z --directory", &text,
+                &error)) {
+        return paths;
+    }
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\0', start);
+        if (end == std::string::npos) end = text.size();
+        const std::string entry = text.substr(start, end - start);
+        start = end + 1;
+        if (entry.empty()) continue;
+        const int needed = MultiByteToWideChar(CP_UTF8, 0, entry.c_str(),
+                                               static_cast<int>(entry.size()), nullptr, 0);
+        std::wstring wide(static_cast<size_t>(needed), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, entry.c_str(), static_cast<int>(entry.size()),
+                            wide.data(), needed);
+        const bool directory = !wide.empty() && wide.back() == L'/';
+        std::replace(wide.begin(), wide.end(), L'/', L'\\');
+        if (directory) wide.back() = L'\\';
+        paths.push_back(std::move(wide));
+    }
+    return paths;
+}
+
 std::vector<GitDiffStat> gitDiffStat(const std::wstring &repo, bool staged, std::wstring *error) {
     std::vector<GitDiffStat> stats;
     std::string text;
