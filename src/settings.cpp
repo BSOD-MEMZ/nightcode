@@ -12,6 +12,7 @@
 #include <shlwapi.h>
 
 #include "json.hpp"
+#include "strconv.hpp"
 
 namespace nc {
 
@@ -30,11 +31,8 @@ std::string getEnvUtf8(const wchar_t *name) {
 }
 
 std::wstring utf8ToWide(const std::string &utf8) {
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
-                                           nullptr, 0);
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), out.data(), needed);
-    return out;
+    // One strconv.hpp implementation behind the local name.
+    return nc::widenUtf8(utf8);
 }
 
 bool readFileUtf8(const std::wstring &path, std::string *out) {

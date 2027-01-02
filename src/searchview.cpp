@@ -8,6 +8,8 @@
 #include <cwchar>
 #include <regex>
 
+#include "strconv.hpp"
+
 namespace nc {
 namespace {
 
@@ -17,14 +19,8 @@ std::string lowerAscii(std::string text) {
 }
 
 std::string wideToUtf8(const std::wstring &text) {
-    if (text.empty()) return {};
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
-                                          static_cast<int>(text.size()), nullptr, 0, nullptr,
-                                          nullptr);
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), needed,
-                        nullptr, nullptr);
-    return out;
+    // One strconv.hpp implementation (narrowUtf8) behind the local name.
+    return nc::narrowUtf8(text);
 }
 
 // Splits on commas and whitespace; a pattern may itself contain spaces, but VS

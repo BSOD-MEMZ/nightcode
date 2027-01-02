@@ -6,6 +6,8 @@
 #include <cstring>
 #include <string>
 
+#include "strconv.hpp"
+
 namespace nc {
 namespace {
 
@@ -235,17 +237,8 @@ int codepointWidth(uint32_t cp) {
     return 1;
 }
 
-void appendUtf16(std::wstring &text, uint32_t cp) {
-    if (cp <= 0xFFFF) {
-        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-        text.push_back(static_cast<wchar_t>(cp));
-        return;
-    }
-    if (cp > 0x10FFFF) cp = 0xFFFD;
-    cp -= 0x10000;
-    text.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
-    text.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
-}
+// appendUtf16 is the strconv.hpp inline definition; unqualified calls in this
+// file resolve to it through the enclosing nc namespace.
 
 // After a row is cut, scrolled, or has cells moved inside it, a wide glyph can
 // lose one half. Turn such orphans into blanks so the renderer never draws a
@@ -262,14 +255,8 @@ void sanitizeRow(TermCell *row, int columns) {
 
 // OSC payloads are UTF-8; the window title is drawn as UTF-16.
 std::wstring utf8ToWide(const std::string &text) {
-    if (text.empty()) return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    if (length <= 0) return {};
-    std::wstring out(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
-                        length);
-    return out;
+    // One strconv.hpp implementation behind the local name.
+    return nc::widenUtf8(text);
 }
 
 int hexDigit(char ch) {

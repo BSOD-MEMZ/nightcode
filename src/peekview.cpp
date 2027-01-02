@@ -16,6 +16,7 @@
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "lsp.hpp"
+#include "strconv.hpp"
 #include "syntax.hpp"
 #include "widgets.hpp"
 
@@ -43,15 +44,9 @@ void fillSolid(HDC dc, const RECT &rc, COLORREF colour) {
     nc::gdi::fillSolid(dc, rc, colour);
 }
 
-std::wstring widen(const std::string &text) {
-    if (text.empty()) return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    std::wstring wide(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(),
-                        length);
-    return wide;
-}
+// widen is the strconv.hpp inline definition (nc::widen); the local copy this
+// file used to carry resolved ambiguously once the shared one existed, so the
+// alias is gone and unqualified calls pick nc::widen up directly.
 
 std::wstring trimLeft(std::wstring text) {
     size_t i = 0;

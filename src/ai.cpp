@@ -3054,26 +3054,9 @@ std::string executeTool(ToolContext &context, const AiToolCall &call) {
 
 // ---------------------------------------------------------------- text
 
-std::wstring widenUtf8(const std::string &text) {
-    if (text.empty()) return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    if (length <= 0) return {};
-    std::wstring wide(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
-    return wide;
-}
-
-std::string narrowUtf8(const std::wstring &text) {
-    if (text.empty()) return {};
-    const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    if (length <= 0) return {};
-    std::string narrow(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), narrow.data(),
-                        length, nullptr, nullptr);
-    return narrow;
-}
+// widenUtf8/narrowUtf8 are the strconv.hpp inline definitions now; this file
+// used to be the only place that defined them, which is why eleven other
+// modules each grew private copies instead of sharing.
 
 std::wstring aiCurrentTimeLabel() {
     SYSTEMTIME local{};

@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "strconv.hpp"
+
 #include "json.hpp"
 
 namespace nc {
@@ -3055,15 +3057,9 @@ std::wstring lowerAscii(std::wstring text) {
     return text;
 }
 
-std::wstring widenUtf8(const std::string &text) {
-    if (text.empty()) return {};
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
-                        needed);
-    return out;
-}
+// widenUtf8 is the strconv.hpp inline definition; keeping this translation
+// unit self-contained (tests/run.ps1 links it standalone) while sharing the
+// single implementation with the rest of the app.
 
 std::string narrowAscii(const wchar_t *text) {
     std::string out;

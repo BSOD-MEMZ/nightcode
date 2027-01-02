@@ -17,6 +17,7 @@
 #include "i18n.hpp"
 #include "icons.hpp"
 #include "menupopup.hpp"
+#include "strconv.hpp"
 #include "wincompat.hpp"
 
 namespace nc {
@@ -125,26 +126,8 @@ COLORREF toColor(const Rgba &colour) { return gdi::toColor(colour); }
 // settings.* fallback accent: VS Code's Dark+ modified gutter indicator.
 constexpr COLORREF kModifiedIndicator = RGB(0x0C, 0x7D, 0x9D);         // :14-19
 
-std::wstring widenUtf8(const std::string &text) {
-    if (text.empty()) return {};
-    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
-                        needed);
-    return out;
-}
-
-std::string narrowUtf8(const std::wstring &text) {
-    if (text.empty()) return {};
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
-                                           static_cast<int>(text.size()), nullptr, 0, nullptr,
-                                           nullptr);
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(),
-                        needed, nullptr, nullptr);
-    return out;
-}
+using nc::narrowUtf8;
+using nc::widenUtf8;
 
 std::wstring lowerCase(std::wstring text) {
     std::transform(text.begin(), text.end(), text.begin(), towlower);

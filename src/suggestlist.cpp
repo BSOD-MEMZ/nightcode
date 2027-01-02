@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "icons.hpp"
+#include "strconv.hpp"
 
 namespace nc {
 namespace {
@@ -20,13 +21,8 @@ namespace {
 int scale(int px, int dpi) { return MulDiv(px, dpi, 96); }
 
 std::wstring widen(const std::string &text) {
-    if (text.empty()) return std::wstring();
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0);
-    if (length <= 0) return std::wstring();
-    std::wstring wide(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
-    return wide;
+    // One strconv.hpp implementation behind the local name.
+    return nc::widenUtf8(text);
 }
 
 Rgba blend(Rgba src, Rgba dst, double alpha) {

@@ -7,21 +7,15 @@
 #include <cwctype>
 
 #include "i18n.hpp"
+#include "strconv.hpp"
 
 namespace nc {
 namespace {
 
 // Manifests are UTF-8 ("示例插件" is a real display name), so a byte-to-wchar cast
-// turned every non-ASCII name into mojibake. Convert properly.
-std::wstring widenUtf8(const std::string &text) {
-    if (text.empty()) return {};
-    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                         static_cast<int>(text.size()), nullptr, 0);
-    if (size <= 0) return {};
-    std::wstring out(static_cast<size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
-    return out;
-}
+// turned every non-ASCII name into mojibake. Convert properly — widenUtf8 is
+// the strconv.hpp implementation everyone shares now.
+using nc::widenUtf8;
 
 std::wstring lowerCase(std::wstring text) {
     std::transform(text.begin(), text.end(), text.begin(),

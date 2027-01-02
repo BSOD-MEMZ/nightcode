@@ -16,6 +16,9 @@
 #include <windows.h>
 
 #include "editreview.hpp"
+// widenUtf8/narrowUtf8 live in strconv.hpp (the single UTF-8 conversion
+// implementation); this header is how most of the app reaches them.
+#include "strconv.hpp"
 
 #include <atomic>
 #include <deque>
@@ -110,8 +113,8 @@ AiConfig loadAiConfig();
 
 // ---------------------------------------------------------------- text
 
-std::wstring widenUtf8(const std::string &text);
-std::string narrowUtf8(const std::wstring &text);
+// widenUtf8/narrowUtf8 come from strconv.hpp, included at the top of this
+// header (it must stay outside the namespace block).
 
 // Local time with the UTC offset, e.g. "2026-11-29 22:44 周日 (UTC+08:00)".
 std::wstring aiCurrentTimeLabel();

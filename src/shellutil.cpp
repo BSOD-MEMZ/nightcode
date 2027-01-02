@@ -22,24 +22,8 @@ std::string g_setiFolderDef = "folder";
 
 }  // namespace
 
-std::string narrow(const std::wstring &w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr,
-                                      0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), n, nullptr,
-                        nullptr);
-    return out;
-}
-
-std::wstring widen(const std::string &s) {
-    if (s.empty()) return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr,
-                                      0);
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
+// narrow/widen are the strconv.hpp inline definitions; shellutil.hpp re-exports
+// them as the AGENTS.md API-boundary names.
 
 int byteToUtf16(const std::string &utf8, int byteOffset) {
     int units = 0;

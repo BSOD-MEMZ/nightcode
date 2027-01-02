@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "i18n.hpp"
+#include "strconv.hpp"
 
 namespace nc {
 namespace {
@@ -42,26 +43,8 @@ std::wstring envString(const wchar_t *name) {
     return value;
 }
 
-std::wstring widen(const std::string &text) {
-    if (text.empty()) return {};
-    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                         nullptr, 0);
-    if (size <= 0) return {};
-    std::wstring out(static_cast<size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
-    return out;
-}
-
-std::string narrow(const std::wstring &text) {
-    if (text.empty()) return {};
-    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                         nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return {};
-    std::string out(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size,
-                        nullptr, nullptr);
-    return out;
-}
+using nc::narrow;
+using nc::widen;
 
 std::string trim(const std::string &text) {
     size_t begin = 0;

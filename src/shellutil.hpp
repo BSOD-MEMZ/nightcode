@@ -6,13 +6,16 @@
 #include <string>
 #include <vector>
 
+#include "strconv.hpp"
 #include "theme.hpp"
 
 namespace nc::shell {
 
-// UTF-8 / UTF-16 conversions.
-std::string narrow(const std::wstring &w);
-std::wstring widen(const std::string &s);
+// widen/narrow (the AGENTS.md API-boundary names) are the strconv.hpp inline
+// definitions, re-exported here so nc::shell::widen keeps resolving for the
+// shell-side callers.
+using nc::narrow;
+using nc::widen;
 int byteToUtf16(const std::string &utf8, int byteOffset);
 int utf16ToByte(const std::string &utf8, int utf16Offset);
 

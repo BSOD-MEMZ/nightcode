@@ -6,8 +6,13 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "strconv.hpp"
+
 namespace nc {
 namespace {
+
+using nc::narrow;
+using nc::widen;
 
 struct UrlParts {
     bool secure = true;
@@ -15,27 +20,6 @@ struct UrlParts {
     INTERNET_PORT port = INTERNET_DEFAULT_HTTPS_PORT;
     std::wstring path;  // path + query, always begins with '/'
 };
-
-std::wstring widen(const std::string &text) {
-    if (text.empty()) return {};
-    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                         nullptr, 0);
-    if (size <= 0) return {};
-    std::wstring out(static_cast<size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size);
-    return out;
-}
-
-std::string narrow(const std::wstring &text) {
-    if (text.empty()) return {};
-    const int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                         nullptr, 0, nullptr, nullptr);
-    if (size <= 0) return {};
-    std::string out(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size,
-                        nullptr, nullptr);
-    return out;
-}
 
 bool parseUrl(const std::string &url, UrlParts *parts, std::string *error) {
     size_t start = 0;

@@ -9,31 +9,15 @@
 #include <vector>
 
 #include "json.hpp"
+#include "strconv.hpp"
 
 namespace nc {
 namespace {
 
-std::wstring widenUtf8(const std::string &text) {
-    if (text.empty()) return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    if (length <= 0) return {};
-    std::wstring wide(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(),
-                        length);
-    return wide;
-}
-
-std::string narrowUtf8(const std::wstring &text) {
-    if (text.empty()) return {};
-    const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    if (length <= 0) return {};
-    std::string out(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
-                        length, nullptr, nullptr);
-    return out;
-}
+// widenUtf8/narrowUtf8 are the strconv.hpp inline definitions; the session
+// JSON model converts at its file boundary with them.
+using nc::narrowUtf8;
+using nc::widenUtf8;
 
 std::wstring envString(const wchar_t *name) {
     const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);

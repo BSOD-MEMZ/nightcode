@@ -23,6 +23,7 @@
 #include "links.hpp"
 #include "menupopup.hpp"
 #include "shellintegration.hpp"
+#include "strconv.hpp"
 #include "wincompat.hpp"
 #include "widgets.hpp"
 
@@ -82,38 +83,16 @@ std::string utf8FromCodepoint(uint32_t cp) {
 }
 
 std::wstring utf8ToWide(const std::string &text) {
-    if (text.empty()) return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(),
-                                           static_cast<int>(text.size()), nullptr, 0);
-    if (length <= 0) return {};
-    std::wstring out(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
-                        length);
-    return out;
+    // strconv.hpp implementations behind the local names.
+    return nc::widenUtf8(text);
 }
 
 std::string wideToUtf8(const std::wstring &text) {
-    if (text.empty()) return {};
-    const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(),
-                                           static_cast<int>(text.size()), nullptr, 0, nullptr,
-                                           nullptr);
-    if (length <= 0) return {};
-    std::string out(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
-                        length, nullptr, nullptr);
-    return out;
+    return nc::narrowUtf8(text);
 }
 
 void appendCodepoint(std::wstring &text, uint32_t cp) {
-    if (cp <= 0xFFFF) {
-        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
-        text.push_back(static_cast<wchar_t>(cp));
-        return;
-    }
-    if (cp > 0x10FFFF) cp = 0xFFFD;
-    cp -= 0x10000;
-    text.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
-    text.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+    nc::appendUtf16(text, cp);
 }
 
 using FontRange = std::pair<uint32_t, uint32_t>;
