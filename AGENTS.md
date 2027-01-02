@@ -74,6 +74,9 @@ src/searchview.*      Search view model: include/exclude globs, results grouped 
                       file, "N results in M files", preview highlight spans (tested).
                       The widget rows, toggles and messages are painted by the shell
                       in main.cpp against the 1.148.0 searchview.css metrics.
+src/searchdocument.*  Search Editor result document: VS Code's searchEditorSerialization
+                      layout, context lines, match byte ranges, title and result-line
+                      parser (no Win32 except i18n; unit tested).
 src/autopair.*        Bracket/quote auto-closing rules (VS Code autoClosingPairs);
                       overtype, selection wrapping and pair deletion (tested)
 src/autoindent.*      Enter indentation: VS Code's onEnterRules (HTML tag
@@ -356,7 +359,11 @@ depends on another one declares it on a `// deps:` line (`// deps: gitgraph.cpp`
   `build\sidebar-check.txt` with the computed boxes (`sidebar`, part title, title actions,
   query/replace/toggles, the details and message rows, `rowsTop`, `rowRight`) plus the first
   rows' kind/depth/label. It is how the sidebar geometry is checked against the 1.148.0
-  rules without a screenshot.
+  rules without a screenshot. `--search-editor-check` builds a small fixture, opens the
+  real Search Editor through the same `openSearchResultsInEditor` the "Open in editor"
+  link calls, and writes `build\search-editor-check.txt`: title, summary/file/context
+  lines, the `searchEditor.findMatchBackground` indicator (`indicator=1`), and a real
+  `WM_LBUTTONDBLCLK` into a result line followed by `doubleclick_opened=1 caret_line=2`.
   `--ext-check` writes `build\ext-check.txt` for the Extensions view: the install root, every
   installed manifest and what it contributed, the reason each refused one was refused, the
   dynamic language ids the registry actually holds, the search/filter/clear boxes, and every

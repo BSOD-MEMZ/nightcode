@@ -105,6 +105,7 @@
 #include "mergeconflict.hpp"
 #include "search.hpp"
 #include "searchview.hpp"
+#include "searchdocument.hpp"
 #include "settings.hpp"
 #include "fileencoding.hpp"
 #include "workspacewatch.hpp"
@@ -180,6 +181,9 @@ bool g_demoExtensions = false;
 // --sidebar-check: dump the search view's computed geometry and quit, the same
 // "state over pixels" route the other --*-check flags take.
 bool g_sidebarCheck = false;
+// --search-editor-check: builds a fixture, opens the real Search Editor, dumps
+// its title/document/highlights and exercises result navigation.
+bool g_searchEditorCheck = false;
 // --tear-check: reports which child windows the shell's clip actually excludes, so
 // a child the painter would have covered (the visible "tearing") shows up as state
 // instead of needing a frame-rate capture.
@@ -1016,6 +1020,12 @@ struct Tab {
     std::wstring path;
     std::wstring title;
     bool dirty = false;
+    // Search Editor tab (search.action.openInEditor): a synthetic results
+    // document, not an untitled text buffer. Double-click and F12 navigate from
+    // its result lines to the source files.
+    bool searchEditor = false;
+    // Workspace root the Search Editor's relative file headers resolve against.
+    std::wstring searchRoot;
     int group = 0;  // 0 = left editor group, 1 = the split group
     int mode = 0;   // EditorMode: 0 text, 1 Markdown Preview, 2 Markdown Editor
     nc::LanguageId language = nc::LanguageId::PlainText;
@@ -1900,6 +1910,7 @@ bool g_showingResults = false;
 // the include/exclude globs survive until the next search) and the grouped rows.
 nc::SearchQuery g_searchQuery;
 std::vector<nc::SearchFileResult> g_searchFiles;
+bool g_searchTruncated = false;
 // Flattened tree rows in paint order. The default layout is a list of files with
 // their matches under them ("search.defaultViewMode": "list"); the tree layout
 // inserts folder rows between the workspace root and the files.
@@ -2970,6 +2981,8 @@ constexpr int kMarkerFoldHighlight = 22;
 // Indicator for bracket pair colourization: one TEXTFORE indicator whose colour
 // rides in the value (SC_INDICVALUEBIT), like the diagnostic fade at 14.
 constexpr int kBracketIndicator = 18;
+// Search Editor match decoration (searchEditor.findMatchBackground/Border).
+constexpr int kSearchEditorMatchIndicator = 19;
 
 nc::LanguageId languageForEditor(HWND editor);
 void resetBracketColors(HWND editor);
@@ -3122,6 +3135,16 @@ void applyThemeToEditorFor(HWND editor, nc::LanguageId language) {
     SendMessageW(editor, SCI_INDICSETFORE, 13, g_theme.linkedEditingBackground.colorref());
     SendMessageW(editor, SCI_INDICSETALPHA, 13, g_theme.linkedEditingBackground.a);
     SendMessageW(editor, SCI_INDICSETOUTLINEALPHA, 13, 0);
+
+    // Search Editor result decorations. VS Code separates these colours from
+    // ordinary editor find matches (searchColors.ts).
+    SendMessageW(editor, SCI_INDICSETSTYLE, kSearchEditorMatchIndicator, INDIC_ROUNDBOX);
+    SendMessageW(editor, SCI_INDICSETFORE, kSearchEditorMatchIndicator,
+                 g_theme.searchEditorFindMatch.colorref());
+    SendMessageW(editor, SCI_INDICSETALPHA, kSearchEditorMatchIndicator,
+                 g_theme.searchEditorFindMatch.a);
+    SendMessageW(editor, SCI_INDICSETOUTLINEALPHA, kSearchEditorMatchIndicator,
+                 g_theme.searchEditorFindMatchBorder.a);
 
     // Calltip uses widget colours.
     SendMessageW(editor, SCI_CALLTIPSETBACK,
@@ -6136,6 +6159,7 @@ void searchClearResults() {
     g_searchFiles.clear();
     g_searchRows.clear();
     g_searchResults.clear();
+    g_searchTruncated = false;
     g_searchSummary.clear();
     g_collapsedSearchFolders.clear();
     g_searchFrame = SearchViewFrame{};
@@ -6172,6 +6196,7 @@ void searchRunFromEdits() {
         g_searchFiles.clear();
         g_searchRows.clear();
         g_searchResults.clear();
+        g_searchTruncated = false;
         g_searchSummary.clear();
         g_showingResults = true;
         g_activityIndex = 1;
@@ -7299,26 +7324,255 @@ void writeSidebarCheck() {
 }
 // ------------------------------------------------------------ row actions
 
-// Writes `bytes` through a sibling temp file and renames over the original, so an
-// interrupted per-file replace cannot truncate a source file.
-// "Open in editor": VS Code copies the current results into a new Search Editor.
-// Here that is an untitled buffer holding one "path:line: preview" per match.
-void openSearchResultsInEditor() {
+// "Open in editor": VS Code opens a Search Editor, not an untitled copy of the
+// result list. The document itself has the real Search Editor layout (summary,
+// workspace-relative file headers, source line numbers, surrounding context),
+// and double-click / F12 navigate from a result line back to the source file.
+void applySearchEditorHighlightRanges(const nc::SearchDocument &document) {
     if (!g_editor) return;
-    newDocument();
-    std::string listing;
-    for (const nc::SearchFileResult &file : g_searchFiles) {
-        for (const nc::SearchMatch &match : file.matches) {
-            listing += narrow(match.path) + ":" + std::to_string(match.line) + ": " +
-                       match.preview + "\n";
+    const long long length = SendMessageW(g_editor, SCI_GETLENGTH, 0, 0);
+    SendMessageW(g_editor, SCI_SETINDICATORCURRENT, kSearchEditorMatchIndicator, 0);
+    SendMessageW(g_editor, SCI_INDICATORCLEARRANGE, 0, static_cast<LPARAM>(length));
+    for (const nc::SearchDocumentMatch &range : document.matches) {
+        if (range.length == 0) continue;
+        SendMessageW(g_editor, SCI_INDICATORFILLRANGE, static_cast<WPARAM>(range.offset),
+                     static_cast<LPARAM>(range.length));
+    }
+}
+
+void openSearchResultsInEditor() {
+    if (g_searchFiles.empty()) return;
+
+    nc::SearchDocumentOptions options;
+    options.root = g_rootDir;
+    options.contextLines = nc::kSearchEditorDefaultContextLines;
+    options.limitHit = g_searchTruncated;
+    const auto reader = [](const std::wstring &path, std::string *text) {
+        if (Tab *open = searchEditor(path)) {
+            ScopedTabEditor editor(*open);
+            if (!editor.view) return false;
+            *text = editorText(editor);
+            return true;
         }
-    }
-    SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(listing.c_str()));
-    if (g_activeTab >= 0 && static_cast<size_t>(g_activeTab) < g_tabs.size()) {
-        g_tabs[static_cast<size_t>(g_activeTab)].title = nc::T(nc::Str::SearchResults);
-    }
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        *text = readTextFileUtf8(path);
+        return true;
+    };
+    const nc::SearchDocument document =
+        nc::buildSearchDocument(g_searchFiles, options, reader);
+    if (document.text.empty()) return;
+
+    newDocument();
+    if (g_activeTab < 0 || static_cast<size_t>(g_activeTab) >= g_tabs.size()) return;
+    Tab &tab = g_tabs[static_cast<size_t>(g_activeTab)];
+    tab.title = nc::searchEditorTitle(widen(g_searchQuery.text));
+    tab.searchEditor = true;
+    tab.searchRoot = g_rootDir;
+    tab.pinned = true;
+    tab.language = nc::LanguageId::PlainText;
+    tab.dirty = false;
+    SendMessageW(g_editor, SCI_SETTEXT, 0, reinterpret_cast<LPARAM>(document.text.c_str()));
+    SendMessageW(g_editor, SCI_SETSAVEPOINT, 0, 0);
+    applySearchEditorHighlightRanges(document);
+    SendMessageW(g_editor, SCI_GOTOPOS, 0, 0);
+    SendMessageW(g_editor, SCI_SETFIRSTVISIBLELINE, 0, 0);
+    g_fileName = tab.title;
+    g_dirty = false;
     updateTitle();
     InvalidateRect(g_main, nullptr, FALSE);
+}
+
+std::string searchEditorLineText(HWND editor, int line) {
+    const Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    const Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(line), 0));
+    if (start < 0 || end < start) return {};
+    std::string text(static_cast<size_t>(end - start) + 1, '\0');
+    Sci_TextRange range{};
+    range.chrg.cpMin = static_cast<Sci_PositionCR>(start);
+    range.chrg.cpMax = static_cast<Sci_PositionCR>(end);
+    range.lpstrText = text.data();
+    SendMessageW(editor, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    text.resize(static_cast<size_t>(end - start));
+    return text;
+}
+
+// Double-click / F12 / Ctrl+click from a Search Editor result line. The path is
+// resolved exactly the way the built-in search-result extension resolves it:
+// nearest file header above, relative to the workspace root.
+bool openSearchEditorResultAt(HWND editor, int documentLine, int documentColumn,
+                              bool useColumn) {
+    const int tabIndex = tabIndexForEditor(editor);
+    if (tabIndex < 0 || static_cast<size_t>(tabIndex) >= g_tabs.size()) return false;
+    const Tab &tab = g_tabs[static_cast<size_t>(tabIndex)];
+    if (!tab.searchEditor) return false;
+    if (documentLine < 0) return false;
+
+    const std::string line = searchEditorLineText(editor, documentLine);
+    int sourceLine = 0;
+    int metadataOffset = 0;
+    if (!nc::parseSearchEditorResultLine(line, &sourceLine, &metadataOffset)) return false;
+
+    std::wstring header;
+    for (int above = documentLine - 1; above >= 0; --above) {
+        const std::string text = searchEditorLineText(editor, above);
+        if (text.empty()) continue;
+        if (text[0] == ' ' || text[0] == '\t') continue;
+        if (text.back() == ':') header = widen(text.substr(0, text.size() - 1));
+        break;
+    }
+    if (header.empty()) return false;
+
+    std::wstring target = header;
+    if (PathIsRelativeW(header.c_str())) {
+        const std::wstring &root = tab.searchRoot.empty() ? g_rootDir : tab.searchRoot;
+        if (root.empty()) return false;
+        target = root;
+        if (!target.empty() && target.back() != L'\\' && target.back() != L'/') target.push_back(L'\\');
+        target += header;
+    }
+
+    if (_wcsicmp(g_filePath.c_str(), target.c_str()) != 0) openFile(target);
+    if (_wcsicmp(g_filePath.c_str(), target.c_str()) != 0 || !g_editor) return false;
+
+    const int lineCount = static_cast<int>(SendMessageW(g_editor, SCI_GETLINECOUNT, 0, 0));
+    const int sourceLineIndex =
+        std::clamp(sourceLine - 1, 0, std::max(0, lineCount - 1));
+    const Sci_Position start = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(sourceLineIndex), 0));
+    const Sci_Position end = static_cast<Sci_Position>(
+        SendMessageW(g_editor, SCI_GETLINEENDPOSITION, static_cast<WPARAM>(sourceLineIndex), 0));
+    const Sci_Position want = useColumn ? std::max(0, documentColumn - metadataOffset) : 0;
+    const Sci_Position column = std::min<Sci_Position>(want, std::max<Sci_Position>(0, end - start));
+    SendMessageW(g_editor, SCI_GOTOPOS, static_cast<WPARAM>(start + column), 0);
+    SendMessageW(g_editor, SCI_SCROLLCARET, 0, 0);
+    SetFocus(g_editor);
+    return true;
+}
+
+bool openSearchEditorResultAtPoint(HWND editor, LPARAM lParam) {
+    const Sci_Position position = static_cast<Sci_Position>(SendMessageW(
+        editor, SCI_POSITIONFROMPOINTCLOSE, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)));
+    if (position < 0) return false;
+    const int line = static_cast<int>(
+        SendMessageW(editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const int lineStart = static_cast<int>(
+        SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (line < 0 || lineStart < 0) return false;
+    return openSearchEditorResultAt(editor, line, position - lineStart, true);
+}
+
+bool openSearchEditorResultAtCaret(HWND editor) {
+    const Sci_Position position = static_cast<Sci_Position>(
+        SendMessageW(editor, SCI_GETCURRENTPOS, 0, 0));
+    const int line = static_cast<int>(
+        SendMessageW(editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(position), 0));
+    const int lineStart = static_cast<int>(
+        SendMessageW(editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(line), 0));
+    if (line < 0 || lineStart < 0) return false;
+    return openSearchEditorResultAt(editor, line, position - lineStart, true);
+}
+
+bool writeProbeFile(const std::wstring &path, const std::string &text) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written,
+                              nullptr);
+    CloseHandle(file);
+    return ok && written == text.size();
+}
+
+// --search-editor-check: drive the real Search Editor end to end. A small
+// fixture is searched, the current results opened with the same function the
+// "Open in editor" link calls, then the produced title/document, the match
+// indicator and a real double-click navigation are asserted.
+void searchEditorCheckProbe() {
+    nc::setLanguage(nc::Language::English);
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    PathRemoveFileSpecW(module);
+    const std::wstring fixture = std::wstring(module) + L"\\search-editor-fixture";
+    CreateDirectoryW(fixture.c_str(), nullptr);
+    const std::wstring filePath = fixture + L"\\a.txt";
+    const bool wrote = writeProbeFile(
+        filePath,
+        "first line\nsecond alpha one\nmiddle line\nfourth alpha two\nfifth line\n");
+
+    g_rootDir = fixture;
+    g_searchQuery = nc::SearchQuery{};
+    g_searchUseExcludes = true;
+    g_showingResults = true;
+    g_activityIndex = 1;
+    runFindInFilesWith("alpha");
+    const int fileCount = static_cast<int>(g_searchFiles.size());
+    const int matchCount = nc::totalMatchCount(g_searchFiles);
+    if (!g_searchFiles.empty()) openSearchResultsInEditor();
+    const bool searchTabOpen =
+        g_activeTab >= 0 && static_cast<size_t>(g_activeTab) < g_tabs.size() &&
+        g_tabs[static_cast<size_t>(g_activeTab)].searchEditor;
+    const std::wstring title =
+        searchTabOpen ? g_tabs[static_cast<size_t>(g_activeTab)].title : std::wstring();
+    std::string content;
+    if (searchTabOpen && g_editor) content = editorText(g_editor);
+
+    const size_t matchLine = content.find("  2: second alpha one");
+    const size_t contextLine = content.find("  3  middle line");
+    const size_t alphaAt = matchLine == std::string::npos ? std::string::npos
+                                                         : content.find("alpha", matchLine);
+    int indicator = 0;
+    if (alphaAt != std::string::npos && g_editor) {
+        const LRESULT mask = SendMessageW(
+            g_editor, SCI_INDICATORALLONFOR, static_cast<WPARAM>(alphaAt), 0);
+        indicator = (mask & (INT64_C(1) << kSearchEditorMatchIndicator)) != 0 ? 1 : 0;
+    }
+
+    bool doubleClickOpened = false;
+    int caretLine = -1;
+    int doubleClickTried = 0;
+    if (searchTabOpen && g_editor && matchLine != std::string::npos) {
+        const int docLine = static_cast<int>(std::count(content.begin(),
+                                                        content.begin() + matchLine, '\n'));
+        const int lineStart = static_cast<int>(
+            SendMessageW(g_editor, SCI_POSITIONFROMLINE, static_cast<WPARAM>(docLine), 0));
+        const int target = lineStart + 5 + 7;  // prefix + "second "
+        const int x = static_cast<int>(SendMessageW(
+            g_editor, SCI_POINTXFROMPOSITION, 0, static_cast<LPARAM>(target))) + 3;
+        const int y = static_cast<int>(SendMessageW(
+            g_editor, SCI_POINTYFROMPOSITION, 0, static_cast<LPARAM>(target))) + 4;
+        if (lineStart >= 0) {
+            doubleClickTried = 1;
+            SendMessageW(g_editor, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(x, y));
+            doubleClickOpened = g_activeTab >= 0 &&
+                                static_cast<size_t>(g_activeTab) < g_tabs.size() &&
+                                !g_tabs[static_cast<size_t>(g_activeTab)].searchEditor &&
+                                _wcsicmp(g_filePath.c_str(), filePath.c_str()) == 0;
+            if (doubleClickOpened && g_editor) {
+                const Sci_Position caret = static_cast<Sci_Position>(
+                    SendMessageW(g_editor, SCI_GETCURRENTPOS, 0, 0));
+                caretLine = static_cast<int>(SendMessageW(
+                    g_editor, SCI_LINEFROMPOSITION, static_cast<WPARAM>(caret), 0)) + 1;
+            }
+        }
+    }
+
+    const std::wstring log = std::wstring(module) + L"\\search-editor-check.txt";
+    FILE *file = nullptr;
+    if (_wfopen_s(&file, log.c_str(), L"wb") == 0 && file) {
+        std::fprintf(file,
+                     "wrote=%d files=%d matches=%d tab=%d title=%s\n"
+                     "content_ok=%d context_ok=%d summary_ok=%d indicator=%d\n"
+                     "doubleclick_tried=%d doubleclick_opened=%d caret_line=%d\n",
+                     wrote ? 1 : 0, fileCount, matchCount, searchTabOpen ? 1 : 0,
+                     narrow(title).c_str(), content.find("2 results - 1 file") == 0 ? 1 : 0,
+                     contextLine != std::string::npos,
+                     content.find("  2: second alpha one") != std::string::npos, indicator,
+                     doubleClickTried, doubleClickOpened ? 1 : 0, caretLine);
+        std::fprintf(file, "document-begin\n%sdocument-end\n", content.c_str());
+        std::fclose(file);
+    }
 }
 
 // The Dismiss action of a file match row: drops that file from the tree.
@@ -12350,7 +12604,10 @@ void paintTabStripGroup(const RECT &strip, int group) {
         const int fitContent = paddingLeft + iconSize + iconGap +
                                static_cast<int>(titleWidth) + actionsWidth;
         int width = std::max({minWidth, fitWidth, fitContent});
-        if (tab.pinned) width = S(g_theme.tabPinnedWidth);
+        // NightCode's pinned tabs are compact by default, but a Search Editor is
+        // pinned by VS Code while still showing its "Search: query" label.
+        const bool compactPinned = tab.pinned && !tab.searchEditor;
+        if (compactPinned) width = S(g_theme.tabPinnedWidth);
         // The strip now ends where the tabs end: the editor-actions button moved to
         // the breadcrumbs bar, so no trailing button space has to be reserved.
         if (x + width > strip.right) break;
@@ -12388,8 +12645,12 @@ void paintTabStripGroup(const RECT &strip, int group) {
         int contentLeft = box.left + (tab.pinned ? iconPaddingLeft : paddingLeft);
         RECT icon{contentLeft, box.top + (strip.bottom - strip.top - iconSize) / 2,
                   contentLeft + iconSize, box.top + (strip.bottom - strip.top + iconSize) / 2};
-        drawIconBitmap("seti-" + setiDefinitionFor(tab.title), icon, active,
-                       g_theme.listIconSize);
+        if (tab.searchEditor) {
+            drawIconBitmap("search", icon, active, g_theme.listIconSize);
+        } else {
+            drawIconBitmap("seti-" + setiDefinitionFor(tab.title), icon, active,
+                           g_theme.listIconSize);
+        }
         contentLeft += iconSize + iconGap;
 
         // The close button is 28 px wide (tabActionsWidth) and always reserves its
@@ -12400,7 +12661,7 @@ void paintTabStripGroup(const RECT &strip, int group) {
         const bool showActions = active || hovered || tab.dirty;
         const int labelRight = box.right - (showActions ? actionsWidth : paddingLeft);
 
-        if (!tab.pinned) {
+        if (!compactPinned) {
             drawText(elideText(tab.title, tabFormat,
                                static_cast<float>(std::max(0, labelRight - contentLeft))),
                      tabFormat, foreground, static_cast<float>(contentLeft),
@@ -18316,10 +18577,17 @@ std::string currentQueryFromEditor() {
     return getRange(start, end);
 }
 
+size_t searchResultLimit() {
+    return g_settings.searchMaxResults < 0
+               ? nc::kUnlimitedSearchResults
+               : static_cast<size_t>(g_settings.searchMaxResults);
+}
+
 void runFindInFilesWith(const std::string &query) {
     if (query.empty()) return;
 
     nc::SearchRequest request;
+    request.maxResults = searchResultLimit();
     // The query's own flags (case / whole word / regex / include) come from the
     // search box when it has been used; the plain Ctrl+Shift+F path keeps the
     // defaults and searches the word under the caret, like VS Code.
@@ -18365,15 +18633,20 @@ void runFindInFilesWith(const std::string &query) {
             if (tab.path.empty() || searchEditor(tab.path) != &tab || !included(tab.path)) continue;
             ScopedTabEditor ed(tab);
             if (!ed.view) continue;
+            const size_t tabLimit =
+                request.maxResults == nc::kUnlimitedSearchResults
+                    ? nc::kUnlimitedSearchResults
+                    : result.matches.size() + request.maxResults;
             if (!nc::searchBuffer(request, tab.path, editorText(ed), &result.matches,
-                                  result.matches.size() + request.maxResults)) { valid = false; break; }
+                                  tabLimit)) { valid = false; break; }
         }
     }
     if (!valid) result.matches.clear();
     std::sort(result.matches.begin(), result.matches.end(), [](const auto &a, const auto &b) {
         return a.path == b.path ? a.offset < b.offset : a.path < b.path;
     });
-    if (result.matches.size() > request.maxResults) {
+    if (request.maxResults != nc::kUnlimitedSearchResults &&
+        result.matches.size() > request.maxResults) {
         result.matches.resize(request.maxResults);
         result.truncated = true;
     }
@@ -18389,6 +18662,7 @@ void runFindInFilesWith(const std::string &query) {
     g_searchFiles = nc::groupSearchResults(g_searchResults);
     buildSearchRows();
     g_searchSummary = valid ? nc::searchSummary(g_searchFiles, result.truncated) : nc::T(nc::Str::InvalidRegex);
+    g_searchTruncated = valid && result.truncated;
 
     wchar_t status[200];
     swprintf_s(status, L"%s  %d F  %.0f ms", g_searchSummary.c_str(), static_cast<int>(g_searchFiles.size()),
@@ -19368,7 +19642,7 @@ void newDocument() {
     // Untitled documents get a number so several can coexist, like VS Code.
     int untitled = 0;
     for (const Tab &tab : g_tabs) {
-        if (tab.path.empty()) ++untitled;
+        if (tab.path.empty() && !tab.searchEditor) ++untitled;
     }
     std::wstring title = nc::T(nc::Str::Untitled);
     if (untitled > 0) title += L"-" + std::to_wstring(untitled + 1);
@@ -19437,6 +19711,7 @@ nc::EditorSessionState captureEditorSession(bool closing) {
             entry.insertSpaces = tab.insertSpaces;
             entry.pinned = tab.pinned;
             entry.preview = tab.preview;
+            entry.searchEditor = tab.searchEditor;
             entry.dirty = tab.dirty;
             if (tab.docPtr && tab.mode <= EditorMarkdownEditor) {
                 HWND activeView = visibleViewForTab(tab);
@@ -19538,6 +19813,8 @@ bool applyRestoredTabState(const nc::EditorSessionTab &saved, int &outIndex) {
     if (!saved.path.empty()) tab.title = saved.title.empty() ? tab.title : saved.title;
     tab.pinned = saved.pinned;
     tab.preview = saved.preview;
+    tab.searchEditor = saved.searchEditor;
+    if (tab.searchEditor) tab.searchRoot = g_rootDir;
     tab.tabSize = saved.tabSize;
     tab.insertSpaces = saved.insertSpaces;
     tab.encoding = saved.encoding;
@@ -22954,6 +23231,11 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     if (msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN || msg == WM_CHAR) {
         hideTouchSelectionHandles(true);
     }
+    // Search Editor results behave like VS Code's search-result language:
+    // double-click a result line to open its source location. A double-click on
+    // a file header or the summary is not a result and falls through to normal
+    // word selection.
+    if (msg == WM_LBUTTONDBLCLK && openSearchEditorResultAtPoint(hwnd, lParam)) return 0;
     // editor.showFoldingControls 'mouseover': hovering the gutter shows the
     // chevrons of expanded fold headers (foldingDecorations.ts AUTO_HIDE).
     if (msg == WM_MOUSEMOVE) {
@@ -23045,6 +23327,10 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
     }
     if (msg == WM_LBUTTONDOWN && ctrlHeld() && (wParam & MK_CONTROL)) {
+        // Search Editor results expose the same Go to Definition target on
+        // Ctrl+Click as on F12. Only a result to the left of the caret/path
+        // column maps; everything else falls through to ordinary links.
+        if (openSearchEditorResultAtPoint(hwnd, lParam)) return 0;
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         const Sci_Position position = static_cast<Sci_Position>(SendMessageW(
             hwnd, SCI_POSITIONFROMPOINTCLOSE, static_cast<WPARAM>(point.x),
@@ -23251,6 +23537,7 @@ LRESULT CALLBACK editorSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (wParam == VK_F12) {
+            if (openSearchEditorResultAtCaret(hwnd)) return 0;
             requestDefinition();
             return 0;
         }
@@ -24399,7 +24686,8 @@ void cycleRecentEditors(bool reverse) {
         for (const auto *tab : tabs) {
             const uint64_t tabId = tab->id;
             rows.push_back({tab->path.empty() || tab->mode == EditorDiff ? tab->title : quickOpenLabel(tab->path),
-                            "seti-" + setiDefinitionFor(tab->title), [tabId] {
+                            tab->searchEditor ? "search"
+                                              : "seti-" + setiDefinitionFor(tab->title), [tabId] {
                                 const int index = tabIndexById(tabId);
                                 if (index >= 0) activateTab(index);
                             }});
@@ -31570,6 +31858,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
                     g_demoExtensions = true;
                 } else if (arg == L"--sidebar-check") {
                     g_sidebarCheck = true;
+                } else if (arg == L"--search-editor-check") {
+                    g_searchEditorCheck = true;
                 } else if (arg == L"--tear-check") {
                     g_tearCheck = true;
                 } else if (arg == L"--ui-check") {
@@ -33167,6 +33457,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {   
         InvalidateRect(g_main, nullptr, TRUE);
         UpdateWindow(g_main);
         writeSidebarCheck();
+        PostMessageW(g_main, WM_CLOSE, 0, 0);
+    }
+    if (g_searchEditorCheck) {
+        ShowWindow(g_main, SW_SHOW);
+        searchEditorCheckProbe();
         PostMessageW(g_main, WM_CLOSE, 0, 0);
     }
     if (g_tearCheck) {

@@ -30,6 +30,10 @@ struct EditorSessionTab {
     bool insertSpaces = true;
     bool pinned = false;
     bool preview = false;     // VS Code preview tab (italic label, replaced on single click)
+    // Search Editor tab (search.action.openInEditor): its title/body are the
+    // Search Editor, not an ordinary untitled buffer. Restore the marker so the
+    // reopened tab keeps result-line navigation.
+    bool searchEditor = false;
     bool dirty = false;
     long long caret = 0;
     long long anchor = 0;

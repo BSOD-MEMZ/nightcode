@@ -50,6 +50,12 @@ int main(int argc, char **argv) {
                         nc::toHex(light.token(nc::TokenRole::Comment).foreground).c_str());
             return 1;
         }
+        // Search Editor match colour: default transparent(editor.findMatchHighlight, .66).
+        if (nc::toHex(light.searchEditorFindMatch) != "#EA5C0038") {
+            std::printf("FAIL searchEditor.findMatchBackground=%s\n",
+                        nc::toHex(light.searchEditorFindMatch).c_str());
+            return 1;
+        }
         std::printf("ok   light_plus theme verified\n");
     }
     return 0;

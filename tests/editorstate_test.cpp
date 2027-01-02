@@ -68,6 +68,7 @@ int main() {
 
     nc::EditorSessionTab untitled;
     untitled.title = L"Untitled-1";
+    untitled.searchEditor = true;
     untitled.dirty = true;
     untitled.content = "hello\r\nworld";
     untitled.caret = 5;
@@ -101,6 +102,7 @@ int main() {
     check(parsed.groups[1].tabs[1].path.empty() && parsed.groups[1].tabs[1].dirty,
           "untitled tab round trips");
     check(parsed.groups[1].tabs[1].content == "hello\r\nworld", "untitled content round trips");
+    check(parsed.groups[1].tabs[1].searchEditor, "search editor marker round trips");
     check(parsed.groups[1].active == 1, "group active index round trips");
     check(parsed.searchHistory.size() == 2 && parsed.searchHistory[1] == L"beta",
           "search history round trips");

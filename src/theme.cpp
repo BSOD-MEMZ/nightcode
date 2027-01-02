@@ -338,6 +338,19 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
         applyColor(*colors, "editor.selectionBackground", &selectionBackground);
         applyColor(*colors, "editor.selectionForeground", &selectionForeground);
         applyColor(*colors, "editor.findMatchHighlightBackground", &searchMatchHighlight);
+        const bool searchEditorFindMatchSet =
+            applyColor(*colors, "searchEditor.findMatchBackground", &searchEditorFindMatch);
+        const bool searchEditorFindMatchBorderSet =
+            applyColor(*colors, "searchEditor.findMatchBorder", &searchEditorFindMatchBorder);
+        if (!searchEditorFindMatchSet) {
+            // searchColors.ts: transparent(editorFindMatchHighlight, .66) in
+            // light/dark; high contrast keeps the editor highlight at full alpha.
+            searchEditorFindMatch = searchMatchHighlight;
+            if (!highContrast) {
+                searchEditorFindMatch.a =
+                    static_cast<unsigned char>(searchEditorFindMatch.a * 0.66 + 0.5);
+            }
+        }
         applyColor(*colors, "editor.selectionHighlightBackground", &selectionHighlightBackground);
         // Folded-range highlight + bracket pair colourization
         // (editorColorRegistry.ts: editor.foldBackground,
@@ -431,6 +444,10 @@ bool Theme::loadFromVsCodeTheme(const std::string &jsonText, std::string *error)
             // (list.activeSelectionBackground is null in the HC registry).
             if (!suggestSelectedBackgroundSet) suggestSelectedBackground = Rgba{0, 0, 0, 0};
             if (listFocusOutline.a == 0) listFocusOutline = contrastActiveBorder;
+        }
+        if (highContrast && !searchEditorFindMatchBorderSet &&
+            searchEditorFindMatchBorder.a == 0) {
+            searchEditorFindMatchBorder = contrastActiveBorder;
         }
         applyColor(*colors, "scrollbarSlider.background", &scrollbarSlider);
         applyColor(*colors, "scrollbarSlider.hoverBackground", &scrollbarSliderHover);
@@ -1054,6 +1071,14 @@ bool Theme::loadTokens(const std::string &jsonText, std::string *error) {
         applyColor(*colors, "editorLineNumber.activeForeground", &lineNumberActiveForeground);
         applyColor(*colors, "editor.selectionBackground", &selectionBackground);
         applyColor(*colors, "editor.findMatchHighlightBackground", &searchMatchHighlight);
+        const bool searchEditorFindMatchSet =
+            applyColor(*colors, "searchEditor.findMatchBackground", &searchEditorFindMatch);
+        applyColor(*colors, "searchEditor.findMatchBorder", &searchEditorFindMatchBorder);
+        if (!searchEditorFindMatchSet) {
+            searchEditorFindMatch = searchMatchHighlight;
+            searchEditorFindMatch.a =
+                static_cast<unsigned char>(searchEditorFindMatch.a * 0.66 + 0.5);
+        }
         applyColor(*colors, "editor.lineHighlightBackground", &currentLineBackground);
         applyColor(*colors, "editorIndentGuide.background1", &indentGuide);
         applyColor(*colors, "editorWidget.background", &widgetBackground);

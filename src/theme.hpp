@@ -240,6 +240,11 @@ struct Theme {
     // Search result rows (1.148.0 searchview.css:165, :369, :380).
     Rgba searchResultsInfoForeground{204, 204, 204, 166};  // transparent(foreground, .65) (searchColors.ts:16)
     Rgba searchMatchHighlight{234, 92, 0, 85};             // editor.findMatchHighlightBackground #EA5C0055
+    // Search Editor decorations (searchColors.ts). The dark/light defaults are
+    // transparent(editor.findMatchHighlightBackground, .66); high contrast
+    // uses the editor match highlight directly plus its active border.
+    Rgba searchEditorFindMatch{234, 92, 0, 56};            // #EA5C0038
+    Rgba searchEditorFindMatchBorder{0, 0, 0, 0};          // editor.findMatchHighlightBorder (dark default: none)
     Rgba searchReplaceMatch{156, 204, 44, 51};             // diffEditor.insertedTextBackground #9CCC2C33
     Rgba inputOptionActiveBorder{0, 122, 204, 255};      // inputOption.activeBorder #007ACC (inputColors.ts:32)
     Rgba inputOptionActiveForeground{255, 255, 255, 255};// inputOption.activeForeground

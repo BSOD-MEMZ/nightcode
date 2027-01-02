@@ -92,6 +92,7 @@ Json tabToJson(const EditorSessionTab &tab) {
     object.set("insertSpaces", Json::makeBool(tab.insertSpaces));
     object.set("pinned", Json::makeBool(tab.pinned));
     object.set("preview", Json::makeBool(tab.preview));
+    object.set("searchEditor", Json::makeBool(tab.searchEditor));
     object.set("dirty", Json::makeBool(tab.dirty));
     object.set("caret", Json::makeNumber(static_cast<double>(tab.caret)));
     object.set("anchor", Json::makeNumber(static_cast<double>(tab.anchor)));
@@ -118,6 +119,7 @@ EditorSessionTab tabFromJson(const Json &object) {
     tab.insertSpaces = boolField(object, "insertSpaces", true);
     tab.pinned = boolField(object, "pinned", false);
     tab.preview = boolField(object, "preview", false);
+    tab.searchEditor = boolField(object, "searchEditor", false);
     tab.dirty = boolField(object, "dirty", false);
     tab.caret = static_cast<long long>(numberField(object, "caret", 0));
     tab.anchor = static_cast<long long>(numberField(object, "anchor", 0));
